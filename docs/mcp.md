@@ -20,8 +20,11 @@ at `/api/mcp`.
 > 2. Turning outside access back on allows previously issued grants to call `/api/mcp` again.
 > 3. Mail data already returned to an MCP client cannot be recalled.
 >
-> Live Vibe Code OAuth sign-in (#157, Q8 / L6) is still **not checked** until verified against the
-> test deployment.
+> **Live smoke (29 November 2026):** Vibe Code `3.1.2` signed in through Studio OAuth (#157, Q8 /
+> L6), listed and called all four tools on `liam-e-test`, and got `403` on its next real tool call
+> after outside access was turned off. The grant was empty and the deployment had no mail accounts,
+> so reading a granted account's mail over MCP is still **not checked** live
+> ([Versions and verification status](#versions-and-verification-status)).
 
 ## Prerequisites
 
@@ -42,9 +45,11 @@ All five conditions must hold before an MCP client can read indexed mail:
    embeds for `mistral apps dev` (its backend-route director and `forwardPublicAddress`); the
    live 421s on `liam-e-test` on 29 November 2026 match it. The allowlist takes the module host
    from `__APPS_MODULE_HOST` (or `__SPACES_MODULE_HOST`), which the platform injects (the CLI's
-   dev gateway sets `localhost:<module port>`). Whether Studio injects it is shown by the startup
-   line `mcp_transport=configured ... module_host=set|unset|invalid`. With `module_host=unset`,
-   set `MCP_ALLOWED_HOSTS` to the exact upstream `Host` value (see
+   dev gateway sets `localhost:<module port>`). Studio injects it: on 29 November 2026 the startup
+   line `mcp_transport=configured ... module_host=set|unset|invalid` read `module_host=set` on
+   both `liam-e-test` and production, so neither sets `MCP_ALLOWED_HOSTS`. Should a deployment
+   ever log `module_host=unset` or `invalid`, set `MCP_ALLOWED_HOSTS` to the exact upstream `Host`
+   value (see
    [Diagnosing `421`](#diagnosing-421-host_rejected)). `X-Forwarded-Host` never admits a request,
    allowed hosts are never derived from request headers, and they are never coupled to
    `AUDIO_STUDIO_OWNER`.
@@ -124,15 +129,19 @@ commit real values, IDs, or hostnames to git.
    Source: the exact `Host` value the gateway sends to the `api` module, which is its upstream
    address, not `<app-host>`. The public host never arrives as `Host`, so `<app-host>` here (or in
    `CORS_ORIGIN`) does not help. Narrow the value down with the fields of the `host_rejected` line
-   ([Diagnosing `421`](#diagnosing-421-host_rejected)).
+   ([Diagnosing `421`](#diagnosing-421-host_rejected)). Skip this step while the startup line
+   reads `module_host=set`, as it did on both deployments on 29 November 2026.
 4. **Deploy / restart** the `liam-e-test` app (seeded with synthetic data) so the environment
    variables take effect.
 5. **Select a test mail account:** open `/settings/mcp`, check one synthetic test account, and save.
 6. **Enable outside access:** open `/settings/access`, turn on "Zugriff von außen" / "Outside
    access", and confirm the notice about missing assistant sign-in disappears
    (`verifier_configured=true`).
-7. **Configure Vibe Code** with the test deployment's URL:
+7. **Configure Vibe Code** with the test deployment's URL. `enable_connectors` is a top-level key,
+   so it goes above the first table (see [Vibe Code notes](#vibe-code-notes)):
    ```toml
+   enable_connectors = false
+
    [[mcp_servers]]
    name = "liam-e"
    transport = "streamable-http"
@@ -150,9 +159,32 @@ commit real values, IDs, or hostnames to git.
    - Confirm `liam_mail_accounts`, `liam_mail_summary`, `liam_mail_search`, and `liam_mail_read`
      return only the granted test account's indexed inbox mail.
    - Turn off "Zugriff von außen" in `/settings/access` and confirm the next MCP call immediately
-     fails with `403 agent_access_disabled`.
+     fails with `403 agent_access_disabled`. Make that a real tool call: Vibe caches the tool list,
+     so a session that only starts proves nothing.
 9. **Production rollout:** only after the `liam-e-test` smoke passes, repeat steps 1–6 on the
    production deployment with production's own `origin` and `<app-host>`.
+
+## Vibe Code notes
+
+Observed with Vibe Code `3.1.2` during the live smoke on 29 November 2026:
+
+- **How the model sees the tools.** The tools are not offered as `<alias>_<tool>` functions. The
+  model finds them with `search_tool_functions` and calls them inside `run_typescript` as
+  `tools.mcp_<alias>.<tool>`, where `<alias>` is the server's `name` with `-` replaced by `_`
+  (server `liam-e`: `tools.mcp_liam_e.liam_mail_accounts`). A filter such as
+  `--enabled-tools <alias>_*` therefore matches none of them and hides the server completely; in
+  headless mode `--enabled-tools` also disables every tool it does not match.
+- **Mistral cloud connectors.** Unless `enable_connectors = false` is set, the model also sees
+  the Mistral account's cloud connectors, for example a Gmail connector with a `send_draft` tool.
+  Those act outside liam-e and outside its confirmation rule. For a session that should reach
+  only liam-e, set `enable_connectors = false` (step 7 above).
+- **Cached tool list.** Vibe caches the MCP tool list, so a new session can start normally while
+  outside access is off. Check a switch-off with a real tool call, which then gets `403`.
+- **One `GET` per connection.** Vibe sends one `GET /api/mcp` to look for an event stream. The
+  stateless transport answers `405`, and Vibe goes on with `POST`; this is expected.
+- **Model provider.** The model does not take part in the MCP connection: Vibe itself signs in
+  to the Studio gateway and calls the tools, so any model provider configured in Vibe works,
+  including an OpenAI-compatible one.
 
 ## Revoking access
 
@@ -215,8 +247,8 @@ written before that change still contain it.
 | `StudioMcpReadVerifier` & flagged route | `MCP_STUDIO_OWNER` + `mistral.json` (`{"path": "/api/mcp", "mcp": true}`) | Verified offline end-to-end with mocked `/v1/users/me` (`apps/api/tests/test_mcp_verifier.py`) |
 | FastAPI / Starlette | `0.162.5` / `1.10.0` | Verified offline |
 | Studio flagged-route sign-in (#157) | Probe run of 26–27 Nov 2026; owner decision 28 Nov 2026 | Route scoping & kill-switch proven on synthetic probe app; owner accepted app-side switch as replacement for per-grant revocation with residual risks |
-| Gateway `Host` contract | Upstream host as `Host`, public host only in `X-Forwarded-Host` | Read from the apps gateway embedded in Mistral CLI `v0.18.1`; matches the `421`s on `liam-e-test` (29 Nov 2026); offline ASGI tests in `apps/api/tests/test_mcp_transport.py`. Whether Studio injects `__APPS_MODULE_HOST`: **not checked** until the next `liam-e-test` startup line |
-| Vibe Code OAuth live smoke | `3.1.2` (OAuth sign-in completed on `liam-e-test`, then `421` on `/api/mcp`) | **Not checked** (pending live smoke on `liam-e-test`) |
+| Gateway `Host` contract | Upstream host as `Host`, public host only in `X-Forwarded-Host` | Read from the apps gateway embedded in Mistral CLI `v0.18.1`; matches the `421`s on `liam-e-test` (29 Nov 2026); offline ASGI tests in `apps/api/tests/test_mcp_transport.py`. `__APPS_MODULE_HOST` injection verified live on 29 Nov 2026 at `e05f9437`: startup line `module_host=set` on `liam-e-test` and production, no `host_rejected` since |
+| Vibe Code OAuth live smoke | `3.1.2` against `liam-e-test` at `e05f9437`, 29 Nov 2026 (CET), empty grant, no mail accounts | Verified: OAuth sign-in. 12:42 `initialize` `200`, `notifications/initialized` `202`, `tools/list` `200`, one `GET` `405`, no `host_rejected`. 12:49 real tool calls of all four tools: `liam_mail_accounts`, `liam_mail_summary` and `liam_mail_search` each returned a count of 0, `liam_mail_read` of the all-zero id returned `message_not_found`, and the app logged content-free `mcp_tool` lines. 12:50 outside access off (revision 3); the next real tool call at 12:51 got `403`, logged as `agent_access=refused path_group=mcp`. **Not checked:** reading a granted account's mail |
 | Vibe Work custom connector | — | **Not checked** |
 | Studio HTTP connector import | — | **Not checked** (forbidden for full OpenAPI; see `AGENTS.md`) |
-| Production deployment | — | **Not checked** (`liam-e-test` smoke first) |
+| Production deployment | `e05f9437`, deployed 29 Nov 2026; `MCP_STUDIO_OWNER` set, outside access off, no `MCP_ALLOWED_HOSTS` (module host injected) | Verified after the deploy: no migration ran; startup line `module_host=set`; with the workspace key, health `200` and the read facade and both `/api/v1` reads of `tools/gateway_access_probe.py --workspace-key-only` `403 agent_access_disabled`; an anonymous `GET /api/mcp` got the gateway's `401` with a `Bearer` challenge carrying `resource_metadata`. **Not checked:** any MCP client call on production (outside access stays off) |
