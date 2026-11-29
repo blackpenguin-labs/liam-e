@@ -59,7 +59,7 @@ app with a flagged `/api/mcp`. The owner chooses the target and approves each li
 | P0-T | Target **liam-e's test deployment**, once the #36 activation PR has flagged `/api/mcp` there and is deployed | No deploy for this check. The client stays at the test deployment's authorization server. Deleting the test deployment may remove it (not checked). |
 | P0-A | Or target the **probe app**: deploy it again as in steps 1 and 2 of the #157 runbook (L1), then delete it after the run with `deploy.sh --delete --apply` as in its step 8 | One more app for the time of the check. L9 deleted the probe app on 27 November, so it must be created again. Whether the deletion also removes the client is not known. |
 | P0-R | Run the register-only check once against the chosen target | One client registration, as above |
-| P0-H | Only after a refusal, and approved separately for each run: the check again with `--redirect-host` for one host | One more client per accepted run |
+| P0-H | Only after `refused`, never after `inconclusive`, and approved separately for each run: the check again with `--redirect-host` for one host | One more client per accepted run |
 
 Never run the check against liam-e's production app.
 
@@ -95,14 +95,15 @@ tool registers nothing (`P0 result: not_sent`).
 | `Q1 resource metadata /api/mcp` | `200`, `resource_relation` (#157 found `origin`) and the number of authorization servers |
 | `Q1 authorization server` | the flags as in #157, plus `iss_parameter` (RFC 9207) and `auth_methods` (known method names, anything else `other`) |
 | `P0 host registration` | the status, a known `error` code, `client_id` and `secret_issued` as yes/no, the `auth_method` of the answer, `sent` URIs, one field per key with `yes` (listed unchanged), `slash` (only a trailing slash differs), `no` (missing) or `absent` (the answer lists no URIs), and `unexpected`, the number of listed URIs that were not sent |
-| `P0 result` | the answer to G1, with the keys sent and a known error code |
+| `P0 result` | the answer to G1, with the keys sent, the `status` of a `4xx` answer and a known error code |
 
 | `P0 result` | Meaning | Next |
 | --- | --- | --- |
 | `accepted` | The registration took every URI unchanged | G1 is no blocker for these hosts. P1 (Claude) and P2 (ChatGPT) can follow; whether the sign-in itself works is checked there. |
 | `accepted_unechoed` | Accepted, but the answer lists no redirect URIs, although RFC 7591 §3.2.1 says it returns the registered metadata | Whether the URIs were stored unchanged stays open until a sign-in |
 | `altered` | Accepted, but at least one URI is missing or changed, or the answer adds one | The hosts whose key is not `yes` will most likely fail the redirect check at sign-in |
-| `refused` | `4xx`, usually `invalid_redirect_uri` or `invalid_client_metadata` | At least one URI is refused, but one request cannot tell which. Next: P0-H, one host per run, beginning with `claude_ai`, then `chatgpt` |
+| `refused` | `4xx` with `invalid_redirect_uri` or `invalid_client_metadata` (RFC 7591 §3.2.2) | At least one URI or metadata value is refused, but one request cannot tell which. Next: P0-H, one host per run, beginning with `claude_ai`, then `chatgpt` |
+| `inconclusive` | any other `4xx`, for example `401` (authorization) or `429` (rate limit), with its `status` and a known error code | Says nothing about the redirect URIs. Do not register again: find the cause from the status and code first, and ask the owner before any new run |
 | `not_sent` | The metadata names no HTTPS registration endpoint | Nothing was registered |
 | `unclear` | The connection failed, a `5xx`, or `2xx` without a client ID | A client may have been registered anyway. Do not repeat without approval. |
 

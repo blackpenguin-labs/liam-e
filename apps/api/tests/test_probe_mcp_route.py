@@ -81,11 +81,13 @@ class FakeGateway:
     cache_expired: bool = False
     # P0 (#54, --register-only): ``host_registration`` makes the registration endpoint take any
     # redirect URIs. ``echo_uris`` builds the answer's list from the sent one (None: no list),
-    # ``refuse_uri`` refuses a request that contains that URI, ``register_fails`` drops the
-    # connection. ``requests`` logs every request the probe sends, ``registrations`` every body.
+    # ``refuse_uri`` refuses a request that contains that URI, ``register_answer`` answers every
+    # registration with that status and JSON body, ``register_fails`` drops the connection.
+    # ``requests`` logs every request the probe sends, ``registrations`` every body.
     host_registration: bool = False
     echo_uris: Callable[[list[str]], list[str]] | None = None
     refuse_uri: str | None = None
+    register_answer: tuple[int, dict[str, object]] | None = None
     register_fails: bool = False
     issue_secret: bool = False
     registration_endpoint: bool = True
@@ -202,6 +204,9 @@ class FakeGateway:
         assert isinstance(uris, list)
         if self.register_fails:
             raise httpx.ConnectError("synthetic: the connection dropped", request=request)
+        if self.register_answer is not None:
+            status, answer_body = self.register_answer
+            return httpx.Response(status, json=answer_body)
         if self.refuse_uri is not None and self.refuse_uri in uris:
             # The description repeats the URI and a client ID, so the redaction check sees it if printed.
             return httpx.Response(400, json={"error": "invalid_redirect_uri",
@@ -1036,6 +1041,28 @@ def test_a_refused_registration_keeps_only_its_code() -> None:
     assert all(results["p0.register"].get(name) == "absent" for name in ALL_HOSTS)
     assert results["p0.result"].status == "refused" and results["p0.result"].get("error") == "invalid_redirect_uri"
     assert len(gateway.registrations) == 1, "a refusal must not trigger a second registration"
+    assert_redacted(lines)
+    assert_no_host_uri(lines)
+
+
+@pytest.mark.parametrize(("status", "answer", "result", "error"), [
+    (400, {"error": "invalid_redirect_uri"}, "refused", "invalid_redirect_uri"),
+    (400, {"error": "invalid_client_metadata"}, "refused", "invalid_client_metadata"),
+    (401, {"error": "invalid_token"}, "inconclusive", "invalid_token"),
+    (429, {}, "inconclusive", None),
+    (403, {"error": "forbidden"}, "inconclusive", "forbidden"),
+    (400, {"error": "invalid_request"}, "inconclusive", "invalid_request"),
+    (400, {"error": "redirect_not_allowed_here"}, "inconclusive", "other"),
+])
+def test_only_a_redirect_or_metadata_error_counts_as_refused(status: int, answer: dict[str, object], result: str,
+                                                            error: str | None) -> None:
+    gateway = FakeGateway(host_registration=True, register_answer=(status, answer))
+    outcomes, lines = run_register_only(gateway)
+    final = by_key(outcomes)["p0.result"]
+    assert final.status == result and final.get("error") == error
+    # The 4xx status stays on the result line, so a rate limit or a missing authorization is visible there.
+    assert final.get("status") == status
+    assert len(gateway.registrations) == 1, "no 4xx may trigger a second registration"
     assert_redacted(lines)
     assert_no_host_uri(lines)
 
