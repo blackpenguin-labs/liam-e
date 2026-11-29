@@ -674,9 +674,9 @@ async function run() {
       }),
     ]);
 
-    version = "v2";
     // The sync request stays open from before the update until both tabs have the v2 controller,
-    // however long the update takes.
+    // however long the update takes. The proxy switches to v2 only once the request has arrived, so
+    // no update, not even one Chromium starts on its own, can serve v2 before the request is open.
     const syncHold = apiHandler.holdSync();
     // Settles to the status or to the error, never rejects: if a later step fails, the browser closes
     // under the open fetch, and an unhandled rejection would hide that step's own message.
@@ -685,6 +685,8 @@ async function run() {
     ).catch(error => ({ error: error.message }));
     const syncArrived = await Promise.race([syncHold.arrived.then(() => true), sleep(SYNC_ARRIVAL_WAIT_MS, false, { ref: false })]);
     assert.equal(syncArrived, true, `the in-flight sync request did not reach the API within ${SYNC_ARRIVAL_WAIT_MS} ms`);
+    assert.equal(v2WorkerRequests, 0, "the proxy served the v2 service worker before the sync request was open");
+    version = "v2";
     // Chromium runs its own update check after navigations. If one is still fetching the v1 worker,
     // update() joins that job and resolves without requesting v2, so no tab would get a new
     // controller (#208). Repeat update() until the proxy has served v2 to the browser.
