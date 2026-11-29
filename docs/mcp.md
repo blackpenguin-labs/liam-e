@@ -30,14 +30,23 @@ All five conditions must hold before an MCP client can read indexed mail:
 1. **Flagged Studio route (`mistral.json`).** `mistral.json` declares
    `{ "path": "/api/mcp", "mcp": true }` on the `api` module so the Studio gateway protects
    `/api/mcp` with OAuth sign-in and rejects MCP tokens on unflagged `/api` routes (#157, Q2).
-2. **Host allowlist (`MCP_ALLOWED_HOSTS` or `CORS_ORIGIN`).** Studio's runtime and
-   `mistralai_capabilities` do not inject the app's public hostname (`__APPS_PROXY_URL` and
-   `__SPACES_PROXY_URL` point to the Mistral API proxy, not the app host). Because `CORS_ORIGIN`
-   defaults to `http://localhost:3001` and `MAIL_OAUTH_REDIRECT_BASE_URL` defaults to empty,
-   `allowed_hosts` otherwise contains only loopback addresses and every Studio request fails with
-   `421` (`mcp_transport=host_rejected`). Set `MCP_ALLOWED_HOSTS` (or `CORS_ORIGIN`) on the
-   deployment to the exact `Host` header value the API receives behind the Studio gateway. Allowed
-   hosts are never derived from untrusted request headers and are never coupled to
+2. **Host allowlist (the gateway's module host, not the public host).** The Studio apps gateway
+   proxies every `/api` request (browser and MCP alike) to the `api` module's upstream address.
+   It sets `Host` to that **upstream** host and passes the public app host only in
+   `X-Forwarded-Host` (with `X-Forwarded-Proto` and `X-Forwarded-Port`). On the way back it
+   rewrites a `Location` header that names the upstream host to the public host, so a redirect
+   seen in the browser shows the public host even though the app received the upstream one. The
+   `Host` the transport checks is therefore never `<app-host>`: setting `MCP_ALLOWED_HOSTS` or
+   `CORS_ORIGIN` to the public host alone still answers every Studio request with `421`
+   (`mcp_transport=host_rejected`). Source: the apps gateway that the Mistral CLI `v0.18.1`
+   embeds for `mistral apps dev` (its backend-route director and `forwardPublicAddress`); the
+   live 421s on `liam-e-test` on 29 November 2026 match it. The allowlist takes the module host
+   from `__APPS_MODULE_HOST` (or `__SPACES_MODULE_HOST`), which the platform injects (the CLI's
+   dev gateway sets `localhost:<module port>`). Whether Studio injects it is shown by the startup
+   line `mcp_transport=configured ... module_host=set|unset|invalid`. With `module_host=unset`,
+   set `MCP_ALLOWED_HOSTS` to the exact upstream `Host` value (see
+   [Diagnosing `421`](#diagnosing-421-host_rejected)). `X-Forwarded-Host` never admits a request,
+   allowed hosts are never derived from request headers, and they are never coupled to
    `AUDIO_STUDIO_OWNER`.
 3. **Dedicated MCP owner binding (`MCP_STUDIO_OWNER`).** Set `MCP_STUDIO_OWNER` as a per-deployment
    environment variable (never a Workspace Secret, so test and production deployments stay
@@ -107,13 +116,15 @@ commit real values, IDs, or hostnames to git.
    {"user_id":"<user-id>","organization_id":"<organization-id>","workspace_id":"<workspace-id>"}
    ```
    Source: the same three Mistral UUIDs (no `origin`).
-3. **`MCP_ALLOWED_HOSTS`** (prevents `421` / `mcp_transport=host_rejected` behind the gateway):
+3. **`MCP_ALLOWED_HOSTS`** (only if the API's startup log shows `module_host=unset` or
+   `module_host=invalid`; prevents `421` / `mcp_transport=host_rejected` behind the gateway):
    ```text
-   <app-host>
+   <upstream-host>:<port>
    ```
-   Source: the exact `Host` header value forwarded to the API for this deployment. You may omit
-   this only if `CORS_ORIGIN` or `MAIL_OAUTH_REDIRECT_BASE_URL` is already set to
-   `https://<app-host>`.
+   Source: the exact `Host` value the gateway sends to the `api` module, which is its upstream
+   address, not `<app-host>`. The public host never arrives as `Host`, so `<app-host>` here (or in
+   `CORS_ORIGIN`) does not help. Narrow the value down with the fields of the `host_rejected` line
+   ([Diagnosing `421`](#diagnosing-421-host_rejected)).
 4. **Deploy / restart** the `liam-e-test` app (seeded with synthetic data) so the environment
    variables take effect.
 5. **Select a test mail account:** open `/settings/mcp`, check one synthetic test account, and save.
@@ -165,12 +176,35 @@ All settings live in `packages/py/env/src/env/mcp.py` and are declared empty in 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MCP_STUDIO_OWNER` | `""` | Per-deployment JSON owner binding (`user_id`, `organization_id`, `workspace_id`, no `origin`). Plain env var (not `WorkspaceSecret`). When unset or malformed, `DenyReadAccess` stays bound (`401`). |
-| `MCP_ALLOWED_HOSTS` | `""` | Additional comma-separated allowed `Host` values. Only hosts parsed from `CORS_ORIGIN` (default `http://localhost:3001`, loopback only) and `MAIL_OAUTH_REDIRECT_BASE_URL` (default empty) are added alongside it, so set `MCP_ALLOWED_HOSTS` (or `CORS_ORIGIN`) on Studio deployments to avoid `421`. |
+| `MCP_ALLOWED_HOSTS` | `""` | Additional comma-separated allowed `Host` values (exact, or `host:*` for any port). Added alongside the hosts parsed from `CORS_ORIGIN` (default `http://localhost:3001`, which also allows loopback on any port) and `MAIL_OAUTH_REDIRECT_BASE_URL` (default empty), and the platform's module host. Behind the Studio gateway it must name the upstream `Host`, never the public `<app-host>`. |
+| `__APPS_MODULE_HOST` / `__SPACES_MODULE_HOST` | injected | Set by the platform, never by hand: the `Host` value (`host[:port]`) the gateway sends to this module. Added to the allowed hosts when it is a well-formed `host[:port]`; the startup line reports `module_host=set`, `unset` or `invalid`. |
 | `MCP_ALLOWED_ORIGINS` | `""` | Additional comma-separated allowed `Origin` values (added alongside `CORS_ORIGIN` and `MAIL_OAUTH_REDIRECT_BASE_URL`; absent `Origin` is allowed for server-side clients). |
 | `MCP_MAX_BODY_BYTES` | `65536` | Maximum HTTP request body size in bytes (`413` above limit). |
 | `MCP_CALL_TIMEOUT_SECONDS` | `15.0` | Per-tool execution timeout (`tool_timeout` error code on expiry). |
 | `MCP_RATE_LIMIT_REQUESTS` | `60` | Per-principal in-process request cap per window (`429` with `Retry-After`). |
 | `MCP_RATE_LIMIT_WINDOW_SECONDS` | `60.0` | Sliding window duration in seconds for the per-principal rate limit. |
+
+## Diagnosing `421` (`host_rejected`)
+
+At startup the API logs `mcp_transport=configured allowed_hosts=<n> allowed_origins=<n>
+module_host=set|unset|invalid`. Every rejected `Host` logs one line, and neither line contains a
+hostname, an address or any other header value:
+
+```text
+mcp_transport=host_rejected host_class=<class> host_port=yes|no host_len=<n> host_name_allowed=yes|no forwarded_host=absent|allowed|other module_host=set|unset|invalid
+```
+
+| Field | Meaning |
+| --- | --- |
+| `host_class` | `loopback` (`localhost`, `127.0.0.0/8`, `::1`), `ip` (any other IP literal), `single_label` (a name without dots, such as a service name), `dotted` (a name with dots), `missing` or `malformed` |
+| `host_port`, `host_len` | Whether the `Host` carries a port, and its length in characters |
+| `host_name_allowed` | `yes` when the name part equals an allowed host and only the port differs |
+| `forwarded_host` | Whether the first `X-Forwarded-Host` value names an allowed host. `allowed` together with a rejected `Host` is the gateway case above: the public host is configured, the upstream host is not |
+| `module_host` | Whether the platform injected a usable `__APPS_MODULE_HOST` |
+
+The MCP SDK's own warning (`Invalid Host header: <value>`, logger `mcp.server.transport_security`)
+is raised to `ERROR` when the transport is mounted, so the rejected value is not logged. Logs
+written before that change still contain it.
 
 ## Versions and verification status
 
@@ -181,7 +215,8 @@ All settings live in `packages/py/env/src/env/mcp.py` and are declared empty in 
 | `StudioMcpReadVerifier` & flagged route | `MCP_STUDIO_OWNER` + `mistral.json` (`{"path": "/api/mcp", "mcp": true}`) | Verified offline end-to-end with mocked `/v1/users/me` (`apps/api/tests/test_mcp_verifier.py`) |
 | FastAPI / Starlette | `0.162.5` / `1.10.0` | Verified offline |
 | Studio flagged-route sign-in (#157) | Probe run of 26–27 Nov 2026; owner decision 28 Nov 2026 | Route scoping & kill-switch proven on synthetic probe app; owner accepted app-side switch as replacement for per-grant revocation with residual risks |
-| Vibe Code OAuth live smoke | `3.1.2` (recorded offline) | **Not checked** (pending live smoke on `liam-e-test`) |
+| Gateway `Host` contract | Upstream host as `Host`, public host only in `X-Forwarded-Host` | Read from the apps gateway embedded in Mistral CLI `v0.18.1`; matches the `421`s on `liam-e-test` (29 Nov 2026); offline ASGI tests in `apps/api/tests/test_mcp_transport.py`. Whether Studio injects `__APPS_MODULE_HOST`: **not checked** until the next `liam-e-test` startup line |
+| Vibe Code OAuth live smoke | `3.1.2` (OAuth sign-in completed on `liam-e-test`, then `421` on `/api/mcp`) | **Not checked** (pending live smoke on `liam-e-test`) |
 | Vibe Work custom connector | — | **Not checked** |
 | Studio HTTP connector import | — | **Not checked** (forbidden for full OpenAPI; see `AGENTS.md`) |
 | Production deployment | — | **Not checked** (`liam-e-test` smoke first) |
