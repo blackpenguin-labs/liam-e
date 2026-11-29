@@ -56,6 +56,13 @@ def unread(monkeypatch):
 
 
 @pytest.fixture
+def one_mail_unread(monkeypatch):
+    accessor = AsyncMock(return_value=[message("m1")])
+    monkeypatch.setattr(insights.mail_message, "unread_without_insight", accessor)
+    return accessor
+
+
+@pytest.fixture
 def one_mail(monkeypatch):
     monkeypatch.setattr(insights.mail_insight, "get", AsyncMock(return_value=None))
     monkeypatch.setattr(insights.mail_message, "get_message", AsyncMock(return_value=message()))
@@ -187,6 +194,27 @@ async def test_a_job_stopped_by_an_access_error_resumes_its_batch_after_the_paus
     assert len(model.requests) == 2
     assert job.status == "queued" and job.attempts == 0
     assert job.run_after == insights.access_pause_until()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [http_error(429), http_error(503), httpx2.ReadTimeout("timed out")])
+async def test_a_transient_model_error_keeps_the_normal_retry_path(fake_store, model, one_mail_unread, error):
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    verified = insight_job(fake_store, "verified_insights")
+    model.responses.append(error)
+    assert await jobs.run_once(now)
+    # Not a deferral: the verified job spends an attempt and retries after 30 seconds, and nothing pauses.
+    assert (verified.status, verified.attempts, verified.last_error) == ("queued", 1, "InsightError")
+    assert verified.run_after == now + timedelta(seconds=30)
+    assert not insights.access_paused()
+
+    del fake_store.jobs["j1"]
+    plain = insight_job(fake_store, "insights")
+    model.responses.append(error)
+    assert await jobs.run_once(now)
+    # A plain job logs the failed mail and finishes, as before.
+    assert (plain.status, plain.attempts) == ("done", 1)
+    assert not insights.access_paused()
 
 
 @pytest.mark.anyio
