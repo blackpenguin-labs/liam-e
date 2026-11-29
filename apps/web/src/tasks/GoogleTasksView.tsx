@@ -46,7 +46,7 @@ export function GoogleTasksView({ current }: { current: ConnectionOut }) {
     {reconnect ? <Notice tone="info">{t.reconnect} <Link to="/settings/tasks">{t.settingsLink}</Link></Notice>
       : <Button variant="secondary" onClick={() => { void refresh() }} disabled={busy || !hasSelection}>{t.refresh}</Button>}
     {busy && <p role="status">{texts.tasks.loading}</p>}
-    {status === 'error' && <Notice tone="danger">{t.snapshotError}</Notice>}
+    {status === 'error' && <Notice tone="danger">{current.refreshed_at || current.snapshot.length ? t.snapshotError : t.error}</Notice>}
     {status === 'stale' && <Notice tone="info">{t.stale}</Notice>}
     {!busy && !reconnect && !current.snapshot.length && !status && <p>{t.noImported}</p>}
     {current.snapshot.map(list => {

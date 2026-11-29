@@ -19,7 +19,7 @@ export function GoogleTasksSettings({ outcome }: { outcome?: Outcome }) {
   const query = useQuery(googleTasksQuery())
   return <section className="le-swipe">
     <h2 className="heading">{t.title}</h2>
-    {outcome === 'connected' && <Notice tone="success">{t.connected}</Notice>}
+    {outcome === 'connected' && query.data?.binding_id && !query.data.needs_reconnect && <Notice tone="success">{t.connected}</Notice>}
     {outcome === 'wrong_account' && <Notice tone="danger">{t.wrongAccount}</Notice>}
     {outcome === 'failed' && <Notice tone="danger">{t.connectFailed}</Notice>}
     {query.isError && <Notice tone="danger" action={{ label: texts.tasks.retry, onClick: () => { void query.refetch() } }}>{t.settingsError}</Notice>}
