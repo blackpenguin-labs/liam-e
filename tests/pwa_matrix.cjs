@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
+const { setTimeout: sleep } = require("node:timers/promises");
 const { chromium } = require("playwright");
 
 const WORKSPACE = path.resolve(__dirname, "..");
@@ -26,6 +27,13 @@ const IDS = {
 };
 
 const PRIVATE_SENTINEL = "Vertrauliche Synthetik-Abrechnung 2026";
+// Case 6 bounds, each counted from its own start: until the in-flight sync request has reached the
+// API, until the browser has requested the v2 service worker, from then until each tab has
+// received controllerchange, and from the release of the sync request until its response.
+const SYNC_ARRIVAL_WAIT_MS = 10000;
+const SW_UPDATE_WAIT_MS = 15000;
+const SW_CONTROLLER_WAIT_MS = 15000;
+const SYNC_RESPONSE_WAIT_MS = 10000;
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -69,7 +77,8 @@ function startNitro(serverEntry, port) {
 
 function createSyntheticApiHandler() {
   const now = "2026-11-21T09:00:00Z";
-  return (req, res) => {
+  let syncHold = null;
+  const handler = (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     const p = u.pathname;
     const json = (status, data) => {
@@ -110,8 +119,8 @@ function createSyntheticApiHandler() {
       });
     }
     if (p === "/api/v1/mail/sync") {
-      if (u.searchParams.get("delay") === "1") {
-        setTimeout(() => json(200, { queued: 0 }), 300);
+      if (u.searchParams.get("hold") === "1" && syncHold) {
+        syncHold(() => json(200, { queued: 0 }));
         return;
       }
       return json(200, { queued: 0 });
@@ -380,6 +389,20 @@ function createSyntheticApiHandler() {
     }
     return json(404, { detail: { code: "not_found" } });
   };
+  // Keeps the next `?hold=1` sync request open until the test releases it. `arrived` settles once
+  // the request has reached this handler.
+  handler.holdSync = () => {
+    let answer;
+    const arrived = new Promise(resolve => {
+      syncHold = respond => {
+        syncHold = null;
+        answer = respond;
+        resolve();
+      };
+    });
+    return { arrived, release: () => answer?.() };
+  };
+  return handler;
 }
 
 async function run() {
@@ -415,6 +438,7 @@ async function run() {
   const webPort = await freePort();
   const proxyPort = await freePort();
   let version = "v1";
+  let v2WorkerRequests = 0;
 
   const nitro = startNitro(path.join(OUTPUT_DIR, "server/index.mjs"), webPort);
   const apiHandler = createSyntheticApiHandler();
@@ -423,6 +447,7 @@ async function run() {
     if (req.url === "/api" || req.url.startsWith("/api/")) return apiHandler(req, res);
 
     if (version === "v2" && req.url === "/service-worker.js") {
+      v2WorkerRequests++;
       const body = v1SwText + "\n/* matrix-v2 */\n";
       res.writeHead(200, {
         "Content-Type": "text/javascript; charset=utf-8",
@@ -632,42 +657,59 @@ async function run() {
     page.on("load", () => { tab1Loads++; });
     secondTab.on("load", () => { tab2Loads++; });
 
+    // Each tab listens from before the update, so controllerchange cannot fire unobserved. The
+    // bounded wait for it starts only once the browser has requested the v2 worker.
     await Promise.all([
       page.evaluate(() => {
         window.__stayAliveToken = "tab-1-alive";
         window.__swChanged = new Promise(resolve => {
-          const timer = setTimeout(() => resolve(false), 4000);
-          navigator.serviceWorker.addEventListener("controllerchange", () => {
-            clearTimeout(timer);
-            resolve(true);
-          }, { once: true });
+          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
         });
       }),
       secondTab.evaluate(() => {
         window.__stayAliveToken = "tab-2-alive";
         window.__swChanged = new Promise(resolve => {
-          const timer = setTimeout(() => resolve(false), 4000);
-          navigator.serviceWorker.addEventListener("controllerchange", () => {
-            clearTimeout(timer);
-            resolve(true);
-          }, { once: true });
+          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
         });
       }),
     ]);
 
-    version = "v2";
+    // The sync request stays open from before the update until both tabs have the v2 controller,
+    // however long the update takes. The proxy switches to v2 only once the request has arrived, so
+    // no update, not even one Chromium starts on its own, can serve v2 before the request is open.
+    const syncHold = apiHandler.holdSync();
+    // Settles to the status or to the error, never rejects: if a later step fails, the browser closes
+    // under the open fetch, and an unhandled rejection would hide that step's own message.
     const inFlightSync = page.evaluate(() =>
-      fetch("/api/v1/mail/sync?delay=1", { method: "POST" }).then(r => ({ ok: r.ok, status: r.status }))
-    );
-    await page.evaluate(() => navigator.serviceWorker.getRegistration().then(reg => reg?.update()));
-    const [tab1Changed, tab2Changed, syncResult] = await Promise.all([
-      page.evaluate(() => window.__swChanged),
-      secondTab.evaluate(() => window.__swChanged),
-      inFlightSync,
-    ]);
-    assert.equal(tab1Changed, true, "tab 1 should receive updated controller");
-    assert.equal(tab2Changed, true, "tab 2 should receive updated controller");
-    assert.deepEqual(syncResult, { ok: true, status: 200 });
+      fetch("/api/v1/mail/sync?hold=1", { method: "POST" }).then(r => ({ ok: r.ok, status: r.status }))
+    ).catch(error => ({ error: error.message }));
+    const syncArrived = await Promise.race([syncHold.arrived.then(() => true), sleep(SYNC_ARRIVAL_WAIT_MS, false, { ref: false })]);
+    assert.equal(syncArrived, true, `the in-flight sync request did not reach the API within ${SYNC_ARRIVAL_WAIT_MS} ms`);
+    assert.equal(v2WorkerRequests, 0, "the proxy served the v2 service worker before the sync request was open");
+    version = "v2";
+    // Chromium runs its own update check after navigations. If one is still fetching the v1 worker,
+    // update() joins that job and resolves without requesting v2, so no tab would get a new
+    // controller (#208). Repeat update() until the proxy has served v2 to the browser.
+    const updateDeadline = Date.now() + SW_UPDATE_WAIT_MS;
+    for (let calls = 0; v2WorkerRequests === 0; calls++) {
+      const remaining = updateDeadline - Date.now();
+      assert.ok(remaining > 0, `the browser requested no v2 service worker within ${SW_UPDATE_WAIT_MS} ms (${calls} update() calls)`);
+      await page.evaluate(ms => navigator.serviceWorker.getRegistration().then(reg => {
+        if (!reg) throw new Error("no service worker registration");
+        return Promise.race([reg.update(), new Promise(resolve => setTimeout(resolve, ms))]);
+      }), remaining);
+    }
+    const controllerChange = tab => tab.evaluate(async ms => {
+      const started = performance.now();
+      const changed = await Promise.race([window.__swChanged, new Promise(resolve => setTimeout(() => resolve(false), ms))]);
+      return { changed, waited: Math.round(performance.now() - started) };
+    }, SW_CONTROLLER_WAIT_MS);
+    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page), controllerChange(secondTab)]);
+    assert.equal(tab1Change.changed, true, `tab 1 received no controllerchange within ${tab1Change.waited} ms after the browser requested the v2 worker`);
+    assert.equal(tab2Change.changed, true, `tab 2 received no controllerchange within ${tab2Change.waited} ms after the browser requested the v2 worker`);
+    syncHold.release();
+    const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
+    assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
     assert.equal(tab1Loads, 0, "tab 1 must not auto-reload while typing");
     assert.equal(tab2Loads, 0, "tab 2 must not auto-reload while searching");
     assert.equal(await page.evaluate(() => window.__stayAliveToken), "tab-1-alive");
