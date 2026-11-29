@@ -1047,15 +1047,16 @@ def test_a_refused_registration_keeps_only_its_code() -> None:
 
 @pytest.mark.parametrize(("status", "answer", "result", "error"), [
     (400, {"error": "invalid_redirect_uri"}, "refused", "invalid_redirect_uri"),
-    (400, {"error": "invalid_client_metadata"}, "refused", "invalid_client_metadata"),
+    # It can concern any field (the grant types, the auth method), not necessarily a redirect URI.
+    (400, {"error": "invalid_client_metadata"}, "inconclusive", "invalid_client_metadata"),
     (401, {"error": "invalid_token"}, "inconclusive", "invalid_token"),
     (429, {}, "inconclusive", None),
     (403, {"error": "forbidden"}, "inconclusive", "forbidden"),
     (400, {"error": "invalid_request"}, "inconclusive", "invalid_request"),
     (400, {"error": "redirect_not_allowed_here"}, "inconclusive", "other"),
 ])
-def test_only_a_redirect_or_metadata_error_counts_as_refused(status: int, answer: dict[str, object], result: str,
-                                                            error: str | None) -> None:
+def test_only_a_redirect_error_counts_as_refused(status: int, answer: dict[str, object], result: str,
+                                                error: str | None) -> None:
     gateway = FakeGateway(host_registration=True, register_answer=(status, answer))
     outcomes, lines = run_register_only(gateway)
     final = by_key(outcomes)["p0.result"]

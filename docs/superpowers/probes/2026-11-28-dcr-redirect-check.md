@@ -102,8 +102,8 @@ tool registers nothing (`P0 result: not_sent`).
 | `accepted` | The registration took every URI unchanged | G1 is no blocker for these hosts. P1 (Claude) and P2 (ChatGPT) can follow; whether the sign-in itself works is checked there. |
 | `accepted_unechoed` | Accepted, but the answer lists no redirect URIs, although RFC 7591 §3.2.1 says it returns the registered metadata | Whether the URIs were stored unchanged stays open until a sign-in |
 | `altered` | Accepted, but at least one URI is missing or changed, or the answer adds one | The hosts whose key is not `yes` will most likely fail the redirect check at sign-in |
-| `refused` | `4xx` with `invalid_redirect_uri` or `invalid_client_metadata` (RFC 7591 §3.2.2) | At least one URI or metadata value is refused, but one request cannot tell which. Next: P0-H, one host per run, beginning with `claude_ai`, then `chatgpt` |
-| `inconclusive` | any other `4xx`, for example `401` (authorization) or `429` (rate limit), with its `status` and a known error code | Says nothing about the redirect URIs. Do not register again: find the cause from the status and code first, and ask the owner before any new run |
+| `refused` | `4xx` with `invalid_redirect_uri` (RFC 7591 §3.2.2) | At least one URI is refused, but one request cannot tell which. Next: P0-H, one host per run, beginning with `claude_ai`, then `chatgpt` |
+| `inconclusive` | any other `4xx`, with its `status` and a known error code: for example `invalid_client_metadata` (it can concern any field, such as the grant types or the auth method), `401` (authorization) or `429` (rate limit) | Says nothing about the redirect URIs. Do not register again: find the cause from the status and code first, and ask the owner before any new run |
 | `not_sent` | The metadata names no HTTPS registration endpoint | Nothing was registered |
 | `unclear` | The connection failed, a `5xx`, or `2xx` without a client ID | A client may have been registered anyway. Do not repeat without approval. |
 

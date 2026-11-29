@@ -98,9 +98,10 @@ HOST_REDIRECTS: dict[str, str] = {
 REGISTER_ONLY_CLIENT_NAME = "liam-e DCR redirect check (test-only)"
 # liam-e's own MCP route (#36); the probe app flags it as well, so P0 can run against either app.
 REGISTER_ONLY_ROUTE = NESTED_ROUTE
-# RFC 7591 §3.2.2 errors that name the client metadata. Only these make a 4xx registration answer
-# "refused"; any other 4xx (a rate limit, a missing authorization) says nothing about the redirect URIs.
-REGISTRATION_REFUSAL_CODES = frozenset({"invalid_redirect_uri", "invalid_client_metadata"})
+# The RFC 7591 §3.2.2 error that names a redirect URI. Only it makes a 4xx registration answer
+# "refused". Any other 4xx says nothing about the redirect URIs: invalid_client_metadata can concern
+# any field (the grant types, the auth method), and a 401 or 429 is about access or rate.
+REDIRECT_REFUSAL_CODES = frozenset({"invalid_redirect_uri"})
 # RFC 7591 and OpenID token endpoint authentication methods; anything else becomes "other".
 AUTH_METHODS = frozenset({"none", "client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt",
                           "tls_client_auth", "self_signed_tls_client_auth"})
@@ -1015,15 +1016,15 @@ def run_live(
 
 def registration_result(registration: Outcome, hosts: tuple[str, ...]) -> str:
     """The P0 answer: ``accepted``, ``accepted_unechoed``, ``altered``, ``refused``, ``inconclusive``,
-    ``not_sent`` or ``unclear``. A 4xx is ``refused`` only with an error that names the client metadata
-    (``REGISTRATION_REFUSAL_CODES``); any other 4xx is ``inconclusive``."""
+    ``not_sent`` or ``unclear``. A 4xx is ``refused`` only with an error that names a redirect URI
+    (``REDIRECT_REFUSAL_CODES``); any other 4xx is ``inconclusive``."""
     status = registration.status
     if status == "no_registration_endpoint":
         return "not_sent"
     if not isinstance(status, int):
         return "unclear"  # the connection failed; the request may still have arrived
     if 400 <= status < 500:
-        return "refused" if registration.get("error") in REGISTRATION_REFUSAL_CODES else "inconclusive"
+        return "refused" if registration.get("error") in REDIRECT_REFUSAL_CODES else "inconclusive"
     if status not in (200, 201) or registration.get("client_id") is not True:
         return "unclear"
     states = {registration.get(name) for name in hosts}
