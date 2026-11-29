@@ -52,6 +52,16 @@ def forget_reread_waits():
 
 
 @pytest.fixture(autouse=True)
+def forget_insight_access_pause():
+    """The pause after a model access error lives in the process (api.mail.insights) as well."""
+    from api.mail import insights
+
+    insights._clear_access_pause()
+    yield
+    insights._clear_access_pause()
+
+
+@pytest.fixture(autouse=True)
 def no_extraction_database(monkeypatch):
     """Chat turns schedule a detached suggestion extraction; unit tests never reach a database.
 
