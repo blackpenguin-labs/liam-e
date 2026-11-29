@@ -194,8 +194,11 @@ async def message_insight(message_id: str, locale: Locale | None = None) -> Insi
         row = await insights.get_or_compute(message_id, locale=locale)
     except insights.MessageNotFound:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
+    except insights.InsightModelAccess as error:
+        logger.warning("Insight failed: %s status=%s", *insights.failure_codes(error))
+        raise refuse(503, "insight_model_access", "Mistral sperrt gerade den Zugang zum Modell, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn der Zugang in Mistral Studio wieder frei ist.") from None
     except insights.InsightError as error:
-        logger.warning("Insight failed: %s", type(error.__cause__ or error).__name__)
+        logger.warning("Insight failed: %s status=%s", *insights.failure_codes(error))
         raise refuse(503, "insight_unavailable", "Das Modell antwortet gerade nicht, deshalb fehlt die Zusammenfassung. Öffne die Mail gleich noch mal.") from None
     return InsightOut(points=json.loads(row.points_json), deadline=row.deadline, needs_reply=row.needs_reply,
                       followups=json.loads(row.followups_json), model=row.model, created_at=row.created_at)

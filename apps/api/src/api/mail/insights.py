@@ -3,6 +3,7 @@
 import logging
 import unicodedata
 from datetime import UTC, date, datetime, timedelta
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from db.accessors import chat_context, chat_settings, mail_insight, mail_message
@@ -18,6 +19,55 @@ from api.mail.seed_ids import SEED_ACCOUNT_IDS, is_seed_account
 
 logger = logging.getLogger(__name__)
 BERLIN = ZoneInfo("Europe/Berlin")
+
+# An access error (HTTP 401, 402 or 403) means the model API refuses this app's calls until someone
+# restores access, so another call cannot succeed sooner. After one, a job stops its batch and
+# job-driven insights pause in this process: the wait starts at five minutes, doubles per
+# consecutive access error and never exceeds an hour, so summaries resume soon after access is back.
+# That job, and every insight job that meets the pause, goes back into the queue until the pause ends
+# (InsightsPaused) without using up its retries. Any answer from the model clears the pause, from a
+# job or from an on-demand insight, which is never paused. A restart forgets it, like the body re-read
+# backoff in api.mail.sync.
+ACCESS_ERROR_STATUSES = frozenset({401, 402, 403})
+ACCESS_PAUSE = timedelta(minutes=5)
+ACCESS_PAUSE_MAX = timedelta(hours=1)
+# Consecutive access errors and when job-driven insights may call the model again.
+_access_pause: dict[str, tuple[int, datetime]] = {}
+
+
+def status_code(error: BaseException) -> int | None:
+    """The HTTP status the SDK reports on an error answer, or None (timeouts, connection errors)."""
+    status = getattr(error, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def failure_codes(error: BaseException) -> tuple[str, str]:
+    """The cause class and HTTP status of a failed insight, as fixed codes for the log; never the
+    error's text, which may quote the provider's answer."""
+    cause = error.__cause__ or error
+    status = status_code(cause)
+    return type(cause).__name__, "none" if status is None else str(status)
+
+
+def access_pause_until() -> datetime | None:
+    entry = _access_pause.get("model")
+    return entry[1] if entry else None
+
+
+def access_paused(now: datetime | None = None) -> bool:
+    until = access_pause_until()
+    return until is not None and until > (now or datetime.now(UTC))
+
+
+def _note_access_error(now: datetime) -> timedelta:
+    failures = _access_pause.get("model", (0, now))[0] + 1
+    wait = min(ACCESS_PAUSE * 2 ** min(failures - 1, 5), ACCESS_PAUSE_MAX)
+    _access_pause["model"] = (failures, now + wait)
+    return wait
+
+
+def _clear_access_pause() -> None:
+    _access_pause.clear()
 
 
 class InsightPayload(BaseModel):
@@ -53,6 +103,18 @@ class InsightError(RuntimeError):
 
 class InsightContextRevoked(InsightError):
     """The chat grant changed before the next model dispatch."""
+
+
+class InsightModelAccess(InsightError):
+    """The model API refused the call with an access error (401, 402 or 403)."""
+
+
+class InsightsPaused(InsightError):
+    """Job-driven insights are paused after an access error; the job should run again at ``until``."""
+
+    def __init__(self, until: datetime):
+        super().__init__("Insight jobs are paused after a model access error")
+        self.until = until
 
 
 class InsightOutdated(InsightError):
@@ -111,7 +173,14 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 response_format={"type": "json_object"},
             )
         except Exception as error:
+            if status_code(error) in ACCESS_ERROR_STATUSES:
+                wait = _note_access_error(datetime.now(UTC))
+                logger.warning("Insight jobs paused for %d min after a model access error", wait // timedelta(minutes=1))
+                raise InsightModelAccess("Model access was refused") from error
             raise InsightError("Model call failed") from error
+        if _access_pause:
+            logger.info("Insight jobs resume: the model answered")
+            _clear_access_pause()
         try:
             payload = InsightPayload.model_validate_json(response.choices[0].message.content)
         except (ValidationError, ValueError, TypeError):
@@ -172,18 +241,35 @@ async def _message(message_id: str) -> MailMessage:
     return message
 
 
+class Filled(NamedTuple):
+    """One insight batch: how many summaries it stored and how many mails it read."""
+
+    stored: int
+    read: int
+
+
 async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE,
-                       account_id: str | None = None, verified_ids: list[str] | None = None) -> int:
+                       account_id: str | None = None, verified_ids: list[str] | None = None) -> Filled:
+    until = access_pause_until()
+    if until is not None and until > datetime.now(UTC):
+        # A recent access error: this batch would only repeat the refusal, so the job waits for the
+        # pause to end and then reads its batch as usual.
+        logger.info("Insight job deferred: model access is paused")
+        raise InsightsPaused(until)
     messages = await mail_message.unread_without_insight(since=datetime.now(UTC) - timedelta(days=days), limit=limit,
         exclude_account_ids=SEED_ACCOUNT_IDS, account_id=account_id, verified_ids=verified_ids)
     count = 0
     for message in messages:
         try:
             await compute_insight(message, today=datetime.now(BERLIN).date(), locale=locale)
+        except InsightModelAccess as error:
+            # The rest of the batch would only repeat the refusal; the job resumes it after the pause.
+            logger.warning("Insight failed: %s status=%s", *failure_codes(error))
+            raise InsightsPaused(access_pause_until() or datetime.now(UTC)) from None
         except Exception as error:
-            logger.warning("Insight failed: %s", type(error).__name__)
+            logger.warning("Insight failed: %s status=%s", *failure_codes(error))
         else:
             count += 1
     if verified_ids is not None and count != len(messages):
         raise InsightError("Verified message summaries need a retry")
-    return count
+    return Filled(stored=count, read=len(messages))

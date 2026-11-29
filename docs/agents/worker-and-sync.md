@@ -11,7 +11,20 @@ skipped. Manual sync and the OAuth callback after reconnection enqueue these acc
 worker must be running to execute them. `MAIL_SYNC_STALE_MINUTES` (default `10`) determines
 when a locked job is stale. After a successful sync with new mails, an insight job is enqueued
 to fill in missing summaries. The worker uses the saved language, or the last confirmed browser hint in browser mode;
-when no browser hint exists it falls back to English.
+when no browser hint exists it falls back to English. Each failed summary logs only the cause
+class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
+batch and insight jobs pause: the wait starts at five minutes, doubles per consecutive access error
+and never exceeds an hour (remembered in the API process, forgotten on restart). That job, and every
+insight job (plain or verified) that starts while the pause lasts, goes back into the queue until the
+pause ends, without a model call and without using up its three retries (`mail_job.defer`); it then
+reads its batch again, so no skipped mail is lost. While a plain job waits, a new request for the same
+account joins it, so after the pause it drains what piled up: one batch per run, the next run 30 seconds
+later (`INSIGHT_FOLLOW_UP`, to stay clear of rate limits), as long as a run read a full batch and stored
+at least one summary. A run that stores nothing ends the drain, so mail that keeps failing cannot hold
+the job in a loop; an access error during the drain sends the job back to wait for the pause. A job that
+never paused keeps one batch per run. Any answer from the model clears the pause, including an on-demand summary, which
+is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
+errors and timeouts do not pause; the batch continues with the next mail.
 
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider

@@ -584,6 +584,13 @@ test('insight error shows quiet fallback without retry', async () => {
   expect(getInsight.mock.calls.length).toBe(1)
 })
 
+test('blocked model access says that reopening will not help, without retry', async () => {
+  const { getInsight } = setup({ insight: async () => { throw { detail: { code: 'insight_model_access' }, status: 503 } } })
+  expect(await screen.findByText('Mistral sperrt gerade den Zugang zum Modell, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn der Zugang in Mistral Studio wieder frei ist.')).toBeTruthy()
+  expect(screen.queryByText('Das Modell antwortet gerade nicht, deshalb fehlt die Zusammenfassung. Öffne die Mail gleich noch mal.')).toBeNull()
+  expect(getInsight.mock.calls.length).toBe(1)
+})
+
 test('insight followup sends context and disables chips while working', async () => {
   const { request } = setup({ insight: async () => ({ data: insightData }) })
   fireEvent.click(await screen.findByRole('button', { name: 'Was ist wichtig?' }))

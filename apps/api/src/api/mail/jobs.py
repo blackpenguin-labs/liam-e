@@ -15,6 +15,22 @@ from api.mail import insights, sync
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
 _claim_handlers: dict[str, Callable[[dict[str, Any], str, int], Awaitable[None]]] = {}
 _logger = logging.getLogger(__name__)
+# A plain insight job that waited through an access pause drains the mail that piled up meanwhile,
+# one batch per run. The next run follows after this delay, not at once, so draining stays clear of
+# the model API's rate limits.
+INSIGHT_FOLLOW_UP = timedelta(seconds=30)
+
+
+class JobDeferred(Exception):
+    """A handler cannot do its work before ``until``; the job waits without spending a retry.
+
+    ``payload``, when given, replaces the job's payload for its next run.
+    """
+
+    def __init__(self, until: datetime, payload: dict[str, Any] | None = None):
+        super().__init__("Job deferred")
+        self.until = until
+        self.payload = payload
 
 
 def register_handler(kind: str, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
@@ -44,8 +60,18 @@ async def _insights(payload: dict[str, Any]) -> None:
     locale = await resolve_locale()
     verified_ids = payload.get("message_ids")
     limit = len(verified_ids) if verified_ids is not None else mail_env.mail_insight_batch_limit
-    await insights.fill_missing(limit=limit, days=mail_env.mail_insight_days, locale=locale,
-                               account_id=payload.get("account_id"), verified_ids=verified_ids)
+    days, account_id = mail_env.mail_insight_days, payload.get("account_id")
+    try:
+        filled = await insights.fill_missing(limit=limit, days=days, locale=locale, account_id=account_id,
+                                             verified_ids=verified_ids)
+    except insights.InsightsPaused as paused:
+        # A pause lasts at least five minutes, longer than every retry; the skipped work must survive it.
+        # Syncs meanwhile join a waiting plain job, so after the pause it drains what piled up.
+        raise JobDeferred(paused.until, None if verified_ids is not None else {**payload, "drain": True}) from None
+    if payload.get("drain") and verified_ids is None and filled.read >= limit and filled.stored:
+        # A full batch may leave older mail behind. A run that stored nothing ends the drain, so mail
+        # that keeps failing cannot hold the job in a loop; an access error defers it above instead.
+        raise JobDeferred(datetime.now(timezone.utc) + INSIGHT_FOLLOW_UP)
 
 
 async def _sync_with_lease(payload: dict, job_id: str, attempt: int) -> None:
@@ -117,6 +143,8 @@ async def run_once(now: datetime | None = None) -> bool:
             await _claim_handlers[job.kind](payload, job.id, attempt)
         else:
             await _handlers[job.kind](payload)
+    except JobDeferred as deferred:
+        applied = await mail_job.defer(job.id, attempt, run_after=max(deferred.until, now), payload=deferred.payload)
     except Exception as error:
         retry_at = None if isinstance(error, LookupError) or attempt >= 3 else now + timedelta(seconds=30 * attempt)
         applied = await mail_job.fail(job.id, attempt, type(error).__name__, retry_at=retry_at)

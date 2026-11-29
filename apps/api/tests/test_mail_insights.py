@@ -151,7 +151,7 @@ async def test_fill_missing_respects_limit_and_window(monkeypatch):
     accessor = AsyncMock(return_value=[])
     monkeypatch.setattr(insights.mail_message, "unread_without_insight", accessor)
     before = datetime.now(UTC) - timedelta(days=14)
-    assert await insights.fill_missing(limit=50, days=14) == 0
+    assert await insights.fill_missing(limit=50, days=14) == insights.Filled(stored=0, read=0)
     assert before <= accessor.await_args.kwargs["since"] <= datetime.now(UTC) - timedelta(days=14)
     assert accessor.await_args.kwargs["limit"] == 50
 
@@ -267,7 +267,7 @@ async def test_regular_mail_still_calls_the_model(monkeypatch, setup):
 async def test_fill_missing_excludes_seed_accounts_and_survives_a_seed_row(monkeypatch, forbidden_model):
     accessor = AsyncMock(return_value=[seed_message()])
     monkeypatch.setattr(insights.mail_message, "unread_without_insight", accessor)
-    assert await insights.fill_missing(limit=50, days=14) == 0
+    assert await insights.fill_missing(limit=50, days=14) == insights.Filled(stored=0, read=1)
     assert accessor.await_args.kwargs["exclude_account_ids"] == SEED_ACCOUNT_IDS
     assert forbidden_model == []
 

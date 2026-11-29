@@ -9,7 +9,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `actions.py` — index changes and one-time undo; `action_backends.py` — provider actions.
 - `proposals.py` — store, confirm, cancel and execute proposals after confirmation; a confirmed skill card creates the drafted skill.
 - `newsletters.py` — detect newsletters and execute supported unsubscribe methods.
-- `insights.py` — generate and cache summaries and deadlines; without mail text there is no model call, but an empty summary.
+- `insights.py` — generate and cache summaries and deadlines; without mail text there is no model call, but an empty summary. If the model API rejects the call with 401, 402 or 403, the on-demand route answers `503 insight_model_access` (reopening does not help until access is restored) instead of `503 insight_unavailable`, and insight jobs pause ([worker-and-sync.md](worker-and-sync.md)).
 - `original.py` — retrieve mail headers and source read-only from the provider; none is stored.
 - `jobs.py` — durable jobs and periodic sync scheduling.
 - `sync.py` — apply incremental index changes and reread outdated body text; `sync_connector.py`, `sync_gmail.py`,
