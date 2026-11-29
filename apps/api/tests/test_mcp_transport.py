@@ -25,6 +25,7 @@ from starlette.routing import Mount, Route
 
 from api.mail import insights, models_catalog, original
 from api.mcp import mail as service
+from api.mcp import transport
 from api.mcp.access import ReadGrant, get_read_access_verifier
 from api.mcp.access_log import RedactAgentReadQuery
 from api.mcp.export import OUTPUT as READONLY_OPENAPI_PATH
@@ -586,7 +587,7 @@ def test_transport_security_body_cap_and_rate_limit(indexed_mail, monkeypatch) -
     finally:
         transport_logger.removeHandler(handler)
 
-    assert "mcp_transport=host_rejected" in transport_logs
+    assert any(line.startswith("mcp_transport=host_rejected host_class=dotted ") for line in transport_logs)
     assert "mcp_transport=origin_rejected" in transport_logs
     assert all("evil.example" not in line for line in transport_logs)
 
@@ -704,3 +705,192 @@ def test_timeout_cancellation_fresh_instance_and_log_privacy(indexed_mail, monke
     )
     assert redact.filter(record)
     assert "secret-query-test-only" not in record.getMessage()
+
+
+# Gateway Host contract (#36 live smoke follow-up). The Studio apps gateway proxies `/api` to the
+# module's upstream address: it sets `Host` to the upstream host and passes the public host only in
+# `X-Forwarded-Host`. All hosts below are placeholders.
+PUBLIC_HOST = "app.example.test"
+UPSTREAM_HOST = "api.internal.test:3000"
+
+
+def _gateway_app(ids, monkeypatch, *, module_host: str | None, allowed_hosts: str = PUBLIC_HOST) -> FastAPI:
+    """Build the app the way a Studio deployment configures it: public host everywhere, no loopback."""
+    monkeypatch.setattr(transport.http_env, "cors_origin", f"https://{PUBLIC_HOST}")
+    monkeypatch.setattr(transport.mail_env, "mail_oauth_redirect_base_url", f"https://{PUBLIC_HOST}")
+    monkeypatch.setattr(mcp_env, "mcp_allowed_hosts", allowed_hosts)
+    monkeypatch.setattr(transport.gateway_env, "apps_module_host", module_host)
+    return _grant_app(frozenset(ids[:1]))
+
+
+def _gateway_headers(host: str, *, forwarded_host: str | None = PUBLIC_HOST) -> dict[str, str]:
+    extra = {"Host": host, "X-Forwarded-Proto": "https", "X-Forwarded-Port": "443"}
+    if forwarded_host is not None:
+        extra["X-Forwarded-Host"] = forwarded_host
+    return _modern_headers("tools/list", **extra)
+
+
+class _LogCapture(logging.Handler):
+    """Collect records from the guard and the MCP SDK, and from root once the app is built.
+
+    ``build_app()`` re-runs ``dictConfig``, which drops root handlers such as pytest's log capture;
+    named loggers keep theirs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if all(record is not seen for seen in self.records):
+            self.records.append(record)
+
+    def transport_lines(self) -> list[str]:
+        return [r.getMessage() for r in self.records if r.name == "api.mcp.transport"]
+
+    def messages(self) -> list[str]:
+        return [r.getMessage() for r in self.records]
+
+
+@pytest.fixture
+def logs():
+    capture = _LogCapture()
+    named = [logging.getLogger("api.mcp.transport"), logging.getLogger("mcp")]
+    for logger in named:
+        logger.addHandler(capture)
+    try:
+        yield capture
+    finally:
+        for logger in (*named, logging.getLogger()):
+            logger.removeHandler(capture)
+
+
+def _built(app: FastAPI, logs: _LogCapture) -> FastAPI:
+    logging.getLogger().addHandler(logs)
+    return app
+
+
+def test_gateway_upstream_host_is_rejected_when_only_the_public_host_is_allowed(
+    indexed_mail, monkeypatch, logs
+) -> None:
+    """Reproduces the live 421: `MCP_ALLOWED_HOSTS=<public host>` never matches the forwarded Host."""
+    ids, _ = indexed_mail
+    app = _built(_gateway_app(ids, monkeypatch, module_host=None), logs)
+
+    with TestClient(app) as client:
+        response = client.post(MCP_MOUNT_PATH, headers=_gateway_headers(UPSTREAM_HOST), json=_modern_rpc(1, "tools/list"))
+
+    assert response.status_code == 421
+    assert response.headers["cache-control"] == "no-store"
+    assert (
+        "mcp_transport=host_rejected host_class=dotted host_port=yes host_len=22 "
+        "host_name_allowed=no forwarded_host=allowed module_host=unset"
+    ) in logs.transport_lines()
+    # No record from any logger (the SDK's included) carries the rejected value.
+    assert logs.messages() and all("internal.test" not in message for message in logs.messages())
+
+
+def test_platform_module_host_admits_gateway_requests(indexed_mail, monkeypatch, logs) -> None:
+    """`__APPS_MODULE_HOST` is the Host the gateway sends, so gateway requests pass the Host check."""
+    ids, _ = indexed_mail
+    app = _built(_gateway_app(ids, monkeypatch, module_host=UPSTREAM_HOST), logs)
+
+    assert UPSTREAM_HOST in app.state.mcp_transport_security.allowed_hosts
+    assert "mcp_transport=configured allowed_hosts=2 allowed_origins=1 module_host=set" in logs.transport_lines()
+    with TestClient(app) as client:
+        response = client.post(MCP_MOUNT_PATH, headers=_gateway_headers(UPSTREAM_HOST), json=_modern_rpc(1, "tools/list"))
+
+    assert response.status_code == 200
+    assert [tool["name"] for tool in response.json()["result"]["tools"]] == [op.operation_id for op in OPERATIONS]
+
+
+def test_explicit_upstream_host_in_mcp_allowed_hosts_admits_gateway_requests(indexed_mail, monkeypatch) -> None:
+    """Without the platform variable, `MCP_ALLOWED_HOSTS` must name the upstream host, not the public one."""
+    ids, _ = indexed_mail
+    app = _gateway_app(ids, monkeypatch, module_host=None, allowed_hosts=f"{PUBLIC_HOST}, {UPSTREAM_HOST}")
+
+    with TestClient(app) as client:
+        response = client.post(MCP_MOUNT_PATH, headers=_gateway_headers(UPSTREAM_HOST), json=_modern_rpc(1, "tools/list"))
+
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("host", "forwarded_host"),
+    [
+        pytest.param("evil.example", PUBLIC_HOST, id="foreign-host-with-allowed-forwarded-host"),
+        pytest.param("api.internal.test:3001", PUBLIC_HOST, id="module-host-other-port"),
+        pytest.param("api.internal.test", None, id="module-host-without-port"),
+        pytest.param(f"{PUBLIC_HOST}:443", PUBLIC_HOST, id="public-host-with-port"),
+        pytest.param("localhost:3000", None, id="loopback-not-configured"),
+    ],
+)
+def test_wrong_host_still_gets_421_with_module_host_configured(
+    indexed_mail, monkeypatch, logs, host, forwarded_host
+) -> None:
+    """Negative contract: only exact allowed Host values pass; `X-Forwarded-Host` never admits a request."""
+    ids, _ = indexed_mail
+    app = _built(_gateway_app(ids, monkeypatch, module_host=UPSTREAM_HOST), logs)
+
+    with TestClient(app) as client:
+        response = client.post(
+            MCP_MOUNT_PATH,
+            headers=_gateway_headers(host, forwarded_host=forwarded_host),
+            json=_modern_rpc(1, "tools/list"),
+        )
+
+    assert response.status_code == 421
+    lines = [line for line in logs.transport_lines() if line.startswith("mcp_transport=host_rejected ")]
+    assert len(lines) == 1 and lines[0].endswith(" module_host=set")
+    assert all(host not in message for message in logs.messages())
+
+
+def test_invalid_platform_module_host_is_ignored(monkeypatch) -> None:
+    monkeypatch.setattr(transport.http_env, "cors_origin", f"https://{PUBLIC_HOST}")
+    monkeypatch.setattr(transport.mail_env, "mail_oauth_redirect_base_url", "")
+    monkeypatch.setattr(mcp_env, "mcp_allowed_hosts", "")
+    for value in ("http://api.internal.test:3000", "api.internal.test:3000/api", "a b", "x:port", "[not-ipv6]:1"):
+        monkeypatch.setattr(transport.gateway_env, "apps_module_host", value)
+        assert transport._platform_module_host() == (None, "invalid")
+        assert transport.build_transport_security().allowed_hosts == [PUBLIC_HOST]
+    monkeypatch.setattr(transport.gateway_env, "apps_module_host", "  ")
+    assert transport._platform_module_host() == (None, "unset")
+    monkeypatch.setattr(transport.gateway_env, "apps_module_host", " localhost:3000 ")
+    assert transport._platform_module_host() == ("localhost:3000", "set")
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({}, ("missing", "no", 0, "no", "absent")),
+        ({"host": "localhost:3000"}, ("loopback", "yes", 14, "no", "absent")),
+        ({"host": "127.0.0.1:3000"}, ("loopback", "yes", 14, "no", "absent")),
+        ({"host": "[::1]:3000"}, ("loopback", "yes", 10, "no", "absent")),
+        ({"host": "10.0.0.7:3000"}, ("ip", "yes", 13, "no", "absent")),
+        ({"host": "[fd00::7]"}, ("ip", "no", 9, "no", "absent")),
+        ({"host": "api:3000"}, ("single_label", "yes", 8, "no", "absent")),
+        ({"host": "API.Internal.Test"}, ("dotted", "no", 17, "no", "absent")),
+        ({"host": f"{PUBLIC_HOST}:443", "x-forwarded-host": PUBLIC_HOST}, ("dotted", "yes", 20, "yes", "allowed")),
+        ({"host": "evil.example", "x-forwarded-host": f"{PUBLIC_HOST}, other.example"}, ("dotted", "no", 12, "no", "allowed")),
+        ({"host": "evil.example", "x-forwarded-host": "evil.example"}, ("dotted", "no", 12, "no", "other")),
+        ({"host": "evil.example\nmcp_transport=forged", "x-forwarded-host": "%s\n"}, ("malformed", "no", 33, "no", "other")),
+        ({"host": "a b:80"}, ("malformed", "no", 6, "no", "absent")),
+        ({"host": "x:99999999"}, ("malformed", "no", 10, "no", "absent")),
+    ],
+)
+def test_classify_rejected_host_uses_a_fixed_vocabulary(headers, expected) -> None:
+    allowed = [PUBLIC_HOST, "localhost-dev.test:*"]
+    facts = transport.classify_rejected_host(headers, allowed)
+    assert (
+        facts["host_class"],
+        facts["host_port"],
+        facts["host_len"],
+        facts["host_name_allowed"],
+        facts["forwarded_host"],
+    ) == expected
+    assert set(facts) == {"host_class", "host_port", "host_len", "host_name_allowed", "forwarded_host"}
+    for key, value in facts.items():
+        if key == "host_len":
+            assert isinstance(value, int)
+        else:
+            assert value in {"missing", "malformed", "loopback", "ip", "single_label", "dotted", "yes", "no", "absent", "allowed", "other"}
