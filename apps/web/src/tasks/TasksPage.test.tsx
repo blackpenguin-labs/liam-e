@@ -300,3 +300,40 @@ test('Google source keeps undated tasks visible when refresh fails', async () =>
   expect(requests.some(request => request.method === 'POST' && request.path.endsWith('/google-tasks/refresh'))).toBe(true)
   expect(requests.some(request => request.path.endsWith('/reconcile'))).toBe(false)
 })
+
+test('export preview excludes timed and defaults overdue to unselected before confirmation', async () => {
+  setup(false, false, false, '/tasks', undefined, request => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: [
+        { occurrence_id: 'today', occurrence_version: 1, series_version: 1, title: 'Heute fällig', due_local: today, overdue: false, timed: false, export: null },
+        { occurrence_id: 'past', occurrence_version: 1, series_version: 1, title: 'Zu spät', due_local: today, overdue: true, timed: false, export: null },
+        { occurrence_id: 'timed', occurrence_version: 1, series_version: 1, title: 'Mit Zeit', due_local: `${today}T12:00:00`, overdue: false, timed: true, export: null },
+      ],
+    })
+    if (path.endsWith('/check')) return Response.json({
+      write_id: 'write', title: 'Heute fällig', due: today, status: 'unknown', matching_candidates: 1,
+    })
+    if (path.endsWith('/export')) return Response.json({
+      write_id: 'write', title: 'Heute fällig', due: today, status: 'unknown',
+    })
+    return Response.json({
+      configured: true, binding_id: 'binding', revision: 2, needs_reconnect: false,
+      import_list_ids: [], export_list_id: 'target', refreshed_at: null, snapshot: [],
+    })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  expect(await screen.findByText('Aufgaben mit Uhrzeit werden ausgelassen')).toBeTruthy()
+  expect((screen.getByRole('checkbox', { name: /Heute fällig/ }) as HTMLInputElement).checked).toBe(true)
+  expect((screen.getByRole('checkbox', { name: /Zu spät/ }) as HTMLInputElement).checked).toBe(false)
+  expect(screen.queryByRole('checkbox', { name: /Mit Zeit/ })).toBeNull()
+  expect(requests.some(entry => entry.path.endsWith('/export'))).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: '1 übertragen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Übertragung prüfen' }))
+  await screen.findByText(/Ohne eindeutige Zuordnung/)
+  expect(requests.filter(entry => entry.path.endsWith('/export')).map(entry => entry.body)).toMatchObject([
+    { binding_id: 'binding', revision: 2, occurrence_id: 'today', occurrence_version: 1, series_version: 1 },
+  ])
+  expect(requests.filter(entry => entry.path.endsWith('/export/check')).length).toBe(1)
+})

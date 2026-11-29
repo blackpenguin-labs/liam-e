@@ -169,3 +169,35 @@ async def tasks(access: str, list_id: str) -> list[RemoteTask]:
             raise ProviderUnavailable()
         found[item_id] = RemoteTask(id=item_id, title=title, due=task_date(item.get("due")), completed=status == "completed")
     return sorted(found.values(), key=lambda item: (item.due is None, item.due or date.max, item.title, item.id))
+
+
+@dataclass(frozen=True)
+class Receipt:
+    id: str | None
+    title: str | None
+    due: date | None
+
+    def matches(self, title: str, due: str) -> bool:
+        return bool(self.id and self.title == title and self.due and self.due.isoformat() == due)
+
+
+def _receipt(data: dict) -> Receipt:
+    raw_id = data.get("id")
+    item_id = raw_id if isinstance(raw_id, str) and 0 < len(raw_id) <= 1024 and raw_id not in {".", ".."} else None
+    title = data.get("title")
+    try:
+        due = task_date(data.get("due"))
+    except ProviderUnavailable:
+        due = None
+    return Receipt(item_id, title if isinstance(title, str) else None, due)
+
+
+async def insert_task(access: str, list_id: str, title: str, due: str) -> Receipt:
+    # Only a calendar date reaches Google. No private source or correlation fields are sent.
+    return _receipt(await _request("POST", task_url(list_id), access=access, write=True,
+                                   json={"title": title, "due": f"{due}T00:00:00.000Z"}))
+
+
+async def get_task(access: str, list_id: str, task_id: str) -> Receipt:
+    data = await _request("GET", f"{task_url(list_id)}/{quote(task_id, safe='')}", access=access)
+    return _receipt({} if data.get("deleted") is True else data)

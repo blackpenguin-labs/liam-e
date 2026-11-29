@@ -115,3 +115,13 @@ keeps open and completed entries including undated tasks, and excludes deleted, 
 assigned tasks. A failed refresh retains the last complete snapshot. External items do not create
 task series or occurrences. All Google Tasks endpoints remain browser-only and outside the Studio
 HTTP import and native MCP registries.
+
+The Google export preview resumes local occurrence materialization for the next 30 days.
+It shows open overdue occurrences as unselected and marks timed occurrences as skipped.
+The owner confirms selected occurrences against a fixed destination. Export checks the
+connection and occurrence/series versions before dispatch and sends only the title and a date.
+The local export claim survives duplicate confirmations, timeout, restart and reconnection to
+the same Google account. Uncertain creates are never sent again. The check uses an exact Google
+task ID if one was returned. When the whole response was lost, a title/date match does not
+establish which client created it, so the result stays unconfirmed. Google edits, completion
+and deletion never update local occurrences.

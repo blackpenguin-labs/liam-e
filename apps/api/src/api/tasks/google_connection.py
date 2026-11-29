@@ -174,14 +174,15 @@ async def select_lists(binding_id: str, revision: int, import_ids: list[str], ex
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         try:
-            choices = {item.id for item in await google.lists(await require_live(session, row))}
+            choices = {item.id: item.title for item in await google.lists(await require_live(session, row))}
         except google.ReconnectRequired:
             await reconnect(session, row)
             raise
-        if set(import_ids) - choices or (export_id is not None and export_id not in choices):
+        if set(import_ids) - choices.keys() or (export_id is not None and export_id not in choices):
             raise StaleConnection()
         row.import_list_ids = list(dict.fromkeys(import_ids))
         row.export_list_id = export_id
+        row.export_list_title = choices.get(export_id) if export_id is not None else None
         row.snapshot = {key: value for key, value in row.snapshot.items() if key in import_ids}
         row.revision += 1
         await session.commit()
@@ -216,6 +217,7 @@ async def disconnect(binding_id: str, revision: int) -> ConnectionOut:
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         row.binding_id = row.subject = row.encrypted_grant = row.export_list_id = None
+        row.export_list_title = None
         row.import_list_ids = []
         row.snapshot = {}
         row.refreshed_at = None

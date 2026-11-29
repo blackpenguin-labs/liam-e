@@ -41,3 +41,6 @@ The list covers every table in `packages/py/db/src/db/models/`, which holds one 
 
 - `google_tasks_connection` — singleton owner connection with a bound Google subject, separately
   encrypted grant, revision, selected lists, reconnection status and last complete read-only snapshot.
+- `google_task_export` — durable export attempt keyed by write ID, unique per Google account,
+  selected destination and local occurrence. Stores the confirmed title and date, task versions,
+  fixed status and a Google task ID only when received. No token or mail reference.

@@ -17,5 +17,5 @@ export const googleListsQuery = () => queryOptions({
 
 export function googleTasksError(error: unknown): 'reconnect' | 'stale' | 'error' {
   const code = errorCode(error)
-  return code === 'google_tasks_reconnect' ? 'reconnect' : code === 'google_tasks_stale' ? 'stale' : 'error'
+  return code === 'google_tasks_reconnect' ? 'reconnect' : (code === 'google_tasks_stale' || code === 'google_tasks_export_stale') ? 'stale' : 'error'
 }

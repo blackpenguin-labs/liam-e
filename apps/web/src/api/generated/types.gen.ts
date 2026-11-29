@@ -554,6 +554,41 @@ export type CalendarsEvent = {
 };
 
 /**
+ * Candidate
+ */
+export type Candidate = {
+    /**
+     * Due Local
+     */
+    due_local: string;
+    export: ExportOut | null;
+    /**
+     * Occurrence Id
+     */
+    occurrence_id: string;
+    /**
+     * Occurrence Version
+     */
+    occurrence_version: number;
+    /**
+     * Overdue
+     */
+    overdue: boolean;
+    /**
+     * Series Version
+     */
+    series_version: number;
+    /**
+     * Timed
+     */
+    timed: boolean;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
  * CandidateOut
  */
 export type CandidateOut = {
@@ -1068,6 +1103,24 @@ export type ChatTurnResponse = {
 };
 
 /**
+ * Check
+ */
+export type Check = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
  * ConnectionOut
  */
 export type ConnectionOut = {
@@ -1249,6 +1302,36 @@ export type ConversationOut = {
      * Version
      */
     version: number;
+};
+
+/**
+ * Create
+ */
+export type Create = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Occurrence Id
+     */
+    occurrence_id: string;
+    /**
+     * Occurrence Version
+     */
+    occurrence_version: number;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Series Version
+     */
+    series_version: number;
+    /**
+     * Write Id
+     */
+    write_id: string;
 };
 
 /**
@@ -1538,6 +1621,32 @@ export type EventUpdateIn = {
      * Title
      */
     title?: string | null;
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
+ * ExportOut
+ */
+export type ExportOut = {
+    /**
+     * Due
+     */
+    due: string;
+    /**
+     * Matching Candidates
+     */
+    matching_candidates?: number | null;
+    /**
+     * Status
+     */
+    status: 'running' | 'done' | 'failed' | 'unknown' | 'not_applied';
+    /**
+     * Title
+     */
+    title: string;
     /**
      * Write Id
      */
@@ -2777,6 +2886,36 @@ export type PreferenceUpdate = {
      * Value
      */
     value?: string | null;
+};
+
+/**
+ * Preview
+ */
+export type Preview = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Complete
+     */
+    complete: boolean;
+    /**
+     * Destination
+     */
+    destination: string;
+    /**
+     * Items
+     */
+    items: Array<Candidate>;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Unresolved
+     */
+    unresolved: Array<ExportOut>;
 };
 
 /**
@@ -6718,6 +6857,81 @@ export type GoogleTasksCallbackData = {
     query?: never;
     url: '/api/v1/google-tasks/callback';
 };
+
+export type GoogleTasksExportCreateData = {
+    body: Create;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export';
+};
+
+export type GoogleTasksExportCreateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportCreateError = GoogleTasksExportCreateErrors[keyof GoogleTasksExportCreateErrors];
+
+export type GoogleTasksExportCreateResponses = {
+    /**
+     * Successful Response
+     */
+    200: ExportOut;
+};
+
+export type GoogleTasksExportCreateResponse = GoogleTasksExportCreateResponses[keyof GoogleTasksExportCreateResponses];
+
+export type GoogleTasksExportCheckData = {
+    body: Check;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export/check';
+};
+
+export type GoogleTasksExportCheckErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportCheckError = GoogleTasksExportCheckErrors[keyof GoogleTasksExportCheckErrors];
+
+export type GoogleTasksExportCheckResponses = {
+    /**
+     * Successful Response
+     */
+    200: ExportOut;
+};
+
+export type GoogleTasksExportCheckResponse = GoogleTasksExportCheckResponses[keyof GoogleTasksExportCheckResponses];
+
+export type GoogleTasksExportPreviewData = {
+    body: Selection;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export/preview';
+};
+
+export type GoogleTasksExportPreviewErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportPreviewError = GoogleTasksExportPreviewErrors[keyof GoogleTasksExportPreviewErrors];
+
+export type GoogleTasksExportPreviewResponses = {
+    /**
+     * Successful Response
+     */
+    200: Preview;
+};
+
+export type GoogleTasksExportPreviewResponse = GoogleTasksExportPreviewResponses[keyof GoogleTasksExportPreviewResponses];
 
 export type GoogleTasksListsData = {
     body?: never;

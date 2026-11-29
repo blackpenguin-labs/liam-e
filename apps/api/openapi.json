@@ -966,6 +966,60 @@
         "title": "CalendarsEvent",
         "type": "object"
       },
+      "Candidate": {
+        "properties": {
+          "due_local": {
+            "title": "Due Local",
+            "type": "string"
+          },
+          "export": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExportOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "occurrence_id": {
+            "title": "Occurrence Id",
+            "type": "string"
+          },
+          "occurrence_version": {
+            "title": "Occurrence Version",
+            "type": "integer"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "series_version": {
+            "title": "Series Version",
+            "type": "integer"
+          },
+          "timed": {
+            "title": "Timed",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "occurrence_id",
+          "occurrence_version",
+          "series_version",
+          "title",
+          "due_local",
+          "timed",
+          "overdue",
+          "export"
+        ],
+        "title": "Candidate",
+        "type": "object"
+      },
       "CandidateOut": {
         "properties": {
           "account_name": {
@@ -1987,6 +2041,34 @@
         "title": "ChatTurnResponse",
         "type": "object"
       },
+      "Check": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "write_id": {
+            "format": "uuid",
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id",
+          "write_id"
+        ],
+        "title": "Check",
+        "type": "object"
+      },
       "ConnectionOut": {
         "properties": {
           "binding_id": {
@@ -2305,6 +2387,52 @@
           "updated_at"
         ],
         "title": "ConversationOut",
+        "type": "object"
+      },
+      "Create": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "occurrence_id": {
+            "format": "uuid",
+            "title": "Occurrence Id",
+            "type": "string"
+          },
+          "occurrence_version": {
+            "minimum": 1.0,
+            "title": "Occurrence Version",
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "series_version": {
+            "minimum": 1.0,
+            "title": "Series Version",
+            "type": "integer"
+          },
+          "write_id": {
+            "format": "uuid",
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id",
+          "write_id",
+          "occurrence_id",
+          "occurrence_version",
+          "series_version"
+        ],
+        "title": "Create",
         "type": "object"
       },
       "CreateAndAssignIn": {
@@ -2876,6 +3004,52 @@
           "expected_revision"
         ],
         "title": "EventUpdateIn",
+        "type": "object"
+      },
+      "ExportOut": {
+        "properties": {
+          "due": {
+            "title": "Due",
+            "type": "string"
+          },
+          "matching_candidates": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matching Candidates"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "done",
+              "failed",
+              "unknown",
+              "not_applied"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "write_id": {
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "write_id",
+          "status",
+          "title",
+          "due"
+        ],
+        "title": "ExportOut",
         "type": "object"
       },
       "FeedInput": {
@@ -4934,6 +5108,50 @@
           "expected_version"
         ],
         "title": "PreferenceUpdate",
+        "type": "object"
+      },
+      "Preview": {
+        "properties": {
+          "binding_id": {
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "destination": {
+            "title": "Destination",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "unresolved": {
+            "items": {
+              "$ref": "#/components/schemas/ExportOut"
+            },
+            "title": "Unresolved",
+            "type": "array"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "destination",
+          "items",
+          "unresolved",
+          "complete"
+        ],
+        "title": "Preview",
         "type": "object"
       },
       "PreviewException": {
@@ -11822,6 +12040,120 @@
           }
         },
         "summary": "Callback"
+      }
+    },
+    "/api/v1/google-tasks/export": {
+      "post": {
+        "operationId": "google_tasks_export_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Create"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      }
+    },
+    "/api/v1/google-tasks/export/check": {
+      "post": {
+        "operationId": "google_tasks_export_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Check"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check"
+      }
+    },
+    "/api/v1/google-tasks/export/preview": {
+      "post": {
+        "operationId": "google_tasks_export_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Selection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview"
       }
     },
     "/api/v1/google-tasks/lists": {
