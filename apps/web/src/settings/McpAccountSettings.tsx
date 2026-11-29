@@ -97,6 +97,7 @@ function McpAccountSettingsForm() {
     <p className="le-swipe-intro">{t.description}</p>
     <Notice tone="info" live={false}>{t.inactiveNotice}</Notice>
     <Notice tone="info" live={false}>{t.privacyNotice}</Notice>
+    <Notice tone="info" live={false}>{t.sessionNotice}</Notice>
     {settings.isError || accounts.isError
       ? <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: () => { void reload() } }}>{texts.settingsUi.error}</Notice>
       : !shown || accounts.isPending ? <p role="status">{texts.settingsUi.loading}</p>

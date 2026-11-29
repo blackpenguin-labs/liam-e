@@ -114,11 +114,12 @@ test('settings navigation registers /settings/mcp in both languages', () => {
   expect(settingsSections(en).some(section => section.to === '/settings/mcp' && section.label === en.mcpAccounts.section)).toBe(true)
 })
 
-test('explains the four read-only tools, inactive status, data leaving liam-e, and revocation', async () => {
+test('explains the four read-only tools, inactive status, data leaving liam-e, the session rule, and revocation', async () => {
   renderMcpSettings({ locale: 'en' })
   await screen.findByLabelText(/Work Example/)
   expect(screen.getByText(en.mcpAccounts.inactiveNotice)).toBeTruthy()
   expect(screen.getByText(en.mcpAccounts.privacyNotice)).toBeTruthy()
+  expect(screen.getByText(en.mcpAccounts.sessionNotice)).toBeTruthy()
   expect(screen.getByText(en.mcpAccounts.revokeBody)).toBeTruthy()
   for (const name of ['liam_mail_accounts', 'liam_mail_search', 'liam_mail_read', 'liam_mail_summary']) {
     expect(screen.getByText(new RegExp(name))).toBeTruthy()
