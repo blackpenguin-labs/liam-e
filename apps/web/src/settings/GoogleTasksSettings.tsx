@@ -7,7 +7,7 @@ import { unwrap } from '../api/unwrap'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { TaskSelect } from '../tasks/TaskSelect'
-import { googleListsQuery, googleTasksError, googleTasksQuery } from '../tasks/googleTasksApi'
+import { googleExportQueryKey, googleListsQuery, googleTasksError, googleTasksQuery } from '../tasks/googleTasksApi'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 
 type Selection = { binding_id: string; revision: number; import_list_ids: string[]; export_list_id: string | null }
@@ -73,9 +73,11 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
   }
 
   async function save() {
-    if (!edit || stale) return
+    if (!edit || stale || !choices.isSuccess) return
+    const availableIds = new Set(choices.data.map(item => item.id))
+    const body = { ...edit, import_list_ids: edit.import_list_ids.filter(id => availableIds.has(id)) }
     await run(async () => {
-      const next = await unwrap(googleTasksSelect({ body: edit, throwOnError: true }))
+      const next = await unwrap(googleTasksSelect({ body, throwOnError: true }))
       await client.cancelQueries({ queryKey: googleTasksQuery().queryKey })
       client.setQueryData(googleTasksQuery().queryKey, next)
       setEdit(undefined)
@@ -84,7 +86,7 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
   }
 
   useSettingsSlice('google-tasks', {
-    dirty: Boolean(edit), canSave: Boolean(edit && !stale && !invalidated), busy, save,
+    dirty: Boolean(edit), canSave: Boolean(edit && !stale && !invalidated && choices.isSuccess), busy, save,
     discard: () => { setEdit(undefined); setStatus(undefined) },
   })
 
@@ -103,6 +105,7 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
       await client.cancelQueries({ queryKey: ['google-tasks'] })
       client.removeQueries({ queryKey: googleListsQuery().queryKey })
       client.removeQueries({ queryKey: ['google-tasks', 'snapshot'] })
+      client.removeQueries({ queryKey: googleExportQueryKey })
       client.setQueryData(googleTasksQuery().queryKey, next)
       setEdit(undefined)
     })
@@ -123,8 +126,8 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
         {choices.data.map(item => <label key={item.id}>
           <input type="checkbox" checked={selected.import_list_ids.includes(item.id)} onChange={event =>
             update({ import_list_ids: event.target.checked
-              ? [...selected.import_list_ids.filter(id => choices.data.some(choice => choice.id === id)), item.id]
-              : selected.import_list_ids.filter(id => id !== item.id && choices.data.some(choice => choice.id === id)) })}
+              ? [...selected.import_list_ids, item.id]
+              : selected.import_list_ids.filter(id => id !== item.id) })}
           />
           <span>{item.title}</span>
         </label>)}

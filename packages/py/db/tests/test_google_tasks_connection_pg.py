@@ -127,3 +127,20 @@ def test_oauth_state_and_revision_checked_before_token_exchange(pg_db, fake_goog
         assert not fake_google["tokens"]
 
     asyncio.run(run())
+
+
+def test_refresh_rejection_keeps_connection_transaction_open(pg_db, fake_google):
+    async def run():
+        await connect()
+        fake_google["revoked"] = True
+        async with get_session_maker()() as session:
+            row = await store.get(session, lock=True)
+            with pytest.raises(google.ReconnectRequired):
+                await connection.require_live(row)
+            assert session.in_transaction()
+        assert not (await connection.get()).needs_reconnect
+        with pytest.raises(google.ReconnectRequired):
+            await connection.available_lists()
+        assert (await connection.get()).needs_reconnect
+
+    asyncio.run(run())

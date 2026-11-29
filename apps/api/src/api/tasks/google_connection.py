@@ -149,7 +149,7 @@ def require_current(row: GoogleTasksConnection, binding_id: str, revision: int) 
         raise StaleConnection()
 
 
-async def require_live(session: AsyncSession, row: GoogleTasksConnection) -> str:
+async def require_live(row: GoogleTasksConnection) -> str:
     if row.needs_reconnect or not row.encrypted_grant:
         raise google.ReconnectRequired()
     try:
@@ -162,7 +162,7 @@ async def require_live(session: AsyncSession, row: GoogleTasksConnection) -> str
             row.encrypted_grant = _seal(asdict(grant))
         return grant.access
     except (InvalidToken, ValueError, TypeError, google.ReconnectRequired):
-        await reconnect(session, row)
+        # The caller persists the reconnect flag with its other changes under the same lock.
         raise google.ReconnectRequired() from None
 
 
@@ -175,7 +175,7 @@ async def available_lists() -> list[google.ListOut]:
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         try:
-            result = await google.lists(await require_live(session, row))
+            result = await google.lists(await require_live(row))
         except google.ReconnectRequired:
             await reconnect(session, row)
             raise
@@ -188,7 +188,7 @@ async def select_lists(binding_id: str, revision: int, import_ids: list[str], ex
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         try:
-            choices = {item.id for item in await google.lists(await require_live(session, row))}
+            choices = {item.id for item in await google.lists(await require_live(row))}
         except google.ReconnectRequired:
             await reconnect(session, row)
             raise
@@ -209,7 +209,7 @@ async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
         if not row.import_list_ids:
             return snapshot(row)
         try:
-            access = await require_live(session, row)
+            access = await require_live(row)
             choices = {item.id: item.title for item in await google.lists(access)}
             fresh = {}
             for list_id in row.import_list_ids:

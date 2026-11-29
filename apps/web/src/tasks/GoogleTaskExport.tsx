@@ -8,7 +8,7 @@ import { unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatTaskDue } from './format'
-import { googleTasksError, googleTasksQuery } from './googleTasksApi'
+import { googleExportQueryKey, googleTasksError, googleTasksQuery } from './googleTasksApi'
 
 interface Binding { binding_id: string; revision: number }
 
@@ -16,7 +16,7 @@ export function GoogleTaskExport({ binding, close, stale }: { binding: Binding; 
   const { texts, locale } = useI18n()
   const t = texts.googleTasks
   const client = useQueryClient()
-  const queryKey = ['google-tasks', 'export', binding.binding_id, binding.revision]
+  const queryKey = [...googleExportQueryKey, binding.binding_id, binding.revision]
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) => unwrap(googleTasksExportPreview({ body: binding, signal, throwOnError: true })),

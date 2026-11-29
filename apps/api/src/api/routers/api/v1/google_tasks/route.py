@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import RedirectResponse
@@ -14,6 +14,7 @@ from api.tasks import google_connection as connection
 from api.tasks import google_provider as google
 
 install()
+_CALLBACK_OPERATION = "google_tasks_callback"
 _QuietRoute = quiet_validation_route("google_tasks_invalid", "The Google Tasks request is invalid.")
 
 
@@ -24,6 +25,15 @@ class PrivateRoute(_QuietRoute):
         async def guarded(request):
             try:
                 result = await handler(request)
+            except HTTPException as error:
+                code = error.detail.get("code") if isinstance(error.detail, dict) else error.detail
+                if (
+                    self.operation_id != _CALLBACK_OPERATION
+                    or error.status_code != 503
+                    or code != "caller_identity_unavailable"
+                ):
+                    raise
+                result = _callback_result("failed")
             except connection.StaleConnection:
                 raise refuse(409, "google_tasks_stale", "Reload the current Google Tasks connection.") from None
             except google.ReconnectRequired:
@@ -79,7 +89,14 @@ async def authorize(body: Revision, response: Response) -> AuthorizeOut:
     return AuthorizeOut(url=url)
 
 
-@router.get("/callback", operation_id="google_tasks_callback", response_class=RedirectResponse)
+def _callback_result(outcome: str) -> RedirectResponse:
+    response = RedirectResponse(f"/settings/tasks?google={outcome}", status_code=303,
+                                headers={"Referrer-Policy": "no-referrer"})
+    response.delete_cookie(connection.COOKIE, path=connection.CALLBACK, secure=True, httponly=True, samesite="lax")
+    return response
+
+
+@router.get("/callback", operation_id=_CALLBACK_OPERATION, response_class=RedirectResponse)
 async def callback(request: Request) -> RedirectResponse:
     owner = owner_binding()
     pending = request.cookies.get(connection.COOKIE, "")
@@ -95,10 +112,7 @@ async def callback(request: Request) -> RedirectResponse:
             pass
         else:
             outcome = "connected"
-    response = RedirectResponse(f"/settings/tasks?google={outcome}", status_code=303,
-                                headers={"Referrer-Policy": "no-referrer"})
-    response.delete_cookie(connection.COOKIE, path=connection.CALLBACK, secure=True, httponly=True, samesite="lax")
-    return response
+    return _callback_result(outcome)
 
 
 @router.get("/lists", operation_id="google_tasks_lists")

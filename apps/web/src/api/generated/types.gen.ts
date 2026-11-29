@@ -1636,6 +1636,10 @@ export type ExportOut = {
      */
     due: string;
     /**
+     * Gone
+     */
+    gone?: boolean;
+    /**
      * Matching Candidates
      */
     matching_candidates?: number | null;

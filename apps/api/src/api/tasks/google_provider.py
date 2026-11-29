@@ -28,6 +28,14 @@ class WriteRejected(ProviderUnavailable):
     pass
 
 
+class WriteNotSent(ProviderUnavailable):
+    pass
+
+
+class TaskGone(Exception):
+    pass
+
+
 class ListOut(BaseModel):
     id: str
     title: str
@@ -67,13 +75,22 @@ async def _object(response: httpx.Response, *, credential: bool = False, write: 
     return data
 
 
-async def _request(method: str, url: str, *, access: str | None = None, credential: bool = False, write: bool = False, **kwargs) -> dict:
+async def _request(
+    method: str, url: str, *, access: str | None = None, credential: bool = False,
+    write: bool = False, task_readback: bool = False, **kwargs,
+) -> dict:
     try:
         async with client() as http:
             headers = {"Authorization": f"Bearer {access}"} if access else None
             response = await http.request(method, url, headers=headers, **kwargs)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        if write:
+            raise WriteNotSent() from None
+        raise ProviderUnavailable() from None
     except httpx.HTTPError:
         raise ProviderUnavailable() from None
+    if task_readback and response.status_code == 404:
+        raise TaskGone()
     return await _object(response, credential=credential, write=write)
 
 
@@ -117,7 +134,7 @@ async def pages(url: str, access: str, params: dict) -> AsyncIterator[dict]:
         next_page = data.get("nextPageToken")
         if not next_page:
             return
-        # A fixed Google request can expose at most 100,000 tasks. Refuse an incomplete page chain.
+        # Bound the page chain and reject repeated tokens.
         if not isinstance(next_page, str) or next_page in seen or len(seen) >= 2000:
             raise ProviderUnavailable()
         seen.add(next_page)
@@ -206,5 +223,5 @@ async def insert_task(access: str, list_id: str, title: str, due: str) -> Receip
 
 
 async def get_task(access: str, list_id: str, task_id: str) -> Receipt:
-    data = await _request("GET", f"{task_url(list_id)}/{quote(task_id, safe='')}", access=access)
+    data = await _request("GET", f"{task_url(list_id)}/{quote(task_id, safe='')}", access=access, task_readback=True)
     return _receipt({} if data.get("deleted") is True else data)

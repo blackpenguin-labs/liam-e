@@ -3,6 +3,8 @@ import { queryOptions } from '@tanstack/react-query'
 import { googleTasksGet, googleTasksLists, googleTasksSnapshot } from '../api/generated/sdk.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 
+export const googleExportQueryKey = ['tasks', 'google-export'] as const
+
 export const googleTasksQuery = () => queryOptions({
   queryKey: ['google-tasks', 'connection'],
   queryFn: ({ signal }) => unwrap(googleTasksGet({ signal, throwOnError: true })),

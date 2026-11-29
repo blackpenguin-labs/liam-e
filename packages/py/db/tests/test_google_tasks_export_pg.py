@@ -12,9 +12,10 @@ import pytest
 from cryptography.fernet import Fernet
 
 from api.tasks import google_connection as connection, google_export as export, google_provider as google
+from api.tasks.reconcile import ReconcileConflict, reconcile_current
 from api.tasks.create import create
 from db import get_session_maker
-from db.accessors import google_tasks_connection as bindings
+from db.accessors import google_tasks_connection as bindings, task_schedule_revision, task_series
 from env.google_tasks import env
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -36,12 +37,14 @@ def provider(monkeypatch):
             data = json.loads(request.content)
             assert set(data) == {"title", "due"}
             state["dispatches"].append(data)
+            if error := state.get("insert_error"):
+                raise error("test-only", request=request)
             if state.get("reject"):
                 return httpx.Response(429)
             task = {**data, "id": f"task-{len(state['dispatches'])}", "status": "needsAction"}
             state["accepted"].append(task)
-            if state["lose"]:
-                raise httpx.ReadTimeout("test-only", request=request)
+            if transport_error := state["lose"]:
+                raise transport_error("test-only", request=request)
             if state["incomplete_receipt"]:
                 return httpx.Response(200, json={"id": task["id"]})
             return httpx.Response(200, json=task)
@@ -49,6 +52,8 @@ def provider(monkeypatch):
         if request.url.path.endswith("/tasks"):
             return httpx.Response(200, json={"items": state["accepted"]})
         task = next(task for task in state["accepted"] if request.url.path.endswith("/" + task["id"]))
+        if status := state.get("readback_status"):
+            return httpx.Response(status)
         return httpx.Response(200, json=task)
 
     monkeypatch.setattr(google, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
@@ -105,11 +110,12 @@ def test_export_materializes_series_and_concurrent_confirmation_sends_once(pg_db
     asyncio.run(run())
 
 
-def test_lost_response_is_never_replayed_even_after_readback(pg_db, provider):
+@pytest.mark.parametrize("transport_error", [httpx.ReadTimeout, httpx.WriteTimeout])
+def test_lost_response_is_never_replayed_even_after_readback(pg_db, provider, transport_error):
     async def run():
         binding, revision = await _seed()
         item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
-        provider["lose"] = True
+        provider["lose"] = transport_error
         outcome = await _send(binding, revision, item)
         assert outcome.status == "unknown"
         assert (await _send(binding, revision, item)).write_id == outcome.write_id
@@ -205,5 +211,81 @@ def test_renamed_destination_requires_another_review_before_create(pg_db, provid
         result = await _send(binding, revision, item, destination=refreshed.destination, retry_of=write_id)
         assert result.status == "done"
         assert len(provider["dispatches"]) == 1
+
+    asyncio.run(run())
+
+
+def test_known_deleted_export_is_settled_and_still_blocks_creates(pg_db, provider):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        provider["incomplete_receipt"] = True
+        original = await _send(binding, revision, item)
+        assert original.status == "unknown"
+
+        provider["readback_status"] = 503
+        with pytest.raises(google.ProviderUnavailable):
+            await export.check(binding, revision, original.write_id)
+        assert (await _send(binding, revision, item, original.write_id)).status == "unknown"
+
+        provider["readback_status"] = 404
+        settled = await export.check(binding, revision, original.write_id)
+        assert settled.status == "done" and settled.gone
+        assert await export.check(binding, revision, original.write_id) == settled
+        assert await _send(binding, revision, item, retry_of=original.write_id) == settled
+        assert len(provider["dispatches"]) == 1
+        assert provider["readbacks"] == 2
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("transport_error", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_export_can_retry_when_insert_connection_never_opened(pg_db, provider, transport_error):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        provider["insert_error"] = transport_error
+        refused = await _send(binding, revision, item)
+        assert refused.status == "not_applied"
+        assert not provider["accepted"]
+
+        provider["insert_error"] = None
+        result = await _send(binding, revision, item, retry_of=refused.write_id)
+        assert result.status == "done"
+        assert len(provider["accepted"]) == 1
+        assert await _send(binding, revision, item, refused.write_id) == refused
+
+    asyncio.run(run())
+
+
+def test_local_reconcile_reuses_completed_horizon_after_google_preview(pg_db, provider, monkeypatch):
+    noon = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return noon.astimezone(tz)
+
+    async def run():
+        binding, revision = await _seed()
+        monkeypatch.setattr(export, "datetime", FrozenDateTime)
+        assert (await export.preview(binding, revision)).complete
+        async with get_session_maker()() as session:
+            rows = await task_series.list_page(
+                session, scope="app", due_from="0001-01-01", due_to="9999-12-31",
+                archived=False, source="all", source_account_id=None, after=None, limit=100,
+            )
+            timed = next(row for row in rows if row.title == "Timed task")
+            schedule = await task_schedule_revision.current(session, timed.id)
+            assert schedule and schedule.reconcile_cursor and schedule.reconcile_target
+            cursor = schedule.reconcile_cursor
+            horizon = schedule.reconcile_target
+            assert datetime.fromisoformat(horizon) > noon + timedelta(days=30)
+            with pytest.raises(ReconcileConflict):
+                await reconcile_current(session, series_id=timed.id, advance=True, cursor="old", now=noon)
+            result = await reconcile_current(session, series_id=timed.id, advance=True, cursor=cursor, now=noon)
+            assert result == (schedule.id, cursor, True)
+            assert schedule.reconcile_target == horizon
 
     asyncio.run(run())

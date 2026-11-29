@@ -41,6 +41,7 @@ class ExportOut(BaseModel):
     title: str
     due: str
     matching_candidates: int | None = None
+    gone: bool = False
 
 
 class Candidate(BaseModel):
@@ -64,9 +65,10 @@ class Preview(BaseModel):
 
 
 def _out(row: GoogleTaskExport, matches: int | None = None) -> ExportOut:
-    status = cast(Literal["running", "done", "failed", "unknown", "not_applied"], row.status)
+    gone = row.status == "gone"
+    status = cast(Literal["running", "done", "failed", "unknown", "not_applied"], "done" if gone else row.status)
     return ExportOut(write_id=row.write_id, status=status, title=row.title,
-                     due=row.due, matching_candidates=matches)
+                     due=row.due, matching_candidates=matches, gone=gone)
 
 
 def _target(row: GoogleTasksConnection, binding_id: str, revision: int) -> tuple[str, str]:
@@ -128,7 +130,7 @@ async def preview(binding_id: str, revision: int) -> Preview:
         row = await bindings.get(session, lock=True)
         account_key, list_id = _target(row, binding_id, revision)
         try:
-            access = await connection.require_live(session, row)
+            access = await connection.require_live(row)
             destination = await google.task_list(access, list_id)
         except google.ReconnectRequired:
             await connection.reconnect(session, row)
@@ -217,7 +219,7 @@ async def execute(
             record.status = "not_applied"
         else:
             try:
-                record.status = await _dispatch(session, row, record, destination)
+                record.status = await _dispatch(row, record, destination)
             except DestinationChanged:
                 record.status = "not_applied"
                 await session.commit()
@@ -228,10 +230,10 @@ async def execute(
 
 
 async def _dispatch(
-    session: AsyncSession, row: GoogleTasksConnection, item: GoogleTaskExport, destination: str,
+    row: GoogleTasksConnection, item: GoogleTaskExport, destination: str,
 ) -> str:
     try:
-        access = await connection.require_live(session, row)
+        access = await connection.require_live(row)
         current_list = await google.task_list(access, item.list_id)
     except google.ReconnectRequired:
         row.needs_reconnect = True
@@ -244,6 +246,8 @@ async def _dispatch(
         receipt = await google.insert_task(access, item.list_id, item.title, item.due)
     except google.ReconnectRequired:
         row.needs_reconnect = True
+        return "not_applied"
+    except google.WriteNotSent:
         return "not_applied"
     except google.WriteRejected:
         return "failed"
@@ -266,9 +270,9 @@ async def check(binding_id: str, revision: int, write_id: str) -> ExportOut:
             return _out(record)
         if record.status != "unknown":
             return _out(record)
-        access = await connection.require_live(session, row)
         matches = None
         try:
+            access = await connection.require_live(row)
             if record.provider_task_id:
                 readback = await google.get_task(access, list_id, record.provider_task_id)
                 if readback.id == record.provider_task_id and readback.matches(record.title, record.due):
@@ -277,6 +281,8 @@ async def check(binding_id: str, revision: int, write_id: str) -> ExportOut:
                 # Without a provider ID, a matching title/date can belong to another writer.
                 matches = sum(task.title == record.title and task.due is not None and task.due.isoformat() == record.due
                               for task in await google.tasks(access, list_id))
+        except google.TaskGone:
+            record.status = "gone"
         except google.ReconnectRequired:
             await connection.reconnect(session, row)
             raise

@@ -423,3 +423,34 @@ def test_autogenerate_reproduces_mail_move_upgrade_and_downgrade(scratch, tmp_pa
     command.upgrade(config, revision)
     command.check(config)
     _assert_imap_downgrade_handoff(config, url, monkeypatch)
+
+
+
+def test_google_task_export_downgrade_preserves_latest_claim_and_archives_attempts(scratch):
+    config, url = scratch
+    command.upgrade(config, "heads")
+    asyncio.run(_admin_on(url, """
+        INSERT INTO google_task_export (
+            write_id, account_key, list_id, occurrence_id, occurrence_version, series_version,
+            title, due, status, attempt, created_at
+        ) VALUES
+            ('retry-1', 'a', 'list', 'first', 1, 1, 'Sample', '2030-01-01', 'failed', 1, now()),
+            ('retry-2', 'a', 'list', 'first', 1, 1, 'Sample', '2030-01-01', 'done', 2, now()),
+            ('earlier-unknown', 'a', 'list', 'second', 1, 1, 'Sample', '2030-01-01', 'not_applied', 1, now()),
+            ('unknown-1', 'a', 'list', 'second', 1, 1, 'Sample', '2030-01-01', 'unknown', 2, now()),
+            ('deleted-1', 'a', 'list', 'third', 1, 1, 'Sample', '2030-01-01', 'gone', 1, now())
+    """))
+    command.downgrade(config, "f80c2e73bb97")
+    assert asyncio.run(_scalar(url, "SELECT array_agg(write_id || ':' || status ORDER BY write_id) FROM google_task_export")) == [
+        "deleted-1:done", "retry-2:done", "unknown-1:unknown",
+    ]
+    assert asyncio.run(_scalar(url, "SELECT status FROM google_task_export_attempt_archive WHERE write_id = 'retry-1'")) == "failed"
+
+    command.upgrade(config, "heads")
+    assert asyncio.run(_scalar(url, """
+        SELECT array_agg(write_id || ':' || status || ':' || attempt ORDER BY write_id) FROM google_task_export
+    """)) == [
+        "deleted-1:gone:1", "earlier-unknown:not_applied:1", "retry-1:failed:1", "retry-2:done:2", "unknown-1:unknown:2",
+    ]
+    assert asyncio.run(_scalar(url, "SELECT to_regclass('google_task_export_attempt_archive')")) is None
+    command.check(config)

@@ -3010,6 +3010,11 @@
             "title": "Due",
             "type": "string"
           },
+          "gone": {
+            "default": false,
+            "title": "Gone",
+            "type": "boolean"
+          },
           "matching_candidates": {
             "anyOf": [
               {
