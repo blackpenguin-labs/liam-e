@@ -631,6 +631,7 @@ export const en = {
     chat_invalid: 'Write a message between 1 and 8,000 characters.',
     cursor_invalid: 'This list position is no longer valid. Reload the list.',
     insight_unavailable: 'The model couldn’t create a summary. Open the email again in a moment.',
+    insight_model_access: 'Mistral is blocking access to the model right now, so there’s no summary. Opening the email again won’t help until access is restored in Mistral Studio.',
     message_not_found: 'This email is gone.',
     original_unavailable: 'The original is unavailable for this email.',
     preference_candidate_gone: 'This suggestion is no longer available.',

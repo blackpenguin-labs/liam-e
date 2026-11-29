@@ -621,6 +621,7 @@ export const de = {
     chat_invalid: 'Schreib 1–8.000 Zeichen für deine Nachricht.',
     cursor_invalid: 'Diese Seite konnte nicht geladen werden. Öffne den Posteingang noch einmal.',
     insight_unavailable: 'Das Modell antwortet gerade nicht, deshalb fehlt die Zusammenfassung. Öffne die Mail gleich noch mal.',
+    insight_model_access: 'Mistral sperrt gerade den Zugang zum Modell, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn der Zugang in Mistral Studio wieder frei ist.',
     message_not_found: 'Die Mail ist nicht mehr da.',
     original_unavailable: 'Bei dieser Mail lässt sich das Original nicht abrufen.',
     preference_candidate_gone: 'Dieser Vorschlag ist nicht mehr verfügbar.',
