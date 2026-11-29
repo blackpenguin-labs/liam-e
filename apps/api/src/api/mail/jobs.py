@@ -17,6 +17,14 @@ _claim_handlers: dict[str, Callable[[dict[str, Any], str, int], Awaitable[None]]
 _logger = logging.getLogger(__name__)
 
 
+class JobDeferred(Exception):
+    """A handler cannot do its work before ``until``; the job waits without spending a retry."""
+
+    def __init__(self, until: datetime):
+        super().__init__("Job deferred")
+        self.until = until
+
+
 def register_handler(kind: str, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
     _handlers[kind] = handler
 
@@ -44,8 +52,12 @@ async def _insights(payload: dict[str, Any]) -> None:
     locale = await resolve_locale()
     verified_ids = payload.get("message_ids")
     limit = len(verified_ids) if verified_ids is not None else mail_env.mail_insight_batch_limit
-    await insights.fill_missing(limit=limit, days=mail_env.mail_insight_days, locale=locale,
-                               account_id=payload.get("account_id"), verified_ids=verified_ids)
+    try:
+        await insights.fill_missing(limit=limit, days=mail_env.mail_insight_days, locale=locale,
+                                   account_id=payload.get("account_id"), verified_ids=verified_ids)
+    except insights.InsightsPaused as paused:
+        # A pause lasts at least five minutes, longer than every retry; the skipped work must survive it.
+        raise JobDeferred(paused.until) from None
 
 
 async def _sync_with_lease(payload: dict, job_id: str, attempt: int) -> None:
@@ -117,6 +129,8 @@ async def run_once(now: datetime | None = None) -> bool:
             await _claim_handlers[job.kind](payload, job.id, attempt)
         else:
             await _handlers[job.kind](payload)
+    except JobDeferred as deferred:
+        applied = await mail_job.defer(job.id, attempt, run_after=max(deferred.until, now))
     except Exception as error:
         retry_at = None if isinstance(error, LookupError) or attempt >= 3 else now + timedelta(seconds=30 * attempt)
         applied = await mail_job.fail(job.id, attempt, type(error).__name__, retry_at=retry_at)

@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock
 import httpx2
 import pytest
 from db.models.mail_insight import MailInsight
+from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 from mistralai.client.errors import SDKError
 from support.fake_mistral import FakeMistral
 
-from api.mail import insights
+from api.mail import insights, jobs
 
 PROVIDER_TEXT = "provider detail that must never reach a log or an answer"
 ACCESS_STATUSES = (401, 402, 403)
@@ -65,13 +66,18 @@ def one_mail(monkeypatch):
 async def test_access_error_stops_the_batch_and_pauses_job_insights(model, unread, caplog, status):
     model.responses.extend([http_error(status), payload(), payload()])
     with caplog.at_level(logging.INFO, logger="api.mail.insights"):
-        assert await insights.fill_missing(limit=50, days=14) == 0
+        with pytest.raises(insights.InsightsPaused) as stopped:
+            await insights.fill_missing(limit=50, days=14)
         assert len(model.requests) == 1
         assert f"Insight failed: SDKError status={status}" in caplog.text
         assert insights.access_paused()
+        # The job asks to run again once the pause ends, for the mail it did not reach.
+        assert stopped.value.until == insights.access_pause_until()
 
         # The next job while paused makes no model call and does not even read its batch.
-        assert await insights.fill_missing(limit=50, days=14) == 0
+        with pytest.raises(insights.InsightsPaused) as skipped:
+            await insights.fill_missing(limit=50, days=14)
+    assert skipped.value.until == insights.access_pause_until()
     assert len(model.requests) == 1
     assert unread.await_count == 1
     assert PROVIDER_TEXT not in caplog.text
@@ -120,19 +126,84 @@ async def test_a_model_answer_clears_the_pause_and_its_doubling(model, unread):
     assert not insights.access_paused()
     unread.return_value = [message("m1"), message("m2")]
     model.responses.extend([payload(), http_error(402)])
-    assert await insights.fill_missing(limit=50, days=14) == 1
+    with pytest.raises(insights.InsightsPaused):
+        await insights.fill_missing(limit=50, days=14)
+    assert len(model.requests) == 2
     # The answer for m1 cleared the count, so the refusal for m2 starts over at five minutes.
     left = insights.access_pause_until() - datetime.now(UTC)
     assert timedelta(minutes=4) < left <= timedelta(minutes=5)
 
 
 @pytest.mark.anyio
-async def test_a_paused_verified_job_asks_for_a_retry_without_a_model_call(model, unread):
+async def test_a_paused_verified_job_waits_for_the_pause_without_a_model_call(model, unread):
     insights._note_access_error(datetime.now(UTC))
-    with pytest.raises(insights.InsightError):
+    with pytest.raises(insights.InsightsPaused) as paused:
         await insights.fill_missing(limit=1, days=14, verified_ids=["m1"])
+    assert paused.value.until == insights.access_pause_until()
     assert model.requests == []
     assert unread.await_count == 0
+
+
+def insight_job(store, kind):
+    from db.accessors import mail_job
+
+    if kind == "insights":
+        return store.jobs.setdefault("j1", MailJob(id="j1", kind="insights", payload_json=json.dumps({"account_id": "a1"}), dedupe_key="insights:a1"))
+    return store.jobs.setdefault("j1", MailJob(id="j1", kind=mail_job.VERIFIED_INSIGHTS, status="queued",
+                                               payload_json=json.dumps({"account_id": "a1", "message_ids": ["m1"]}), dedupe_key="insights-refresh:j1"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["insights", "verified_insights"])
+async def test_a_job_that_meets_the_pause_waits_for_its_end_without_spending_a_retry(fake_store, model, unread, kind):
+    from db.accessors import mail_job
+
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    insights._note_access_error(now)
+    until = insights.access_pause_until()
+    job = insight_job(fake_store, kind)
+    for _ in range(4):
+        # More deferrals than the retry budget allows: none of them is a failure.
+        job.status, job.run_after = "queued", now
+        assert await jobs.run_once(now)
+        assert job.status == (mail_job.READY_REFRESH if kind == mail_job.VERIFIED_INSIGHTS else "queued")
+        assert job.attempts == 0
+        assert job.run_after == until
+        assert job.last_error == ""
+    assert model.requests == []
+    # Nothing to claim before the pause ends.
+    job.status = "queued"
+    assert not await jobs.run_once(now)
+    claimed = await fake_store.job_claim_next(until, stale_after=timedelta(minutes=10))
+    assert claimed is job and job.attempts == 1
+
+
+@pytest.mark.anyio
+async def test_a_job_stopped_by_an_access_error_resumes_its_batch_after_the_pause(fake_store, model, unread):
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    job = insight_job(fake_store, "insights")
+    model.responses.extend([payload(), http_error(402)])
+    assert await jobs.run_once(now)
+    assert len(model.requests) == 2
+    assert job.status == "queued" and job.attempts == 0
+    assert job.run_after == insights.access_pause_until()
+
+
+@pytest.mark.anyio
+async def test_a_deferred_job_keeps_its_full_retry_budget_for_real_failures(fake_store, model, unread):
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    insights._note_access_error(now)
+    job = insight_job(fake_store, "insights")
+    for _ in range(3):
+        job.run_after = now
+        assert await jobs.run_once(now)
+    insights._clear_access_pause()
+    unread.side_effect = RuntimeError("database down")
+    for attempt in range(1, 4):
+        job.run_after = now
+        assert await jobs.run_once(now)
+        assert job.attempts == attempt
+        assert job.status == ("queued" if attempt < 3 else "failed")
 
 
 def test_on_demand_insight_still_calls_the_model_while_jobs_are_paused(client, model, one_mail):

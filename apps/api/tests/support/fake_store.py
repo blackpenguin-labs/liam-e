@@ -44,7 +44,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "stale_body_texts", self.stale_body_texts)
         monkeypatch.setattr(mail_message, "stale_bodies", self.stale_bodies)
         monkeypatch.setattr(mail_message, "set_body", self.set_body)
-        for name in ("enqueue", "claim_next", "finish", "fail", "latest_for_account", "delete_for_account", "connector_label_checks"):
+        for name in ("enqueue", "claim_next", "finish", "fail", "defer", "latest_for_account", "delete_for_account", "connector_label_checks"):
             monkeypatch.setattr(mail_job, name, getattr(self, "job_" + name))
         async def no_rules(session, account_id, message_ids):
             return None
@@ -232,6 +232,16 @@ class FakeStore:
         job.locked_at = None
         if retry_at:
             job.run_after = retry_at
+        return True
+
+    async def job_defer(self, job_id, attempt, *, run_after):
+        job = self.jobs[job_id]
+        if job.status != "running" or job.attempts != attempt:
+            return False
+        job.status = mail_job.READY_REFRESH if job.kind == mail_job.VERIFIED_INSIGHTS else "queued"
+        job.attempts -= 1
+        job.locked_at = None
+        job.run_after = run_after
         return True
 
     async def job_latest_for_account(self, account_id, *, kind=None, open_only=False):

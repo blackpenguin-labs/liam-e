@@ -14,9 +14,12 @@ to fill in missing summaries. The worker uses the saved language, or the last co
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
 batch and insight jobs pause: the wait starts at five minutes, doubles per consecutive access error
-and never exceeds an hour (remembered in the API process, forgotten on restart). Paused jobs skip
-the batch without a model call; a verified job raises for its normal retry. Any answer from the
-model clears the pause, including an on-demand summary, which is never paused. Rate limits, server
+and never exceeds an hour (remembered in the API process, forgotten on restart). That job, and every
+insight job (plain or verified) that starts while the pause lasts, goes back into the queue until the
+pause ends, without a model call and without using up its three retries (`mail_job.defer`); it then
+reads its batch again, so no skipped mail is lost. While a plain job waits, a new request for the same
+account joins it. Any answer from the model clears the pause, including an on-demand summary, which
+is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.

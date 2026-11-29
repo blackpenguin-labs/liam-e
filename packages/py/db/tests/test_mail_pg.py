@@ -27,6 +27,55 @@ def test_reclaimed_job_fences_old_completion(pg_db):
     asyncio.run(run())
 
 
+def test_deferred_job_waits_keeps_its_attempts_and_fences_old_claims(pg_db):
+    async def run():
+        from db.accessors import mail_job
+
+        stale = timedelta(minutes=10)
+        now = datetime.now(UTC) + timedelta(seconds=1)
+        job = await mail_job.enqueue("insights", {"account_id": "a1"}, dedupe_key="insights:a1")
+        old = await mail_job.claim_next(now, stale_after=stale)
+        reclaimed = now + timedelta(minutes=11)
+        current = await mail_job.claim_next(reclaimed, stale_after=stale)
+        assert (old.attempts, current.attempts) == (1, 2)
+        later = reclaimed + timedelta(minutes=5)
+        assert not await mail_job.defer(job.id, old.attempts, run_after=later)
+        assert await mail_job.defer(job.id, current.attempts, run_after=later)
+        # The deferred job stays open, so a new request for the account joins it.
+        assert await mail_job.enqueue("insights", {"account_id": "a1"}, dedupe_key="insights:a1") is None
+        assert await mail_job.claim_next(later - timedelta(seconds=1), stale_after=stale) is None
+        resumed = await mail_job.claim_next(later, stale_after=stale)
+        # The deferral gave its attempt back; the superseded claim still matches nothing.
+        assert resumed.id == job.id and resumed.attempts == current.attempts
+        assert not await mail_job.finish(job.id, old.attempts)
+        assert not await mail_job.renew(job.id, old.attempts)
+        assert await mail_job.finish(job.id, resumed.attempts)
+
+    asyncio.run(run())
+
+
+def test_deferred_verified_refresh_keeps_its_own_queue_state(pg_db):
+    async def run():
+        from db.accessors import mail_job
+        from db.engine import get_session_maker
+        from db.models.mail_job import MailJob
+
+        async with get_session_maker()() as session:
+            mail_job.queue_verified_insights(session, "a1", ["m1"], 1)
+            await session.commit()
+        now = datetime.now(UTC) + timedelta(seconds=1)
+        claim = await mail_job.claim_next(now, stale_after=timedelta(minutes=10))
+        assert claim.kind == mail_job.VERIFIED_INSIGHTS and claim.status == mail_job.RUNNING_REFRESH
+        later = now + timedelta(minutes=5)
+        assert await mail_job.defer(claim.id, claim.attempts, run_after=later)
+        async with get_session_maker()() as session:
+            row = await session.get(MailJob, claim.id)
+        assert (row.status, row.attempts, row.run_after, row.locked_at) == (mail_job.READY_REFRESH, 0, later, None)
+        assert (await mail_job.claim_next(later, stale_after=timedelta(minutes=10))).id == claim.id
+
+    asyncio.run(run())
+
+
 def test_account_lookup_ignores_case_and_selects_first_deterministically(pg_db):
     async def run():
         from db.accessors import mail_account as a

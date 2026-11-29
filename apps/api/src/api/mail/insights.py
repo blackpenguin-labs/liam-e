@@ -23,8 +23,10 @@ BERLIN = ZoneInfo("Europe/Berlin")
 # restores access, so another call cannot succeed sooner. After one, a job stops its batch and
 # job-driven insights pause in this process: the wait starts at five minutes, doubles per
 # consecutive access error and never exceeds an hour, so summaries resume soon after access is back.
-# Any answer from the model clears it, from a job or from an on-demand insight, which is never
-# paused. A restart forgets it, like the body re-read backoff in api.mail.sync.
+# That job, and every insight job that meets the pause, goes back into the queue until the pause ends
+# (InsightsPaused) without using up its retries. Any answer from the model clears the pause, from a
+# job or from an on-demand insight, which is never paused. A restart forgets it, like the body re-read
+# backoff in api.mail.sync.
 ACCESS_ERROR_STATUSES = frozenset({401, 402, 403})
 ACCESS_PAUSE = timedelta(minutes=5)
 ACCESS_PAUSE_MAX = timedelta(hours=1)
@@ -104,6 +106,14 @@ class InsightContextRevoked(InsightError):
 
 class InsightModelAccess(InsightError):
     """The model API refused the call with an access error (401, 402 or 403)."""
+
+
+class InsightsPaused(InsightError):
+    """Job-driven insights are paused after an access error; the job should run again at ``until``."""
+
+    def __init__(self, until: datetime):
+        super().__init__("Insight jobs are paused after a model access error")
+        self.until = until
 
 
 class InsightOutdated(InsightError):
@@ -232,13 +242,12 @@ async def _message(message_id: str) -> MailMessage:
 
 async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE,
                        account_id: str | None = None, verified_ids: list[str] | None = None) -> int:
-    if access_paused():
-        # A recent access error: this batch would only repeat the refusal. A verified job asks for
-        # its retry as it would after failed summaries.
-        logger.info("Insight job skipped: model access is paused")
-        if verified_ids is not None:
-            raise InsightError("Verified message summaries need a retry")
-        return 0
+    until = access_pause_until()
+    if until is not None and until > datetime.now(UTC):
+        # A recent access error: this batch would only repeat the refusal, so the job waits for the
+        # pause to end and then reads its batch as usual.
+        logger.info("Insight job deferred: model access is paused")
+        raise InsightsPaused(until)
     messages = await mail_message.unread_without_insight(since=datetime.now(UTC) - timedelta(days=days), limit=limit,
         exclude_account_ids=SEED_ACCOUNT_IDS, account_id=account_id, verified_ids=verified_ids)
     count = 0
@@ -246,8 +255,9 @@ async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE
         try:
             await compute_insight(message, today=datetime.now(BERLIN).date(), locale=locale)
         except InsightModelAccess as error:
+            # The rest of the batch would only repeat the refusal; the job resumes it after the pause.
             logger.warning("Insight failed: %s status=%s", *failure_codes(error))
-            break
+            raise InsightsPaused(access_pause_until() or datetime.now(UTC)) from None
         except Exception as error:
             logger.warning("Insight failed: %s status=%s", *failure_codes(error))
         else:
