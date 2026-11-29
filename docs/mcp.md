@@ -182,10 +182,9 @@ Observed with Vibe Code `3.1.2` during the live smoke on 29 November 2026:
   outside access is off. Check a switch-off with a real tool call, which then gets `403`.
 - **One `GET` per connection.** Vibe sends one `GET /api/mcp` to look for an event stream. The
   stateless transport answers `405`, and Vibe goes on with `POST`; this is expected.
-- **Model provider.** The tool-call run used a local OpenAI-compatible model through a
-  project-level Vibe provider, because the Mistral API answered `402` (a spending limit on the
-  owner's account, unrelated to liam-e). The model does not take part in the MCP connection:
-  Vibe itself signs in to the Studio gateway and calls the tools.
+- **Model provider.** The model does not take part in the MCP connection: Vibe itself signs in
+  to the Studio gateway and calls the tools, so any model provider configured in Vibe works,
+  including an OpenAI-compatible one.
 
 ## Revoking access
 
