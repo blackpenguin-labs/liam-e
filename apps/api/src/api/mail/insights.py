@@ -3,6 +3,7 @@
 import logging
 import unicodedata
 from datetime import UTC, date, datetime, timedelta
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from db.accessors import chat_context, chat_settings, mail_insight, mail_message
@@ -240,8 +241,15 @@ async def _message(message_id: str) -> MailMessage:
     return message
 
 
+class Filled(NamedTuple):
+    """One insight batch: how many summaries it stored and how many mails it read."""
+
+    stored: int
+    read: int
+
+
 async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE,
-                       account_id: str | None = None, verified_ids: list[str] | None = None) -> int:
+                       account_id: str | None = None, verified_ids: list[str] | None = None) -> Filled:
     until = access_pause_until()
     if until is not None and until > datetime.now(UTC):
         # A recent access error: this batch would only repeat the refusal, so the job waits for the
@@ -264,10 +272,4 @@ async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE
             count += 1
     if verified_ids is not None and count != len(messages):
         raise InsightError("Verified message summaries need a retry")
-    return count
-
-
-async def missing_remains(*, days: int, account_id: str | None = None) -> bool:
-    """Whether unread mail in the window still has no insight, as fill_missing would select it."""
-    return bool(await mail_message.unread_without_insight(since=datetime.now(UTC) - timedelta(days=days), limit=1,
-        exclude_account_ids=SEED_ACCOUNT_IDS, account_id=account_id))
+    return Filled(stored=count, read=len(messages))

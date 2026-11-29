@@ -15,6 +15,10 @@ from api.mail import insights, sync
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
 _claim_handlers: dict[str, Callable[[dict[str, Any], str, int], Awaitable[None]]] = {}
 _logger = logging.getLogger(__name__)
+# A plain insight job that waited through an access pause drains the mail that piled up meanwhile,
+# one batch per run. The next run follows after this delay, not at once, so draining stays clear of
+# the model API's rate limits.
+INSIGHT_FOLLOW_UP = timedelta(seconds=30)
 
 
 class JobDeferred(Exception):
@@ -58,16 +62,16 @@ async def _insights(payload: dict[str, Any]) -> None:
     limit = len(verified_ids) if verified_ids is not None else mail_env.mail_insight_batch_limit
     days, account_id = mail_env.mail_insight_days, payload.get("account_id")
     try:
-        count = await insights.fill_missing(limit=limit, days=days, locale=locale, account_id=account_id,
-                                            verified_ids=verified_ids)
+        filled = await insights.fill_missing(limit=limit, days=days, locale=locale, account_id=account_id,
+                                             verified_ids=verified_ids)
     except insights.InsightsPaused as paused:
         # A pause lasts at least five minutes, longer than every retry; the skipped work must survive it.
         # Syncs meanwhile join a waiting plain job, so after the pause it drains what piled up.
         raise JobDeferred(paused.until, None if verified_ids is not None else {**payload, "drain": True}) from None
-    if (payload.get("drain") and verified_ids is None and count
-            and await insights.missing_remains(days=days, account_id=account_id)):
-        # One batch per run, again at once, while each run summarizes something and mail remains.
-        raise JobDeferred(datetime.now(timezone.utc))
+    if payload.get("drain") and verified_ids is None and filled.read >= limit and filled.stored:
+        # A full batch may leave older mail behind. A run that stored nothing ends the drain, so mail
+        # that keeps failing cannot hold the job in a loop; an access error defers it above instead.
+        raise JobDeferred(datetime.now(timezone.utc) + INSIGHT_FOLLOW_UP)
 
 
 async def _sync_with_lease(payload: dict, job_id: str, attempt: int) -> None:

@@ -100,7 +100,7 @@ async def test_access_error_stops_the_batch_and_pauses_job_insights(model, unrea
 async def test_transient_errors_keep_the_batch_going_without_a_pause(model, unread, caplog, error, logged):
     model.responses.extend([error, payload(), payload()])
     with caplog.at_level(logging.INFO, logger="api.mail.insights"):
-        assert await insights.fill_missing(limit=50, days=14) == 2
+        assert await insights.fill_missing(limit=50, days=14) == insights.Filled(stored=2, read=3)
     assert len(model.requests) == 3
     assert f"Insight failed: {logged}" in caplog.text
     assert not insights.access_paused()
@@ -111,7 +111,7 @@ async def test_transient_errors_keep_the_batch_going_without_a_pause(model, unre
 async def test_invalid_answers_keep_the_batch_going_without_a_pause(model, unread, caplog):
     model.responses.extend(["not JSON", "still not JSON", payload(), payload()])
     with caplog.at_level(logging.INFO, logger="api.mail.insights"):
-        assert await insights.fill_missing(limit=50, days=14) == 2
+        assert await insights.fill_missing(limit=50, days=14) == insights.Filled(stored=2, read=3)
     assert len(model.requests) == 4
     assert "Insight failed: InsightError status=none" in caplog.text
     assert not insights.access_paused()
@@ -236,11 +236,18 @@ def backlog(monkeypatch, model):
     return waiting
 
 
-async def run_until_idle(now) -> int:
+async def drain(job, now) -> int:
+    """Run the job each time it is due until it is done; returns the number of runs."""
     runs = 0
-    while await jobs.run_once(now):
+    while job.status == "queued":
+        before = datetime.now(UTC)
+        assert await jobs.run_once(max(now, job.run_after))
         runs += 1
         assert runs < 10
+        if job.status == "queued":
+            # The next run waits; it never follows back to back.
+            assert job.run_after >= before + jobs.INSIGHT_FOLLOW_UP
+            assert not await jobs.run_once(before + jobs.INSIGHT_FOLLOW_UP - timedelta(seconds=1))
     return runs
 
 
@@ -255,7 +262,8 @@ async def test_a_resumed_job_drains_the_mail_that_piled_up_during_the_pause(fake
     insights._clear_access_pause()
     job.run_after = now
     model.responses.extend(payload() for _ in range(5))
-    assert await run_until_idle(now) == 3
+    # Five mails at two per batch: two full batches follow up, the third is not full and ends it.
+    assert await drain(job, now) == 3
     assert backlog == []
     assert len(model.requests) == 5
     assert (job.status, job.attempts) == ("done", 1)
@@ -266,22 +274,55 @@ async def test_a_job_that_never_paused_still_summarizes_one_batch(fake_store, mo
     now = datetime.now(UTC) + timedelta(seconds=1)
     job = insight_job(fake_store, "insights")
     model.responses.extend(payload() for _ in range(2))
-    assert await run_until_idle(now) == 1
+    assert await drain(job, now) == 1
     assert [mail.id for mail in backlog] == ["m2", "m3", "m4"]
     assert job.status == "done"
 
 
 @pytest.mark.anyio
-async def test_draining_stops_when_a_run_summarizes_nothing(fake_store, model, backlog):
+@pytest.mark.parametrize("answers, runs, left", [
+    # The first full batch stores nothing: no follow-up at all.
+    ([http_error(500), http_error(500)], 1, ["m0", "m1", "m2", "m3", "m4"]),
+    # One full batch with progress follows up once; the next stores nothing and ends the drain.
+    ([payload(), payload(), http_error(500), http_error(500)], 2, ["m2", "m3", "m4"]),
+])
+async def test_draining_stops_when_a_full_batch_stores_nothing(fake_store, model, backlog, answers, runs, left):
     now = datetime.now(UTC) + timedelta(seconds=1)
     job = insight_job(fake_store, "insights")
     job.payload_json = json.dumps({"account_id": "a1", "drain": True})
-    model.responses.extend([payload(), payload(), http_error(500), http_error(500)])
-    # First run: progress, mail remains, so it runs again; the second run summarizes nothing and ends.
-    assert await run_until_idle(now) == 2
-    assert [mail.id for mail in backlog] == ["m2", "m3", "m4"]
-    assert job.status == "done"
+    model.responses.extend(answers)
+    assert await drain(job, now) == runs
+    assert [mail.id for mail in backlog] == left
+    assert len(model.requests) == len(answers)
+    assert (job.status, job.attempts) == ("done", 1)
     assert not insights.access_paused()
+
+
+@pytest.mark.anyio
+async def test_an_access_error_mid_drain_defers_to_the_pause_end_instead_of_following_up(fake_store, model, backlog):
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    job = insight_job(fake_store, "insights")
+    job.payload_json = json.dumps({"account_id": "a1", "drain": True})
+    model.responses.extend([payload(), payload(), payload(), http_error(402)])
+    assert await jobs.run_once(now)
+    assert job.status == "queued"
+    assert await jobs.run_once(job.run_after)
+    # The refusal stops the second batch; the job waits for the pause, keeps its drain and its retries.
+    assert len(model.requests) == 4
+    assert [mail.id for mail in backlog] == ["m3", "m4"]
+    assert (job.status, job.attempts, job.last_error) == ("queued", 0, "")
+    assert job.run_after == insights.access_pause_until()
+    assert json.loads(job.payload_json) == {"account_id": "a1", "drain": True}
+    assert not await jobs.run_once(job.run_after - timedelta(seconds=1))
+    assert len(model.requests) == 4
+
+    insights._clear_access_pause()
+    model.responses.extend(payload() for _ in range(2))
+    # After the pause: one full batch, then an empty read ends the drain.
+    assert await drain(job, job.run_after) == 2
+    assert backlog == []
+    assert len(model.requests) == 6
+    assert (job.status, job.attempts) == ("done", 1)
 
 
 @pytest.mark.anyio
