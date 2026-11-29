@@ -26,10 +26,11 @@ at `/api/mcp`.
 > so reading a granted account's mail over MCP is still **not checked** live
 > ([Versions and verification status](#versions-and-verification-status)).
 >
-> **MCP clients (#54):** only clients that sign in on a loopback address can connect: Vibe Code
-> (verified live), Claude Code and VS Code desktop (not verified live). The gateway's client
-> registration drops the HTTPS callbacks of Claude's custom connectors, ChatGPT and `vscode.dev`
-> (P0, 29 November 2026); see [MCP clients](#mcp-clients-54).
+> **MCP clients (#54):** Vibe Code is verified live. Claude Code and VS Code desktop sign in on a
+> loopback address and are likely supported, but not checked live. The gateway's client
+> registration dropped the HTTPS callbacks of Claude's custom connectors, ChatGPT and `vscode.dev`
+> (P0, 29 November 2026), so those clients are likely blocked; no sign-in was tried. See
+> [MCP clients](#mcp-clients-54).
 
 ## Prerequisites
 
@@ -176,17 +177,23 @@ the Studio gateway's OAuth: it registers itself with dynamic client registration
 with PKCE `S256`. liam-e never sees that sign-in. The gateway's registration keeps only loopback
 redirect URIs. In the P0 check of 29 November 2026
 ([DCR redirect check](superpowers/probes/2026-11-28-dcr-redirect-check.md)) it answered `201` but
-dropped the HTTPS callbacks of Claude, ChatGPT and VS Code for the web, without an error. Only
-clients that receive the sign-in on a loopback address can therefore connect.
+dropped the HTTPS callbacks of Claude, ChatGPT and VS Code for the web, without an error. Clients
+that receive the sign-in on a loopback address are therefore likely to connect, and clients with
+an HTTPS callback are likely blocked.
+
+P0 checked only what the registration kept. Only Vibe Code's status is verified; every other
+status below is provisional until its flow is checked. Not checked: a sign-in by any client other
+than Vibe Code, a registration with only HTTPS redirect URIs, whether the sign-in accepts a
+redirect URI that was not registered, and ChatGPT's per-connector callback.
 
 | Client | Status | How it connects | Evidence |
 | --- | --- | --- | --- |
 | Vibe Code | **Supported**, verified live | `[[mcp_servers]]` with `auth.type = "oauth"` ([step 7](#owner-setup-checklist-liam-e-test-first-then-production)) | `3.1.2` on `liam-e-test`, 29 Nov 2026 (#36, #206) |
-| Claude Code (CLI) | **Supported**, not verified live | `claude mcp add --transport http liam-e https://<app-host>/api/mcp`, then sign in from `/mcp` | Same loopback flow. P0 kept `http://127.0.0.1:33418`; whether the gateway also keeps a `localhost` redirect is not checked. |
-| VS Code desktop (Copilot agent mode) | **Supported**, not verified live | an `http` server with the same URL in `mcp.json`; VS Code offers the sign-in | P0 kept VS Code's loopback URI `http://127.0.0.1:33418` and dropped its `vscode.dev` one |
-| Claude custom connectors (claude.ai web and Claude Desktop) | **Not supported** today | they register `https://claude.ai/api/mcp/auth_callback` | dropped in P0 |
-| ChatGPT | **Not supported** today | its callbacks are on `chatgpt.com` | the stable callback was dropped in P0. The gateway does not advertise RFC 9207 `iss`, so ChatGPT would register a per-connector callback on `chatgpt.com` instead, which was not sent. |
-| VS Code for the web (`vscode.dev`) | **Not supported** today | it registers `https://vscode.dev/redirect` | dropped in P0 |
+| Claude Code (CLI) | **Likely supported**, not verified live | `claude mcp add --transport http liam-e https://<app-host>/api/mcp`, then sign in from `/mcp` | Same loopback flow. P0 kept `http://127.0.0.1:33418`; whether the gateway also keeps a `localhost` redirect is not checked. |
+| VS Code desktop (Copilot agent mode) | **Likely supported**, not verified live | an `http` server with the same URL in `mcp.json`; VS Code offers the sign-in | P0 kept VS Code's loopback URI `http://127.0.0.1:33418` and dropped its `vscode.dev` one |
+| Claude custom connectors (claude.ai web and Claude Desktop) | **Likely blocked**, no sign-in tried | they register `https://claude.ai/api/mcp/auth_callback` | dropped in P0 |
+| ChatGPT | **Likely blocked**, not checked | its callbacks are on `chatgpt.com` | P0 sent only the stable callback, which ChatGPT uses with RFC 9207 `iss`; it was dropped. The gateway does not advertise `iss`, so ChatGPT would register a per-connector callback on `chatgpt.com` instead. That one was not sent, so P0 does not show how the gateway treats it. |
+| VS Code for the web (`vscode.dev`) | **Likely blocked**, no sign-in tried | it registers `https://vscode.dev/redirect` | dropped in P0 |
 | Vibe Work custom connector | **Not checked** | — | its callback was not part of P0 |
 
 For Claude Code and VS Code it is also not checked whether they send the `resource` that the
@@ -298,8 +305,8 @@ written before that change still contain it.
 | Gateway `Host` contract | Upstream host as `Host`, public host only in `X-Forwarded-Host` | Read from the apps gateway embedded in Mistral CLI `v0.18.1`; matches the `421`s on `liam-e-test` (29 Nov 2026); offline ASGI tests in `apps/api/tests/test_mcp_transport.py`. `__APPS_MODULE_HOST` injection verified live on 29 Nov 2026 at `e05f9437`: startup line `module_host=set` on `liam-e-test` and production, no `host_rejected` since |
 | Vibe Code OAuth live smoke | `3.1.2` against `liam-e-test` at `e05f9437`, 29 Nov 2026 (CET), empty grant, no mail accounts | Verified: OAuth sign-in. 12:42 `initialize` `200`, `notifications/initialized` `202`, `tools/list` `200`, one `GET` `405`, no `host_rejected`. 12:49 real tool calls of all four tools: `liam_mail_accounts`, `liam_mail_summary` and `liam_mail_search` each returned a count of 0, `liam_mail_read` of the all-zero id returned `message_not_found`, and the app logged content-free `mcp_tool` lines. 12:50 outside access off (revision 3); the next real tool call at 12:51 got `403`, logged as `agent_access=refused path_group=mcp`. **Not checked:** reading a granted account's mail |
 | Studio DCR redirect check (P0 of #54) | `tools/mcp_route_probe.py --live --register-only` against `liam-e-test` at `e05f9437`, 29 Nov 2026 (CET), one registration with four redirect URIs | Verified: `201`, a public client without a secret; only the loopback URI `http://127.0.0.1:33418` was kept, the claude.ai, chatgpt.com and vscode.dev callbacks were dropped without `invalid_redirect_uri`; no RFC 9207 `iss`, no CIMD ([record](superpowers/probes/2026-11-28-dcr-redirect-check.md#result)). **Not checked:** a registration with only HTTPS URIs, and whether the sign-in accepts an unregistered redirect URI |
-| Claude Code and VS Code desktop | — | **Not checked** live; supported by inference from P0 (loopback redirect kept) |
-| Claude custom connectors, ChatGPT, `vscode.dev` | — | **Not supported** today (P0); no sign-in attempted |
+| Claude Code and VS Code desktop | — | **Not checked** live; likely supported, inferred from P0 (loopback redirect kept) |
+| Claude custom connectors, ChatGPT, `vscode.dev` | — | **Not checked**; likely blocked, inferred from P0 (HTTPS callbacks dropped). No sign-in tried, and ChatGPT's per-connector callback was not sent |
 | Vibe Work custom connector | — | **Not checked** |
 | Studio HTTP connector import | — | **Not checked** (forbidden for full OpenAPI; see `AGENTS.md`) |
 | Production deployment | `e05f9437`, deployed 29 Nov 2026; `MCP_STUDIO_OWNER` set, outside access off, no `MCP_ALLOWED_HOSTS` (module host injected) | Verified after the deploy: no migration ran; startup line `module_host=set`; with the workspace key, health `200` and the read facade and both `/api/v1` reads of `tools/gateway_access_probe.py --workspace-key-only` `403 agent_access_disabled`; an anonymous `GET /api/mcp` got the gateway's `401` with a `Bearer` challenge carrying `resource_metadata`. **Not checked:** any MCP client call on production (outside access stays off) |

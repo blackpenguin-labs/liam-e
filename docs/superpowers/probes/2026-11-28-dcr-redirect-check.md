@@ -2,7 +2,7 @@
 
 Status: **run once on 29 November 2026: `altered`.** The authorization server registered only the
 loopback redirect URI and silently dropped the HTTPS callbacks of Claude, ChatGPT and `vscode.dev`
-(G1). P1 and P2 are blocked. This file is the runbook and the result record for the P0 check of
+(G1). P1 and P2 would therefore most likely fail and are on hold. This file is the runbook and the result record for the P0 check of
 #54 (remote MCP clients); "Result" below has the details.
 
 ## Why this check exists
@@ -142,17 +142,19 @@ P0 result: altered hosts=claude_ai,chatgpt,vscode_33418,vscode_web
 
 What it shows:
 
-- **G1 holds for every HTTPS callback.** The registration succeeded (`201`, a public client with
+- **G1 holds for every HTTPS callback in the registration.** The registration succeeded (`201`, a public client with
   auth method `none` and no secret), but the answer lists only the loopback URI and nothing else
   (`unexpected=0`). RFC 7591 §3.2.1 says the answer contains all registered metadata, so the
   authorization server most likely registered only the loopback URI. It dropped the other three
   without the `invalid_redirect_uri` error of §3.2.2; that silent drop is the unexpected part. The
   kept URI was the third of four, so the filter goes by the kind of URI, not by its position.
-- **Per host.** Claude's custom connectors, which register the claude.ai callback: blocked. ChatGPT: blocked; with `iss_parameter=no` it would register its per-connector
-  callback, also HTTPS on its own domain, which was not sent. VS Code on the web: blocked. VS Code
-  desktop, with the loopback URI: not blocked by G1. Clients with loopback redirects, such as
-  Vibe Code (verified in the #206 smoke) or Claude Code, fit this server; for the latter two that is
-  an inference from this answer, not a check.
+- **Per host.** These are inferences from the registration answer; no client signed in. Claude's
+  custom connectors, which register the claude.ai callback: likely blocked. ChatGPT: likely
+  blocked, but not shown; with `iss_parameter=no` it would register its per-connector callback,
+  also HTTPS on its own domain, and that one was not sent. VS Code on the web: likely blocked. VS
+  Code desktop, with the loopback URI: not blocked by G1. Clients with loopback redirects fit this
+  server: Vibe Code is verified in the #206 smoke; for VS Code desktop and Claude Code that is an
+  inference from this answer, not a check.
 - **Metadata.** No RFC 9207 `iss` and no CIMD; `none` is the only token endpoint auth method. The
   other fields, the challenge and the resource metadata match #157, including `set-cookie` on the
   anonymous answers and `resource_relation=origin`.
