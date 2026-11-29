@@ -121,6 +121,8 @@ export const en = {
     target: 'Affected occurrence', version: 'Checked version', sourceError: 'The linked email is no longer available.',
   },
   googleTasks: {
+    exportStale: "The selection changed. Close the preview and review the new selection.",
+    destinationChanged: "The Google list name changed. Reload the preview and review the destination.",
     previewExport: "Preview Google export",
     exportTitle: "Export tasks to Google",
     previewIncomplete: "Some occurrences are still being prepared. Reload the preview.",

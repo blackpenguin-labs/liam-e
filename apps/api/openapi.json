@@ -2108,28 +2108,9 @@
             "title": "Needs Reconnect",
             "type": "boolean"
           },
-          "refreshed_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Refreshed At"
-          },
           "revision": {
             "title": "Revision",
             "type": "integer"
-          },
-          "snapshot": {
-            "items": {
-              "$ref": "#/components/schemas/SnapshotList"
-            },
-            "title": "Snapshot",
-            "type": "array"
           }
         },
         "required": [
@@ -2138,9 +2119,7 @@
           "revision",
           "needs_reconnect",
           "import_list_ids",
-          "export_list_id",
-          "refreshed_at",
-          "snapshot"
+          "export_list_id"
         ],
         "title": "ConnectionOut",
         "type": "object"
@@ -2398,6 +2377,12 @@
             "title": "Binding Id",
             "type": "string"
           },
+          "destination": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Destination",
+            "type": "string"
+          },
           "occurrence_id": {
             "format": "uuid",
             "title": "Occurrence Id",
@@ -2407,6 +2392,18 @@
             "minimum": 1.0,
             "title": "Occurrence Version",
             "type": "integer"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Of"
           },
           "revision": {
             "minimum": 1.0,
@@ -2428,6 +2425,7 @@
           "revision",
           "binding_id",
           "write_id",
+          "destination",
           "occurrence_id",
           "occurrence_version",
           "series_version"
@@ -7749,6 +7747,52 @@
         "title": "SnapshotList",
         "type": "object"
       },
+      "SnapshotOut": {
+        "properties": {
+          "binding_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Binding Id"
+          },
+          "refreshed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refreshed At"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "snapshot": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotList"
+            },
+            "title": "Snapshot",
+            "type": "array"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "refreshed_at",
+          "snapshot"
+        ],
+        "title": "SnapshotOut",
+        "type": "object"
+      },
       "SourceOut": {
         "properties": {
           "capabilities": {
@@ -12196,7 +12240,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConnectionOut"
+                  "$ref": "#/components/schemas/SnapshotOut"
                 }
               }
             },
@@ -12214,6 +12258,24 @@
           }
         },
         "summary": "Refresh"
+      }
+    },
+    "/api/v1/google-tasks/snapshot": {
+      "get": {
+        "operationId": "google_tasks_snapshot",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Snapshot"
       }
     },
     "/api/v1/mail/accounts": {

@@ -23,10 +23,15 @@ from api.tasks.reconcile import ReconcileConflict, reconcile_current
 
 HORIZON = timedelta(days=30)
 RUNNING_TIMEOUT = timedelta(minutes=2)
+RETRYABLE = frozenset({"not_applied", "failed"})
 MATERIALIZE_LIMIT = 200
 
 
 class ExportUnavailable(Exception):
+    pass
+
+
+class DestinationChanged(ExportUnavailable):
     pass
 
 
@@ -66,7 +71,7 @@ def _out(row: GoogleTaskExport, matches: int | None = None) -> ExportOut:
 
 def _target(row: GoogleTasksConnection, binding_id: str, revision: int) -> tuple[str, str]:
     connection.require_current(row, binding_id, revision)
-    if not row.subject or not row.export_list_id or not row.export_list_title:
+    if not row.subject or not row.export_list_id:
         raise ExportUnavailable()
     return hashlib.sha256(row.subject.encode()).hexdigest(), row.export_list_id
 
@@ -122,8 +127,12 @@ async def preview(binding_id: str, revision: int) -> Preview:
     async with get_session_maker()() as session:
         row = await bindings.get(session, lock=True)
         account_key, list_id = _target(row, binding_id, revision)
-        if row.needs_reconnect:
-            raise google.ReconnectRequired()
+        try:
+            access = await connection.require_live(session, row)
+            destination = await google.task_list(access, list_id)
+        except google.ReconnectRequired:
+            await connection.reconnect(session, row)
+            raise
         complete = await _extend_window(session, now, before)
         existing = await writes.list_for_destination(session, account_key, list_id)
         items = []
@@ -142,7 +151,7 @@ async def preview(binding_id: str, revision: int) -> Preview:
         unresolved = [_out(item) for key, item in existing.items()
                       if key not in covered and item.status in {"running", "unknown"}]
         await session.commit()
-        return Preview(binding_id=binding_id, revision=revision, destination=row.export_list_title or "",
+        return Preview(binding_id=binding_id, revision=revision, destination=destination.title,
                        items=items, unresolved=unresolved, complete=complete)
 
 
@@ -165,7 +174,7 @@ async def _source(
 
 async def execute(
     binding_id: str, revision: int, write_id: str, occurrence_id: str,
-    occurrence_version: int, series_version: int,
+    occurrence_version: int, series_version: int, *, destination: str, retry_of: str | None = None,
 ) -> ExportOut:
     # All export claims serialize under the connection lock, including duplicate submissions
     # from a different browser tab using a different client-generated UUID.
@@ -180,14 +189,17 @@ async def execute(
                 raise ExportUnavailable()
             return _out(claimed)
         existing = await writes.for_occurrence(session, account_key, list_id, occurrence_id)
-        if existing:
+        if existing and (existing.status not in RETRYABLE or retry_of != existing.write_id):
             return _out(existing)
+        if existing is None and retry_of is not None:
+            raise ExportUnavailable()
         if row.needs_reconnect:
             raise google.ReconnectRequired()
         title, due = await _source(session, occurrence_id, occurrence_version, series_version)
         record = GoogleTaskExport(write_id=write_id, account_key=account_key, list_id=list_id,
                                   occurrence_id=occurrence_id, occurrence_version=occurrence_version,
-                                  series_version=series_version, title=title, due=due)
+                                  series_version=series_version, title=title, due=due,
+                                  attempt=existing.attempt + 1 if existing else 1)
         session.add(record)
         await session.commit()
 
@@ -204,17 +216,30 @@ async def execute(
         except (connection.StaleConnection, ExportUnavailable):
             record.status = "not_applied"
         else:
-            record.status = await _dispatch(session, row, record)
+            try:
+                record.status = await _dispatch(session, row, record, destination)
+            except DestinationChanged:
+                record.status = "not_applied"
+                await session.commit()
+                raise
         session.add(record)
         await session.commit()
         return _out(record)
 
 
-async def _dispatch(session: AsyncSession, row: GoogleTasksConnection, item: GoogleTaskExport) -> str:
+async def _dispatch(
+    session: AsyncSession, row: GoogleTasksConnection, item: GoogleTaskExport, destination: str,
+) -> str:
     try:
         access = await connection.require_live(session, row)
+        current_list = await google.task_list(access, item.list_id)
+    except google.ReconnectRequired:
+        row.needs_reconnect = True
+        return "not_applied"
     except google.ProviderUnavailable:
         return "not_applied"
+    if current_list.title != destination:
+        raise DestinationChanged()
     try:
         receipt = await google.insert_task(access, item.list_id, item.title, item.due)
     except google.ReconnectRequired:

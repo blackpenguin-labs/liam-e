@@ -63,6 +63,11 @@ async def get() -> connection.ConnectionOut:
     return await connection.get()
 
 
+@router.get("/snapshot", operation_id="google_tasks_snapshot")
+async def snapshot() -> connection.SnapshotOut:
+    return await connection.get_snapshot()
+
+
 @router.post("/authorize", operation_id="google_tasks_authorize")
 async def authorize(body: Revision, response: Response) -> AuthorizeOut:
     owner = owner_binding()
@@ -107,7 +112,7 @@ async def select(body: Lists) -> connection.ConnectionOut:
 
 
 @router.post("/refresh", operation_id="google_tasks_refresh")
-async def refresh(body: Selection) -> connection.ConnectionOut:
+async def refresh(body: Selection) -> connection.SnapshotOut:
     return await connection.refresh_snapshot(body.binding_id, body.revision)
 
 

@@ -58,6 +58,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
     {
         "google_tasks_get",
+        "google_tasks_snapshot",
         "google_tasks_callback",
         "google_tasks_lists",
         "agent_access_get",  # Owner switch state is browser-only.

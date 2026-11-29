@@ -136,6 +136,13 @@ async def lists(access: str) -> list[ListOut]:
             async for item in pages(f"{TASKS}/users/@me/lists", access, {"maxResults": 1000})]
 
 
+async def task_list(access: str, list_id: str) -> ListOut:
+    data = await _request("GET", f"{TASKS}/users/@me/lists/{quote(list_id, safe='')}", access=access)
+    if _text(data, "id", 1024) != list_id:
+        raise ProviderUnavailable()
+    return ListOut(id=list_id, title=_text(data, "title", 1024))
+
+
 def task_url(list_id: str) -> str:
     return f"{TASKS}/lists/{quote(list_id, safe='')}/tasks"
 

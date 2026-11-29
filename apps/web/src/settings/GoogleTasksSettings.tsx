@@ -33,7 +33,7 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
   const t = texts.googleTasks
   const client = useQueryClient()
   const [edit, setEdit] = useState<Selection>()
-  const [status, setStatus] = useState<'reconnect' | 'stale' | 'error' | 'saved'>()
+  const [status, setStatus] = useState<ReturnType<typeof googleTasksError> | 'saved'>()
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const invalidated = current.needs_reconnect || status === 'reconnect'
@@ -102,6 +102,7 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
       const next = await unwrap(googleTasksDisconnect({ body, throwOnError: true }))
       await client.cancelQueries({ queryKey: ['google-tasks'] })
       client.removeQueries({ queryKey: googleListsQuery().queryKey })
+      client.removeQueries({ queryKey: ['google-tasks', 'snapshot'] })
       client.setQueryData(googleTasksQuery().queryKey, next)
       setEdit(undefined)
     })

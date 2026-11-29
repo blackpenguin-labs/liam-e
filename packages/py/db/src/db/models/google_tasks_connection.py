@@ -19,7 +19,6 @@ class GoogleTasksConnection(SQLModel, table=True):
     encrypted_grant: str | None = None
     needs_reconnect: bool = False
     export_list_id: str | None = None
-    export_list_title: str | None = None
     import_list_ids: list[str] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False, server_default=text("'[]'::json")),
     )

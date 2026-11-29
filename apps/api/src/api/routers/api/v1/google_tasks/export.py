@@ -17,6 +17,8 @@ class Check(Selection):
 
 
 class Create(Check):
+    destination: str = Field(min_length=1, max_length=1024)
+    retry_of: UUID | None = None
     occurrence_id: UUID
     occurrence_version: int = Field(ge=1)
     series_version: int = Field(ge=1)
@@ -40,7 +42,10 @@ async def create(body: Create) -> service.ExportOut:
         return await service.execute(
             body.binding_id, body.revision, str(body.write_id), str(body.occurrence_id),
             body.occurrence_version, body.series_version,
+            destination=body.destination, retry_of=str(body.retry_of) if body.retry_of else None,
         )
+    except service.DestinationChanged:
+        raise refuse(409, "google_tasks_destination_changed", "The Google list name changed. Review the destination again.") from None
     except service.ExportUnavailable:
         raise _unavailable() from None
 

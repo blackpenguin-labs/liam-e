@@ -45,6 +45,11 @@ class ConnectionOut(BaseModel):
     needs_reconnect: bool
     import_list_ids: list[str]
     export_list_id: str | None
+
+
+class SnapshotOut(BaseModel):
+    binding_id: str | None
+    revision: int
     refreshed_at: datetime | None
     snapshot: list[SnapshotList]
 
@@ -75,14 +80,23 @@ def out(row: GoogleTasksConnection) -> ConnectionOut:
     return ConnectionOut(
         configured=configured(), binding_id=row.binding_id, revision=row.revision,
         needs_reconnect=row.needs_reconnect, import_list_ids=row.import_list_ids,
-        export_list_id=row.export_list_id, refreshed_at=row.refreshed_at,
-        snapshot=[SnapshotList.model_validate(item) for item in row.snapshot.values()],
+        export_list_id=row.export_list_id,
     )
+
+
+def snapshot(row: GoogleTasksConnection) -> SnapshotOut:
+    return SnapshotOut(binding_id=row.binding_id, revision=row.revision, refreshed_at=row.refreshed_at,
+                       snapshot=[SnapshotList.model_validate(item) for item in row.snapshot.values()])
+
+
+async def get_snapshot() -> SnapshotOut:
+    async with get_session_maker()() as session:
+        return snapshot(await store.get(session))
 
 
 async def get() -> ConnectionOut:
     async with get_session_maker()() as session:
-        return out(await store.get(session))
+        return out(await store.summary(session))
 
 
 async def start(origin: str, revision: int) -> tuple[str, str]:
@@ -174,27 +188,26 @@ async def select_lists(binding_id: str, revision: int, import_ids: list[str], ex
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         try:
-            choices = {item.id: item.title for item in await google.lists(await require_live(session, row))}
+            choices = {item.id for item in await google.lists(await require_live(session, row))}
         except google.ReconnectRequired:
             await reconnect(session, row)
             raise
-        if set(import_ids) - choices.keys() or (export_id is not None and export_id not in choices):
+        if set(import_ids) - choices or (export_id is not None and export_id not in choices):
             raise StaleConnection()
         row.import_list_ids = list(dict.fromkeys(import_ids))
         row.export_list_id = export_id
-        row.export_list_title = choices.get(export_id) if export_id is not None else None
         row.snapshot = {key: value for key, value in row.snapshot.items() if key in import_ids}
         row.revision += 1
         await session.commit()
         return out(row)
 
 
-async def refresh_snapshot(binding_id: str, revision: int) -> ConnectionOut:
+async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         if not row.import_list_ids:
-            return out(row)
+            return snapshot(row)
         try:
             access = await require_live(session, row)
             choices = {item.id: item.title for item in await google.lists(access)}
@@ -209,7 +222,7 @@ async def refresh_snapshot(binding_id: str, revision: int) -> ConnectionOut:
         row.snapshot = fresh
         row.refreshed_at = datetime.now(UTC)
         await session.commit()
-        return out(row)
+        return snapshot(row)
 
 
 async def disconnect(binding_id: str, revision: int) -> ConnectionOut:
@@ -217,7 +230,6 @@ async def disconnect(binding_id: str, revision: int) -> ConnectionOut:
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         row.binding_id = row.subject = row.encrypted_grant = row.export_list_id = None
-        row.export_list_title = None
         row.import_list_ids = []
         row.snapshot = {}
         row.refreshed_at = None

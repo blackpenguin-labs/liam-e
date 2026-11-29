@@ -23,7 +23,7 @@ import './tasks.css'
 export function TasksPage() {
   const { texts, locale } = useI18n()
   const t = texts.tasks
-  const [exporting, setExporting] = useState(false)
+  const [exportBinding, setExportBinding] = useState<{ binding_id: string; revision: number }>()
   const [creating, setCreating] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const search = useSearch({ strict: false }) as TaskSearch
   const navigate = useNavigate()
@@ -101,11 +101,14 @@ export function TasksPage() {
     {sourceControl}
     {showGoogle && google.data ? <GoogleTasksView current={google.data} />
       : google.isPending ? <p role="status">{t.loading}</p>
-        : <Notice tone="info">{texts.googleTasks.noImported} <Link to="/settings/tasks">{texts.googleTasks.settingsLink}</Link></Notice>}
+        : google.isError ? <Notice tone="danger" action={{ label: t.retry, onClick: () => { void google.refetch() } }}>{texts.googleTasks.error}</Notice>
+          : <Notice tone="info">{texts.googleTasks.noImported} <Link to="/settings/tasks">{texts.googleTasks.settingsLink}</Link></Notice>}
   </main>
-  if (exporting && google.data?.binding_id && google.data.export_list_id) return <main className="le-tasks">
+  if (exportBinding) return <main className="le-tasks">
     <h1 className="title">{t.title}</h1>
-    <GoogleTaskExport key={`${google.data.binding_id}:${google.data.revision}`} binding={{ binding_id: google.data.binding_id, revision: google.data.revision }} close={() => setExporting(false)} />
+    <GoogleTaskExport binding={exportBinding}
+      stale={google.data?.binding_id !== exportBinding.binding_id || google.data.revision !== exportBinding.revision}
+      close={() => setExportBinding(undefined)} />
   </main>
   if (creating) return <main className="le-tasks"><div className="le-tasks-controls"><Button variant="ghost" onClick={() => setCreating(false)}>{t.back}</Button></div><TaskForm save={body => { void save(body) }} busy={busy} error={error} /></main>
   const visible = rows.filter(row => status !== 'archived' || row.archived)
@@ -113,7 +116,9 @@ export function TasksPage() {
   const joined = entries.flatMap(item => { const row = seriesById.get(item.series_id); return row ? [{ row, item }] : [] })
   const groups = [t.overdue, t.today, t.later] as const
   const group = (day: string, zone: string | null) => { const today = localToday(zone); return day < today ? t.overdue : day === today ? t.today : t.later }
-  return <main className="le-tasks"><h1 className="title">{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button>{google.data?.binding_id && google.data.export_list_id && <Button variant="secondary" onClick={() => setExporting(true)}>{texts.googleTasks.previewExport}</Button>}</div>
+  return <main className="le-tasks"><h1 className="title">{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button>{google.data?.binding_id && google.data.export_list_id && <Button variant="secondary" onClick={() => {
+    if (google.data?.binding_id) setExportBinding({ binding_id: google.data.binding_id, revision: google.data.revision })
+  }}>{texts.googleTasks.previewExport}</Button>}</div>
     <div className="le-tasks-controls">{(['open', 'completed', 'archived'] as const).map(value => <Chip key={value} pressed={status === value} onClick={() => changeSearch({ status: value === 'open' ? undefined : value })}>{value === 'open' ? t.open : value === 'completed' ? t.completed : t.archived}</Chip>)}</div>
     {sourceControl}
     <p>{t.period}: {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p><div className="le-tasks-controls"><Button variant="secondary" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="secondary" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button></div>

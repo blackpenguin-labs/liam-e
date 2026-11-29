@@ -18,7 +18,7 @@ async def list_for_destination(
 ) -> dict[str, GoogleTaskExport]:
     query = select(GoogleTaskExport).where(
         GoogleTaskExport.account_key == account_key, GoogleTaskExport.list_id == list_id,
-    )
+    ).order_by(GoogleTaskExport.attempt)
     rows = await session.execute(query)
     return {row.occurrence_id: row for row in rows.scalars()}
 
@@ -29,7 +29,7 @@ async def for_occurrence(
     query = select(GoogleTaskExport).where(
         GoogleTaskExport.account_key == account_key, GoogleTaskExport.list_id == list_id,
         GoogleTaskExport.occurrence_id == occurrence_id,
-    )
+    ).order_by(GoogleTaskExport.attempt.desc()).limit(1)
     return (await session.execute(query)).scalar_one_or_none()
 
 

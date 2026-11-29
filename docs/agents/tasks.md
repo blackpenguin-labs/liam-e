@@ -121,7 +121,10 @@ It shows open overdue occurrences as unselected and marks timed occurrences as s
 The owner confirms selected occurrences against a fixed destination. Export checks the
 connection and occurrence/series versions before dispatch and sends only the title and a date.
 The local export claim survives duplicate confirmations, timeout, restart and reconnection to
-the same Google account. Uncertain creates are never sent again. The check uses an exact Google
+the same Google account. Uncertain creates are never sent again. A definitely rejected or undispatched attempt can be
+selected again. The new confirmation names the attempt being replaced, so a delayed confirmation
+for an older attempt cannot start a write. Prior write IDs retain their original outcomes. The preview and dispatch verify the
+current name of the chosen Google list. A rename requires a fresh review. The check uses an exact Google
 task ID if one was returned. When the whole response was lost, a title/date match does not
 establish which client created it, so the result stays unconfirmed. Google edits, completion
 and deletion never update local occurrences.

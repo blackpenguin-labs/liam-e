@@ -114,6 +114,8 @@ export const de = {
     target: 'Betroffene Fälligkeit', version: 'Geprüfte Version', sourceError: 'Die verknüpfte Mail ist nicht mehr verfügbar.',
   },
   googleTasks: {
+    exportStale: "Die Auswahl hat sich geändert. Schließe die Vorschau und prüfe die neue Auswahl.",
+    destinationChanged: "Der Name der Google-Liste hat sich geändert. Lade die Vorschau neu und prüfe die Zielliste.",
     previewExport: "Google-Übertragung ansehen",
     exportTitle: "Aufgaben zu Google übertragen",
     previewIncomplete: "Weitere Vorkommen werden vorbereitet. Lade die Vorschau erneut.",

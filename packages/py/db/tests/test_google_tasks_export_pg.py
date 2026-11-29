@@ -28,11 +28,16 @@ def provider(monkeypatch):
     state = {"dispatches": [], "readbacks": 0, "accepted": [], "lose": False, "incomplete_receipt": False}
 
     def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tasks/v1/users/@me/lists/target":
+            assert request.method == "GET"
+            return httpx.Response(200, json={"id": "target", "title": state.get("list_title", "Target list")})
         assert request.url.path.startswith("/tasks/v1/lists/target/tasks")
         if request.method == "POST":
             data = json.loads(request.content)
             assert set(data) == {"title", "due"}
             state["dispatches"].append(data)
+            if state.get("reject"):
+                return httpx.Response(429)
             task = {**data, "id": f"task-{len(state['dispatches'])}", "status": "needsAction"}
             state["accepted"].append(task)
             if state["lose"]:
@@ -57,7 +62,6 @@ async def _seed():
         row.subject = "account-a"
         row.binding_id = str(uuid4())
         row.export_list_id = "target"
-        row.export_list_title = "Target list"
         row.encrypted_grant = connection._seal(asdict(google.Grant(
             "test-only", "test-only-refresh", (now + timedelta(hours=1)).timestamp(),
         )))
@@ -71,9 +75,9 @@ async def _seed():
         return row.binding_id, row.revision
 
 
-async def _send(binding, revision, item, write_id=None):
+async def _send(binding, revision, item, write_id=None, *, retry_of=None, destination="Target list"):
     return await export.execute(binding, revision, write_id or str(uuid4()), item.occurrence_id,
-                                item.occurrence_version, item.series_version)
+                                item.occurrence_version, item.series_version, destination=destination, retry_of=retry_of)
 
 
 def test_export_materializes_series_and_concurrent_confirmation_sends_once(pg_db, provider):
@@ -89,7 +93,7 @@ def test_export_materializes_series_and_concurrent_confirmation_sends_once(pg_db
             await _send(binding, revision, timed)
         with pytest.raises(export.ExportUnavailable):
             await export.execute(binding, revision, str(uuid4()), series[0].occurrence_id,
-                                 series[0].occurrence_version + 1, series[0].series_version)
+                                 series[0].occurrence_version + 1, series[0].series_version, destination=preview.destination)
         assert provider["dispatches"] == []
         results = await asyncio.gather(*(_send(binding, revision, series[0]) for _ in range(3)))
         assert len({row.write_id for row in results}) == 1
@@ -112,6 +116,7 @@ def test_lost_response_is_never_replayed_even_after_readback(pg_db, provider):
         checked = await export.check(binding, revision, outcome.write_id)
         assert (checked.status, checked.matching_candidates) == ("unknown", 1)
         assert (await _send(binding, revision, item, outcome.write_id)).status == "unknown"
+        assert await _send(binding, revision, item, retry_of=outcome.write_id) == outcome
         assert len(provider["dispatches"]) == provider["readbacks"] == 1
 
         # Reconnecting an explicitly disconnected copy of the same account cannot make it new.
@@ -140,5 +145,65 @@ def test_exact_id_can_settle_incomplete_receipt_and_other_binding_cannot_check(p
         assert not provider["readbacks"]
         assert (await export.check(binding, revision, result.write_id)).status == "done"
         assert len(provider["dispatches"]) == provider["readbacks"] == 1
+
+    asyncio.run(run())
+
+
+def test_explicit_retry_after_definite_failure_does_not_admit_stale_attempts(pg_db, provider, monkeypatch):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+
+        async def refresh_failed(*_args):
+            raise google.ProviderUnavailable()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(connection, "require_live", refresh_failed)
+            original = await _send(binding, revision, item)
+        assert original.status == "not_applied"
+        assert provider["dispatches"] == []
+
+        provider["reject"] = True
+        rejected = await _send(binding, revision, item, retry_of=original.write_id)
+        assert rejected.status == "failed"
+        assert rejected.write_id != original.write_id
+        assert provider["accepted"] == []
+        assert await _send(binding, revision, item, original.write_id) == original
+        assert await _send(binding, revision, item, retry_of=original.write_id) == rejected
+        assert len(provider["dispatches"]) == 1
+
+        provider["reject"] = False
+        retried = await _send(binding, revision, item, retry_of=rejected.write_id)
+        assert retried.status == "done"
+        assert retried.write_id != rejected.write_id
+        assert await _send(binding, revision, item, retry_of=rejected.write_id) == retried
+        assert await export.check(binding, revision, original.write_id) == original
+        assert await export.check(binding, revision, rejected.write_id) == rejected
+        latest = next(row for row in (await export.preview(binding, revision)).items
+                      if row.occurrence_id == item.occurrence_id)
+        assert latest.export == retried
+        assert len(provider["dispatches"]) == 2 and len(provider["accepted"]) == 1
+
+    asyncio.run(run())
+
+
+def test_renamed_destination_requires_another_review_before_create(pg_db, provider):
+    async def run():
+        binding, revision = await _seed()
+        preview = await export.preview(binding, revision)
+        assert preview.destination == "Target list"
+        item = next(item for item in preview.items if not item.timed)
+        provider["list_title"] = "Renamed example list"
+        write_id = str(uuid4())
+        with pytest.raises(export.DestinationChanged):
+            await _send(binding, revision, item, write_id, destination=preview.destination)
+        assert not provider["dispatches"]
+        previous = await export.check(binding, revision, write_id)
+        assert previous.status == "not_applied"
+        refreshed = await export.preview(binding, revision)
+        assert refreshed.destination == "Renamed example list"
+        result = await _send(binding, revision, item, destination=refreshed.destination, retry_of=write_id)
+        assert result.status == "done"
+        assert len(provider["dispatches"]) == 1
 
     asyncio.run(run())

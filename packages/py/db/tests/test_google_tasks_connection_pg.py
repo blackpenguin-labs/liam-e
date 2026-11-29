@@ -83,7 +83,12 @@ def test_selected_snapshot_commits_only_after_all_pages(pg_db, fake_google):
         fake_google["page_failure"] = True
         with pytest.raises(google.ProviderUnavailable):
             await connection.refresh_snapshot(initial.binding_id, selected.revision)
-        assert (await connection.get()).snapshot == refreshed.snapshot
+        assert (await connection.get_snapshot()).snapshot == refreshed.snapshot
+        assert "snapshot" not in (await connection.get()).model_dump()
+        async with get_session_maker()() as session:
+            row = await store.summary(session)
+            from sqlalchemy import inspect
+            assert {"snapshot", "encrypted_grant"}.issubset(inspect(row).unloaded)
 
     asyncio.run(run())
 

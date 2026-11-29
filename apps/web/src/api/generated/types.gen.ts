@@ -1145,17 +1145,9 @@ export type ConnectionOut = {
      */
     needs_reconnect: boolean;
     /**
-     * Refreshed At
-     */
-    refreshed_at: string | null;
-    /**
      * Revision
      */
     revision: number;
-    /**
-     * Snapshot
-     */
-    snapshot: Array<SnapshotList>;
 };
 
 /**
@@ -1313,6 +1305,10 @@ export type Create = {
      */
     binding_id: string;
     /**
+     * Destination
+     */
+    destination: string;
+    /**
      * Occurrence Id
      */
     occurrence_id: string;
@@ -1320,6 +1316,10 @@ export type Create = {
      * Occurrence Version
      */
     occurrence_version: number;
+    /**
+     * Retry Of
+     */
+    retry_of?: string | null;
     /**
      * Revision
      */
@@ -4359,6 +4359,28 @@ export type SnapshotList = {
 };
 
 /**
+ * SnapshotOut
+ */
+export type SnapshotOut = {
+    /**
+     * Binding Id
+     */
+    binding_id: string | null;
+    /**
+     * Refreshed At
+     */
+    refreshed_at: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Snapshot
+     */
+    snapshot: Array<SnapshotList>;
+};
+
+/**
  * SourceOut
  */
 export type SourceOut = {
@@ -6971,10 +6993,26 @@ export type GoogleTasksRefreshResponses = {
     /**
      * Successful Response
      */
-    200: ConnectionOut;
+    200: SnapshotOut;
 };
 
 export type GoogleTasksRefreshResponse = GoogleTasksRefreshResponses[keyof GoogleTasksRefreshResponses];
+
+export type GoogleTasksSnapshotData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/snapshot';
+};
+
+export type GoogleTasksSnapshotResponses = {
+    /**
+     * Successful Response
+     */
+    200: SnapshotOut;
+};
+
+export type GoogleTasksSnapshotResponse = GoogleTasksSnapshotResponses[keyof GoogleTasksSnapshotResponses];
 
 export type MailAccountsListData = {
     body?: never;
