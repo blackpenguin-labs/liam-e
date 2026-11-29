@@ -19,11 +19,22 @@ the owner to delete the probe app. After Enter it repeats the three requests at 
 after ``KILL_SWITCH_RECHECK_SECONDS``, and classifies ``kill_switch`` as ``effective``,
 ``not_effective`` or ``unclear``. Both tokens stay in memory only.
 
+``--live --register-only`` is the P0 check of #54 (runbook
+``docs/superpowers/probes/2026-11-28-dcr-redirect-check.md``) and also replaces the matrix. It reads
+the bearer challenge, the protected-resource metadata and the authorization server metadata of
+``/api/mcp`` as Q1 does, then sends one dynamic client registration with the redirect URIs that
+remote MCP hosts publish (``HOST_REDIRECTS``; ``--redirect-host`` picks some), and reports per host
+whether the answer lists the URI unchanged. It opens no browser, requests no token and sends no
+credential. The registered client stays at the authorization server: there is no client
+management (RFC 7592) to delete it.
+
 Output is one line per case: the HTTP status, fixed codes, header and field names, booleans, counts
 and duration buckets. It never prints a URL, token, client ID, user or workspace ID, or response
 text. The probe app's own fingerprints are salted per process and only compared, never decoded.
 Exception texts are dropped because they can carry a URL. Never call liam-e's own app with this
-tool: it is made for the probe app, whose routes it names.
+tool: it is made for the probe app, whose routes it names. The one exception is
+``--register-only`` against liam-e's test deployment once its ``/api/mcp`` is flagged, with the
+owner's approval: that mode sends no credential and calls no other route of the app.
 """
 
 from __future__ import annotations
@@ -69,6 +80,31 @@ LIFETIME_MARGIN_SECONDS = 10  # an access token this close to its expiry no long
 STOPPED = frozenset({400, 401, 403, 404, 410, "transport:ConnectError"})
 TIMEOUT_SECONDS = 20
 USER_AGENT = "liam-e-mcp-route-probe/1"
+# P0 of #54 (--register-only): the redirect URIs that remote MCP hosts publish for their OAuth
+# callback, as of 28 November 2026. They are the hosts' values, not this deployment's, and the
+# output names them only by these keys. Claude's callback may move from claude.ai to claude.com.
+# ChatGPT uses this address only when the authorization server supports the RFC 9207 ``iss``
+# parameter; otherwise it registers a per-connector address that cannot be known in advance. VS
+# Code registers all four of its addresses in one request.
+HOST_REDIRECTS: dict[str, str] = {
+    "claude_ai": "https://claude.ai/api/mcp/auth_callback",
+    "claude_com": "https://claude.com/api/mcp/auth_callback",
+    "chatgpt": "https://chatgpt.com/connector_platform_oauth_redirect",
+    "vscode_33418": "http://127.0.0.1:33418",
+    "vscode_loopback": "http://127.0.0.1/",
+    "vscode_web": "https://vscode.dev/redirect",
+    "vscode_insiders": "https://insiders.vscode.dev/redirect",
+}
+REGISTER_ONLY_CLIENT_NAME = "liam-e DCR redirect check (test-only)"
+# liam-e's own MCP route (#36); the probe app flags it as well, so P0 can run against either app.
+REGISTER_ONLY_ROUTE = NESTED_ROUTE
+# The RFC 7591 §3.2.2 error that names a redirect URI. Only it makes a 4xx registration answer
+# "refused". Any other 4xx says nothing about the redirect URIs: invalid_client_metadata can concern
+# any field (the grant types, the auth method), and a 401 or 429 is about access or rate.
+REDIRECT_REFUSAL_CODES = frozenset({"invalid_redirect_uri"})
+# RFC 7591 and OpenID token endpoint authentication methods; anything else becomes "other".
+AUTH_METHODS = frozenset({"none", "client_secret_basic", "client_secret_post", "client_secret_jwt", "private_key_jwt",
+                          "tls_client_auth", "self_signed_tls_client_auth"})
 
 # Codes the gateway, an OAuth server or the probe app may return. Anything else becomes "other".
 KNOWN_ERROR_CODES = frozenset({
@@ -115,6 +151,9 @@ CASES: tuple[str, ...] = (
     "L9 (only with --kill-switch-step, instead of the matrix): discovery and sign-in as above; a call, a refresh "
     "and a call with the refreshed token; pause for the owner to delete the probe app; the same three at once "
     f"and after {KILL_SWITCH_RECHECK_SECONDS} s; kill_switch effective, not_effective or unclear",
+    "P0 (only with --register-only, instead of the matrix): Q1 discovery on /api/mcp, then one dynamic client "
+    "registration with the remote hosts' redirect URIs (--redirect-host picks some); per host whether the answer "
+    "lists its URI; no sign-in, no token",
 )
 
 
@@ -124,6 +163,12 @@ CASES: tuple[str, ...] = (
 def safe_code(value: object) -> str | None:
     if isinstance(value, str) and value:
         return value if value in KNOWN_ERROR_CODES else "other"
+    return None
+
+
+def safe_auth_method(value: object) -> str | None:
+    if isinstance(value, str):
+        return value if value in AUTH_METHODS else "other"
     return None
 
 
@@ -422,6 +467,16 @@ def redirect_echoed(body: object, redirect_uri: str) -> str:
     if not isinstance(uris, list):
         return "absent"
     return "yes" if redirect_uri in uris else "no"
+
+
+def redirect_state(answered: list[str] | None, uri: str) -> str:
+    """How a registration answer lists one sent redirect URI: ``yes`` unchanged, ``slash`` with only a
+    trailing slash added or removed, ``no`` not at all, ``absent`` when the answer has no list."""
+    if answered is None:
+        return "absent"
+    if uri in answered:
+        return "yes"
+    return "slash" if uri.rstrip("/") in {item.rstrip("/") for item in answered} else "no"
 
 
 def resource_metadata_urls(resource: str) -> list[str]:
@@ -724,8 +779,10 @@ class Probe:
                 ("plain", "plain" in methods),
                 ("registration_endpoint", is_https(meta.get("registration_endpoint"))),
                 ("cimd", meta.get("client_id_metadata_document_supported") is True),
+                ("iss_parameter", meta.get("authorization_response_iss_parameter_supported") is True),
                 ("refresh_grant", "refresh_token" in grants),
                 ("auth_method_none", "none" in auth_methods),
+                ("auth_methods", tuple(sorted({safe_auth_method(item) or "other" for item in auth_methods}))),
                 ("revocation_endpoint", is_https(meta.get("revocation_endpoint"))),
                 ("endpoints_https", is_https(meta.get("authorization_endpoint")) and is_https(meta.get("token_endpoint"))),
                 ("scopes", safe_scopes(meta.get("scopes_supported"))),
@@ -760,6 +817,41 @@ class Probe:
         if response.status_code not in (200, 201) or not isinstance(client_id, str) or not client_id:
             return None
         return Client(client_id, secret if isinstance(secret, str) and secret else None)
+
+    def register_hosts(self, discovery: Discovery, hosts: tuple[str, ...]) -> Outcome:
+        """P0 (#54): one registration with the hosts' redirect URIs. No sign-in follows, and the client
+        ID is only checked for presence, never kept."""
+        label = "P0 host registration"
+        endpoint = (discovery.metadata or {}).get("registration_endpoint")
+        if not is_https(endpoint):
+            return self.record("p0.register", label, "no_registration_endpoint")
+        uris = [HOST_REDIRECTS[name] for name in hosts]
+        response, failure = self.send("POST", endpoint, headers={"Accept": "application/json"}, json={
+            "client_name": REGISTER_ONLY_CLIENT_NAME,
+            "redirect_uris": uris,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+        if response is None:
+            return self.record("p0.register", label, failure or "transport")
+        body = _json_or_none(response)
+        body = body if isinstance(body, dict) else {}
+        listed = body.get("redirect_uris")
+        answered = _strings(listed) if isinstance(listed, list) else None
+        sent = {uri.rstrip("/") for uri in uris}
+        unexpected = None if answered is None else sum(1 for item in answered if item.rstrip("/") not in sent)
+        client_id = body.get("client_id")
+        secret = body.get("client_secret")
+        return self.record("p0.register", label, response.status_code, [
+            *response_fields(response),
+            ("client_id", isinstance(client_id, str) and bool(client_id)),
+            ("secret_issued", isinstance(secret, str) and bool(secret)),
+            ("auth_method", safe_auth_method(body.get("token_endpoint_auth_method"))),
+            ("sent", len(uris)),
+            *((name, redirect_state(answered, HOST_REDIRECTS[name])) for name in hosts),
+            ("unexpected", unexpected),
+        ])
 
     def token_request(self, key: str, label: str, discovery: Discovery, client: Client,
                       form: dict[str, str]) -> Token | None:
@@ -888,9 +980,13 @@ def run_live(
     pause: Callable[[], object] = input,
     sign_in_seconds: float = SIGN_IN_SECONDS,
     kill_switch_step: bool = False,
+    register_only: bool = False,
+    redirect_hosts: tuple[str, ...] = tuple(HOST_REDIRECTS),
     sleep: Callable[[float], object] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[Outcome]:
+    if register_only and (not redirect_hosts or any(name not in HOST_REDIRECTS for name in redirect_hosts)):
+        raise ValueError("register-only needs known redirect hosts")
     owned = client is None
     if owned:
         import httpx
@@ -899,6 +995,9 @@ def run_live(
                               headers={"User-Agent": USER_AGENT})
     try:
         probe = Probe(client, base_url, emit, clock)
+        if register_only:
+            _run_register_only(probe, redirect_hosts)
+            return probe.outcomes
         if kill_switch_step:
             _run_kill_switch(probe, open_browser=open_browser, callback_factory=callback_factory, show_url=show_url,
                              resource_from_metadata=resource_from_metadata, pause=pause, sleep=sleep,
@@ -913,6 +1012,37 @@ def run_live(
     finally:
         if owned:
             client.close()
+
+
+def registration_result(registration: Outcome, hosts: tuple[str, ...]) -> str:
+    """The P0 answer: ``accepted``, ``accepted_unechoed``, ``altered``, ``refused``, ``inconclusive``,
+    ``not_sent`` or ``unclear``. A 4xx is ``refused`` only with an error that names a redirect URI
+    (``REDIRECT_REFUSAL_CODES``); any other 4xx is ``inconclusive``."""
+    status = registration.status
+    if status == "no_registration_endpoint":
+        return "not_sent"
+    if not isinstance(status, int):
+        return "unclear"  # the connection failed; the request may still have arrived
+    if 400 <= status < 500:
+        return "refused" if registration.get("error") in REDIRECT_REFUSAL_CODES else "inconclusive"
+    if status not in (200, 201) or registration.get("client_id") is not True:
+        return "unclear"
+    states = {registration.get(name) for name in hosts}
+    if states == {"absent"}:
+        return "accepted_unechoed"
+    return "accepted" if states == {"yes"} and registration.get("unexpected") == 0 else "altered"
+
+
+def _run_register_only(probe: Probe, hosts: tuple[str, ...]) -> None:
+    discovery = probe.discover(REGISTER_ONLY_ROUTE, "q1")
+    registration = probe.register_hosts(discovery, hosts)
+    result = registration_result(registration, hosts)
+    fields: list[tuple[str, object]] = [("hosts", hosts)]
+    if result in ("refused", "inconclusive"):
+        fields.append(("status", registration.status))
+    if registration.get("error"):
+        fields.append(("error", registration.get("error")))
+    probe.record("p0.result", "P0 result", result, fields)
 
 
 def _run_matrix(probe: Probe, *, open_browser: Callable[[str], bool], callback_factory: Callable[[], Callback],
@@ -1228,7 +1358,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kill-switch-step", action="store_true",
                         help="run the L9 kill-switch test instead of the matrix: sign in, pause for the owner to "
                              "delete the probe app, then check whether calls and refresh fail")
+    parser.add_argument("--register-only", action="store_true",
+                        help="P0 of #54, instead of the matrix: discover the authorization server on /api/mcp and send "
+                             "one dynamic client registration with the remote hosts' redirect URIs; no sign-in, no "
+                             "token. The registration cannot be deleted afterwards")
+    parser.add_argument("--redirect-host", action="append", choices=tuple(HOST_REDIRECTS), metavar="HOST",
+                        help="with --register-only, register only this host's redirect URI; repeatable. Default: "
+                             f"all of {', '.join(HOST_REDIRECTS)}")
     args = parser.parse_args(argv)
+    if args.register_only and (args.kill_switch_step or args.revocation_step or args.q3_mistral_api
+                               or args.resource_from_metadata or args.show_sign_in_url):
+        print("--register-only signs nothing in; leave out --kill-switch-step, --revocation-step, --q3-mistral-api, "
+              "--resource-from-metadata and --show-sign-in-url", file=sys.stderr)
+        return 2
+    if args.redirect_host and not args.register_only:
+        print("--redirect-host needs --register-only", file=sys.stderr)
+        return 2
     if args.kill_switch_step and (args.revocation_step or args.q3_mistral_api):
         print("--kill-switch-step runs without the matrix; leave out --revocation-step and --q3-mistral-api",
               file=sys.stderr)
@@ -1247,7 +1392,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         run_live(base_url, check_mistral_api=args.q3_mistral_api, revocation_step=args.revocation_step,
                  resource_from_metadata=args.resource_from_metadata, show_url=show_url,
-                 kill_switch_step=args.kill_switch_step)
+                 kill_switch_step=args.kill_switch_step, register_only=args.register_only,
+                 redirect_hosts=tuple(dict.fromkeys(args.redirect_host or HOST_REDIRECTS)))
     except Exception as exc:  # noqa: BLE001 - exception texts can carry the URL or a token
         print(f"probe_failed: {type(exc).__name__}", file=sys.stderr)
         return 1

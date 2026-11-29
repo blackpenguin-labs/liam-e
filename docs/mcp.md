@@ -25,6 +25,11 @@ at `/api/mcp`.
 > after outside access was turned off. The grant was empty and the deployment had no mail accounts,
 > so reading a granted account's mail over MCP is still **not checked** live
 > ([Versions and verification status](#versions-and-verification-status)).
+>
+> **MCP clients (#54):** Vibe Code: verified. Claude Code and VS Code desktop: likely supported,
+> not verified live. Claude's custom connectors (web and desktop), ChatGPT and `vscode.dev`: likely
+> blocked, because the gateway's client registration kept only the loopback redirect (P0,
+> 29 November 2026). See [MCP clients](#mcp-clients-54).
 
 ## Prerequisites
 
@@ -164,6 +169,55 @@ commit real values, IDs, or hostnames to git.
 9. **Production rollout:** only after the `liam-e-test` smoke passes, repeat steps 1–6 on the
    production deployment with production's own `origin` and `<app-host>`.
 
+## MCP clients (#54)
+
+Every client connects to `https://<app-host>/api/mcp` over Streamable HTTP and signs in through
+the Studio gateway's OAuth: it registers itself with dynamic client registration (DCR) and signs in
+with PKCE `S256`. liam-e never sees that sign-in. The gateway's registration keeps only loopback
+redirect URIs. In the P0 check of 29 November 2026
+([DCR redirect check](superpowers/probes/2026-11-28-dcr-redirect-check.md)) it answered `201` but
+dropped the HTTPS callbacks of Claude, ChatGPT and VS Code for the web, without an error.
+
+The statuses below rest on that evidence, not on proof. **Verified** means a live sign-in and tool
+calls; only Vibe Code has that. **Likely supported, not verified live** and **likely blocked** are
+inferred from what the P0 registration kept and stay provisional until the client's own flow is
+checked. Not checked: a sign-in by any client other than Vibe Code, ChatGPT's per-connector
+callback, a registration with only HTTPS redirect URIs, and whether the authorization endpoint
+accepts a redirect URI that was not registered.
+
+| Client | Status | How it connects | Evidence |
+| --- | --- | --- | --- |
+| Vibe Code | **Verified** | `[[mcp_servers]]` with `auth.type = "oauth"` ([step 7](#owner-setup-checklist-liam-e-test-first-then-production)) | `3.1.2` on `liam-e-test`, 29 Nov 2026 (#36, #206) |
+| Claude Code (CLI) | **Likely supported**, not verified live | `claude mcp add --transport http liam-e https://<app-host>/api/mcp`, then sign in from `/mcp` | Same loopback flow. P0 kept `http://127.0.0.1:33418`; whether the gateway also keeps a `localhost` redirect is not checked. |
+| VS Code desktop (Copilot agent mode) | **Likely supported**, not verified live | an `http` server with the same URL in `mcp.json`; VS Code offers the sign-in | P0 kept VS Code's loopback URI `http://127.0.0.1:33418` and dropped its `vscode.dev` one |
+| Claude custom connectors (claude.ai web and Claude Desktop) | **Likely blocked** | they register `https://claude.ai/api/mcp/auth_callback` | P0 kept only the loopback redirect and dropped this callback. No sign-in tried. |
+| ChatGPT | **Likely blocked** | its callbacks are on `chatgpt.com` | P0 kept only the loopback redirect and dropped the stable callback, which ChatGPT uses with RFC 9207 `iss`. The gateway does not advertise `iss`, so ChatGPT would register a per-connector callback instead; that one was not sent. A registration with only HTTPS redirect URIs and an unregistered redirect URI at the authorization endpoint were not checked either. No sign-in tried. |
+| VS Code for the web (`vscode.dev`) | **Likely blocked** | it registers `https://vscode.dev/redirect` | P0 kept only the loopback redirect and dropped this callback. No sign-in tried. |
+| Vibe Work custom connector | **Not checked** | — | its callback was not part of P0 |
+
+For Claude Code and VS Code it is also not checked whether they send the `resource` that the
+metadata names. That is the app origin, and #157 found that the sign-in completes with it
+([step 7](#owner-setup-checklist-liam-e-test-first-then-production)). Vibe Code sends it.
+
+What applies to every client:
+
+- **One grant for all clients.** Each client signs in as the owner, so liam-e cannot tell them
+  apart. All of them read the accounts selected in `/settings/mcp` with the same four tools, and
+  they count against the same per-principal rate limit (`MCP_RATE_LIMIT_REQUESTS`).
+- **Read mail leaves liam-e.** Whatever a tool returns goes to the client and to the model it
+  works with. Both may store it, and liam-e cannot take it back.
+- **One stop for all clients.** Turning off "Zugriff von außen" refuses every client at once;
+  there is no switch per client.
+- **Disconnecting ends it only in the client.** Removing liam-e from a client leaves its Mistral
+  grant valid, because the gateway has no revocation (see [Revoking access](#revoking-access)).
+  Only the switch stops it at liam-e.
+- **Only sessions without write or send tools.** Use liam-e only in client sessions that have no
+  other tools or connectors that can write or send, such as a mail, calendar or file connector.
+  Mail text is untrusted. A mail could ask the model to use such a tool, and liam-e's
+  confirmation rule does not reach outside liam-e. In Vibe Code, `enable_connectors = false` does
+  this for the Mistral cloud connectors ([Vibe Code notes](#vibe-code-notes)). In other clients,
+  turn the other tools off for that session.
+
 ## Vibe Code notes
 
 Observed with Vibe Code `3.1.2` during the live smoke on 29 November 2026:
@@ -249,6 +303,9 @@ written before that change still contain it.
 | Studio flagged-route sign-in (#157) | Probe run of 26–27 Nov 2026; owner decision 28 Nov 2026 | Route scoping & kill-switch proven on synthetic probe app; owner accepted app-side switch as replacement for per-grant revocation with residual risks |
 | Gateway `Host` contract | Upstream host as `Host`, public host only in `X-Forwarded-Host` | Read from the apps gateway embedded in Mistral CLI `v0.18.1`; matches the `421`s on `liam-e-test` (29 Nov 2026); offline ASGI tests in `apps/api/tests/test_mcp_transport.py`. `__APPS_MODULE_HOST` injection verified live on 29 Nov 2026 at `e05f9437`: startup line `module_host=set` on `liam-e-test` and production, no `host_rejected` since |
 | Vibe Code OAuth live smoke | `3.1.2` against `liam-e-test` at `e05f9437`, 29 Nov 2026 (CET), empty grant, no mail accounts | Verified: OAuth sign-in. 12:42 `initialize` `200`, `notifications/initialized` `202`, `tools/list` `200`, one `GET` `405`, no `host_rejected`. 12:49 real tool calls of all four tools: `liam_mail_accounts`, `liam_mail_summary` and `liam_mail_search` each returned a count of 0, `liam_mail_read` of the all-zero id returned `message_not_found`, and the app logged content-free `mcp_tool` lines. 12:50 outside access off (revision 3); the next real tool call at 12:51 got `403`, logged as `agent_access=refused path_group=mcp`. **Not checked:** reading a granted account's mail |
+| Studio DCR redirect check (P0 of #54) | `tools/mcp_route_probe.py --live --register-only` against `liam-e-test` at `e05f9437`, 29 Nov 2026 (CET), one registration with four redirect URIs | Verified: `201`, a public client without a secret; only the loopback URI `http://127.0.0.1:33418` was kept, the claude.ai, chatgpt.com and vscode.dev callbacks were dropped without `invalid_redirect_uri`; no RFC 9207 `iss`, no CIMD ([record](superpowers/probes/2026-11-28-dcr-redirect-check.md#result)). **Not checked:** a registration with only HTTPS URIs, and whether the sign-in accepts an unregistered redirect URI |
+| Claude Code and VS Code desktop | — | **Likely supported, not verified live**: inferred from P0, which kept the loopback redirect |
+| Claude custom connectors, ChatGPT, `vscode.dev` | — | **Likely blocked**: P0 kept only the loopback redirect. **Not checked:** a sign-in, ChatGPT's per-connector callback, a registration with only HTTPS redirect URIs, and an unregistered redirect URI at the authorization endpoint |
 | Vibe Work custom connector | — | **Not checked** |
 | Studio HTTP connector import | — | **Not checked** (forbidden for full OpenAPI; see `AGENTS.md`) |
 | Production deployment | `e05f9437`, deployed 29 Nov 2026; `MCP_STUDIO_OWNER` set, outside access off, no `MCP_ALLOWED_HOSTS` (module host injected) | Verified after the deploy: no migration ran; startup line `module_host=set`; with the workspace key, health `200` and the read facade and both `/api/v1` reads of `tools/gateway_access_probe.py --workspace-key-only` `403 agent_access_disabled`; an anonymous `GET /api/mcp` got the gateway's `401` with a `Bearer` challenge carrying `resource_metadata`. **Not checked:** any MCP client call on production (outside access stays off) |

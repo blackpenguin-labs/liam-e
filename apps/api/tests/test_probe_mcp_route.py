@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
+from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -78,6 +79,22 @@ class FakeGateway:
     deleted: bool = False
     after_delete: str = "gone"
     cache_expired: bool = False
+    # P0 (#54, --register-only): ``host_registration`` makes the registration endpoint take any
+    # redirect URIs. ``echo_uris`` builds the answer's list from the sent one (None: no list),
+    # ``refuse_uri`` refuses a request that contains that URI, ``register_answer`` answers every
+    # registration with that status and JSON body, ``register_fails`` drops the connection.
+    # ``requests`` logs every request the probe sends, ``registrations`` every body.
+    host_registration: bool = False
+    echo_uris: Callable[[list[str]], list[str]] | None = None
+    refuse_uri: str | None = None
+    register_answer: tuple[int, dict[str, object]] | None = None
+    register_fails: bool = False
+    issue_secret: bool = False
+    registration_endpoint: bool = True
+    iss_parameter: bool = False
+    auth_methods: tuple[str, ...] = ("none",)
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    registrations: list[dict[str, object]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         async def lookup(proxy: str, token: str) -> identity.Identity:
@@ -108,6 +125,7 @@ class FakeGateway:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         path = request.url.path
+        self.requests.append((request.method, url))
         if self.deleted and self.after_delete == "unreachable":
             raise httpx.ConnectError("synthetic: the deleted app does not answer", request=request)
         if self.deleted and self.after_delete == "server_error":
@@ -137,7 +155,7 @@ class FakeGateway:
 
     def authorization_server(self, request: httpx.Request, path: str) -> httpx.Response:
         if path == "/.well-known/oauth-authorization-server":
-            return httpx.Response(200, json={
+            metadata: dict[str, object] = {
                 "issuer": ISSUER,
                 "authorization_endpoint": f"{ISSUER}/oauth/authorize",
                 "token_endpoint": f"{ISSUER}/oauth/token",
@@ -145,11 +163,18 @@ class FakeGateway:
                 "revocation_endpoint": f"{ISSUER}/oauth/revoke",
                 "code_challenge_methods_supported": ["S256"] if self.s256 else ["plain"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
-                "token_endpoint_auth_methods_supported": ["none"],
+                "token_endpoint_auth_methods_supported": list(self.auth_methods),
+                "authorization_response_iss_parameter_supported": self.iss_parameter,
                 "scopes_supported": ["mcp", "workspace-" + USER_ID],
-            })
+            }
+            if not self.registration_endpoint:
+                del metadata["registration_endpoint"]
+            return httpx.Response(200, json=metadata)
         if path == "/oauth/register":
             body = json.loads(request.content)
+            self.registrations.append(body)
+            if self.host_registration:
+                return self.register_hosts(request, body)
             assert body["token_endpoint_auth_method"] == "none" and body["redirect_uris"][0].startswith("http://127.0.0.1:")
             answer: dict[str, object] = {"client_id": CLIENT_ID}
             if self.echo == "same":
@@ -173,6 +198,26 @@ class FakeGateway:
             return httpx.Response(200, json={"access_token": ACCESS, "token_type": "Bearer", "expires_in": 3600,
                                              "refresh_token": REFRESH, "scope": "mcp"})
         return httpx.Response(404)
+
+    def register_hosts(self, request: httpx.Request, body: dict[str, object]) -> httpx.Response:
+        uris = body["redirect_uris"]
+        assert isinstance(uris, list)
+        if self.register_fails:
+            raise httpx.ConnectError("synthetic: the connection dropped", request=request)
+        if self.register_answer is not None:
+            status, answer_body = self.register_answer
+            return httpx.Response(status, json=answer_body)
+        if self.refuse_uri is not None and self.refuse_uri in uris:
+            # The description repeats the URI and a client ID, so the redaction check sees it if printed.
+            return httpx.Response(400, json={"error": "invalid_redirect_uri",
+                                             "error_description": f"{self.refuse_uri} is not allowed for {CLIENT_ID}"})
+        answer: dict[str, object] = {"client_id": CLIENT_ID, "client_name": body["client_name"],
+                                     "token_endpoint_auth_method": "none"}
+        if self.issue_secret:
+            answer["client_secret"] = "client-secret-SECRET11-test-only"
+        if self.echo_uris is not None:
+            answer["redirect_uris"] = self.echo_uris(list(uris))
+        return httpx.Response(201, json=answer)
 
 
 class FakeCallback:
@@ -274,7 +319,8 @@ def test_live_failure_prints_no_exception_text(monkeypatch: pytest.MonkeyPatch, 
     assert_redacted([out.out, out.err])
 
 
-@pytest.mark.parametrize("argv", [["--live", "--bogus", f"{BASE}/secret-test-only"], [f"{BASE}/secret-test-only"]])
+@pytest.mark.parametrize("argv", [["--live", "--bogus", f"{BASE}/secret-test-only"], [f"{BASE}/secret-test-only"],
+                                  ["--live", "--register-only", "--redirect-host", f"{BASE}/secret-test-only"]])
 def test_argument_errors_do_not_echo_values(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exit_info:
         probe.main(argv)
@@ -870,3 +916,236 @@ def test_offline_lists_the_kill_switch_mode(monkeypatch: pytest.MonkeyPatch, cap
     monkeypatch.setattr(probe, "run_live", lambda *a, **k: pytest.fail("offline run reached the network"))
     assert probe.main([]) == 0
     assert "--kill-switch-step" in capsys.readouterr().out
+
+
+# --- P0: register-only (#54) ---------------------------------------------------------------------
+
+
+def run_register_only(gateway: FakeGateway, **live: object) -> tuple[list, list[str]]:
+    lines: list[str] = []
+    client = httpx.Client(transport=httpx.MockTransport(gateway), follow_redirects=False)
+
+    def never(*_args: object, **_kwargs: object) -> NoReturn:
+        pytest.fail("the register-only mode started a sign-in step")
+
+    outcomes = probe.run_live(BASE, client=client, emit=lambda outcome: lines.append(outcome.line()),
+                              open_browser=never, callback_factory=never, pause=never, register_only=True, **live)
+    return outcomes, lines
+
+
+def assert_no_host_uri(lines: list[str]) -> None:
+    text = "\n".join(lines)
+    for uri in probe.HOST_REDIRECTS.values():
+        parts = urlsplit(uri)
+        assert parts.netloc not in text, "output named a redirect host"
+        assert len(parts.path) < 2 or parts.path not in text, "output named a redirect path"
+    assert "://" not in text
+
+
+ALL_HOSTS = tuple(probe.HOST_REDIRECTS)
+
+
+def test_the_host_redirects_are_the_published_callbacks() -> None:
+    assert probe.HOST_REDIRECTS == {
+        "claude_ai": "https://claude.ai/api/mcp/auth_callback",
+        "claude_com": "https://claude.com/api/mcp/auth_callback",
+        "chatgpt": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "vscode_33418": "http://127.0.0.1:33418",
+        "vscode_loopback": "http://127.0.0.1/",
+        "vscode_web": "https://vscode.dev/redirect",
+        "vscode_insiders": "https://insiders.vscode.dev/redirect",
+    }
+    assert all(name.replace("_", "").isalnum() and name.islower() for name in ALL_HOSTS)
+    assert "test-only" in probe.REGISTER_ONLY_CLIENT_NAME
+
+
+@pytest.mark.parametrize(("answered", "state"), [
+    (None, "absent"),
+    (["https://a.example.test/cb"], "yes"),
+    (["https://b.example.test/x", "https://a.example.test/cb/"], "slash"),
+    (["https://b.example.test/cb"], "no"),
+    ([], "no"),
+])
+def test_redirect_state(answered: list[str] | None, state: str) -> None:
+    assert probe.redirect_state(answered, "https://a.example.test/cb") == state
+    assert probe.redirect_state(["http://127.0.0.1"], "http://127.0.0.1/") == "slash"
+
+
+def test_register_only_sends_one_registration_and_never_signs_in() -> None:
+    gateway = FakeGateway(host_registration=True, echo_uris=lambda uris: uris, iss_parameter=True,
+                          auth_methods=("none", "private_key_jwt", f"custom-{USER_ID}"))
+    outcomes, lines = run_register_only(gateway)
+    results = by_key(outcomes)
+    assert gateway.requests == [
+        ("POST", f"{BASE}/api/mcp"),
+        ("GET", f"{BASE}/.well-known/oauth-protected-resource/api/mcp"),
+        ("GET", f"{ISSUER}/.well-known/oauth-authorization-server"),
+        ("POST", f"{ISSUER}/oauth/register"),
+    ], "the mode sent a request beyond discovery and one registration"
+    assert gateway.token_forms == [] and gateway.mistral_api_calls == 0
+    assert gateway.registrations == [{
+        "client_name": probe.REGISTER_ONLY_CLIENT_NAME,
+        "redirect_uris": list(probe.HOST_REDIRECTS.values()),
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }]
+    assert list(results) == ["q1.challenge", "q1.prm", "q1.as", "p0.register", "p0.result"]
+    assert results["q1.as"].get("iss_parameter") is True and results["q1.as"].get("cimd") is False
+    assert results["q1.as"].get("auth_methods") == ("none", "other", "private_key_jwt")
+    register = results["p0.register"]
+    assert register.status == 201 and register.get("client_id") is True and register.get("secret_issued") is False
+    assert register.get("auth_method") == "none" and register.get("sent") == len(ALL_HOSTS)
+    assert all(register.get(name) == "yes" for name in ALL_HOSTS) and register.get("unexpected") == 0
+    assert results["p0.result"].status == "accepted" and results["p0.result"].get("hosts") == ALL_HOSTS
+    assert_redacted(lines)
+    assert_no_host_uri(lines)
+
+
+def test_the_matrix_reports_the_new_metadata_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    outcomes, lines = run(FakeGateway(), monkeypatch)
+    as_line = by_key(outcomes)["q1.as"]
+    assert as_line.get("iss_parameter") is False and as_line.get("auth_methods") == ("none",)
+    assert by_key(outcomes)["verdict"].status == "GO-CANDIDATE" and "p0.register" not in by_key(outcomes)
+    assert_redacted(lines)
+
+
+def _toggle_slash(uris: list[str]) -> list[str]:
+    return [uri.rstrip("/") if uri.endswith("/") else f"{uri}/" for uri in uris]
+
+
+@pytest.mark.parametrize(("echo_uris", "result", "states", "unexpected"), [
+    (None, "accepted_unechoed", dict.fromkeys(ALL_HOSTS, "absent"), None),
+    (_toggle_slash, "altered", dict.fromkeys(ALL_HOSTS, "slash"), 0),
+    (lambda uris: [uri for uri in uris if "chatgpt" not in uri] + [f"{BASE}/elsewhere"], "altered",
+     {**dict.fromkeys(ALL_HOSTS, "yes"), "chatgpt": "no"}, 1),
+    (lambda uris: [*uris, f"{BASE}/elsewhere"], "altered", dict.fromkeys(ALL_HOSTS, "yes"), 1),
+])
+def test_register_only_reports_each_host(echo_uris: Callable[[list[str]], list[str]] | None, result: str,
+                                         states: dict[str, str], unexpected: int | None) -> None:
+    outcomes, lines = run_register_only(FakeGateway(host_registration=True, echo_uris=echo_uris, issue_secret=True))
+    register = by_key(outcomes)["p0.register"]
+    assert {name: register.get(name) for name in ALL_HOSTS} == states
+    assert register.get("unexpected") == unexpected and register.get("secret_issued") is True
+    assert by_key(outcomes)["p0.result"].status == result
+    assert_redacted(lines)
+    assert_no_host_uri(lines)
+
+
+def test_a_refused_registration_keeps_only_its_code() -> None:
+    gateway = FakeGateway(host_registration=True, refuse_uri=probe.HOST_REDIRECTS["chatgpt"])
+    outcomes, lines = run_register_only(gateway)
+    results = by_key(outcomes)
+    assert results["p0.register"].status == 400 and results["p0.register"].get("error") == "invalid_redirect_uri"
+    assert results["p0.register"].get("client_id") is False
+    assert all(results["p0.register"].get(name) == "absent" for name in ALL_HOSTS)
+    assert results["p0.result"].status == "refused" and results["p0.result"].get("error") == "invalid_redirect_uri"
+    assert len(gateway.registrations) == 1, "a refusal must not trigger a second registration"
+    assert_redacted(lines)
+    assert_no_host_uri(lines)
+
+
+@pytest.mark.parametrize(("status", "answer", "result", "error"), [
+    (400, {"error": "invalid_redirect_uri"}, "refused", "invalid_redirect_uri"),
+    # It can concern any field (the grant types, the auth method), not necessarily a redirect URI.
+    (400, {"error": "invalid_client_metadata"}, "inconclusive", "invalid_client_metadata"),
+    (401, {"error": "invalid_token"}, "inconclusive", "invalid_token"),
+    (429, {}, "inconclusive", None),
+    (403, {"error": "forbidden"}, "inconclusive", "forbidden"),
+    (400, {"error": "invalid_request"}, "inconclusive", "invalid_request"),
+    (400, {"error": "redirect_not_allowed_here"}, "inconclusive", "other"),
+])
+def test_only_a_redirect_error_counts_as_refused(status: int, answer: dict[str, object], result: str,
+                                                error: str | None) -> None:
+    gateway = FakeGateway(host_registration=True, register_answer=(status, answer))
+    outcomes, lines = run_register_only(gateway)
+    final = by_key(outcomes)["p0.result"]
+    assert final.status == result and final.get("error") == error
+    # The 4xx status stays on the result line, so a rate limit or a missing authorization is visible there.
+    assert final.get("status") == status
+    assert len(gateway.registrations) == 1, "no 4xx may trigger a second registration"
+    assert_redacted(lines)
+    assert_no_host_uri(lines)
+
+
+def test_register_only_sends_only_the_chosen_hosts() -> None:
+    gateway = FakeGateway(host_registration=True, echo_uris=lambda uris: uris)
+    outcomes, lines = run_register_only(gateway, redirect_hosts=("chatgpt", "vscode_web"))
+    assert [body["redirect_uris"] for body in gateway.registrations] == [
+        [probe.HOST_REDIRECTS["chatgpt"], probe.HOST_REDIRECTS["vscode_web"]]]
+    register = by_key(outcomes)["p0.register"]
+    assert register.get("chatgpt") == "yes" and register.get("vscode_web") == "yes" and register.get("sent") == 2
+    assert register.get("claude_ai") is None and by_key(outcomes)["p0.result"].status == "accepted"
+    assert_redacted(lines)
+
+
+@pytest.mark.parametrize("hosts", [(), ("claude_ai", "elsewhere")])
+def test_register_only_refuses_unknown_or_no_hosts(hosts: tuple[str, ...]) -> None:
+    gateway = FakeGateway(host_registration=True)
+    with pytest.raises(ValueError) as error:
+        run_register_only(gateway, redirect_hosts=hosts)
+    assert "elsewhere" not in str(error.value) and gateway.requests == []
+
+
+def test_register_only_without_a_registration_endpoint_registers_nothing() -> None:
+    gateway = FakeGateway(host_registration=True, registration_endpoint=False)
+    outcomes, lines = run_register_only(gateway)
+    results = by_key(outcomes)
+    assert results["q1.as"].get("registration_endpoint") is False
+    assert results["p0.register"].status == "no_registration_endpoint" and gateway.registrations == []
+    assert results["p0.result"].status == "not_sent"
+    assert_redacted(lines)
+
+
+def test_a_dropped_registration_is_unclear() -> None:
+    outcomes, lines = run_register_only(FakeGateway(host_registration=True, register_fails=True))
+    results = by_key(outcomes)
+    assert results["p0.register"].status == "transport:ConnectError"
+    assert results["p0.result"].status == "unclear"
+    assert_redacted(lines)
+
+
+def test_the_register_only_flags_reach_the_live_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(probe.URL_VARIABLE, BASE)
+    seen: dict[str, object] = {}
+
+    def fake_run_live(base_url: str, **kwargs: object) -> list:
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(probe, "run_live", fake_run_live)
+    assert probe.main(["--live", "--register-only"]) == 0
+    assert seen["register_only"] is True and seen["redirect_hosts"] == ALL_HOSTS
+    seen.clear()
+    assert probe.main(["--live", "--register-only", "--redirect-host", "chatgpt", "--redirect-host", "claude_ai",
+                       "--redirect-host", "chatgpt"]) == 0
+    assert seen["redirect_hosts"] == ("chatgpt", "claude_ai")
+    seen.clear()
+    assert probe.main(["--live"]) == 0 and seen["register_only"] is False
+
+
+@pytest.mark.parametrize("flag", ["--kill-switch-step", "--revocation-step", "--q3-mistral-api",
+                                  "--resource-from-metadata", "--show-sign-in-url"])
+def test_register_only_runs_without_sign_in_flags(flag: str, monkeypatch: pytest.MonkeyPatch,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv(probe.URL_VARIABLE, BASE)
+    monkeypatch.setattr(probe, "run_live", lambda *a, **k: pytest.fail("ran with conflicting flags"))
+    assert probe.main(["--live", "--register-only", flag]) == 2
+    err = capsys.readouterr().err
+    assert "--register-only" in err
+    assert_redacted([err])
+
+
+def test_a_redirect_host_needs_register_only(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv(probe.URL_VARIABLE, BASE)
+    monkeypatch.setattr(probe, "run_live", lambda *a, **k: pytest.fail("ran a host choice without --register-only"))
+    assert probe.main(["--live", "--redirect-host", "claude_ai"]) == 2
+    assert "--redirect-host" in capsys.readouterr().err
+
+
+def test_register_only_without_live_stays_offline(monkeypatch: pytest.MonkeyPatch,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(probe, "run_live", lambda *a, **k: pytest.fail("offline run reached the network"))
+    assert probe.main(["--register-only"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Offline.") and "--register-only" in out
