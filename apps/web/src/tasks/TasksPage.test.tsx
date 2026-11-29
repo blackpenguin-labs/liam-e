@@ -17,12 +17,13 @@ const archived = { ...active, id: 'archived', title: 'Archiviert und fällig', a
 const occurrence = { id: 'occ', series_id: 'archived', revision_id: 'rev', occurrence_key: today, due_local: today, due_at: null, status: 'open', version: 1 }
 const windowData = { due_from: today, due_to: today }
 let requests: { path: string; search: string; method: string; body?: unknown }[] = []
-function setup(detail = false, activeDetail = false, incomplete = false, path = '/tasks', reconcile?: (request: Request) => Promise<Response>) {
+function setup(detail = false, activeDetail = false, incomplete = false, path = '/tasks', reconcile?: (request: Request) => Promise<Response>, google?: (request: Request) => Response) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   requests = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init), url = new URL(req.url)
     requests.push({ path: url.pathname, search: url.search, method: req.method, body: ['POST', 'PATCH', 'DELETE'].includes(req.method) ? await req.clone().json() : undefined })
+    if (url.pathname.includes('/google-tasks')) return google?.(req) ?? Response.json({}, { status: 403 })
     if (url.pathname.endsWith('/reconcile')) return reconcile ? reconcile(req) : Response.json({ revision_id: 'rev', cursor: 'cursor', target: '2027-01-01T00:00:00Z', complete: true })
     if (url.pathname.endsWith('/complete') || req.method === 'PATCH' || req.method === 'DELETE') return Response.json({ detail: { code: 'task_version_conflict' } }, { status: 409 })
     if (url.pathname.endsWith('/accounts')) return Response.json([{ id: accountId, email_address: 'mail@example.org' }])
@@ -279,4 +280,23 @@ test('the page follows the shared layout: page title, status filter as pressed c
     expect(chip.getAttribute('aria-pressed')).toBe(pressed)
   }
   for (const name of ['Aufgabe anlegen', 'Früherer Zeitraum']) expect(screen.getByRole('button', { name }).parentElement!.className).toBe('le-tasks-controls')
+})
+
+test('Google source keeps undated tasks visible when refresh fails', async () => {
+  setup(false, false, false, '/tasks?source=google', undefined, request => {
+    if (request.method === 'POST') return Response.json({}, { status: 503 })
+    return Response.json({
+      configured: true, binding_id: 'binding', revision: 2, needs_reconnect: false,
+      import_list_ids: ['selected'], export_list_id: null, refreshed_at: null,
+      snapshot: [{ id: 'selected', title: 'Beispielliste', tasks: [
+        { id: 'undated', title: 'Gelesene externe Aufgabe', due: null, completed: false },
+      ] }],
+    })
+  })
+  expect(await screen.findByText('Google Aufgaben, nur lesen')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Ohne Datum' })).toBeTruthy()
+  await screen.findByText(/Der letzte vollständige Stand bleibt sichtbar/)
+  expect(screen.getByText('Gelesene externe Aufgabe')).toBeTruthy()
+  expect(requests.some(request => request.method === 'POST' && request.path.endsWith('/google-tasks/refresh'))).toBe(true)
+  expect(requests.some(request => request.path.endsWith('/reconcile'))).toBe(false)
 })

@@ -57,6 +57,9 @@ _NO_STORE = {"Cache-Control": "no-store"}
 # rather than left out of the read-only list silently.
 BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
     {
+        "google_tasks_get",
+        "google_tasks_callback",
+        "google_tasks_lists",
         "agent_access_get",  # Owner switch state is browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.

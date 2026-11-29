@@ -39,6 +39,7 @@ import { Route as AppSettingsPromptsPromptIdRouteImport } from './routes/_app/se
 import { Route as AppSettingsPromptsNewRouteImport } from './routes/_app/settings/prompts/new'
 import { Route as AppSettingsRulesIndexRouteImport } from './routes/_app/settings/rules/index'
 import { Route as AppSettingsSkillsIndexRouteImport } from './routes/_app/settings/skills/index'
+import { Route as AppSettingsTasksIndexRouteImport } from './routes/_app/settings/tasks/index'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -196,6 +197,11 @@ const AppSettingsSkillsIndexRoute = AppSettingsSkillsIndexRouteImport.update({
   path: '/skills/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsTasksIndexRoute = AppSettingsTasksIndexRouteImport.update({
+  id: '/tasks/',
+  path: '/tasks/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -227,6 +233,7 @@ export interface FileRoutesByFullPath {
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
   '/settings/skills/': typeof AppSettingsSkillsIndexRoute
+  '/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
 export interface FileRoutesByTo {
   '/audio-device-test': typeof AudioDeviceTestRoute
@@ -255,6 +262,7 @@ export interface FileRoutesByTo {
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
   '/settings/skills': typeof AppSettingsSkillsIndexRoute
+  '/settings/tasks': typeof AppSettingsTasksIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -288,6 +296,7 @@ export interface FileRoutesById {
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
   '/_app/settings/skills/': typeof AppSettingsSkillsIndexRoute
+  '/_app/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -321,6 +330,7 @@ export interface FileRouteTypes {
     | '/settings/prompts/'
     | '/settings/rules/'
     | '/settings/skills/'
+    | '/settings/tasks/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/audio-device-test'
@@ -349,6 +359,7 @@ export interface FileRouteTypes {
     | '/settings/prompts'
     | '/settings/rules'
     | '/settings/skills'
+    | '/settings/tasks'
   id:
     | '__root__'
     | '/_app'
@@ -381,6 +392,7 @@ export interface FileRouteTypes {
     | '/_app/settings/prompts/'
     | '/_app/settings/rules/'
     | '/_app/settings/skills/'
+    | '/_app/settings/tasks/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -600,6 +612,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsSkillsIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/tasks/': {
+      id: '/_app/settings/tasks/'
+      path: '/tasks'
+      fullPath: '/settings/tasks/'
+      preLoaderRoute: typeof AppSettingsTasksIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
   }
 }
 
@@ -647,6 +666,7 @@ interface AppSettingsRouteChildren {
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
   AppSettingsRulesIndexRoute: typeof AppSettingsRulesIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
+  AppSettingsTasksIndexRoute: typeof AppSettingsTasksIndexRoute
 }
 
 const AppSettingsRouteChildren: AppSettingsRouteChildren = {
@@ -667,6 +687,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
   AppSettingsRulesIndexRoute: AppSettingsRulesIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,
+  AppSettingsTasksIndexRoute: AppSettingsTasksIndexRoute,
 }
 
 const AppSettingsRouteWithChildren = AppSettingsRoute._addFileChildren(

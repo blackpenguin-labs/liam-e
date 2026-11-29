@@ -8,6 +8,8 @@ import { accountsQuery, taskListQuery, taskOccurrencesQuery } from '../api/queri
 import { unwrap } from '../api/unwrap'
 import { Button, Chip, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { GoogleTasksView } from './GoogleTasksView'
+import { googleTasksQuery } from './googleTasksApi'
 import { TaskForm } from './TaskForm'
 import { TaskSelect } from './TaskSelect'
 import { localToday, taskWindow } from './window'
@@ -30,10 +32,13 @@ export function TasksPage() {
   const [period, setPeriod] = useState(0), [base] = useState(() => new Date())
   const window = taskWindow(base, period)
   const client = useQueryClient(), accounts = useQuery(accountsQuery())
+  const google = useQuery(googleTasksQuery())
+  const googleSource = search.source === 'google'
+  const showGoogle = googleSource && google.data?.binding_id && google.data.import_list_ids.length > 0
   const sourceFilter = source === 'all' ? { source: 'all' as const } : source === 'unlinked' ? { source: 'unlinked' as const } : { source: 'account' as const, source_account_id: source }
-  const series = useInfiniteQuery(taskListQuery({ ...window, ...sourceFilter, status: status === 'archived' ? 'archived' : undefined, limit: 100 }))
-  const occurrences = useInfiniteQuery(taskOccurrencesQuery({ ...window, status: status === 'completed' ? 'completed' : 'open', limit: 100 }))
-  const skipped = useInfiniteQuery({ ...taskOccurrencesQuery({ ...window, status: 'skipped', limit: 100 }), enabled: status === 'completed' })
+  const series = useInfiniteQuery({ ...taskListQuery({ ...window, ...sourceFilter, status: status === 'archived' ? 'archived' : undefined, limit: 100 }), enabled: !googleSource })
+  const occurrences = useInfiniteQuery({ ...taskOccurrencesQuery({ ...window, status: status === 'completed' ? 'completed' : 'open', limit: 100 }), enabled: !googleSource })
+  const skipped = useInfiniteQuery({ ...taskOccurrencesQuery({ ...window, status: 'skipped', limit: 100 }), enabled: !googleSource && status === 'completed' })
   const skippedActive = status === 'completed'
   const loading = series.isPending || occurrences.isPending || (skippedActive && skipped.isPending)
   const failed = series.isError || occurrences.isError || (skippedActive && skipped.isError)
@@ -47,6 +52,7 @@ export function TasksPage() {
   const entries = [...(occurrences.data?.pages.flatMap(p => p.items) ?? []), ...(skippedActive ? skipped.data?.pages.flatMap(p => p.items) ?? [] : [])]
     .sort((a, b) => a.due_local.localeCompare(b.due_local) || a.id.localeCompare(b.id))
   useEffect(() => {
+    if (googleSource) return
     const selected = (series.data?.pages.flatMap(page => page.items) ?? []).filter(row => !row.archived && !seen.current.has(row.id)).slice(0, 20).map(row => row.id)
     if (!selected.length) return
     const controller = new AbortController()
@@ -73,13 +79,28 @@ export function TasksPage() {
       selected.filter(id => !finished.has(id)).forEach(id => seen.current.delete(id))
       setReconciling(false)
     }
-  }, [series.data, client, retryReconcile])
+  }, [series.data, client, retryReconcile, googleSource])
   const save = async (body: TaskCreate) => {
     if (busy) return
     setBusy(true); setError(undefined)
     try { await unwrap(tasksCreate({ body, throwOnError: true })); await client.invalidateQueries({ queryKey: ['tasks'] }); setCreating(false) }
     catch { setError(t.saveError) } finally { setBusy(false) }
   }
+
+  const sourceControl = <TaskSelect label={t.source} value={source} fallback={t.savedAccount}
+    onChange={value => changeSearch(value === 'all' ? { source: undefined, source_account_id: undefined }
+      : value === 'unlinked' || value === 'google' ? { source: value, source_account_id: undefined }
+        : { source: 'account', source_account_id: value })}
+    options={[{ value: 'all', label: t.allSources }, { value: 'unlinked', label: t.unlinked },
+      ...(google.data?.binding_id && google.data.import_list_ids.length ? [{ value: 'google', label: texts.googleTasks.title }] : []),
+      ...(accounts.data?.map(account => ({ value: account.id, label: account.email_address })) ?? [])]} />
+  if (googleSource) return <main className="le-tasks">
+    <h1 className="title">{t.title}</h1>
+    {sourceControl}
+    {showGoogle && google.data ? <GoogleTasksView current={google.data} />
+      : google.isPending ? <p role="status">{t.loading}</p>
+        : <Notice tone="info">{texts.googleTasks.noImported} <Link to="/settings/tasks">{texts.googleTasks.settingsLink}</Link></Notice>}
+  </main>
   if (creating) return <main className="le-tasks"><div className="le-tasks-controls"><Button variant="ghost" onClick={() => setCreating(false)}>{t.back}</Button></div><TaskForm save={body => { void save(body) }} busy={busy} error={error} /></main>
   const visible = rows.filter(row => status !== 'archived' || row.archived)
   const seriesById = new Map(visible.map(row => [row.id, row]))
@@ -88,7 +109,7 @@ export function TasksPage() {
   const group = (day: string, zone: string | null) => { const today = localToday(zone); return day < today ? t.overdue : day === today ? t.today : t.later }
   return <main className="le-tasks"><h1 className="title">{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button></div>
     <div className="le-tasks-controls">{(['open', 'completed', 'archived'] as const).map(value => <Chip key={value} pressed={status === value} onClick={() => changeSearch({ status: value === 'open' ? undefined : value })}>{value === 'open' ? t.open : value === 'completed' ? t.completed : t.archived}</Chip>)}</div>
-    <TaskSelect label={t.source} value={source} fallback={t.savedAccount} onChange={value => changeSearch(value === 'all' ? { source: undefined, source_account_id: undefined } : value === 'unlinked' ? { source: 'unlinked', source_account_id: undefined } : { source: 'account', source_account_id: value })} options={[{ value: 'all', label: t.allSources }, { value: 'unlinked', label: t.unlinked }, ...(accounts.data?.map(account => ({ value: account.id, label: account.email_address })) ?? [])]} />
+    {sourceControl}
     <p>{t.period}: {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p><div className="le-tasks-controls"><Button variant="secondary" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="secondary" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button></div>
     {loading && <><p role="status">{t.loading}</p>{[0, 1, 2].map(i => <div key={i} className="le-prompt-placeholder" aria-hidden="true" />)}</>}
     {failed && <Notice tone="danger" action={{ label: t.retry, onClick: () => { void series.refetch(); void occurrences.refetch(); if (skippedActive) void skipped.refetch() } }}>{t.error}</Notice>}

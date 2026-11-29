@@ -85,6 +85,10 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "mcp_settings_update",
         "agent_access_disable",  # The owner's switch for outside agent access (#197).
         "agent_access_enable",
+        "google_tasks_authorize",
+        "google_tasks_select",
+        "google_tasks_refresh",
+        "google_tasks_disconnect",
         "tasks_archive",
         "tasks_create",
         "tasks_delete",

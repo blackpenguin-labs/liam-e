@@ -6,10 +6,10 @@ Gateway and reverse-proxy logging must independently apply the same policy befor
 import logging
 import re
 
-PREFIXES = ("/api/agent-read/", "/api/mcp")
+PREFIXES = ("/api/agent-read/", "/api/mcp", "/api/v1/google-tasks/callback")
 # Everything from the "?" up to the next whitespace: a request target never contains raw
 # whitespace, and quotes inside the query must not end the redaction early.
-_QUERY = re.compile(r"(/api/(?:agent-read/|mcp(?:/|(?=\?)))[^\s?]*)\?\S*")
+_QUERY = re.compile(r"(/api/(?:agent-read/|mcp(?:/|(?=\?))|v1/google-tasks/callback(?=\?))[^\s?]*)\?\S*")
 
 
 def _redact(text: str) -> str:

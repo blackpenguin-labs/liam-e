@@ -102,3 +102,16 @@ the mail path, without a second effect. Mail/sending actions retain their existi
 A removed source mail is not replaced. “Weitere Aktionen → Aufgabe vorschlagen” on an open mail
 starts a new conversation with explicit mail and task account scope; mail text is not copied as a
 task description. After confirm the card invalidates the `tasks` query group.
+
+## Google Tasks connection and read-only source
+
+Settings → Tasks manages a separate OAuth grant and list selection. The API requires the bound
+Studio owner, uses a PKCE challenge and a short-lived callback cookie, and refuses a reconnect
+with another Google subject. Tokens are encrypted with a Tasks-specific workspace key.
+Disconnect clears the grant, list selection and cached Google rows. It does not edit Google.
+
+The Google source reads a separate cached snapshot of selected lists. The app reads every page,
+keeps open and completed entries including undated tasks, and excludes deleted, hidden and
+assigned tasks. A failed refresh retains the last complete snapshot. External items do not create
+task series or occurrences. All Google Tasks endpoints remain browser-only and outside the Studio
+HTTP import and native MCP registries.

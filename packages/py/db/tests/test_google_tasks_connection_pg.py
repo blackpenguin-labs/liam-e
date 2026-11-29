@@ -1,0 +1,124 @@
+"""Google Tasks connection and cache contracts with an in-process provider fake."""
+
+import asyncio
+import os
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+
+from api.tasks import google_connection as connection
+from api.tasks import google_provider as google
+from db import get_session_maker
+from db.accessors import google_tasks_connection as store
+from env.google_tasks import env
+
+pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
+
+
+@pytest.fixture
+def fake_google(monkeypatch):
+    monkeypatch.setattr(env, "google_tasks_oauth_client_id", "test-only")
+    monkeypatch.setattr(env, "google_tasks_oauth_client_secret", "test-only")
+    monkeypatch.setattr(env, "google_tasks_token_encryption_key", Fernet.generate_key().decode())
+    state = {"subject": "account-a", "page_failure": False, "revoked": False, "refreshes": 0, "tokens": []}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == google.TOKEN:
+            form = parse_qs(request.content.decode())
+            state["tokens"].append(form["grant_type"][0])
+            if form["grant_type"] == ["refresh_token"]:
+                state["refreshes"] += 1
+                if state["revoked"]:
+                    return httpx.Response(400, json={"error": "invalid_grant"})
+                return httpx.Response(200, json={"access_token": "test-only-refresh", "expires_in": 3600})
+            assert form["code_verifier"][0]
+            return httpx.Response(200, json={
+                "access_token": "test-only", "refresh_token": "test-only-offline",
+                "expires_in": 1, "scope": f"openid {google.TASKS_SCOPE}",
+            })
+        if str(request.url) == google.USERINFO:
+            return httpx.Response(200, json={"sub": state["subject"]})
+        if request.url.path.endswith("/users/@me/lists"):
+            if request.url.params.get("pageToken"):
+                return httpx.Response(200, json={"items": [{"id": "selected", "title": "Example list"}]})
+            return httpx.Response(200, json={"items": [{"id": "other", "title": "Other"}], "nextPageToken": "second"})
+        assert request.url.path.endswith("/selected/tasks")
+        assert request.url.params["showDeleted"] == request.url.params["showHidden"] == "true"
+        if request.url.params.get("pageToken"):
+            if state["page_failure"]:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"items": [
+                {"id": "skip", "hidden": True}, {"id": "deleted", "deleted": True},
+                {"id": "undated", "status": "completed", "title": "Without date"},
+            ]})
+        return httpx.Response(200, json={
+            "items": [{"id": "dated", "title": "With date", "due": "2026-11-29T00:00:00Z", "status": "needsAction"}],
+            "nextPageToken": "next",
+        })
+
+    monkeypatch.setattr(google, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
+    return state
+
+
+async def connect():
+    url, cookie = await connection.start("https://app.example", (await connection.get()).revision)
+    params = parse_qs(urlsplit(url).query)
+    assert params["code_challenge_method"] == ["S256"]
+    await connection.finish("https://app.example", code="test-only", state=params["state"][0], pending=cookie)
+    return await connection.get()
+
+
+def test_selected_snapshot_commits_only_after_all_pages(pg_db, fake_google):
+    async def run():
+        initial = await connect()
+        assert initial.binding_id
+        selected = await connection.select_lists(initial.binding_id, initial.revision, ["selected"], None)
+        refreshed = await connection.refresh_snapshot(initial.binding_id, selected.revision)
+        assert [(item.title, str(item.due), item.completed) for item in refreshed.snapshot[0].tasks] == [
+            ("With date", "2026-11-29", False), ("Without date", "None", True),
+        ]
+        assert fake_google["refreshes"] == 1
+        fake_google["page_failure"] = True
+        with pytest.raises(google.ProviderUnavailable):
+            await connection.refresh_snapshot(initial.binding_id, selected.revision)
+        assert (await connection.get()).snapshot == refreshed.snapshot
+
+    asyncio.run(run())
+
+
+def test_revoked_grant_requires_reconnect_and_rejects_other_account(pg_db, fake_google):
+    async def run():
+        initial = await connect()
+        assert initial.binding_id
+        fake_google["revoked"] = True
+        with pytest.raises(google.ReconnectRequired):
+            await connection.available_lists()
+        assert (await connection.get()).needs_reconnect
+        fake_google["subject"] = "account-b"
+        with pytest.raises(connection.WrongAccount):
+            await connect()
+        assert (await connection.get()).binding_id == initial.binding_id
+        fake_google["subject"] = "account-a"
+        bound = await connect()
+        assert bound.binding_id == initial.binding_id and not bound.needs_reconnect
+        async with get_session_maker()() as session:
+            row = await store.get(session)
+            assert row.encrypted_grant and "test-only" not in row.encrypted_grant
+
+    asyncio.run(run())
+
+
+def test_oauth_state_and_revision_checked_before_token_exchange(pg_db, fake_google):
+    async def run():
+        url, cookie = await connection.start("https://app.example", 1)
+        state = parse_qs(urlsplit(url).query)["state"][0]
+        with pytest.raises(connection.StaleConnection):
+            await connection.finish("https://app.example", code="test-only", state="bad", pending=cookie)
+        await connection.start("https://app.example", 2)
+        with pytest.raises(connection.StaleConnection):
+            await connection.finish("https://app.example", code="test-only", state=state, pending=cookie)
+        assert not fake_google["tokens"]
+
+    asyncio.run(run())
