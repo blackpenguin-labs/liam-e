@@ -1,7 +1,9 @@
 # Studio DCR redirect check (P0 of #54, prepared 2026-11-28)
 
-Status: **prepared, not run.** This file is the runbook and the result record for the P0 check of
-#54 (remote MCP clients). It needs the owner's approval before anything goes live.
+Status: **run once on 29 November 2026: `altered`.** The authorization server registered only the
+loopback redirect URI and silently dropped the HTTPS callbacks of Claude, ChatGPT and `vscode.dev`
+(G1). P1 and P2 are blocked. This file is the runbook and the result record for the P0 check of
+#54 (remote MCP clients); "Result" below has the details.
 
 ## Why this check exists
 
@@ -117,4 +119,49 @@ by their keys.
 
 ## Result
 
-Not run yet.
+Run once on 29 November 2026 at 16:41 CET against the test deployment (`liam-e-test`, at
+`e05f9437`), with the owner's approval of P0 (O2) the same day. The owner chose four URIs, so the
+run used `--redirect-host claude_ai --redirect-host chatgpt --redirect-host vscode_33418
+--redirect-host vscode_web`. `claude_com`, `vscode_loopback` and `vscode_insiders` were not sent.
+The tool sent one registration and printed:
+
+```text
+Q1 challenge /api/mcp, no credential: 401 content=json error=unauthorized challenge=bearer[resource_metadata] headers=set-cookie,www-authenticate
+Q1 resource metadata /api/mcp: 200 source=challenge same_host=yes fields=authorization_servers,bearer_methods_supported,resource,scopes_supported resource_relation=origin authorization_servers=1 scopes=openid+email+profile
+Q1 authorization server: 200 issuer_same_host=yes issuer_matches=yes s256=yes plain=no registration_endpoint=yes cimd=no iss_parameter=no refresh_grant=yes auth_method_none=yes auth_methods=none revocation_endpoint=no endpoints_https=yes scopes=openid+email+profile
+P0 host registration: 201 content=json headers=set-cookie client_id=yes secret_issued=no auth_method=none sent=4 claude_ai=no chatgpt=no vscode_33418=yes vscode_web=no unexpected=0
+P0 result: altered hosts=claude_ai,chatgpt,vscode_33418,vscode_web
+```
+
+| Key | Redirect URI | Answer |
+| --- | --- | --- |
+| `claude_ai` | `https://claude.ai/api/mcp/auth_callback` | missing from the answer, no error code |
+| `chatgpt` | `https://chatgpt.com/connector_platform_oauth_redirect` | missing from the answer, no error code |
+| `vscode_33418` | `http://127.0.0.1:33418` | listed unchanged |
+| `vscode_web` | `https://vscode.dev/redirect` | missing from the answer, no error code |
+
+What it shows:
+
+- **G1 holds for every HTTPS callback.** The registration succeeded (`201`, a public client with
+  auth method `none` and no secret), but the answer lists only the loopback URI and nothing else
+  (`unexpected=0`). RFC 7591 §3.2.1 says the answer contains all registered metadata, so the
+  authorization server most likely registered only the loopback URI. It dropped the other three
+  without the `invalid_redirect_uri` error of §3.2.2; that silent drop is the unexpected part. The
+  kept URI was the third of four, so the filter goes by the kind of URI, not by its position.
+- **Per host.** Claude's custom connectors, which register the claude.ai callback: blocked. ChatGPT: blocked; with `iss_parameter=no` it would register its per-connector
+  callback, also HTTPS on its own domain, which was not sent. VS Code on the web: blocked. VS Code
+  desktop, with the loopback URI: not blocked by G1. Clients with loopback redirects, such as
+  Vibe Code (verified in the #206 smoke) or Claude Code, fit this server; for the latter two that is
+  an inference from this answer, not a check.
+- **Metadata.** No RFC 9207 `iss` and no CIMD; `none` is the only token endpoint auth method. The
+  other fields, the challenge and the resource metadata match #157, including `set-cookie` on the
+  anonymous answers and `resource_relation=origin`.
+- **Effect.** One client stays registered at the test deployment's authorization server, with the
+  loopback redirect only, no secret and no grant. The tool kept its client ID only as `yes`; it was
+  neither printed nor stored. It cannot be deleted (no RFC 7592).
+
+Not checked: whether a registration with only HTTPS URIs is refused or creates a client without a
+redirect URI, and whether the sign-in would accept an unregistered redirect URI. Both need another
+registration or a sign-in attempt, and with them the owner's approval. The ways forward that the
+#54 plan lists for G1 (asking Mistral, or a relay with liam-e's own authorization server) are open
+owner decisions.
