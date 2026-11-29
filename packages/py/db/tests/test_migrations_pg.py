@@ -454,3 +454,10 @@ def test_google_task_export_downgrade_preserves_latest_claim_and_archives_attemp
     ]
     assert asyncio.run(_scalar(url, "SELECT to_regclass('google_task_export_attempt_archive')")) is None
     command.check(config)
+
+    command.downgrade(config, "7c8975d2937c")
+    assert asyncio.run(_scalar(url, "SELECT to_regclass('google_task_export')")) is None
+    assert asyncio.run(_scalar(url, "SELECT to_regclass('google_task_export_attempt_archive')")) is None
+    command.upgrade(config, "heads")
+    assert asyncio.run(_scalar(url, "SELECT count(*) FROM google_task_export")) == 0
+    command.check(config)

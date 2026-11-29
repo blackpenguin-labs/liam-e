@@ -484,3 +484,27 @@ test('creating a local task refreshes a recently closed export preview', async (
   await screen.findByRole('checkbox', { name: /Neue lokale Aufgabe/ })
   expect(requests.filter(entry => entry.path.endsWith('/google-tasks/export/preview'))).toHaveLength(2)
 })
+
+
+test('a checked export that is gone shows why and stays ineligible for export', async () => {
+  setup(false, false, false, '/tasks', undefined, request => {
+    if (request.url.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: [{
+        occurrence_id: 'gone-task', occurrence_version: 1, series_version: 1, title: 'Beispielaufgabe',
+        due_local: today, overdue: false, timed: false,
+        export: { write_id: 'checked', title: 'Beispielaufgabe', due: today, status: 'unknown' },
+      }],
+    })
+    if (request.url.endsWith('/check')) return Response.json({
+      write_id: 'checked', title: 'Beispielaufgabe', due: today, status: 'done', gone: true,
+    })
+    return Response.json(googleConnection)
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Übertragung prüfen' }))
+  await screen.findByText(/Nicht mehr in der Google-Liste/)
+  expect(screen.queryByRole('checkbox', { name: /Beispielaufgabe/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Übertragung prüfen' })).toBeNull()
+  expect(requests.filter(entry => entry.path.endsWith('/export'))).toHaveLength(0)
+})

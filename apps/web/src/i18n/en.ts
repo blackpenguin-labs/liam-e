@@ -131,6 +131,7 @@ export const en = {
     skippedTimed: "Tasks with a time are skipped",
     checkExport: "Check export",
     unverifiedMatch: "The list was checked. The export remains unconfirmed without a verified match.",
+    exportGone: "No longer in the Google list",
     exportStatus: {"running": "Export in progress", "done": "Exported", "failed": "Google refused the export", "unknown": "Export unconfirmed", "not_applied": "Not exported"},
     exportDestination: (name: string) => `The destination is “${name}”. Google receives the title and date.`,
     exportButton: (count: number) => `Export ${new Intl.NumberFormat('en').format(count)}`,

@@ -134,4 +134,6 @@ confirmed again. A write timeout while sending or waiting for the response leave
 uncertain. A normal local refresh with the current completion cursor reuses a longer horizon
 already covered by an export preview. On downgrade of revision `2d8c225427e2`, PostgreSQL keeps
 the latest export claim for the previous schema and archives superseded attempts. Re-upgrade
-restores those write IDs and their recorded outcomes.
+restores those write IDs and their recorded outcomes. Rolling back past the export feature
+removes both the live claims and archived attempts. Already materialized one-off occurrences
+are read from the local task index without using the preview's preparation budget.

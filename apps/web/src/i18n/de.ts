@@ -124,6 +124,7 @@ export const de = {
     skippedTimed: "Aufgaben mit Uhrzeit werden ausgelassen",
     checkExport: "Übertragung prüfen",
     unverifiedMatch: "Die Liste wurde geprüft. Ohne eindeutige Zuordnung bleibt die Übertragung ungeklärt.",
+    exportGone: "Nicht mehr in der Google-Liste",
     exportStatus: {"running": "Übertragung läuft", "done": "Übertragen", "failed": "Google hat die Übertragung abgelehnt", "unknown": "Übertragung ungeklärt", "not_applied": "Nicht übertragen"},
     exportDestination: (name: string) => `Ziel ist „${name}“. Google erhält Titel und Datum.`,
     exportButton: (count: number) => `${new Intl.NumberFormat('de').format(count)} übertragen`,

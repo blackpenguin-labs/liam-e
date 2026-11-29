@@ -16,6 +16,9 @@ from api.tasks.reconcile import ReconcileConflict, reconcile_current
 from api.tasks.create import create
 from db import get_session_maker
 from db.accessors import google_tasks_connection as bindings, task_schedule_revision, task_series
+from db.models.task_occurrence import TaskOccurrence
+from db.models.task_schedule_revision import TaskScheduleRevision
+from db.models.task_series import TaskSeries
 from env.google_tasks import env
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -54,13 +57,15 @@ def provider(monkeypatch):
         task = next(task for task in state["accepted"] if request.url.path.endswith("/" + task["id"]))
         if status := state.get("readback_status"):
             return httpx.Response(status)
+        if deleted_id := state.get("readback_deleted_id"):
+            return httpx.Response(200, json={"id": deleted_id, "deleted": True})
         return httpx.Response(200, json=task)
 
     monkeypatch.setattr(google, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
     return state
 
 
-async def _seed():
+async def _seed(*, include_tasks=True):
     now = datetime.now(UTC)
     async with get_session_maker()() as session:
         row = await bindings.get(session, lock=True)
@@ -70,12 +75,13 @@ async def _seed():
         row.encrypted_grant = connection._seal(asdict(google.Grant(
             "test-only", "test-only-refresh", (now + timedelta(hours=1)).timestamp(),
         )))
-        await create(session, creation_key="series", title="Date-only series", start=now.date(),
-                     zone="UTC", rule="FREQ=DAILY;COUNT=2", description="Not sent")
-        await create(session, creation_key="timed", title="Timed task", start=now.replace(tzinfo=None, second=0, microsecond=0),
-                     zone="UTC")
-        await create(session, creation_key="overdue", title="Overdue", start=(now - timedelta(days=2)).date(),
-                     zone="UTC")
+        if include_tasks:
+            await create(session, creation_key="series", title="Date-only series", start=now.date(),
+                         zone="UTC", rule="FREQ=DAILY;COUNT=2", description="Not sent")
+            await create(session, creation_key="timed", title="Timed task", start=now.replace(tzinfo=None, second=0, microsecond=0),
+                         zone="UTC")
+            await create(session, creation_key="overdue", title="Overdue", start=(now - timedelta(days=2)).date(),
+                         zone="UTC")
         await session.commit()
         return row.binding_id, row.revision
 
@@ -215,7 +221,8 @@ def test_renamed_destination_requires_another_review_before_create(pg_db, provid
     asyncio.run(run())
 
 
-def test_known_deleted_export_is_settled_and_still_blocks_creates(pg_db, provider):
+@pytest.mark.parametrize("explicit_deletion", [False, True], ids=["404", "deleted-marker"])
+def test_known_deleted_export_is_settled_and_still_blocks_creates(pg_db, provider, explicit_deletion):
     async def run():
         binding, revision = await _seed()
         item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
@@ -228,13 +235,19 @@ def test_known_deleted_export_is_settled_and_still_blocks_creates(pg_db, provide
             await export.check(binding, revision, original.write_id)
         assert (await _send(binding, revision, item, original.write_id)).status == "unknown"
 
-        provider["readback_status"] = 404
+        if explicit_deletion:
+            provider["readback_status"] = None
+            provider["readback_deleted_id"] = "different-task"
+            assert (await export.check(binding, revision, original.write_id)).status == "unknown"
+            provider["readback_deleted_id"] = provider["accepted"][0]["id"]
+        else:
+            provider["readback_status"] = 404
         settled = await export.check(binding, revision, original.write_id)
         assert settled.status == "done" and settled.gone
         assert await export.check(binding, revision, original.write_id) == settled
         assert await _send(binding, revision, item, retry_of=original.write_id) == settled
         assert len(provider["dispatches"]) == 1
-        assert provider["readbacks"] == 2
+        assert provider["readbacks"] == (3 if explicit_deletion else 2)
 
     asyncio.run(run())
 
@@ -287,5 +300,44 @@ def test_local_reconcile_reuses_completed_horizon_after_google_preview(pg_db, pr
             result = await reconcile_current(session, series_id=timed.id, advance=True, cursor=cursor, now=noon)
             assert result == (schedule.id, cursor, True)
             assert schedule.reconcile_target == horizon
+
+    asyncio.run(run())
+
+
+
+def test_completed_one_offs_do_not_consume_export_preparation_budget(pg_db, provider):
+    async def run():
+        binding, revision = await _seed(include_tasks=False)
+        then = datetime.now(UTC) - timedelta(days=60)
+        start = then.date().isoformat()
+        target = (then + timedelta(days=30)).isoformat()
+        async with get_session_maker()() as session:
+            for index in range(201):
+                series = TaskSeries(scope="app", creation_key=f"one-off-{index}",
+                                    creation_hash=f"fixture-{index}", title=f"Finished task {index}")
+                schedule = TaskScheduleRevision(series_id=series.id, version=1, start_local=start,
+                                                timezone="UTC", reconcile_target=target)
+                schedule.reconcile_cursor = json.dumps({
+                    "revision": schedule.id, "target": target, "position": f"done:rfc5545:{start}",
+                })
+                occurrence = TaskOccurrence(series_id=series.id, revision_id=schedule.id, occurrence_key=start,
+                                            due_local=start, status="completed")
+                session.add_all([series, schedule, occurrence])
+            await session.commit()
+
+        first = await export.preview(binding, revision)
+        assert first.complete and first.items == []
+
+        async with get_session_maker()() as session:
+            last = await session.get(TaskOccurrence, occurrence.id)
+            assert last is not None
+            last.status = "open"
+            await create(session, creation_key="new-one-off", title="New one-off", start=then.date(), zone="UTC")
+            await session.commit()
+
+        second = await export.preview(binding, revision)
+        assert second.complete
+        assert {item.title for item in second.items} == {"Finished task 200", "New one-off"}
+        assert all(item.overdue for item in second.items)
 
     asyncio.run(run())

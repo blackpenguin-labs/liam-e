@@ -224,4 +224,8 @@ async def insert_task(access: str, list_id: str, title: str, due: str) -> Receip
 
 async def get_task(access: str, list_id: str, task_id: str) -> Receipt:
     data = await _request("GET", f"{task_url(list_id)}/{quote(task_id, safe='')}", access=access, task_readback=True)
-    return _receipt({} if data.get("deleted") is True else data)
+    if data.get("deleted") is True:
+        if data.get("id") == task_id:
+            raise TaskGone()
+        return _receipt({})
+    return _receipt(data)

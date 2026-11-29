@@ -89,17 +89,14 @@ async def _extend_window(session: AsyncSession, now: datetime, before: str) -> b
     after: str | None = None
     pages = 0
     while True:
-        series_page = await task_series.list_page(
-            session, scope="app", due_from="0001-01-01", due_to=before, archived=False,
-            source="all", source_account_id=None, after=after, limit=100,
-        )
-        for series in series_page:
-            after = series.id
-            locked = await task_series.get(session, "app", series.id, lock=True)
+        series_page = await writes.schedules_to_expand(session, before, after=after, limit=100)
+        for series_id in series_page:
+            after = series_id
+            locked = await task_series.get(session, "app", series_id, lock=True)
             if locked is None or locked.archived:
                 continue
-            revision = await task_schedule_revision.current(session, series.id)
-            if revision is None or revision.start_local >= before:
+            revision = await task_schedule_revision.current(session, series_id)
+            if revision is None or revision.end_key is not None or revision.start_local >= before:
                 continue
             zone = ZoneInfo(revision.timezone or "UTC")
             day = now.astimezone(zone).date()
@@ -114,7 +111,7 @@ async def _extend_window(session: AsyncSession, now: datetime, before: str) -> b
                 done = bool(cursor and json.loads(cursor)["position"].startswith("done"))
                 advance = bool(done and end and end < target)
                 try:
-                    await reconcile_current(session, series_id=series.id, now=run_start,
+                    await reconcile_current(session, series_id=series_id, now=run_start,
                                             cursor=cursor if advance else None, advance=advance)
                 except ReconcileConflict:
                     raise ExportUnavailable() from None

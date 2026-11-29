@@ -141,6 +141,15 @@ def rewrite_data_handoffs(context, revision, operation):
 
 
 
+
+@mail_downgrade.rewrites(ops.DropTableOp)
+def remove_google_export_archive(context, revision, operation):
+    """Remove export history when rolling back past the export feature."""
+    if operation.table_name != "google_task_export":
+        return operation
+    return [ops.ExecuteSQLOp("DROP TABLE IF EXISTS google_task_export_attempt_archive"), operation]
+
+
 @mail_downgrade.rewrites(ops.DropIndexOp)
 def archive_google_export_attempts(context, revision, operation):
     """Keep one old-schema claim per occurrence, with its earlier receipts recoverable."""

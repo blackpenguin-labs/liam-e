@@ -140,7 +140,7 @@ export function GoogleTaskExport({ binding, close, stale }: { binding: Binding; 
     </div>}
     {results.size > 0 && <ul aria-live="polite">
       {[...results.values()].map(item => <li key={item.write_id}>
-        {item.title} · {formatTaskDue(item.due, locale)} · {t.exportStatus[item.status]}
+        {item.title} · {formatTaskDue(item.due, locale)} · {item.gone ? t.exportGone : t.exportStatus[item.status]}
         {item.matching_candidates !== null && item.matching_candidates !== undefined && <p>{t.unverifiedMatch}</p>}
         {(item.status === 'running' || item.status === 'unknown') &&
           <Button variant="secondary" disabled={busy || stale} onClick={() => check(item)}>{t.checkExport}</Button>}
