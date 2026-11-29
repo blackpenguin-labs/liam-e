@@ -149,13 +149,12 @@ What it shows:
   authorization server most likely registered only the loopback URI. It dropped the other three
   without the `invalid_redirect_uri` error of §3.2.2; that silent drop is the unexpected part. The
   kept URI was the third of four, so the filter goes by the kind of URI, not by its position.
-- **Per host.** These are inferences from the registration answer; no client signed in. Claude's
-  custom connectors, which register the claude.ai callback: likely blocked. ChatGPT: likely
-  blocked, but not shown; with `iss_parameter=no` it would register its per-connector callback,
-  also HTTPS on its own domain, and that one was not sent. VS Code on the web: likely blocked. VS
-  Code desktop, with the loopback URI: not blocked by G1. Clients with loopback redirects fit this
-  server: Vibe Code is verified in the #206 smoke; for VS Code desktop and Claude Code that is an
-  inference from this answer, not a check.
+- **Per host.** Apart from Vibe Code, these statuses are inferences from the registration answer;
+  no other client signed in. Claude's custom connectors (claude.ai callback): likely blocked.
+  ChatGPT: likely blocked; with `iss_parameter=no` it would register its per-connector callback,
+  also HTTPS on its own domain, and that one was not sent. VS Code on the web: likely blocked. All
+  three because the answer kept only the loopback redirect. VS Code desktop (loopback URI) and
+  Claude Code: likely supported, not verified live. Vibe Code: verified (#206 smoke).
 - **Metadata.** No RFC 9207 `iss` and no CIMD; `none` is the only token endpoint auth method. The
   other fields, the challenge and the resource metadata match #157, including `set-cookie` on the
   anonymous answers and `resource_relation=origin`.
