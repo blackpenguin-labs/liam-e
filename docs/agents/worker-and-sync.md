@@ -18,7 +18,9 @@ and never exceeds an hour (remembered in the API process, forgotten on restart).
 insight job (plain or verified) that starts while the pause lasts, goes back into the queue until the
 pause ends, without a model call and without using up its three retries (`mail_job.defer`); it then
 reads its batch again, so no skipped mail is lost. While a plain job waits, a new request for the same
-account joins it. Any answer from the model clears the pause, including an on-demand summary, which
+account joins it, so after the pause it drains what piled up: it runs again at once, one batch per run,
+while a run summarized at least one mail and unread mail without a summary remains in the window. A job
+that never paused keeps one batch per run. Any answer from the model clears the pause, including an on-demand summary, which
 is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 

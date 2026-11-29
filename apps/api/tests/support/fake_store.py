@@ -234,7 +234,7 @@ class FakeStore:
             job.run_after = retry_at
         return True
 
-    async def job_defer(self, job_id, attempt, *, run_after):
+    async def job_defer(self, job_id, attempt, *, run_after, payload=None):
         job = self.jobs[job_id]
         if job.status != "running" or job.attempts != attempt:
             return False
@@ -242,6 +242,8 @@ class FakeStore:
         job.attempts -= 1
         job.locked_at = None
         job.run_after = run_after
+        if payload is not None:
+            job.payload_json = json.dumps(payload)
         return True
 
     async def job_latest_for_account(self, account_id, *, kind=None, open_only=False):

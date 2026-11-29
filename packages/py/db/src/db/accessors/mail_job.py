@@ -107,17 +107,20 @@ async def fail(job_id: str, attempt: int, error_code: str, *, retry_at: datetime
         return applied
 
 
-async def defer(job_id: str, attempt: int, *, run_after: datetime) -> bool:
+async def defer(job_id: str, attempt: int, *, run_after: datetime, payload: dict | None = None) -> bool:
     """Requeue a claimed job for ``run_after`` without spending a retry: the claim's attempt is given back.
 
     Only the current claim can defer (the guard of ``finish`` and ``fail``). An older, superseded claim
     holds a lower attempt; the next claim brings the count back to this claim's value, never to the older
-    one, so a stale worker still cannot finish, fail or renew the job.
+    one, so a stale worker still cannot finish, fail or renew the job. ``payload``, when given, replaces
+    the job's payload for its next run.
     """
+    values = dict(status=case((MailJob.kind == VERIFIED_INSIGHTS, READY_REFRESH), else_="queued"),
+                  attempts=MailJob.attempts - 1, run_after=run_after, locked_at=None, updated_at=utcnow())
+    if payload is not None:
+        values["payload_json"] = json.dumps(payload)
     stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(RUNNING), MailJob.attempts == attempt)
-            .values(status=case((MailJob.kind == VERIFIED_INSIGHTS, READY_REFRESH), else_="queued"),
-                    attempts=MailJob.attempts - 1, run_after=run_after, locked_at=None, updated_at=utcnow())
-            .returning(MailJob.id))
+            .values(**values).returning(MailJob.id))
     async with get_session_maker()() as session:
         applied = (await session.execute(stmt)).scalar_one_or_none() is not None
         await session.commit()

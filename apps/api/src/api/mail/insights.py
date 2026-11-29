@@ -265,3 +265,9 @@ async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE
     if verified_ids is not None and count != len(messages):
         raise InsightError("Verified message summaries need a retry")
     return count
+
+
+async def missing_remains(*, days: int, account_id: str | None = None) -> bool:
+    """Whether unread mail in the window still has no insight, as fill_missing would select it."""
+    return bool(await mail_message.unread_without_insight(since=datetime.now(UTC) - timedelta(days=days), limit=1,
+        exclude_account_ids=SEED_ACCOUNT_IDS, account_id=account_id))

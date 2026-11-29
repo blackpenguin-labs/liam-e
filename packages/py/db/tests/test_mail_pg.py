@@ -1,6 +1,7 @@
 """Live Postgres contracts for the mail index and job queue."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, date, datetime, timedelta
 
@@ -39,14 +40,16 @@ def test_deferred_job_waits_keeps_its_attempts_and_fences_old_claims(pg_db):
         current = await mail_job.claim_next(reclaimed, stale_after=stale)
         assert (old.attempts, current.attempts) == (1, 2)
         later = reclaimed + timedelta(minutes=5)
-        assert not await mail_job.defer(job.id, old.attempts, run_after=later)
-        assert await mail_job.defer(job.id, current.attempts, run_after=later)
+        drain = {"account_id": "a1", "drain": True}
+        assert not await mail_job.defer(job.id, old.attempts, run_after=later, payload=drain)
+        assert await mail_job.defer(job.id, current.attempts, run_after=later, payload=drain)
         # The deferred job stays open, so a new request for the account joins it.
         assert await mail_job.enqueue("insights", {"account_id": "a1"}, dedupe_key="insights:a1") is None
         assert await mail_job.claim_next(later - timedelta(seconds=1), stale_after=stale) is None
         resumed = await mail_job.claim_next(later, stale_after=stale)
         # The deferral gave its attempt back; the superseded claim still matches nothing.
         assert resumed.id == job.id and resumed.attempts == current.attempts
+        assert json.loads(resumed.payload_json) == drain
         assert not await mail_job.finish(job.id, old.attempts)
         assert not await mail_job.renew(job.id, old.attempts)
         assert await mail_job.finish(job.id, resumed.attempts)
