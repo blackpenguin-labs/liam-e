@@ -32,7 +32,6 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
     { id: 'privacy', label: n.groups.privacy, items: [
       item('chat', '/settings/chat', 'mail'),
       item('access', '/settings/access', 'shield'),
-      item('mcp', '/settings/mcp', 'link'),
     ] },
   ]
 }

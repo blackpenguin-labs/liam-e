@@ -14,7 +14,7 @@
 
 .le-chat-account-list { border: 0; margin: 0; padding: 0; }
 .le-chat-account-list label { display: flex; align-items: center; gap: .75rem; min-height: 44px; overflow-wrap: anywhere; }
-.le-chat-account-list small { display: block; }
+.le-chat-account-list small { display: block; color: var(--ink-muted); font-size: var(--font-size-small); }
 /* Settings layout (#215): grouped list with drill-down below 1024 px, column and pane from 1024 px. */
 .le-settings--split { max-width: calc(15rem + 45rem + var(--space-6) + 2 * var(--space-5)); margin: 0; display: grid; grid-template-columns: 15rem minmax(0, 45rem); column-gap: var(--space-6); align-items: start; }
 .le-settings-nav { position: sticky; top: 0; display: grid; gap: var(--space-4); min-width: 0; }
@@ -68,14 +68,17 @@
 .le-access { display: grid; gap: var(--space-4); margin-top: var(--space-5); min-width: 0; }
 .le-access-description, .le-access-limits { margin: 0; color: var(--ink-muted); }
 .le-access-limits { font-size: var(--font-size-small); }
-.le-access-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); min-width: 0; }
-.le-access-status { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.le-access-card { padding: var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); }
 .le-access-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .le-access-placeholder { height: var(--control-height-lg); background: var(--surface-soft); border-radius: var(--radius-sm); }
 @media (pointer: coarse) { .le-access-actions .le-btn { min-height: var(--control-height-lg); } }
 
-.le-mcp-details { display: grid; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); min-width: 0; }
-.le-mcp-details h3 { margin: 0; font-size: var(--font-size-body); }
+/* „Mailkonten für MCP“ (#219): one notice with two paragraphs and a closed disclosure for the tools and the steps to end access. */
+.le-mcp-notice { display: grid; gap: var(--space-2); }
+.le-mcp-details { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); min-width: 0; }
+.le-mcp-details summary { width: fit-content; min-height: var(--control-height); align-content: center; font-weight: 600; cursor: pointer; }
+@media (pointer: coarse) { .le-mcp-details summary { min-height: var(--control-height-lg); } }
+.le-mcp-details h3 { margin: var(--space-3) 0 var(--space-2); font-size: var(--font-size-body); font-weight: 600; }
 .le-mcp-details p { margin: 0; color: var(--ink-muted); }
 .le-mcp-tools { display: grid; gap: var(--space-2); margin: 0; padding-left: var(--space-5); color: var(--ink-muted); }
 .le-mcp-tools li { overflow-wrap: anywhere; }

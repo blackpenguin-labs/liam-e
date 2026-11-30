@@ -341,7 +341,7 @@ Quoted German labels and the German icon names in this section are UI text.
 - **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
   `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
   `sliders-horizontal` Modelle und Stimme · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
-  Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen · `link` Mailkonten für MCP.
+  Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
   stroke whose hyphen runs into the crossbar of a lowercase e. `BrandMark` (class `le-mark`)
   draws it in `on-accent` on the `accent` circle beside the name in the sidebar and the drawer.
@@ -866,8 +866,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
   Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Vorlagen, Skills,
-  Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen, Mailkonten
-  für MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
+  Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
+  mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
   „Darstellung“ menu in the shell; there is no separate settings area for them.
 - Below 1024 px `/settings` is a grouped list: a caption per group, one `surface-soft` block per group
@@ -886,8 +886,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   („Ungespeicherte Änderungen“ / “Unsaved changes”) with „Auswahl speichern“ (“Save choices”) and
   „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
   fixed above the safe area with both buttons side by side, and the page keeps room below its
-  content; from 640 px it sticks to the bottom of the pane. Views that apply a change at once
-  (skills, outside access) never show it. Existing endpoint revision and
+  content; from 640 px it sticks to the bottom of the pane. Changes that apply at once (skills, the
+  switch „Zugriff von außen“) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
 - „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
@@ -896,6 +896,15 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   with „Kalender abonnieren“ and „Google Kalender verbinden“; „Aktivieren“/„Pausieren“, „Abrufen“,
   „Adresse ersetzen“ and „Entfernen“ (with its dialog) act at once. A source's stand reads
   „Stand 22:36“ on the same day and „Stand Gestern, 22:36“ before.
+- „Zugriff von außen“ (`/settings/access`) starts with the switch „Assistenten von außen dürfen lesen“
+  on a `surface-soft` card, its state line („Aus“, „An seit 27.11.“) as description. Turning it on
+  opens the confirmation dialog bound to the current revision, and the switch reads „an“ only once
+  the API answers; turning it off acts at once. Without a bound owner the switch stays disabled and
+  its hint says why. While the state cannot load, the card gives way to the error with „Zugriff
+  ausschalten“ as a button. „Mailkonten für MCP“ follows on the same page: the accounts as `.le-check`
+  boxes for the save bar, one notice on what a client reads, and a closed disclosure „Werkzeuge und
+  Zugriff beenden“. `/settings/mcp` redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
+  holds only the chat accounts, also as `.le-check` boxes.
 - The library shows name, short preview, version and, if known, modification date. Create and edit
   open separate views (`/settings/prompts/new`, `/settings/prompts/$promptId`), including on desktop.
   These dedicated create/edit views (and `/settings/preferences/new`,

@@ -1,8 +1,8 @@
 // i18n-exempt: API error codes, query keys and CSS classes.
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useId, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
-import { Button, Notice, Tooltip } from '../ds'
+import { Button, Notice, Switch, Tooltip } from '../ds'
 import { formatListDate } from '../i18n/format'
 import { useI18n } from '../i18n/I18n'
 import {
@@ -13,6 +13,7 @@ import {
   enableAgentAccess,
   type AgentAccessOut,
 } from './agentAccessApi'
+import { McpAccountSettings } from './McpAccountSettings'
 import { PreferenceDialog } from './Preferences'
 import './settings.css'
 
@@ -51,9 +52,15 @@ function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts
   return { tone: 'danger', text: apiErrorMessage(cause, texts, t.errorUnavailable) }
 }
 
+/** „Zugriff von außen“: the switch first, then the mail accounts an MCP client may read (#219). */
+export function AccessSettings() {
+  return <><AgentAccess /><McpAccountSettings /></>
+}
+
 /**
- * Owner-controlled switch for outside assistants. Each action applies at once without the shared
- * settings save bar: turning off needs one click with no confirmation; turning on asks first.
+ * Owner-controlled switch for outside assistants. It applies at once without the shared settings
+ * save bar and shows „an“ only once the API confirms: turning off needs no confirmation; turning on
+ * asks first and sends the revision the dialog opened with.
  */
 export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollIntervalMs?: number | false } = {}) {
   const { texts, locale } = useI18n()
@@ -64,7 +71,6 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
   const [confirmRevision, setConfirmRevision] = useState<number | null>(null)
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
-  const unboundId = useId()
 
   const updateCache = async (next: AgentAccessOut) => {
     const { queryKey } = agentAccessQuery()
@@ -125,23 +131,13 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
     }
   }
 
-  return <section className="le-access">
-    <h2 className="heading">{t.title}</h2>
+  const unbound = !state.enabled && !state.owner_bound
+  return <section className="le-access" aria-labelledby="le-access-title">
+    <h2 id="le-access-title" className="heading">{t.title}</h2>
     <p className="le-access-description">{t.description}</p>
-    <div className="le-access-card">
-      <div className="le-access-status">
-        <strong className="le-num">{statusText}</strong>
-      </div>
-      <div className="le-access-actions">
-        {state.enabled
-          ? <Button variant="primary" disabled={busy} onClick={() => { void disable() }}>{t.turnOff}</Button>
-          : <>
-              <Tooltip content={t.turnOffTip}><Button variant="secondary" disabled={busy} onClick={() => { void disable() }}>{t.turnOff}</Button></Tooltip>
-              <Button variant="primary" disabled={busy || !state.owner_bound} aria-describedby={!state.owner_bound ? unboundId : undefined} onClick={() => setConfirmRevision(state.revision)}>{t.turnOn}</Button>
-            </>}
-      </div>
-    </div>
-    {!state.enabled && !state.owner_bound && <Notice tone="info" live={false}><span id={unboundId}>{t.errorUnbound}</span></Notice>}
+    <Switch className="le-access-card" checked={state.enabled} label={t.switchLabel} description={<span className="le-num">{statusText}</span>}
+      hint={unbound ? t.errorUnbound : undefined} disabled={busy || unbound} busy={busy}
+      onChange={next => { if (next) setConfirmRevision(state.revision); else void disable() }} />
     {state.enabled && !state.verifier_configured && <Notice tone="info" live={false}>{t.noConnection}</Notice>}
     {outcomeNotice}
     <p className="le-access-limits">{t.limits}</p>

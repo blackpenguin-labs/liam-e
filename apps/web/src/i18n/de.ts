@@ -380,8 +380,8 @@ export const de = {
   },
   chatAccounts: {
     eligibilityUnavailable: 'Die Freigabemöglichkeiten konnten noch nicht geladen werden. Lade die Kontoauswahl erneut.',
-    inboxOnly: 'Dieses Studio-Konto ist nur im Posteingang verfügbar. Für den Chat braucht es eine bestätigte Postfachidentität.',
-    awaitingVerification: 'Die Postfachidentität ist noch offen. Synchronisiere das Konto und lade die Auswahl neu.',
+    inboxOnly: 'Für dieses Connector-Konto kennt liam-e keine Mailadresse. Deshalb steht es nur im Posteingang, nicht im Chat.',
+    awaitingVerification: 'liam-e hat die Adresse dieses Kontos noch nicht bestätigt. Ruf das Konto unter „Konten“ ab und lade die Auswahl dann neu.',
     restart: 'Die Kontofreigabe dieser Unterhaltung ist nicht mehr aktuell. Du kannst den Verlauf hier lesen und mit der aktuellen Freigabe einen neuen Chat starten.',
     cancelOnly: 'Dieser Vorschlag stammt aus einer früheren Kontofreigabe. Du kannst ihn verwerfen.',
     section: 'Mailkonten im Chat', title: 'Mailkonten für den Chat freigeben',
@@ -461,8 +461,7 @@ export const de = {
       skills: { label: 'Skills', description: 'Befehle mit / im Chat' },
       preferences: { label: 'Präferenzen', description: 'Was liam-e beim Antworten beachtet' },
       chat: { label: 'Mailkonten für den Chat', description: 'Welche Konten der Chat lesen darf' },
-      access: { label: 'Zugriff von außen', description: 'Assistenten außerhalb von liam-e' },
-      mcp: { label: 'Mailkonten für MCP', description: 'Welche Konten MCP-Clients lesen dürfen' },
+      access: { label: 'Zugriff von außen', description: 'Assistenten von außen und MCP-Clients' },
     },
   },
   agentAccess: {
@@ -476,6 +475,7 @@ export const de = {
     turnOff: 'Zugriff ausschalten',
     turnOffTip: 'Schaltet den Zugriff sofort aus und bricht laufende Freigaben ab.',
     turnOn: 'Zugriff einschalten',
+    switchLabel: 'Assistenten von außen dürfen lesen',
     confirmTitle: 'Zugriff von außen einschalten?',
     confirmBody: 'Assistenten mit einer gültigen Anmeldung oder einem API-Schlüssel aus deinem Mistral-Workspace können dann deine Daten in liam-e lesen. Was sie gelesen haben, lässt sich nicht zurückholen. Du kannst den Zugriff jederzeit wieder ausschalten.',
     confirmCancel: 'Abbrechen',
@@ -491,8 +491,8 @@ export const de = {
   mcpAccounts: {
     section: 'MCP-Zugriff',
     title: 'Mailkonten für MCP',
-    description: 'Wähle, welche aktiven Mailkonten ein verbundener MCP-Client über den schreibgeschützten Posteingangsindex lesen darf. Standardmäßig ist kein Konto freigegeben.',
-    inactiveNotice: 'Zugriff über MCP ist nur möglich, wenn „Zugriff von außen“ eingeschaltet und die App in Studio für MCP zugeordnet ist. Sonst lehnt liam-e jede MCP-Anfrage ab, auch wenn hier Konten gewählt sind.',
+    description: 'Wähle, welche aktiven Mailkonten ein verbundener MCP-Client lesen darf. Das gilt nur, solange „Zugriff von außen“ an ist. Standardmäßig ist kein Konto freigegeben.',
+    details: 'Werkzeuge und Zugriff beenden',
     toolsHeading: 'Freigegebene Werkzeuge (nur Lesen)',
     tools: [
       'liam_mail_accounts — listet nur die hier freigegebenen Konten auf.',
@@ -503,8 +503,7 @@ export const de = {
     privacyNotice: 'Betreff, Absender, Vorschau und Mailtext gehen an den verbundenen Client und an das Modell, mit dem er arbeitet. Beide können sie speichern, und was gelesen ist, lässt sich nicht zurückholen. Mails ändern oder senden ist über MCP nie möglich.',
     sessionNotice: 'Nutze liam-e nur in Unterhaltungen ohne andere Werkzeuge, die schreiben oder senden können, etwa einen Mail- oder Kalender-Connector. Sonst könnte eine gelesene Mail das Modell dazu bringen, diese Werkzeuge zu benutzen, und liam-e fragt dich dabei nicht.',
     revokeTitle: 'Zugriff beenden',
-    revokeBody: 'Nimm hier Konten heraus und speichere, um sie sofort für die nächste Anfrage zu sperren. Schalte für den sofortigen Komplettstopp zusätzlich „Zugriff von außen“ aus. Anmeldungen bei Mistral bleiben bestehen, bis diese App dort gelöscht wird; erneutes Einschalten lässt bestehende Anmeldungen wieder zu.',
-    openAccessSwitch: 'Zu „Zugriff von außen“',
+    revokeBody: 'Nimm hier Konten heraus und speichere, um sie ab der nächsten Anfrage zu sperren. Für einen sofortigen Komplettstopp schalte oben „Zugriff von außen“ aus. Anmeldungen bei Mistral bleiben bestehen, bis diese App dort gelöscht wird; erneutes Einschalten lässt bestehende Anmeldungen wieder zu.',
     conflict: 'Die MCP-Freigaben wurden inzwischen geändert. Lade sie neu und prüf deine Auswahl.',
   },
   language: {

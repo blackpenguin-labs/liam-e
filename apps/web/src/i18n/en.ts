@@ -390,8 +390,8 @@ export const en = {
   },
   chatAccounts: {
     eligibilityUnavailable: 'The sharing options are not available yet. Reload the account list.',
-    inboxOnly: 'This Studio account is available in the inbox only. Chat requires a verified mailbox identity.',
-    awaitingVerification: 'The mailbox identity is pending. Sync the account and reload the selection.',
+    inboxOnly: 'liam-e doesn’t know an email address for this connector account, so it appears in the inbox only, not in chat.',
+    awaitingVerification: 'liam-e hasn’t confirmed this account’s address yet. Fetch the account under “Accounts”, then reload the selection.',
     restart: 'This conversation uses an earlier account selection. You can read its history here and start a new chat with your current selection.',
     cancelOnly: 'This proposal uses an earlier account selection. You can discard it.',
     section: 'Chat mail accounts', title: 'Allow mail accounts in chat',
@@ -471,8 +471,7 @@ export const en = {
       skills: { label: 'Skills', description: 'Commands with / in the chat' },
       preferences: { label: 'Preferences', description: 'What liam-e keeps in mind when answering' },
       chat: { label: 'Mail accounts for the chat', description: 'Which accounts the chat may read' },
-      access: { label: 'Outside access', description: 'Assistants outside liam-e' },
-      mcp: { label: 'Mail accounts for MCP', description: 'Which accounts MCP clients may read' },
+      access: { label: 'Outside access', description: 'Outside assistants and MCP clients' },
     },
   },
   agentAccess: {
@@ -486,6 +485,7 @@ export const en = {
     turnOff: 'Turn off access',
     turnOffTip: 'Turns access off at once and stops any turn-on in progress.',
     turnOn: 'Turn on access',
+    switchLabel: 'Let outside assistants read',
     confirmTitle: 'Turn on outside access?',
     confirmBody: 'Assistants with a valid sign-in or an API key from your Mistral workspace can then read your data in liam-e. What they read can’t be taken back. You can turn access off again at any time.',
     confirmCancel: 'Cancel',
@@ -501,8 +501,8 @@ export const en = {
   mcpAccounts: {
     section: 'MCP access',
     title: 'Mail accounts for MCP',
-    description: 'Choose which active mail accounts a connected MCP client may read through the read-only inbox index. No account is granted by default.',
-    inactiveNotice: 'MCP access works only while “Outside access” is turned on and the deployment has an MCP owner binding in Studio. Otherwise liam-e refuses every MCP request even when accounts are selected here.',
+    description: 'Choose which active mail accounts a connected MCP client may read. This applies only while “Outside access” is on. No account is granted by default.',
+    details: 'Tools and ending access',
     toolsHeading: 'Exposed tools (read-only)',
     tools: [
       'liam_mail_accounts — lists only the accounts granted here.',
@@ -512,9 +512,8 @@ export const en = {
     ],
     privacyNotice: 'Subject, sender, preview and email text go to the connected client and to the model it works with. Both may store them, and once read they can’t be taken back. Changing or sending email is never possible via MCP.',
     sessionNotice: 'Use liam-e only in conversations without other tools that can write or send, such as an email or calendar connector. Otherwise an email it reads could get the model to use those tools, and liam-e won’t ask you first.',
-    revokeTitle: 'How to revoke access',
-    revokeBody: 'Uncheck accounts here and save to stop them on the next call. To block every external call at once, also turn off “Outside access”. Issued sign-in grants stay valid at Mistral’s gateway until the app is deleted there, and turning access back on allows existing grants again.',
-    openAccessSwitch: 'Open “Outside access”',
+    revokeTitle: 'Ending access',
+    revokeBody: 'Uncheck accounts here and save to stop them from the next call. To block every external call at once, turn off “Outside access” above. Issued sign-in grants stay valid at Mistral’s gateway until the app is deleted there, and turning access back on allows existing grants again.',
     conflict: 'The MCP account grants have changed. Reload them and review your selection.',
   },
   language: {
