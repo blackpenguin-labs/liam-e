@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -8,6 +8,8 @@ import { Shell, resetShellSyncForTest } from '../routes/_app'
 
 let width = 375
 window.matchMedia = ((query: string) => ({ matches: query.includes('640') ? width >= 640 : query.includes('1024') ? width >= 1024 : query.includes('1440') ? width >= 1440 : false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+// Uncover the stand-in screen from the test setup again for the files that follow.
+afterAll(() => { delete (window as { matchMedia?: unknown }).matchMedia })
 const summary = { accounts: [{ id: 'a', display_name: 'Privat', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' }], unread_total: 0, last_sync_at: null }
 const conversations = [{ id: 'one', title: 'Erste Unterhaltung', account_scope_json: JSON.stringify({ account_ids: ['a'], selection: 'a' }), updated_at: new Date().toISOString() }]
 function StartProbe() {
