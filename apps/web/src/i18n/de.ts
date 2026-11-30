@@ -782,6 +782,7 @@ export const de = {
   },
   accountCard: {
     sync: (address: string) => `${address} jetzt abrufen`, reconnect: 'Erneut anmelden', rename: 'Umbenennen', remove: 'Entfernen', fetch: 'Abrufen',
+    fetchNeedsLogin: 'Erst nach einer neuen Anmeldung möglich',
     messages: (n: number) => plural(n, { zero: 'keine Mails', one: '# Mail', other: '# Mails' }),
   },
   proposal: {

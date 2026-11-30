@@ -792,6 +792,7 @@ export const en = {
   },
   accountCard: {
     sync: address => 'Fetch email for ' + address, reconnect: 'Sign in again', rename: 'Rename', remove: 'Remove', fetch: 'Fetch email',
+    fetchNeedsLogin: 'Available after you sign in again',
     messages: n => n === 0 ? 'no emails' : emails(n),
   },
   proposal: {

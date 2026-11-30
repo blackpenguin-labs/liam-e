@@ -105,6 +105,30 @@ test('account cards have spaced lists, and on phones only a visible button moves
   expect(screen.getByText('IMAP')).toBeTruthy()
 })
 
+test('„Abrufen“ waits for a new sign-in and says so, an account that is fine still fetches', () => {
+  const onSync = mock(() => {})
+  const { rerender } = render(<AccountCard account={{ ...account, state: 'auth_expired', error_code: 'auth_expired', connection: 'oauth', provider: 'google' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  const blocked = screen.getByRole('menuitem', { name: /^Abrufen/u })
+  expect(blocked.getAttribute('aria-disabled')).toBe('true')
+  expect(blocked.textContent).toContain('Erst nach einer neuen Anmeldung möglich')
+  fireEvent.click(blocked)
+  expect(onSync).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Erneut anmelden' })).toBeTruthy()
+  fireEvent.keyDown(blocked, { key: 'Escape' })
+  // An expired sign-in reported only as the error code blocks the same way.
+  rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'auth_expired' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  expect(screen.getByRole('menuitem', { name: /^Abrufen/u }).getAttribute('aria-disabled')).toBe('true')
+  fireEvent.keyDown(screen.getByRole('menuitem', { name: /^Abrufen/u }), { key: 'Escape' })
+  rerender(<AccountCard account={{ ...account, state: 'ok', error_code: '' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  const ready = screen.getByRole('menuitem', { name: 'Abrufen' })
+  expect(ready.getAttribute('aria-disabled')).toBeNull()
+  fireEvent.click(ready)
+  expect(onSync).toHaveBeenCalledTimes(1)
+})
+
 test('card shows each state and connection', () => {
   const { rerender } = render(<AccountCard account={account} {...props} />)
   expect(screen.getByText('Yahoo')).toBeTruthy(); expect(screen.getByText('IMAP')).toBeTruthy(); expect(screen.getByText('Noch nicht abgerufen')).toBeTruthy()
