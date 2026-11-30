@@ -113,9 +113,9 @@ Google, remove the app's access in the Google account settings.
 
 The Google source reads a separate cached snapshot of selected lists. The app reads every page,
 keeps open and completed entries including undated tasks, and excludes deleted, hidden and
-assigned tasks. A failed refresh retains the last complete snapshot. A read that returns `401`
-can renew the access token once per snapshot and retry the failed page. A rejected refresh grant
-requires reconnecting. External items do not create task series or occurrences. All Google Tasks
+assigned tasks. A failed refresh retains the last complete snapshot. List discovery, snapshots,
+export destination reads, and export checks each allow one access-token renewal and retry the
+GET that returned `401`. A rejected refresh grant requires reconnecting. External items do not create task series or occurrences. All Google Tasks
 endpoints remain browser-only and outside the Studio HTTP import and native MCP registries.
 
 The Google export preview resumes local occurrence materialization for the next 30 days.
@@ -130,8 +130,9 @@ current name of the chosen Google list. A rename requires a fresh review. The ch
 task ID if one was returned. If that task is gone, the check records the export as done with a
 marker that the remote task no longer exists. When the whole response was lost, a title/date match does not
 establish which client created it, so the result stays unconfirmed. Google edits, completion
-and deletion never update local occurrences. An insert whose connection never opened can be
-confirmed again. A write timeout while sending or waiting for the response leaves the outcome
+and deletion never update local occurrences. The insert rechecks token lifetime immediately before the POST.
+A refused insert or an insert whose connection never opened can be confirmed again. A write
+timeout while sending or waiting for the response leaves the outcome
 uncertain. A normal local refresh with the current completion cursor reuses a longer horizon
 already covered by an export preview. On downgrade of revision `2d8c225427e2`, PostgreSQL keeps
 the latest export claim for the previous schema and archives superseded attempts. Re-upgrade

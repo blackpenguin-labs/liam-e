@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 import httpx
@@ -32,16 +33,38 @@ def provider(monkeypatch):
     state = {"dispatches": [], "readbacks": 0, "accepted": [], "lose": False, "incomplete_receipt": False}
 
     def reply(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        auth = request.headers.get("Authorization")
+        if url == google.TOKEN:
+            assert parse_qs(request.content.decode())["grant_type"] == ["refresh_token"]
+            state["renewals"] = state.get("renewals", 0) + 1
+            if state.get("revoked"):
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            if state.get("invalid_client"):
+                return httpx.Response(401, json={"error": "invalid_client"})
+            return httpx.Response(200, json={"access_token": "test-only-renewed", "expires_in": 3600})
+        if url == google.USERINFO:
+            assert auth == "Bearer test-only-renewed"
+            return httpx.Response(200, json={"sub": "account-a"})
         if request.url.path == "/tasks/v1/users/@me/lists/target":
             assert request.method == "GET"
+            if state.get("expire_on") == "destination":
+                state.setdefault("destination_reads", []).append(auth)
+                if auth == "Bearer test-only":
+                    return httpx.Response(401)
+            if on_destination := state.get("on_destination"):
+                on_destination()
             return httpx.Response(200, json={"id": "target", "title": state.get("list_title", "Target list")})
         assert request.url.path.startswith("/tasks/v1/lists/target/tasks")
         if request.method == "POST":
             data = json.loads(request.content)
             assert set(data) == {"title", "due"}
             state["dispatches"].append(data)
+            state.setdefault("insert_auth", []).append(auth)
             if error := state.get("insert_error"):
                 raise error("test-only", request=request)
+            if state.get("expire_on") == "insert":
+                return httpx.Response(401)
             if state.get("reject"):
                 return httpx.Response(429)
             task = {**data, "id": f"task-{len(state['dispatches'])}", "status": "needsAction"}
@@ -53,7 +76,18 @@ def provider(monkeypatch):
             return httpx.Response(200, json=task)
         state["readbacks"] += 1
         if request.url.path.endswith("/tasks"):
+            if state.get("expire_on") == "scan":
+                page = request.url.params.get("pageToken")
+                state.setdefault("scan_reads", []).append((page, auth))
+                if not page:
+                    return httpx.Response(200, json={"items": [], "nextPageToken": "next"})
+                if auth == "Bearer test-only":
+                    return httpx.Response(401)
             return httpx.Response(200, json={"items": state["accepted"]})
+        if state.get("expire_on") == "exact":
+            state.setdefault("exact_reads", []).append(auth)
+            if auth == "Bearer test-only":
+                return httpx.Response(401)
         task = next(task for task in state["accepted"] if request.url.path.endswith("/" + task["id"]))
         if status := state.get("readback_status"):
             return httpx.Response(status)
@@ -363,5 +397,108 @@ def test_export_claim_and_dispatch_do_not_load_the_imported_snapshot(pg_db, prov
         assert (await _send(binding, revision, item)).status == "done"
         assert len(unloaded) == 2
         assert all("snapshot" in attrs and "encrypted_grant" not in attrs for attrs in unloaded)
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("renewal", ["works", "revoked", "invalid_client"])
+def test_lost_export_check_renews_only_the_failed_page(pg_db, provider, renewal):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        provider["lose"] = httpx.ReadTimeout
+        original = await _send(binding, revision, item)
+        assert original.status == "unknown"
+
+        provider.update(expire_on="scan", revoked=renewal == "revoked", invalid_client=renewal == "invalid_client")
+        if renewal == "works":
+            checked = await export.check(binding, revision, original.write_id)
+            assert (checked.status, checked.matching_candidates) == ("unknown", 1)
+        else:
+            expected = google.ReconnectRequired if renewal == "revoked" else google.ProviderUnavailable
+            with pytest.raises(expected):
+                await export.check(binding, revision, original.write_id)
+        assert (await connection.get()).needs_reconnect == (renewal == "revoked")
+        assert await _send(binding, revision, item, retry_of=original.write_id) == original
+        assert provider["renewals"] == 1 and len(provider["dispatches"]) == 1
+        assert provider["scan_reads"][:2] == [(None, "Bearer test-only"), ("next", "Bearer test-only")]
+        assert provider["scan_reads"][2:] == ([("next", "Bearer test-only-renewed")] if renewal == "works" else [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("path", ["preview", "dispatch", "exact"])
+def test_export_read_paths_renew_access_before_retry(pg_db, provider, path):
+    async def run():
+        binding, revision = await _seed()
+        if path == "preview":
+            provider["expire_on"] = "destination"
+        preview = await export.preview(binding, revision)
+        item = next(item for item in preview.items if not item.timed)
+        if path == "dispatch":
+            provider["expire_on"] = "destination"
+        if path == "exact":
+            provider["incomplete_receipt"] = True
+        result = await _send(binding, revision, item)
+        if path == "exact":
+            assert result.status == "unknown"
+            provider["expire_on"] = "exact"
+            result = await export.check(binding, revision, result.write_id)
+        assert result.status == "done"
+        assert provider["renewals"] == 1 and len(provider["dispatches"]) == 1
+        reads = provider["exact_reads" if path == "exact" else "destination_reads"]
+        assert reads[:2] == ["Bearer test-only", "Bearer test-only-renewed"]
+        assert not (await connection.get()).needs_reconnect
+
+    asyncio.run(run())
+
+
+def test_insert_unauthorized_is_never_automatically_replayed(pg_db, provider):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        provider["expire_on"] = "insert"
+        original = await _send(binding, revision, item)
+        assert original.status == "not_applied"
+        assert len(provider["dispatches"]) == 1 and not provider.get("renewals")
+        assert not (await connection.get()).needs_reconnect
+
+        provider["expire_on"] = "destination"
+        retried = await _send(binding, revision, item, retry_of=original.write_id)
+        assert retried.status == "done" and len(provider["dispatches"]) == 2 and provider["renewals"] == 1
+
+    asyncio.run(run())
+
+
+
+def test_insert_refreshes_a_token_that_lost_headroom_during_preflight(pg_db, provider, monkeypatch):
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        clock = datetime.now(UTC)
+        async with get_session_maker()() as session:
+            row = await bindings.get(session, lock=True)
+            row.encrypted_grant = connection._seal(asdict(google.Grant(
+                "test-only", "test-only-refresh", (clock + timedelta(seconds=61)).timestamp(),
+            )))
+            await session.commit()
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.astimezone(tz)
+
+        def advance_clock():
+            nonlocal clock
+            assert not provider.get("renewals")
+            clock += timedelta(seconds=2)
+
+        monkeypatch.setattr(connection, "datetime", Clock)
+        provider["on_destination"] = advance_clock
+        result = await _send(binding, revision, item)
+        assert result.status == "done"
+        assert provider["renewals"] == 1
+        assert provider["insert_auth"] == ["Bearer test-only-renewed"] and len(provider["dispatches"]) == 1
 
     asyncio.run(run())

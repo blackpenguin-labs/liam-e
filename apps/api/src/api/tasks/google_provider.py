@@ -14,7 +14,6 @@ AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 TASKS = "https://tasks.googleapis.com/tasks/v1"
-RefreshAccess = Callable[[], Awaitable[str]]
 
 
 class ProviderUnavailable(Exception):
@@ -65,8 +64,9 @@ async def _object(response: httpx.Response, *, credential: bool = False, write: 
         data = response.json()
     except ValueError:
         data = None
-    if response.status_code == 401 or (
-        credential and isinstance(data, dict) and data.get("error") == "invalid_grant"
+    if (
+        (not credential and response.status_code == 401)
+        or (credential and isinstance(data, dict) and data.get("error") == "invalid_grant")
     ):
         raise ReconnectRequired()
     if write and response.status_code in {400, 403, 404, 429}:
@@ -95,7 +95,31 @@ async def _request(
     return await _object(response, credential=credential, write=write)
 
 
+@dataclass(repr=False)
+class ReadAccess:
+    """A batch of Google GETs sharing at most one recovery from an access-token refusal."""
+
+    token: str
+    refresh: Callable[[], Awaitable[str]]
+    renewed: bool = False
+
+    async def get(self, url: str, **kwargs) -> dict:
+        try:
+            return await _request("GET", url, access=self.token, **kwargs)
+        except ReconnectRequired:
+            if self.renewed:
+                raise ProviderUnavailable() from None
+        self.renewed = True
+        self.token = await self.refresh()
+        try:
+            return await _request("GET", url, access=self.token, **kwargs)
+        except ReconnectRequired:
+            # Refusal of a newly issued token does not prove the refresh grant was rejected.
+            raise ProviderUnavailable() from None
+
+
 async def token(form: dict, *, previous_refresh: str | None = None) -> Grant:
+    # The token exchange authenticates with the client and grant, without an access token.
     data = await _request("POST", TOKEN, credential=True, data={
         "client_id": env.google_tasks_oauth_client_id or "",
         "client_secret": env.google_tasks_oauth_client_secret or "",
@@ -116,6 +140,8 @@ async def token(form: dict, *, previous_refresh: str | None = None) -> Grant:
 
 
 async def subject(access: str) -> str:
+    # The caller checks the subject immediately after Google issues the token.
+    # This identity check is part of renewal itself.
     data = await _request("GET", USERINFO, access=access)
     value = data.get("sub")
     if not isinstance(value, str) or not value or len(value) > 255:
@@ -123,22 +149,10 @@ async def subject(access: str) -> str:
     return value
 
 
-async def pages(
-    url: str, access: str, params: dict, *, refresh_access: RefreshAccess | None = None,
-) -> AsyncIterator[dict]:
+async def pages(url: str, access: ReadAccess, params: dict) -> AsyncIterator[dict]:
     seen: set[str] = set()
     while True:
-        try:
-            data = await _request("GET", url, access=access, params=params)
-        except ReconnectRequired:
-            if refresh_access is None:
-                raise
-            access = await refresh_access()
-            try:
-                data = await _request("GET", url, access=access, params=params)
-            except ReconnectRequired:
-                # A second read refusal does not prove the refresh grant was rejected.
-                raise ProviderUnavailable() from None
+        data = await access.get(url, params=params)
         items = data.get("items", [])
         if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
             raise ProviderUnavailable()
@@ -161,13 +175,13 @@ def _text(data: dict, key: str, limit: int) -> str:
     return value
 
 
-async def lists(access: str, *, refresh_access: RefreshAccess | None = None) -> list[ListOut]:
+async def lists(access: ReadAccess) -> list[ListOut]:
     return [ListOut(id=_text(item, "id", 1024), title=_text(item, "title", 1024))
-            async for item in pages(f"{TASKS}/users/@me/lists", access, {"maxResults": 1000}, refresh_access=refresh_access)]
+            async for item in pages(f"{TASKS}/users/@me/lists", access, {"maxResults": 1000})]
 
 
-async def task_list(access: str, list_id: str) -> ListOut:
-    data = await _request("GET", f"{TASKS}/users/@me/lists/{quote(list_id, safe='')}", access=access)
+async def task_list(access: ReadAccess, list_id: str) -> ListOut:
+    data = await access.get(f"{TASKS}/users/@me/lists/{quote(list_id, safe='')}")
     if _text(data, "id", 1024) != list_id:
         raise ProviderUnavailable()
     return ListOut(id=list_id, title=_text(data, "title", 1024))
@@ -188,12 +202,12 @@ def task_date(value: object) -> date | None:
         raise ProviderUnavailable() from None
 
 
-async def tasks(access: str, list_id: str, *, refresh_access: RefreshAccess | None = None) -> list[RemoteTask]:
+async def tasks(access: ReadAccess, list_id: str) -> list[RemoteTask]:
     found: dict[str, RemoteTask] = {}
     async for item in pages(task_url(list_id), access, {
         "maxResults": 100, "showCompleted": "true", "showHidden": "true",
         "showDeleted": "true", "showAssigned": "false",
-    }, refresh_access=refresh_access):
+    }):
         item_id = _text(item, "id", 1024)
         if item.get("deleted") is True or item.get("hidden") is True or item.get("assignmentInfo"):
             found.pop(item_id, None)
@@ -235,8 +249,8 @@ async def insert_task(access: str, list_id: str, title: str, due: str) -> Receip
                                    json={"title": title, "due": f"{due}T00:00:00.000Z"}))
 
 
-async def get_task(access: str, list_id: str, task_id: str) -> Receipt:
-    data = await _request("GET", f"{task_url(list_id)}/{quote(task_id, safe='')}", access=access, task_readback=True)
+async def get_task(access: ReadAccess, list_id: str, task_id: str) -> Receipt:
+    data = await access.get(f"{task_url(list_id)}/{quote(task_id, safe='')}", task_readback=True)
     if data.get("deleted") is True:
         if data.get("id") == task_id:
             raise TaskGone()

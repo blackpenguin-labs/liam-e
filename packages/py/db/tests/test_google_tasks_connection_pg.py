@@ -43,7 +43,12 @@ def fake_google(monkeypatch):
         if str(request.url) == google.USERINFO:
             return httpx.Response(200, json={"sub": state["subject"]})
         if request.url.path.endswith("/users/@me/lists"):
-            if request.url.params.get("pageToken"):
+            page = request.url.params.get("pageToken")
+            auth = request.headers.get("Authorization")
+            state.setdefault("list_pages", []).append((page, auth))
+            if page:
+                if auth == state.get("expired_list_auth"):
+                    return httpx.Response(401)
                 return httpx.Response(200, json={"items": [{"id": "selected", "title": "Example list"}]})
             return httpx.Response(200, json={"items": [{"id": "other", "title": "Other"}], "nextPageToken": "second"})
         assert request.url.path.endswith("/selected/tasks")
@@ -191,5 +196,35 @@ def test_snapshot_can_retry_an_expired_token_without_publishing_a_partial_read(p
             fake_google["reject_all_access"] = False
             await connection.refresh_snapshot(initial.binding_id, selected.revision)
             assert fake_google["refreshes"] == 2
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("path", ["available", "select", "snapshot"])
+def test_google_list_reads_renew_the_failed_page(pg_db, fake_google, path):
+    async def run():
+        initial = await connect()
+        assert initial.binding_id
+        selected = await connection.select_lists(initial.binding_id, initial.revision, ["selected"], None)
+        _, token = fake_google["list_pages"][-1]
+        assert token
+        fake_google["list_pages"].clear()
+        fake_google["expired_list_auth"] = token
+
+        if path == "available":
+            assert {item.id for item in await connection.available_lists()} == {"other", "selected"}
+        elif path == "select":
+            result = await connection.select_lists(initial.binding_id, selected.revision, ["selected"], "other")
+            assert result.export_list_id == "other"
+        else:
+            snapshot = await connection.refresh_snapshot(initial.binding_id, selected.revision)
+            assert {item.id for item in snapshot.snapshot} == {"selected"}
+            assert all(auth != token for _, auth in fake_google["task_pages"])
+
+        assert fake_google["refreshes"] == 2
+        assert fake_google["list_pages"][:2] == [(None, token), ("second", token)]
+        assert len(fake_google["list_pages"]) == 3 and fake_google["list_pages"][-1][1] != token
+        assert not (await connection.get()).needs_reconnect
 
     asyncio.run(run())

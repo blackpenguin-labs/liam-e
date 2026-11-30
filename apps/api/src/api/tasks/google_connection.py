@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from urllib.parse import urlencode
@@ -175,14 +177,29 @@ async def reconnect(session: AsyncSession, row: GoogleTasksConnection) -> None:
     await session.commit()
 
 
+async def access_for_reads(row: GoogleTasksConnection) -> google.ReadAccess:
+    return google.ReadAccess(await require_live(row), lambda: require_live(row, force_refresh=True))
+
+
+@asynccontextmanager
+async def read_access(session: AsyncSession, row: GoogleTasksConnection) -> AsyncIterator[google.ReadAccess]:
+    """Save verified renewal or a reconnect flag under the caller's connection lock."""
+    try:
+        yield await access_for_reads(row)
+    except google.ReconnectRequired:
+        await reconnect(session, row)
+        raise
+    except google.ProviderUnavailable:
+        # The caller publishes its data only after its reads succeed. Retain any rotated grant.
+        await session.commit()
+        raise
+
+
 async def available_lists() -> list[google.ListOut]:
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
-        try:
-            result = await google.lists(await require_live(row))
-        except google.ReconnectRequired:
-            await reconnect(session, row)
-            raise
+        async with read_access(session, row) as access:
+            result = await google.lists(access)
         await session.commit()
         return result
 
@@ -191,12 +208,10 @@ async def select_lists(binding_id: str, revision: int, import_ids: list[str], ex
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
-        try:
-            choices = {item.id for item in await google.lists(await require_live(row))}
-        except google.ReconnectRequired:
-            await reconnect(session, row)
-            raise
+        async with read_access(session, row) as access:
+            choices = {item.id for item in await google.lists(access)}
         if set(import_ids) - choices or (export_id is not None and export_id not in choices):
+            await session.commit()
             raise StaleConnection()
         row.import_list_ids = list(dict.fromkeys(import_ids))
         row.export_list_id = export_id
@@ -212,33 +227,13 @@ async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
         require_current(row, binding_id, revision)
         if not row.import_list_ids:
             return snapshot(row)
-        access: str
-        renewed = False
-
-        async def renew_access() -> str:
-            nonlocal access, renewed
-            if renewed:
-                raise google.ProviderUnavailable()
-            renewed = True
-            access = await require_live(row, force_refresh=True)
-            return access
-
-        try:
-            access = await require_live(row)
-            choices = {item.id: item.title for item in await google.lists(access, refresh_access=renew_access)}
+        async with read_access(session, row) as access:
+            choices = {item.id: item.title for item in await google.lists(access)}
             fresh = {}
             for list_id in row.import_list_ids:
                 if list_id in choices:
-                    tasks = await google.tasks(access, list_id, refresh_access=renew_access)
+                    tasks = await google.tasks(access, list_id)
                     fresh[list_id] = SnapshotList(id=list_id, title=choices[list_id], tasks=tasks).model_dump(mode="json")
-        except google.ReconnectRequired:
-            await reconnect(session, row)
-            raise
-        except google.ProviderUnavailable:
-            # Keep a successfully renewed grant, including any rotated refresh token.
-            # No snapshot data has been assigned, so the last complete read stays visible.
-            await session.commit()
-            raise
         row.snapshot = fresh
         row.refreshed_at = datetime.now(UTC)
         await session.commit()

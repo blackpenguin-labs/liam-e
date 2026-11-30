@@ -126,12 +126,8 @@ async def preview(binding_id: str, revision: int) -> Preview:
     async with get_session_maker()() as session:
         row = await bindings.get(session, lock=True, include_snapshot=False)
         account_key, list_id = _target(row, binding_id, revision)
-        try:
-            access = await connection.require_live(row)
+        async with connection.read_access(session, row) as access:
             destination = await google.task_list(access, list_id)
-        except google.ReconnectRequired:
-            await connection.reconnect(session, row)
-            raise
         complete = await _extend_window(session, now, before)
         existing = await writes.list_for_destination(session, account_key, list_id)
         items = []
@@ -230,21 +226,21 @@ async def _dispatch(
     row: GoogleTasksConnection, item: GoogleTaskExport, destination: str,
 ) -> str:
     try:
+        read_access = await connection.access_for_reads(row)
+        current_list = await google.task_list(read_access, item.list_id)
+        if current_list.title != destination:
+            raise DestinationChanged()
+        # Ensure token headroom again immediately before the non-idempotent POST.
         access = await connection.require_live(row)
-        current_list = await google.task_list(access, item.list_id)
     except google.ReconnectRequired:
         row.needs_reconnect = True
         return "not_applied"
     except google.ProviderUnavailable:
         return "not_applied"
-    if current_list.title != destination:
-        raise DestinationChanged()
     try:
         receipt = await google.insert_task(access, item.list_id, item.title, item.due)
-    except google.ReconnectRequired:
-        row.needs_reconnect = True
-        return "not_applied"
-    except google.WriteNotSent:
+    except (google.ReconnectRequired, google.WriteNotSent):
+        # The provider refused this request, or it was never sent. A new confirmation may retry.
         return "not_applied"
     except google.WriteRejected:
         return "failed"
@@ -269,19 +265,16 @@ async def check(binding_id: str, revision: int, write_id: str) -> ExportOut:
             return _out(record)
         matches = None
         try:
-            access = await connection.require_live(row)
-            if record.provider_task_id:
-                readback = await google.get_task(access, list_id, record.provider_task_id)
-                if readback.id == record.provider_task_id and readback.matches(record.title, record.due):
-                    record.status = "done"
-            else:
-                # Without a provider ID, a matching title/date can belong to another writer.
-                matches = sum(task.title == record.title and task.due is not None and task.due.isoformat() == record.due
-                              for task in await google.tasks(access, list_id))
+            async with connection.read_access(session, row) as access:
+                if record.provider_task_id:
+                    readback = await google.get_task(access, list_id, record.provider_task_id)
+                    if readback.id == record.provider_task_id and readback.matches(record.title, record.due):
+                        record.status = "done"
+                else:
+                    # Without a provider ID, a matching title/date can belong to another writer.
+                    matches = sum(task.title == record.title and task.due is not None and task.due.isoformat() == record.due
+                                  for task in await google.tasks(access, list_id))
         except google.TaskGone:
             record.status = "gone"
-        except google.ReconnectRequired:
-            await connection.reconnect(session, row)
-            raise
         await session.commit()
         return _out(record, matches)
