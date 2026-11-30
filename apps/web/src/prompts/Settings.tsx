@@ -10,6 +10,7 @@ export const settingsSections = (texts: Catalogue) => [
   { to: '/settings/prompts', label: texts.prompts.title },
   { to: '/settings/chat', label: texts.shell.chat },
   { to: '/settings/calendar', label: texts.calendarSettings.title },
+  { to: '/settings/tasks', label: texts.tasks.title },
   { to: '/settings/controls', label: texts.settingsUi.section },
   { to: '/settings/access', label: texts.agentAccess.section },
   { to: '/settings/mcp', label: texts.mcpAccounts.section },

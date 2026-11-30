@@ -3,7 +3,7 @@ import type { ProposalItem, SendDraft } from '../api/generated/types.gen'
 import { useI18n } from '../i18n/I18n'
 import { Button } from './Button'
 import { TextField } from './TextField'
-export function ConfirmCard({ title, reason, items, irreversibleNote, confirmLabel, draft, onConfirm, onCancel, busy, confirmDisabled = false, deselected: controlledDeselected, onDeselectedChange, body: controlledBody, onBodyChange }: { title: string; reason: string; items: ProposalItem[]; irreversibleNote?: string; confirmLabel: (n: number) => string; draft?: SendDraft; onConfirm: (selectedIds: string[], body?: string) => void; onCancel: () => void; busy?: boolean; confirmDisabled?: boolean; deselected?: Set<string>; onDeselectedChange?: (value: Set<string>) => void; body?: string; onBodyChange?: (value: string) => void }) {
+export function ConfirmCard({ title, reason, items, irreversibleNote, confirmLabel, draft, onConfirm, onCancel, busy, confirmDisabled = false, deselected: controlledDeselected, onDeselectedChange, body: controlledBody, onBodyChange }: { title: string; reason: string; items: Pick<ProposalItem, 'id' | 'title' | 'subtitle'>[]; irreversibleNote?: string; confirmLabel: (n: number) => string; draft?: SendDraft; onConfirm: (selectedIds: string[], body?: string) => void; onCancel: () => void; busy?: boolean; confirmDisabled?: boolean; deselected?: Set<string>; onDeselectedChange?: (value: Set<string>) => void; body?: string; onBodyChange?: (value: string) => void }) {
   const { texts } = useI18n()
   const [localDeselected, setLocalDeselected] = useState<Set<string>>(() => new Set())
   const [localBody, setLocalBody] = useState(draft?.body ?? '')

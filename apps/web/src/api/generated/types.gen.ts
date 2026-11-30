@@ -343,6 +343,16 @@ export type AudioCapabilitiesOut = {
 };
 
 /**
+ * AuthorizeOut
+ */
+export type AuthorizeOut = {
+    /**
+     * Url
+     */
+    url: string;
+};
+
+/**
  * BrowserLocaleIn
  */
 export type BrowserLocaleIn = {
@@ -541,6 +551,41 @@ export type CalendarsEvent = {
      * Event
      */
     event: 'calendars';
+};
+
+/**
+ * Candidate
+ */
+export type Candidate = {
+    /**
+     * Due Local
+     */
+    due_local: string;
+    export: ExportOut | null;
+    /**
+     * Occurrence Id
+     */
+    occurrence_id: string;
+    /**
+     * Occurrence Version
+     */
+    occurrence_version: number;
+    /**
+     * Overdue
+     */
+    overdue: boolean;
+    /**
+     * Series Version
+     */
+    series_version: number;
+    /**
+     * Timed
+     */
+    timed: boolean;
+    /**
+     * Title
+     */
+    title: string;
 };
 
 /**
@@ -1058,6 +1103,54 @@ export type ChatTurnResponse = {
 };
 
 /**
+ * Check
+ */
+export type Check = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
+ * ConnectionOut
+ */
+export type ConnectionOut = {
+    /**
+     * Binding Id
+     */
+    binding_id: string | null;
+    /**
+     * Configured
+     */
+    configured: boolean;
+    /**
+     * Export List Id
+     */
+    export_list_id: string | null;
+    /**
+     * Import List Ids
+     */
+    import_list_ids: Array<string>;
+    /**
+     * Needs Reconnect
+     */
+    needs_reconnect: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * ConnectorOut
  */
 export type ConnectorOut = {
@@ -1201,6 +1294,44 @@ export type ConversationOut = {
      * Version
      */
     version: number;
+};
+
+/**
+ * Create
+ */
+export type Create = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Destination
+     */
+    destination: string;
+    /**
+     * Occurrence Id
+     */
+    occurrence_id: string;
+    /**
+     * Occurrence Version
+     */
+    occurrence_version: number;
+    /**
+     * Retry Of
+     */
+    retry_of?: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Series Version
+     */
+    series_version: number;
+    /**
+     * Write Id
+     */
+    write_id: string;
 };
 
 /**
@@ -1490,6 +1621,36 @@ export type EventUpdateIn = {
      * Title
      */
     title?: string | null;
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
+ * ExportOut
+ */
+export type ExportOut = {
+    /**
+     * Due
+     */
+    due: string;
+    /**
+     * Gone
+     */
+    gone?: boolean;
+    /**
+     * Matching Candidates
+     */
+    matching_candidates?: number | null;
+    /**
+     * Status
+     */
+    status: 'running' | 'done' | 'failed' | 'unknown' | 'not_applied';
+    /**
+     * Title
+     */
+    title: string;
     /**
      * Write Id
      */
@@ -1844,6 +2005,42 @@ export type ItemProblem = {
      * Outcome
      */
     outcome?: 'reconciled' | 'partial' | null;
+};
+
+/**
+ * ListOut
+ */
+export type ListOut = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
+ * Lists
+ */
+export type Lists = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Export List Id
+     */
+    export_list_id: string | null;
+    /**
+     * Import List Ids
+     */
+    import_list_ids: Array<string>;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -2696,6 +2893,36 @@ export type PreferenceUpdate = {
 };
 
 /**
+ * Preview
+ */
+export type Preview = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Complete
+     */
+    complete: boolean;
+    /**
+     * Destination
+     */
+    destination: string;
+    /**
+     * Items
+     */
+    items: Array<Candidate>;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Unresolved
+     */
+    unresolved: Array<ExportOut>;
+};
+
+/**
  * PreviewException
  */
 export type PreviewException = {
@@ -3225,6 +3452,28 @@ export type RegisteredToolOut = {
 };
 
 /**
+ * RemoteTask
+ */
+export type RemoteTask = {
+    /**
+     * Completed
+     */
+    completed: boolean;
+    /**
+     * Due
+     */
+    due: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
  * RenameIn
  */
 export type RenameIn = {
@@ -3236,6 +3485,16 @@ export type RenameIn = {
      * Name
      */
     name: string;
+};
+
+/**
+ * Revision
+ */
+export type Revision = {
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -3586,6 +3845,20 @@ export type SearchResult = {
      * Warnings
      */
     warnings?: Array<string>;
+};
+
+/**
+ * Selection
+ */
+export type Selection = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -4069,6 +4342,46 @@ export type SkillWorkflowStep = {
      * Tool Names
      */
     tool_names?: Array<string>;
+};
+
+/**
+ * SnapshotList
+ */
+export type SnapshotList = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Tasks
+     */
+    tasks: Array<RemoteTask>;
+    /**
+     * Title
+     */
+    title: string;
+};
+
+/**
+ * SnapshotOut
+ */
+export type SnapshotOut = {
+    /**
+     * Binding Id
+     */
+    binding_id: string | null;
+    /**
+     * Refreshed At
+     */
+    refreshed_at: string | null;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Snapshot
+     */
+    snapshot: Array<SnapshotList>;
 };
 
 /**
@@ -6472,6 +6785,238 @@ export type ChatStreamResponses = {
 };
 
 export type ChatStreamResponse = ChatStreamResponses[keyof ChatStreamResponses];
+
+export type GoogleTasksDisconnectData = {
+    body: Selection;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks';
+};
+
+export type GoogleTasksDisconnectErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksDisconnectError = GoogleTasksDisconnectErrors[keyof GoogleTasksDisconnectErrors];
+
+export type GoogleTasksDisconnectResponses = {
+    /**
+     * Successful Response
+     */
+    200: ConnectionOut;
+};
+
+export type GoogleTasksDisconnectResponse = GoogleTasksDisconnectResponses[keyof GoogleTasksDisconnectResponses];
+
+export type GoogleTasksGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks';
+};
+
+export type GoogleTasksGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ConnectionOut;
+};
+
+export type GoogleTasksGetResponse = GoogleTasksGetResponses[keyof GoogleTasksGetResponses];
+
+export type GoogleTasksSelectData = {
+    body: Lists;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks';
+};
+
+export type GoogleTasksSelectErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksSelectError = GoogleTasksSelectErrors[keyof GoogleTasksSelectErrors];
+
+export type GoogleTasksSelectResponses = {
+    /**
+     * Successful Response
+     */
+    200: ConnectionOut;
+};
+
+export type GoogleTasksSelectResponse = GoogleTasksSelectResponses[keyof GoogleTasksSelectResponses];
+
+export type GoogleTasksAuthorizeData = {
+    body: Revision;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/authorize';
+};
+
+export type GoogleTasksAuthorizeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksAuthorizeError = GoogleTasksAuthorizeErrors[keyof GoogleTasksAuthorizeErrors];
+
+export type GoogleTasksAuthorizeResponses = {
+    /**
+     * Successful Response
+     */
+    200: AuthorizeOut;
+};
+
+export type GoogleTasksAuthorizeResponse = GoogleTasksAuthorizeResponses[keyof GoogleTasksAuthorizeResponses];
+
+export type GoogleTasksCallbackData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/callback';
+};
+
+export type GoogleTasksExportCreateData = {
+    body: Create;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export';
+};
+
+export type GoogleTasksExportCreateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportCreateError = GoogleTasksExportCreateErrors[keyof GoogleTasksExportCreateErrors];
+
+export type GoogleTasksExportCreateResponses = {
+    /**
+     * Successful Response
+     */
+    200: ExportOut;
+};
+
+export type GoogleTasksExportCreateResponse = GoogleTasksExportCreateResponses[keyof GoogleTasksExportCreateResponses];
+
+export type GoogleTasksExportCheckData = {
+    body: Check;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export/check';
+};
+
+export type GoogleTasksExportCheckErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportCheckError = GoogleTasksExportCheckErrors[keyof GoogleTasksExportCheckErrors];
+
+export type GoogleTasksExportCheckResponses = {
+    /**
+     * Successful Response
+     */
+    200: ExportOut;
+};
+
+export type GoogleTasksExportCheckResponse = GoogleTasksExportCheckResponses[keyof GoogleTasksExportCheckResponses];
+
+export type GoogleTasksExportPreviewData = {
+    body: Selection;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/export/preview';
+};
+
+export type GoogleTasksExportPreviewErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksExportPreviewError = GoogleTasksExportPreviewErrors[keyof GoogleTasksExportPreviewErrors];
+
+export type GoogleTasksExportPreviewResponses = {
+    /**
+     * Successful Response
+     */
+    200: Preview;
+};
+
+export type GoogleTasksExportPreviewResponse = GoogleTasksExportPreviewResponses[keyof GoogleTasksExportPreviewResponses];
+
+export type GoogleTasksListsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/lists';
+};
+
+export type GoogleTasksListsResponses = {
+    /**
+     * Response Google Tasks Lists
+     *
+     * Successful Response
+     */
+    200: Array<ListOut>;
+};
+
+export type GoogleTasksListsResponse = GoogleTasksListsResponses[keyof GoogleTasksListsResponses];
+
+export type GoogleTasksRefreshData = {
+    body: Selection;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/refresh';
+};
+
+export type GoogleTasksRefreshErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksRefreshError = GoogleTasksRefreshErrors[keyof GoogleTasksRefreshErrors];
+
+export type GoogleTasksRefreshResponses = {
+    /**
+     * Successful Response
+     */
+    200: SnapshotOut;
+};
+
+export type GoogleTasksRefreshResponse = GoogleTasksRefreshResponses[keyof GoogleTasksRefreshResponses];
+
+export type GoogleTasksSnapshotData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/snapshot';
+};
+
+export type GoogleTasksSnapshotResponses = {
+    /**
+     * Successful Response
+     */
+    200: SnapshotOut;
+};
+
+export type GoogleTasksSnapshotResponse = GoogleTasksSnapshotResponses[keyof GoogleTasksSnapshotResponses];
 
 export type MailAccountsListData = {
     body?: never;

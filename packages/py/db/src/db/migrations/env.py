@@ -140,6 +140,81 @@ def rewrite_data_handoffs(context, revision, operation):
     """), operation]
 
 
+
+
+@mail_downgrade.rewrites(ops.DropTableOp)
+def remove_google_export_archive(context, revision, operation):
+    """Remove export history when rolling back past the export feature."""
+    if operation.table_name != "google_task_export":
+        return operation
+    return [ops.ExecuteSQLOp("DROP TABLE IF EXISTS google_task_export_attempt_archive"), operation]
+
+
+@mail_downgrade.rewrites(ops.DropIndexOp)
+def archive_google_export_attempts(context, revision, operation):
+    """Keep one old-schema claim per occurrence, with its earlier receipts recoverable."""
+    if operation.index_name != "uq_google_task_export_attempt":
+        return operation
+    return [
+        ops.ExecuteSQLOp("LOCK TABLE google_task_export IN ACCESS EXCLUSIVE MODE"),
+        ops.ExecuteSQLOp("""
+            CREATE TABLE google_task_export_attempt_archive AS
+            SELECT live.*
+            FROM google_task_export AS live
+            WHERE live.status = 'gone' OR EXISTS (
+                SELECT 1 FROM google_task_export AS sibling
+                WHERE (sibling.account_key, sibling.list_id, sibling.occurrence_id) =
+                      (live.account_key, live.list_id, live.occurrence_id)
+                  AND sibling.attempt <> live.attempt
+            )
+        """),
+        ops.ExecuteSQLOp("""
+            DELETE FROM google_task_export AS live
+            USING google_task_export_attempt_archive AS newer
+            WHERE (newer.account_key, newer.list_id, newer.occurrence_id) =
+                  (live.account_key, live.list_id, live.occurrence_id)
+              AND newer.attempt > live.attempt
+        """),
+        ops.ExecuteSQLOp("UPDATE google_task_export SET status = 'done' WHERE status = 'gone'"),
+        operation,
+    ]
+
+
+@mail_downgrade.rewrites(ops.CreateIndexOp)
+def restore_google_export_attempts(context, revision, operation):
+    """Restore archived write IDs before recreating the attempt constraint."""
+    if operation.index_name != "uq_google_task_export_attempt":
+        return operation
+    return [
+        ops.ExecuteSQLOp("""
+            DO $$
+            BEGIN
+                IF to_regclass('google_task_export_attempt_archive') IS NOT NULL THEN
+                    UPDATE google_task_export AS live
+                    SET attempt = saved.attempt,
+                        status = CASE WHEN saved.status = 'gone' AND live.status = 'done'
+                                      THEN 'gone' ELSE live.status END
+                    FROM google_task_export_attempt_archive AS saved
+                    WHERE live.write_id = saved.write_id;
+
+                    INSERT INTO google_task_export (
+                        write_id, account_key, list_id, occurrence_id, occurrence_version, series_version,
+                        title, due, provider_task_id, status, created_at, attempt
+                    )
+                    SELECT write_id, account_key, list_id, occurrence_id, occurrence_version, series_version,
+                           title, due, provider_task_id, status, created_at, attempt
+                    FROM google_task_export_attempt_archive AS saved
+                    WHERE NOT EXISTS (SELECT 1 FROM google_task_export AS live WHERE live.write_id = saved.write_id);
+
+                    DROP TABLE google_task_export_attempt_archive;
+                END IF;
+            END;
+            $$
+        """),
+        operation,
+    ]
+
+
 def run_migrations_offline() -> None:
     context.configure(
         url=env.async_database_url,

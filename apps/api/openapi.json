@@ -530,6 +530,19 @@
         "title": "AudioCapabilitiesOut",
         "type": "object"
       },
+      "AuthorizeOut": {
+        "properties": {
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "AuthorizeOut",
+        "type": "object"
+      },
       "BrowserLocaleIn": {
         "additionalProperties": false,
         "properties": {
@@ -951,6 +964,60 @@
           "calendars"
         ],
         "title": "CalendarsEvent",
+        "type": "object"
+      },
+      "Candidate": {
+        "properties": {
+          "due_local": {
+            "title": "Due Local",
+            "type": "string"
+          },
+          "export": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExportOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "occurrence_id": {
+            "title": "Occurrence Id",
+            "type": "string"
+          },
+          "occurrence_version": {
+            "title": "Occurrence Version",
+            "type": "integer"
+          },
+          "overdue": {
+            "title": "Overdue",
+            "type": "boolean"
+          },
+          "series_version": {
+            "title": "Series Version",
+            "type": "integer"
+          },
+          "timed": {
+            "title": "Timed",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "occurrence_id",
+          "occurrence_version",
+          "series_version",
+          "title",
+          "due_local",
+          "timed",
+          "overdue",
+          "export"
+        ],
+        "title": "Candidate",
         "type": "object"
       },
       "CandidateOut": {
@@ -1974,6 +2041,89 @@
         "title": "ChatTurnResponse",
         "type": "object"
       },
+      "Check": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "write_id": {
+            "format": "uuid",
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id",
+          "write_id"
+        ],
+        "title": "Check",
+        "type": "object"
+      },
+      "ConnectionOut": {
+        "properties": {
+          "binding_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Binding Id"
+          },
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "export_list_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Export List Id"
+          },
+          "import_list_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Import List Ids",
+            "type": "array"
+          },
+          "needs_reconnect": {
+            "title": "Needs Reconnect",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "binding_id",
+          "revision",
+          "needs_reconnect",
+          "import_list_ids",
+          "export_list_id"
+        ],
+        "title": "ConnectionOut",
+        "type": "object"
+      },
       "ConnectorOut": {
         "properties": {
           "id": {
@@ -2216,6 +2366,71 @@
           "updated_at"
         ],
         "title": "ConversationOut",
+        "type": "object"
+      },
+      "Create": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "destination": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Destination",
+            "type": "string"
+          },
+          "occurrence_id": {
+            "format": "uuid",
+            "title": "Occurrence Id",
+            "type": "string"
+          },
+          "occurrence_version": {
+            "minimum": 1.0,
+            "title": "Occurrence Version",
+            "type": "integer"
+          },
+          "retry_of": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Of"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "series_version": {
+            "minimum": 1.0,
+            "title": "Series Version",
+            "type": "integer"
+          },
+          "write_id": {
+            "format": "uuid",
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id",
+          "write_id",
+          "destination",
+          "occurrence_id",
+          "occurrence_version",
+          "series_version"
+        ],
+        "title": "Create",
         "type": "object"
       },
       "CreateAndAssignIn": {
@@ -2787,6 +3002,57 @@
           "expected_revision"
         ],
         "title": "EventUpdateIn",
+        "type": "object"
+      },
+      "ExportOut": {
+        "properties": {
+          "due": {
+            "title": "Due",
+            "type": "string"
+          },
+          "gone": {
+            "default": false,
+            "title": "Gone",
+            "type": "boolean"
+          },
+          "matching_candidates": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matching Candidates"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "done",
+              "failed",
+              "unknown",
+              "not_applied"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "write_id": {
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "write_id",
+          "status",
+          "title",
+          "due"
+        ],
+        "title": "ExportOut",
         "type": "object"
       },
       "FeedInput": {
@@ -3375,6 +3641,71 @@
           "code"
         ],
         "title": "ItemProblem",
+        "type": "object"
+      },
+      "ListOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "ListOut",
+        "type": "object"
+      },
+      "Lists": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "export_list_id": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Export List Id"
+          },
+          "import_list_ids": {
+            "items": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2000,
+            "title": "Import List Ids",
+            "type": "array"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id",
+          "import_list_ids",
+          "export_list_id"
+        ],
+        "title": "Lists",
         "type": "object"
       },
       "LiveEvent": {
@@ -4782,6 +5113,50 @@
         "title": "PreferenceUpdate",
         "type": "object"
       },
+      "Preview": {
+        "properties": {
+          "binding_id": {
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "destination": {
+            "title": "Destination",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "unresolved": {
+            "items": {
+              "$ref": "#/components/schemas/ExportOut"
+            },
+            "title": "Unresolved",
+            "type": "array"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "destination",
+          "items",
+          "unresolved",
+          "complete"
+        ],
+        "title": "Preview",
+        "type": "object"
+      },
       "PreviewException": {
         "properties": {
           "local": {
@@ -5788,6 +6163,42 @@
         "title": "RegisteredToolOut",
         "type": "object"
       },
+      "RemoteTask": {
+        "properties": {
+          "completed": {
+            "title": "Completed",
+            "type": "boolean"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "due",
+          "completed"
+        ],
+        "title": "RemoteTask",
+        "type": "object"
+      },
       "RenameIn": {
         "additionalProperties": false,
         "properties": {
@@ -5824,6 +6235,21 @@
           "name"
         ],
         "title": "RenameIn",
+        "type": "object"
+      },
+      "Revision": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "Revision",
         "type": "object"
       },
       "RuleFromMessageIn": {
@@ -6432,6 +6858,28 @@
           "untrusted_messages"
         ],
         "title": "SearchResult",
+        "type": "object"
+      },
+      "Selection": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "binding_id"
+        ],
+        "title": "Selection",
         "type": "object"
       },
       "SendDraft": {
@@ -7276,6 +7724,78 @@
           "description"
         ],
         "title": "SkillWorkflowStep",
+        "type": "object"
+      },
+      "SnapshotList": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTask"
+            },
+            "title": "Tasks",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "tasks"
+        ],
+        "title": "SnapshotList",
+        "type": "object"
+      },
+      "SnapshotOut": {
+        "properties": {
+          "binding_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Binding Id"
+          },
+          "refreshed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refreshed At"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "snapshot": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotList"
+            },
+            "title": "Snapshot",
+            "type": "array"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "refreshed_at",
+          "snapshot"
+        ],
+        "title": "SnapshotOut",
         "type": "object"
       },
       "SourceOut": {
@@ -11430,6 +11950,337 @@
           }
         },
         "summary": "Chat Stream"
+      }
+    },
+    "/api/v1/google-tasks": {
+      "delete": {
+        "operationId": "google_tasks_disconnect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Selection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Disconnect"
+      },
+      "get": {
+        "operationId": "google_tasks_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get"
+      },
+      "patch": {
+        "operationId": "google_tasks_select",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Lists"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Select"
+      }
+    },
+    "/api/v1/google-tasks/authorize": {
+      "post": {
+        "operationId": "google_tasks_authorize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Authorize"
+      }
+    },
+    "/api/v1/google-tasks/callback": {
+      "get": {
+        "operationId": "google_tasks_callback",
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Callback"
+      }
+    },
+    "/api/v1/google-tasks/export": {
+      "post": {
+        "operationId": "google_tasks_export_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Create"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create"
+      }
+    },
+    "/api/v1/google-tasks/export/check": {
+      "post": {
+        "operationId": "google_tasks_export_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Check"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check"
+      }
+    },
+    "/api/v1/google-tasks/export/preview": {
+      "post": {
+        "operationId": "google_tasks_export_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Selection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview"
+      }
+    },
+    "/api/v1/google-tasks/lists": {
+      "get": {
+        "operationId": "google_tasks_lists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ListOut"
+                  },
+                  "title": "Response Google Tasks Lists",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Lists"
+      }
+    },
+    "/api/v1/google-tasks/refresh": {
+      "post": {
+        "operationId": "google_tasks_refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Selection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh"
+      }
+    },
+    "/api/v1/google-tasks/snapshot": {
+      "get": {
+        "operationId": "google_tasks_snapshot",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Snapshot"
       }
     },
     "/api/v1/mail/accounts": {

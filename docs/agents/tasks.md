@@ -102,3 +102,40 @@ the mail path, without a second effect. Mail/sending actions retain their existi
 A removed source mail is not replaced. “Weitere Aktionen → Aufgabe vorschlagen” on an open mail
 starts a new conversation with explicit mail and task account scope; mail text is not copied as a
 task description. After confirm the card invalidates the `tasks` query group.
+
+## Google Tasks connection and read-only source
+
+Settings → Tasks manages a separate OAuth grant and list selection. The API requires the bound
+Studio owner, uses a PKCE challenge and a short-lived callback cookie, and refuses a reconnect
+with another Google subject. Tokens are encrypted with a Tasks-specific workspace key.
+Disconnect clears the local grant, list selection and cached Google rows. To revoke the grant at
+Google, remove the app's access in the Google account settings.
+
+The Google source reads a separate cached snapshot of selected lists. The app reads every page,
+keeps open and completed entries including undated tasks, and excludes deleted, hidden and
+assigned tasks. A failed refresh retains the last complete snapshot. List discovery, snapshots,
+export destination reads, and export checks each allow one access-token renewal and retry the
+GET that returned `401`. A rejected refresh grant requires reconnecting. External items do not create task series or occurrences. All Google Tasks
+endpoints remain browser-only and outside the Studio HTTP import and native MCP registries.
+
+The Google export preview resumes local occurrence materialization for the next 30 days.
+It shows open overdue occurrences as unselected and marks timed occurrences as skipped.
+The owner confirms selected occurrences against a fixed destination. Export checks the
+connection and occurrence/series versions before dispatch and sends only the title and a date.
+The local export claim survives duplicate confirmations, timeout, restart and reconnection to
+the same Google account. Uncertain creates are never sent again. A definitely rejected or undispatched attempt can be
+selected again. The new confirmation names the attempt being replaced, so a delayed confirmation
+for an older attempt cannot start a write. Prior write IDs retain their original outcomes. The preview and dispatch verify the
+current name of the chosen Google list. A rename requires a fresh review. The check uses an exact Google
+task ID if one was returned. If that task is gone, the check records the export as done with a
+marker that the remote task no longer exists. When the whole response was lost, a title/date match does not
+establish which client created it, so the result stays unconfirmed. Google edits, completion
+and deletion never update local occurrences. The insert rechecks token lifetime immediately before the POST.
+A refused insert or an insert whose connection never opened can be confirmed again. A write
+timeout while sending or waiting for the response leaves the outcome
+uncertain. A normal local refresh with the current completion cursor reuses a longer horizon
+already covered by an export preview. On downgrade of revision `2d8c225427e2`, PostgreSQL keeps
+the latest export claim for the previous schema and archives superseded attempts. Re-upgrade
+restores those write IDs and their recorded outcomes. Rolling back past the export feature
+removes both the live claims and archived attempts. Already materialized one-off occurrences
+are read from the local task index without using the preview's preparation budget.

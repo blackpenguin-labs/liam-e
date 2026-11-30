@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
+import { GoogleTasksSettings } from '../settings/GoogleTasksSettings'
 import { TasksPage } from './TasksPage'
 import { Route as TasksRoute } from '../routes/_app/tasks'
 import { TaskDetail } from './TaskDetail'
@@ -17,12 +18,17 @@ const archived = { ...active, id: 'archived', title: 'Archiviert und fällig', a
 const occurrence = { id: 'occ', series_id: 'archived', revision_id: 'rev', occurrence_key: today, due_local: today, due_at: null, status: 'open', version: 1 }
 const windowData = { due_from: today, due_to: today }
 let requests: { path: string; search: string; method: string; body?: unknown }[] = []
-function setup(detail = false, activeDetail = false, incomplete = false, path = '/tasks', reconcile?: (request: Request) => Promise<Response>) {
+function setup(detail = false, activeDetail = false, incomplete = false, path = '/tasks', reconcile?: (request: Request) => Promise<Response>, google?: (request: Request) => Response, createTask?: () => Response) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   requests = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init), url = new URL(req.url)
     requests.push({ path: url.pathname, search: url.search, method: req.method, body: ['POST', 'PATCH', 'DELETE'].includes(req.method) ? await req.clone().json() : undefined })
+    if (url.pathname.includes('/google-tasks')) return google?.(req) ?? Response.json({}, { status: 403 })
+    if (createTask && req.method === 'POST') {
+      if (url.pathname === '/api/v1/tasks/preview') return Response.json({ occurrences: [today], exceptions: [], complete: true })
+      if (url.pathname === '/api/v1/tasks') return createTask()
+    }
     if (url.pathname.endsWith('/reconcile')) return reconcile ? reconcile(req) : Response.json({ revision_id: 'rev', cursor: 'cursor', target: '2027-01-01T00:00:00Z', complete: true })
     if (url.pathname.endsWith('/complete') || req.method === 'PATCH' || req.method === 'DELETE') return Response.json({ detail: { code: 'task_version_conflict' } }, { status: 409 })
     if (url.pathname.endsWith('/accounts')) return Response.json([{ id: accountId, email_address: 'mail@example.org' }])
@@ -35,11 +41,12 @@ function setup(detail = false, activeDetail = false, incomplete = false, path = 
     if (url.pathname.endsWith('/tasks/archived')) return Response.json({ window: windowData, series: { ...(activeDetail ? { ...active, id: 'archived' } : archived), complete: !incomplete }, occurrences: { items: [occurrence], next_cursor: null } })
     return Response.json({ window: windowData, items: url.searchParams.get('status') === 'archived' ? [{ ...archived, complete: !incomplete }] : [{ ...active, complete: !incomplete }, archived], next_cursor: null })
   }) as typeof fetch
-  const query = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: google ? 60_000 : 0 }, mutations: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
   const tasks = createRoute({ getParentRoute: () => root, path: '/tasks', validateSearch: TasksRoute.options.validateSearch, component: () => detail ? <TaskDetail id="archived" /> : <TasksPage /> })
   const other = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <p>Other page</p> })
-  const router = createRouter({ routeTree: root.addChildren([tasks, other]), history: createMemoryHistory({ initialEntries: [path] }) })
+  const settings = createRoute({ getParentRoute: () => root, path: '/settings/tasks', component: () => <GoogleTasksSettings /> })
+  const router = createRouter({ routeTree: root.addChildren([tasks, other, settings]), history: createMemoryHistory({ initialEntries: [path] }) })
   const view = render(<RouterProvider router={router} />)
   return { router, view, query }
 }
@@ -279,4 +286,225 @@ test('the page follows the shared layout: page title, status filter as pressed c
     expect(chip.getAttribute('aria-pressed')).toBe(pressed)
   }
   for (const name of ['Aufgabe anlegen', 'Früherer Zeitraum']) expect(screen.getByRole('button', { name }).parentElement!.className).toBe('le-tasks-controls')
+})
+
+const googleConnection = {
+  configured: true, binding_id: 'binding', revision: 2, needs_reconnect: false,
+  import_list_ids: ['selected'], export_list_id: 'target',
+}
+const googleSnapshot = {
+  binding_id: 'binding', revision: 2, refreshed_at: null,
+  snapshot: [{ id: 'selected', title: 'Beispielliste', tasks: [
+    { id: 'undated', title: 'Gelesene externe Aufgabe', due: null, completed: false },
+  ] }],
+}
+
+test('Google source keeps undated tasks visible when refresh fails', async () => {
+  setup(false, false, false, '/tasks?source=google', undefined, request => {
+    if (request.method === 'POST') return Response.json({}, { status: 503 })
+    if (request.url.endsWith('/snapshot')) return Response.json(googleSnapshot)
+    return Response.json(googleConnection)
+  })
+  expect(await screen.findByText('Gelesene externe Aufgabe')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Ohne Datum' })).toBeTruthy()
+  await screen.findByText(/Der letzte vollständige Stand bleibt sichtbar/)
+  expect(screen.getByText('Gelesene externe Aufgabe')).toBeTruthy()
+  expect(requests.filter(request => request.path.endsWith('/snapshot'))).toHaveLength(1)
+  expect(requests.some(request => request.method === 'POST' && request.path.endsWith('/google-tasks/refresh'))).toBe(true)
+  expect(requests.some(request => request.path.endsWith('/reconcile'))).toBe(false)
+})
+
+test('a direct Google source link shows connection failure and offers retry', async () => {
+  let available = false
+  setup(false, false, false, '/tasks?source=google', undefined, request => {
+    if (!available) return Response.json({}, { status: 503 })
+    if (request.url.endsWith('/snapshot') || request.url.endsWith('/refresh')) return Response.json(googleSnapshot)
+    return Response.json(googleConnection)
+  })
+  await screen.findByText(/antwortet gerade nicht/)
+  expect(screen.queryByText('Keine Google-Aufgaben vorhanden.')).toBeNull()
+  expect(requests.some(request => request.path.endsWith('/snapshot'))).toBe(false)
+  available = true
+  fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' }))
+  expect(await screen.findByText('Gelesene externe Aufgabe')).toBeTruthy()
+})
+
+test('local Tasks loads connection metadata without loading the Google snapshot', async () => {
+  setup(false, false, false, '/tasks', undefined, () => Response.json(googleConnection))
+  await screen.findByRole('button', { name: 'Google-Übertragung ansehen' })
+  expect(requests.some(request => request.path.endsWith('/snapshot') || request.path.endsWith('/refresh'))).toBe(false)
+})
+
+test('export preview excludes timed and defaults overdue to unselected before confirmation', async () => {
+  setup(false, false, false, '/tasks', undefined, request => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: [
+        { occurrence_id: 'today', occurrence_version: 1, series_version: 1, title: 'Heute fällig', due_local: today, overdue: false, timed: false, export: null },
+        { occurrence_id: 'past', occurrence_version: 1, series_version: 1, title: 'Zu spät', due_local: today, overdue: true, timed: false, export: null },
+        { occurrence_id: 'timed', occurrence_version: 1, series_version: 1, title: 'Mit Zeit', due_local: `${today}T12:00:00`, overdue: false, timed: true, export: null },
+      ],
+    })
+    if (path.endsWith('/check')) return Response.json({
+      write_id: 'write', title: 'Heute fällig', due: today, status: 'unknown', matching_candidates: 1,
+    })
+    if (path.endsWith('/export')) return Response.json({
+      write_id: 'write', title: 'Heute fällig', due: today, status: 'unknown',
+    })
+    return Response.json({
+      configured: true, binding_id: 'binding', revision: 2, needs_reconnect: false,
+      import_list_ids: [], export_list_id: 'target', refreshed_at: null, snapshot: [],
+    })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  expect(await screen.findByText('Aufgaben mit Uhrzeit werden ausgelassen')).toBeTruthy()
+  expect((screen.getByRole('checkbox', { name: /Heute fällig/ }) as HTMLInputElement).checked).toBe(true)
+  expect((screen.getByRole('checkbox', { name: /Zu spät/ }) as HTMLInputElement).checked).toBe(false)
+  expect(screen.queryByRole('checkbox', { name: /Mit Zeit/ })).toBeNull()
+  expect(requests.some(entry => entry.path.endsWith('/export'))).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: '1 übertragen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Übertragung prüfen' }))
+  await screen.findByText(/Ohne eindeutige Zuordnung/)
+  expect(requests.filter(entry => entry.path.endsWith('/export')).map(entry => entry.body)).toMatchObject([
+    { binding_id: 'binding', revision: 2, destination: 'Beispielliste', occurrence_id: 'today', occurrence_version: 1, series_version: 1 },
+  ])
+  expect(requests.filter(entry => entry.path.endsWith('/export/check'))).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  await screen.findByText(/Ohne eindeutige Zuordnung/)
+  expect(screen.queryByRole('checkbox', { name: /Heute fällig/ })).toBeNull()
+  expect(requests.filter(entry => entry.path.endsWith('/preview'))).toHaveLength(1)
+})
+
+test('a definite export failure can be selected for a fresh confirmation', async () => {
+  setup(false, false, false, '/tasks', undefined, request => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: [
+        { occurrence_id: 'retry', occurrence_version: 2, series_version: 3, title: 'Erneut versuchen', due_local: today,
+          overdue: false, timed: false, export: { write_id: 'refused', title: 'Erneut versuchen', due: today, status: 'not_applied' } },
+        { occurrence_id: 'unknown', occurrence_version: 1, series_version: 1, title: 'Noch ungeklärt', due_local: today,
+          overdue: false, timed: false, export: { write_id: 'uncertain', title: 'Noch ungeklärt', due: today, status: 'unknown' } },
+      ],
+    })
+    if (path.endsWith('/export')) return Response.json({
+      write_id: 'retried', title: 'Erneut versuchen', due: today, status: 'done',
+    })
+    return Response.json({
+      configured: true, binding_id: 'binding', revision: 2, needs_reconnect: false,
+      import_list_ids: [], export_list_id: 'target', refreshed_at: null, snapshot: [],
+    })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  const checkbox = await screen.findByRole<HTMLInputElement>('checkbox', { name: /Erneut versuchen/ })
+  expect(checkbox.checked).toBe(false)
+  expect(screen.queryByRole('checkbox', { name: /Noch ungeklärt/ })).toBeNull()
+  expect(requests.some(entry => entry.path.endsWith('/export'))).toBe(false)
+  fireEvent.click(checkbox)
+  fireEvent.click(screen.getByRole('button', { name: '1 übertragen' }))
+  await screen.findByText(/Erneut versuchen.*Übertragen/)
+  const attempts = requests.filter(entry => entry.path.endsWith('/export'))
+  expect(attempts.map(entry => entry.body)).toMatchObject([
+    { retry_of: 'refused', occurrence_id: 'retry', occurrence_version: 2, series_version: 3 },
+  ])
+  expect((attempts[0]?.body as { write_id: string }).write_id).not.toBe('refused')
+  expect(screen.queryByText(/Erneut versuchen.*Nicht übertragen/)).toBeNull()
+})
+
+test('a connection change disables an open confirmation and preserves its exclusions', async () => {
+  let revision = 2
+  const { query } = setup(false, false, false, '/tasks', undefined, request => {
+    if (request.url.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision, destination: 'Beispielliste', unresolved: [],
+      items: ['Erste Aufgabe', 'Zweite Aufgabe'].map((title, index) => ({
+        occurrence_id: String(index), occurrence_version: 1, series_version: 1, title,
+        due_local: today, overdue: false, timed: false, export: null,
+      })),
+    })
+    return Response.json({ ...googleConnection, revision })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: /Zweite Aufgabe/ }))
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: /Zweite Aufgabe/ }).checked).toBe(false)
+  revision = 3
+  await act(() => query.invalidateQueries({ queryKey: ['google-tasks', 'connection'] }))
+  await screen.findByText(/Schließe die Vorschau/)
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: '1 übertragen' }).disabled).toBe(true)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: /Zweite Aufgabe/ }).checked).toBe(false)
+  expect(requests.filter(entry => entry.path.endsWith('/preview'))).toHaveLength(1)
+  expect(requests.some(entry => entry.path.endsWith('/export'))).toBe(false)
+})
+
+
+test('saving a different export destination drops deleted imports and keeps available imports', async () => {
+  setup(false, false, false, '/settings/tasks', undefined, request => {
+    if (request.url.endsWith('/lists')) return Response.json([
+      { id: 'selected', title: 'Beispielliste' }, { id: 'new-target', title: 'Neue Liste' },
+    ])
+    if (request.method === 'PATCH') return Response.json({ ...googleConnection, revision: 3, export_list_id: 'new-target' })
+    return Response.json({ ...googleConnection, import_list_ids: ['deleted-list', 'selected'] })
+  })
+  expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Beispielliste' })).checked).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Liste für Übertragungen' }))
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Neue Liste' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  await screen.findByText('Gespeichert.')
+  expect(requests.find(request => request.method === 'PATCH')?.body).toMatchObject({
+    import_list_ids: ['selected'], export_list_id: 'new-target',
+  })
+})
+
+test('creating a local task refreshes a recently closed export preview', async () => {
+  let created = false
+  setup(false, false, false, '/tasks', undefined, request => {
+    if (request.url.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: created ? [{
+        occurrence_id: 'new-task', occurrence_version: 1, series_version: 1, title: 'Neue lokale Aufgabe',
+        due_local: today, overdue: false, timed: false, export: null,
+      }] : [],
+    })
+    return Response.json(googleConnection)
+  }, () => {
+    created = true
+    return Response.json(active)
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  await screen.findByText('Keine offenen Aufgaben für diese Übertragung.')
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Aufgabe anlegen' }))
+  fireEvent.change(screen.getByLabelText('Titel'), { target: { value: 'Neue lokale Aufgabe' } })
+  fireEvent.change(screen.getByLabelText('Erstes Datum'), { target: { value: today } })
+  const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Aufgabe speichern' })
+  await waitFor(() => expect(save.disabled).toBe(false))
+  fireEvent.click(save)
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  await screen.findByRole('checkbox', { name: /Neue lokale Aufgabe/ })
+  expect(requests.filter(entry => entry.path.endsWith('/google-tasks/export/preview'))).toHaveLength(2)
+})
+
+
+test('a checked export that is gone shows why and stays ineligible for export', async () => {
+  setup(false, false, false, '/tasks', undefined, request => {
+    if (request.url.endsWith('/preview')) return Response.json({
+      complete: true, binding_id: 'binding', revision: 2, destination: 'Beispielliste', unresolved: [],
+      items: [{
+        occurrence_id: 'gone-task', occurrence_version: 1, series_version: 1, title: 'Beispielaufgabe',
+        due_local: today, overdue: false, timed: false,
+        export: { write_id: 'checked', title: 'Beispielaufgabe', due: today, status: 'unknown' },
+      }],
+    })
+    if (request.url.endsWith('/check')) return Response.json({
+      write_id: 'checked', title: 'Beispielaufgabe', due: today, status: 'done', gone: true,
+    })
+    return Response.json(googleConnection)
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Google-Übertragung ansehen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Übertragung prüfen' }))
+  await screen.findByText(/Nicht mehr in der Google-Liste/)
+  expect(screen.queryByRole('checkbox', { name: /Beispielaufgabe/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Übertragung prüfen' })).toBeNull()
+  expect(requests.filter(entry => entry.path.endsWith('/export'))).toHaveLength(0)
 })

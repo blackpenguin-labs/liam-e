@@ -38,3 +38,9 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `mcp_settings` — installation-wide MCP read account grant (#36): `owner_scope` (`installation`) as key, `account_ids` (JSON array, server default `[]`), and `version` (starts at 1). Missing rows default to an empty grant without inserting a row; `mail_account.delete_account` removes a deleted account's ID in the same grant-locked transaction ([agent-read-facade.md](agent-read-facade.md)).
 
 The list covers every table in `packages/py/db/src/db/models/`, which holds one model per table and stays the authoritative set. Add an entry here with every new table.
+
+- `google_tasks_connection` — singleton owner connection with a bound Google subject, separately
+  encrypted grant, revision, selected lists, reconnection status and last complete read-only snapshot.
+- `google_task_export` — durable export attempt keyed by write ID, unique per Google account, selected destination, local occurrence and attempt.
+  Each occurrence can have at most one dispatched, uncertain, or completed attempt that can still block a replay. Stores the confirmed title and date, task versions,
+  fixed status and a Google task ID only when received. No token or mail reference.

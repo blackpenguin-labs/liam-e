@@ -88,13 +88,21 @@ async def reconcile_batch(
     position = _position(cursor, revision_id, revision.reconcile_target)
     completed = position is not None and position.startswith('done')
     if revision.reconcile_target != target:
-        if not completed or target_dt <= datetime.fromisoformat(revision.reconcile_target):
+        if not completed:
             raise ReconcileConflict('stale target')
-        revision.reconcile_target = target
-        # New completion tokens retain the last examined position. Older tokens
-        # replay from DTSTART once, with uniqueness preserving all existing rows.
-        position = position.removeprefix('done:rfc5545:') if position.startswith('done:rfc5545:') else None
-        position = position or None
+        covered = datetime.fromisoformat(revision.reconcile_target)
+        if target_dt <= covered:
+            # Keep the already covered horizon. Legacy COUNT runs still need the
+            # existing replay below before they can be treated as complete.
+            if position.startswith('done:rfc5545:'):
+                return cursor, True
+            target_dt, target = covered, revision.reconcile_target
+        else:
+            revision.reconcile_target = target
+            # New completion tokens retain the last examined position. Older tokens
+            # replay from DTSTART once, with uniqueness preserving all existing rows.
+            position = position.removeprefix('done:rfc5545:') if position.startswith('done:rfc5545:') else None
+            position = position or None
     elif position is not None and position.startswith('done:rfc5545'):
         return cursor, True
     if position == 'done':
