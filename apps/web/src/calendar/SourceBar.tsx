@@ -16,8 +16,9 @@ export function SourceBar({ sources, selected, onToggle, from, to, compact = fal
   </>
 }
 // Paused, failing, old or uncovered calendars collapse into one closed line, in the grid and in the list.
-export function SourceIssues({ sources, from, to }: { sources: SourceOut[]; from: string; to: string }) {
+// Without a valid range only each calendar's own state counts: coverage needs dates to check.
+export function SourceIssues({ sources, from, to }: { sources: SourceOut[]; from?: string; to?: string }) {
   const { texts } = useI18n()
-  const issues = sources.filter(s => !s.is_active || !!s.last_error || oldSource(s) || !covers(s, from, to))
+  const issues = sources.filter(s => !s.is_active || !!s.last_error || s.incomplete || oldSource(s) || (from && to ? !covers(s, from, to) : false))
   return issues.length > 0 && <details className="le-calendar-issues"><summary>{texts.calendar.sourceDetails} ({issues.length})</summary>{issues.map(s => <SourceStatus key={s.id} source={s} from={from} to={to} />)}</details>
 }

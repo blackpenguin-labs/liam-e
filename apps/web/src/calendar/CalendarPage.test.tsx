@@ -91,6 +91,30 @@ test('appointments come first; the calendars’ state waits below them in one cl
   expect(details.textContent).toContain(de.calendar.incomplete)
 })
 
+test('an invalid range keeps the calendars’ own state but checks no coverage (#220)', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  renderAgenda([{ ...coveredSource(), id: 'broken', name: 'Feed', last_error: 'sync_failed' }, coveredSource()])
+  const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
+  fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
+  expect(screen.getByText(de.calendar.range)).toBeTruthy()
+  const details = document.querySelector<HTMLDetailsElement>('details.le-calendar-issues')!
+  // Only the calendar with an error counts; the healthy one is not called uncovered for the invalid dates.
+  expect(details.querySelector('summary')?.textContent).toBe(`${de.calendar.sourceDetails} (1)`)
+  expect(details.textContent).toContain(de.calendar.googleProviderError)
+  expect(details.textContent).not.toContain(de.calendar.uncovered)
+})
+
+test('a healthy calendar shows no state line, with a valid or an invalid range', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  renderAgenda()
+  const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
+  await waitFor(() => expect(sdk.calendarOccurrencesList).toHaveBeenCalled())
+  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+  fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
+  expect(screen.getByText(de.calendar.range)).toBeTruthy()
+  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+})
+
 test('an empty first page with a cursor does not claim there are no events', async () => {
   const occurrences = spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: 'test-only-next' } } as never)
   renderAgenda()

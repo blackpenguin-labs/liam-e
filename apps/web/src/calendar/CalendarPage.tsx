@@ -133,6 +133,6 @@ export function CalendarAgenda() {
       {page.hasNextPage && <Button variant="secondary" disabled={page.isFetching || page.isPlaceholderData} onClick={() => { void page.fetchNextPage() }}>{texts.calendar.more}</Button>}
     </>}
     {/* Appointments first (#220): the calendars' state waits below them in one closed line. */}
-    {valid && <SourceIssues sources={visibleSources?.filter(s => !s.is_active || !sourceId || s.id === sourceId) ?? []} from={from} to={to} />}
+    <SourceIssues sources={visibleSources?.filter(s => !s.is_active || !sourceId || s.id === sourceId) ?? []} from={valid ? from : undefined} to={valid ? to : undefined} />
   </section>
 }

@@ -536,7 +536,8 @@ Quoted German labels in this section are UI text.
   anzeigen“. In „Liste“ the toolbar keeps only „Neuer Termin“ and the view switch: the list has its
   own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page. „Bis“ names the
   last day shown. The appointments come first; „Kalenderstand anzeigen“ follows them, closed, and a
-  refresh result names its calendar.
+  refresh result names its calendar. With an invalid range the line stays and counts only each
+  calendar's own state (paused, error, incomplete, old), never coverage of the invalid dates.
 - On `mobile` the header names the page, so the calendar shows no title of its own. The toolbar has
   two rows: the short period („Mi., 18. Nov.“; the month keeps its year) with previous, next and
   „Heute“; then the view switch, „Neuer Termin“ as `calendar-plus` (only with a writable calendar)
@@ -608,7 +609,8 @@ Quoted German labels in this section are UI text.
   („Stand 08:57“, the mail count, the connection) and „Weitere Aktionen“ with „Abrufen“ (disabled
   with „Wird gerade abgerufen“ while it runs), „Umbenennen“, „Erneut anmelden“ and „Entfernen“
   (with its dialog). An account that needs a new sign-in shows „Erneut anmelden“ as a secondary
-  button beside the menu and leaves it out of the menu. Below 640 px „Weitere Aktionen“ stays top
+  button beside the menu and leaves it out of the menu; its „Abrufen“ stays disabled with „Erst nach
+  einer neuen Anmeldung möglich“. Below 640 px „Weitere Aktionen“ stays top
   right; only a row with that button moves its actions below the content.
 - Provider limits wait in a closed disclosure inside the affected row („Was über den
   Gmail-Connector geht“); a paused permission stays an open notice with „Mail-Aktionen erneut
