@@ -113,12 +113,14 @@ async def test_stream_disconnect_marks_answer_stopped(store, monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('voice_response', [False, True])
 @pytest.mark.parametrize('status, code', [(401, 'model_access'), (402, 'model_access'), (403, 'model_access'), (502, 'model_unavailable')])
-async def test_stream_names_a_model_access_error_in_its_error_event(store, monkeypatch, status, code):
+async def test_stream_names_a_model_access_error_in_its_error_event(store, monkeypatch, status, code, voice_response):
     from api.routers.api.v1.chat.stream import sse_frames
     from test_chat_agent import PROVIDER_TEXT, http_error
     monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[http_error(status)]))
-    frames = [frame async for frame in sse_frames(agent.run_turn_events(conversation_id=None, text='Hallo'), AsyncMock(return_value=False))]
+    turn = agent.run_turn_events(conversation_id=None, text='Hallo', voice_response=voice_response)
+    frames = [frame async for frame in sse_frames(turn, AsyncMock(return_value=False))]
     assert 'event: error' in frames[-1]
     assert json.loads(frames[-1].split('data:', 1)[1]) == {'event': 'error', 'code': code}
     assert not any(PROVIDER_TEXT in frame for frame in frames)

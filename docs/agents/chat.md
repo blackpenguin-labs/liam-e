@@ -27,7 +27,10 @@ A failed model call ends the turn with `model_access` when the model API answers
 (a retry cannot help until access or credit is restored in the Mistral account; the web offers no
 retry) and with `model_unavailable` otherwise; `POST /api/v1/chat` answers both with 503. The log
 names only the exception class and HTTP status (`api.mail.chat_client.status_code`, shared with
-insights).
+insights). Only the model call itself (starting the stream and reading it, `_model_deltas` in
+`api/mail/agent.py`) maps to these codes (#225); an error in the turn's own steps around it (tool
+schemas, the client, revocation checks) ends the turn as `internal`, keeps partial text as stopped
+and logs only the class. The live voice turn forwards the same codes and sends nothing after them.
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
 

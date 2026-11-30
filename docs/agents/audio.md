@@ -39,7 +39,8 @@ browser-supplied speech text is never accepted. STT receives the effective local
 audio; the speech voice and pace are fixed for each turn. Content-free timings contain no text or
 identifiers; only recognized public model IDs enter timing logs. Scope and the live window are rechecked
 during synthesis and while playback is outstanding. The socket stays open until playback finishes
-or the turn is stopped, disconnected or revoked. A stopped assistant fragment is not fed back into
+or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
+reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225). A stopped assistant fragment is not fed back into
 the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
 `ui_settings.voice_model` is revision guarded and defaults to `chat`. A separately selected model
 must be available and support chat tools; if it later becomes unavailable or cannot be verified,

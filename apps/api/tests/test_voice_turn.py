@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from api.audio import voice_turn
-from api.mail.chat_events import StartEvent, DeltaEvent, DoneEvent
+from api.mail.chat_events import StartEvent, DeltaEvent, DoneEvent, ErrorEvent
 
 pytestmark = pytest.mark.anyio
 
@@ -172,6 +172,25 @@ async def test_revocation_after_audio_is_sent_prevents_done_until_playback(monke
     assert event == {'event': 'error', 'code': 'context_revoked'}
     await asyncio.wait_for(task, 1)
     assert not any(e['event'] == 'done' for e in output)
+
+
+@pytest.mark.parametrize('ending', [ErrorEvent(code='model_access'), ErrorEvent(code='model_unavailable'), DoneEvent(conversation_id='c', message_id='m', stopped=True)])
+async def test_the_chats_own_last_event_ends_the_turn_without_a_revocation(monkeypatch, ending):
+    """A chat error or a stopped reply is the turn's last event (#225); `context_revoked` is only
+    for a real revocation, which the guard detects."""
+    @asynccontextmanager
+    async def provider(kind, **kwargs): yield object()
+    monkeypatch.setattr(voice_turn, 'mistral_live', provider)
+    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
+    async def events():
+        yield StartEvent(conversation_id='c', user_message_id='u', model='test')
+        yield ending
+    socket = Socket()
+    await asyncio.wait_for(voice_turn.run_voice_turn(socket, events(), 'context'), 1)
+    output = []
+    while not socket.output.empty(): output.append(await socket.output.get())
+    assert output == [{'event': 'start', 'conversation_id': 'c', 'user_message_id': 'u', 'model': 'test'}, ending.model_dump(mode='json')]
 
 
 async def test_provider_401_marks_speech_failure_terminal_without_losing_text(monkeypatch):

@@ -197,7 +197,7 @@ async def test_a_job_stopped_by_an_access_error_resumes_its_batch_after_the_paus
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("error", [http_error(429), http_error(503), httpx2.ReadTimeout("timed out")])
+@pytest.mark.parametrize("error", [http_error(429), http_error(500), http_error(503), httpx2.ReadTimeout("timed out")])
 async def test_a_transient_model_error_keeps_the_normal_retry_path(fake_store, model, one_mail_unread, error):
     now = datetime.now(UTC) + timedelta(seconds=1)
     verified = insight_job(fake_store, "verified_insights")
@@ -365,12 +365,18 @@ def test_on_demand_insight_names_a_model_access_error(client, model, one_mail, c
     assert insights.access_paused()
 
 
-@pytest.mark.parametrize("status", (429, 500, 503))
-def test_on_demand_insight_keeps_the_transient_answer_for_other_model_errors(client, model, one_mail, caplog, status):
-    model.responses.append(http_error(status))
+@pytest.mark.parametrize("error, logged", [
+    (http_error(429), "SDKError status=429"),
+    (http_error(500), "SDKError status=500"),
+    (http_error(503), "SDKError status=503"),
+    (httpx2.ReadTimeout("timed out"), "ReadTimeout status=none"),
+])
+def test_on_demand_insight_keeps_the_transient_answer_for_other_model_errors(client, model, one_mail, caplog, error, logged):
+    model.responses.append(error)
     with caplog.at_level(logging.INFO):
         response = client.get("/api/v1/mail/messages/m1/insight")
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "insight_unavailable"
-    assert f"Insight failed: SDKError status={status}" in caplog.text
+    assert f"Insight failed: {logged}" in caplog.text
+    assert PROVIDER_TEXT not in caplog.text and PROVIDER_TEXT not in response.text
     assert not insights.access_paused()

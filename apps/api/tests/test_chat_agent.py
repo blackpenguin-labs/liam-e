@@ -412,6 +412,69 @@ async def test_post_names_a_model_access_error(store, monkeypatch, status, code)
     assert [r.role for r in store.rows] == ['user']
 
 
+@pytest.mark.parametrize('step', ['tools', 'client', 'live_before_call', 'live_in_stream'])
+async def test_an_error_in_the_turns_own_steps_stays_internal(store, monkeypatch, caplog, step):
+    """Only the model call names the model (#225): tool schemas, the client and the revocation
+    checks around the call are this app's own steps, so their errors end the turn as `internal`."""
+    from api.audio.metrics import VoiceMetrics
+    failure = RuntimeError(PROVIDER_TEXT)
+    # Ten deltas reach the revocation check inside the stream (every REVOCATION_DELTA_INTERVAL).
+    fake = FakeMistral(streams=[['Anfang'] + ['.'] * (agent.REVOCATION_DELTA_INTERVAL - 1)])
+    monkeypatch.setattr(agent, 'mistral_client', Mock(side_effect=failure) if step == 'client' else lambda: fake)
+    if step == 'tools':
+        monkeypatch.setattr(agent, 'tools_for_context', Mock(side_effect=failure))
+    if step == 'live_before_call':
+        monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(side_effect=[True, failure]))
+    if step == 'live_in_stream':
+        monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(side_effect=[True, True, failure]))
+    metrics = VoiceMetrics()
+    with caplog.at_level(logging.INFO, logger='api.mail.agent'):
+        events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo', voice_metrics=metrics)]
+    assert events[-1].event == 'error' and events[-1].code == 'internal'
+    assert 'Chat model call failed' not in caplog.text
+    assert 'RuntimeError' in caplog.text and PROVIDER_TEXT not in caplog.text and 'Hallo' not in caplog.text
+    assert metrics.model_started is None
+    if step == 'live_in_stream':
+        assert len(fake.requests) == 1
+        assert store.rows[-1].role == 'assistant' and store.rows[-1].stopped and store.rows[-1].content.startswith('Anfang')
+        assert metrics.model_ms > 0
+    else:
+        assert fake.requests == [] and [r.role for r in store.rows] == ['user']
+        assert metrics.model_ms == 0
+
+
+@pytest.mark.parametrize('error, code', [
+    (http_error(401), 'model_access'), (http_error(402), 'model_access'), (http_error(403), 'model_access'),
+    (http_error(503), 'model_unavailable'), (TimeoutError(), 'model_unavailable'),
+])
+async def test_live_voice_turn_names_a_failed_model_call_and_ends_with_it(store, monkeypatch, error, code):
+    """The live voice bridge forwards the agent's own code and sends nothing after it (#225)."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from api.audio import voice_turn
+    from api.audio.metrics import VoiceMetrics
+
+    class Socket:
+        def __init__(self): self.output = []
+        async def send_json(self, value): self.output.append(value)
+        async def receive_json(self): await asyncio.Future()
+
+    @asynccontextmanager
+    async def speech(kind, **kwargs): yield NS()
+    monkeypatch.setattr(voice_turn, 'mistral_live', speech)
+    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[error]))
+    metrics = VoiceMetrics()
+    events = agent.run_turn_events(conversation_id=None, text='Hallo', voice_response=True, live_voice_turn=True, voice_metrics=metrics)
+    socket = Socket()
+    await asyncio.wait_for(voice_turn.run_voice_turn(socket, events, 'test-context', metrics=metrics), 2)
+    assert [item for item in socket.output if item['event'] == 'error'] == [{'event': 'error', 'code': code}]
+    assert socket.output[-1] == {'event': 'error', 'code': code}
+    assert PROVIDER_TEXT not in json.dumps(socket.output)
+    assert metrics.model_started is None and metrics.logged
+    assert [r.role for r in store.rows] == ['user']
+
+
 def sdk_delta(*calls):
     return NS(data=NS(choices=[NS(delta=DeltaMessage(tool_calls=list(calls)))]))
 

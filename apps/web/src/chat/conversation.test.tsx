@@ -359,6 +359,40 @@ for (const [code, action] of [
   } finally { globalThis.WebSocket = originalSocket }
 })
 
+test.each([
+  ['de', 'model_access', false],
+  ['en', 'model_access', false],
+  ['de', 'model_unavailable', true],
+  ['en', 'model_unavailable', true],
+] as const)('a %s voice turn ending in %s names its cause and offers a retry only when one can help', async (locale, code, retry) => {
+  const texts = locale === 'de' ? de : en
+  const originalSocket = globalThis.WebSocket
+  let socket!: FakeSocket
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1
+    onopen?: () => void; onmessage?: (event: { data: string }) => void; onclose?: () => void; onerror?: () => void
+    constructor() { socket = this; queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+    emit(value: object) { this.onmessage?.({ data: JSON.stringify(value) }) }
+  }
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
+  try {
+    setup('/chat/c', false, null, true, locale)
+    await screen.findByPlaceholderText(texts.chat.placeholder)
+    fireEvent.click(screen.getByRole('button', { name: 'Test voice turn' }))
+    await waitFor(() => expect(socket).toBeDefined())
+    await act(async () => {
+      socket.emit({ event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm' })
+      socket.emit({ event: 'error', code })
+    })
+    const notice = (await screen.findByText(texts.errors[code])).closest('[role="alert"]') as HTMLElement
+    expect(within(notice).queryByRole('button', { name: texts.chat.retry }) !== null).toBe(retry)
+    expect(screen.queryByRole('button', { name: texts.chat.retry }) !== null).toBe(retry)
+    if (!retry) expect(notice.textContent).not.toMatch(/Versuch es gleich|Try again in a moment/u)
+  } finally { globalThis.WebSocket = originalSocket }
+})
+
 test('account change in a conversation offers a new conversation instead of a retry', async () => {
   const { router } = setup('/chat/c', false, 'a')
   globalThis.fetch = (() => Promise.resolve(new Response(JSON.stringify({ detail: { code: 'conversation_scope_change_requires_new' } }), { status: 409 }))) as unknown as typeof fetch
