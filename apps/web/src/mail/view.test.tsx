@@ -44,7 +44,7 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const index = createRoute({ getParentRoute: () => inbox, path: '/', component: () => <div>Inbox index</div> })
   const detail = createRoute({ getParentRoute: () => inbox, path: '$messageId', component: () => { const { messageId } = useParams({ strict: false }) as { messageId: string }; return <MailView id={messageId} /> } })
   const home = createRoute({ getParentRoute: () => root, path: '/', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Home</div> })
-  const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Rule editor</div> })
+  const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules/new', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Rule editor</div> })
   const chat = createRoute({ getParentRoute: () => root, path: '/chat/$conversationId', component: () => <div>Chat</div> })
   const accounts = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <div>Accounts</div> })
   const router = createRouter({ routeTree: root.addChildren([home, inbox.addChildren([index, detail]), chat, rules, accounts]), history: createMemoryHistory({ initialEntries: [path] }) })
@@ -78,7 +78,7 @@ test('opened mail creates a label only after save and opens a source-bound rule 
   expect(action).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen' }))
   fireEvent.click(screen.getByRole('menuitem', { name: 'Regel aus dieser Mail erstellen' }))
-  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/new'))
   expect(router.state.location.search).toMatchObject({ source_mail: 'm1' })
 })
 

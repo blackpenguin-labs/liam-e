@@ -751,7 +751,17 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   and next controls. Changing a search or filter returns to the first page; deletion cannot leave
   the user on an invalid page. Empty inventories and searches with no matches have distinct text.
 - `/settings/rules` manages ordered, versioned rules with account, sender, domain, subject and
-  recipient conditions. Each rule can select up to 20 labels using clearly labelled checkboxes;
+  recipient conditions. The list comes first: the heading with the primary „Regel anlegen“, the note
+  on execution delay, then one `surface-soft` row per rule with its name, an „Aktiv“ or „Pausiert“
+  tag, the conditions, targets and stored order. The whole row opens the rule's editor (the name's
+  link stretches over it and names the tag and summary as its description); the row's „Weitere
+  Aktionen“ (`more-horizontal`, above the link) holds „Auf vorhandene Mails anwenden“, „Letzte
+  Ausführungen“ and „Regel löschen“. The editor is its own view: `/settings/rules/new` („Neue
+  Regel“) and `/settings/rules/$ruleId` („Regel bearbeiten“), with „Zurück“ to the list (§7.3). Its
+  toggles are switches (§6) and it keeps its own buttons, „Regel anlegen“ or „Speichern“,
+  „Vorschau“ and the ghost „Abbrechen“. Saving and „Abbrechen“ return to the list without asking;
+  every other way out of a changed draft asks first, and opening a saved rule without changing it is
+  no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels using clearly labelled checkboxes;
   label-group hint is linked as its accessible description; long names wrap without horizontal
   overflow, focus rings have space and label prefixes stay with names. Empty action summaries are
   omitted, and the required-target hint distinguishes creating from editing. Rule summaries and
@@ -760,14 +770,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   saved rule's editor preview evaluates its current draft in place of its saved copy. Applying to
   existing mail needs a separate dialog with a saved-rule preview: show counts separately, omit the
   already-filed line when it is zero, and disable confirmation after a failed refresh until a fresh
-  preview succeeds. Clear an earlier result when a new preview or application starts. The result
+  preview succeeds. Clear an earlier result when a new preview or application starts or the editor opens. The result
   reports actual app changes, previously handled or queued provider actions and explains that
   conflicts are mail changed since preview and left untouched. A changed rule requires a fresh preview.
   Paused saved rules cannot be applied or previewed for application; their editor can preview an active
-  draft without saving it. The disabled Apply button uses the neutral disabled style with readable
-  light and dark text, and its visible, accessible reason sits on its own line after the row actions, also shown
-  if a stale tab tries to apply a rule that has since been paused. Rule rows summarize their conditions, targets
-  and active state. Open run outcomes refresh while visible and identify skipped provider actions
+  draft without saving it. For a paused rule the apply entry in „Weitere Aktionen“ is disabled and carries
+  the reason as its visible hint, which is part of its accessible name; the same reason is shown if a
+  stale tab tries to apply a rule that has since been paused. Open run outcomes refresh while visible and identify skipped provider actions
   and folder assignments overridden by a higher-priority rule.
   Filing menus show shared assignments and identify partially assigned labels.
   Show unsupported provider actions as skipped and uncertain provider outcomes as unknown. Explain
@@ -795,7 +804,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   The opened mail's action menu can create a folder or label and assign that mail in one explicit
   save, or open a new rule with editable account, sender, domain and subject suggestions. The owner
   chooses which suggested conditions to use; initialization completes before editing and failure opens
-  an empty manual draft. Loading can be cancelled, discarding the pending prefill. The sender
+  an empty manual draft. „Abbrechen“ during loading returns to the list and discards the pending
+  prefill. The menu opens `/settings/rules/new?source_mail=<id>`; the older `/settings/rules?source_mail=`
+  forwards there. The sender
   suggests a name and the form has one Save
   action. A folder or label is required, with a visible explanation until chosen. Leaving with edits
   asks for confirmation. A missing source

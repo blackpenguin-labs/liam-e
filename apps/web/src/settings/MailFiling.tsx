@@ -1,16 +1,18 @@
 // i18n-exempt: API keys and CSS classes.
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useId, useRef, useState } from 'react'
+import { Link, redirect, useLocation, useNavigate, useSearch } from '@tanstack/react-router'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { mailFolderCreate, mailFolderDelete, mailFolderUpdate, mailRulesList, mailRuleCreate, mailRuleCreateFromMessage, mailRuleUpdate, mailRuleDelete, mailRulesPreview, mailRuleApply, mailRuleRunsList } from '../api/generated/sdk.gen'
 import type { ApplyOut, MailFolder, MailRule, RuleIn } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { accountsQuery, messageQuery, MessageNotFoundError } from '../api/queries'
 import { folderInventoryQuery, foldersQuery } from './mailQueries'
-import { Button, Chip, Icon, Menu, Notice, TextField } from '../ds'
+import { Button, Chip, Icon, IconButton, Menu, Notice, Switch, Tag, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from './Preferences'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import { sortDestinations, sortNamed } from '../mail/filingOrder'
+import { useCoarsePointer } from '../shell/useBreakpoint'
 
 const destinationColors = ['none', 'moss', 'olive', 'teal', 'lake', 'denim', 'indigo', 'plum', 'berry'] as const satisfies readonly NonNullable<MailFolder['color']>[]
 
@@ -69,27 +71,58 @@ export function FolderSettings() {
   </section>
 }
 
-type RuleSettingsProps = { sourceMessageId?: string; onSourceUsed?: () => void }
-const ruleDraft = (row: MailRule): RuleIn => ({ name: row.name, account_id: row.account_id, sender_address: row.sender_address, sender_domain: row.sender_domain, subject_contains: row.subject_contains, recipient: row.recipient, folder_id: row.folder_id, label_ids: row.label_ids ?? [], mark_read: row.mark_read, mark_unread: row.mark_unread, archive: row.archive, position: row.position, is_active: row.is_active })
-export function RuleSettings(props: RuleSettingsProps) {
-  return <SettingsSaveScope><RuleSettingsForm {...props} /></SettingsSaveScope>
+
+/** Which rules view the path shows: the list, an empty editor or the editor of a saved rule. */
+export type RuleView = { kind: 'list' } | { kind: 'new' } | { kind: 'edit'; ruleId: string }
+export function ruleView(pathname: string): RuleView {
+  const segment = /\/settings\/rules\/([^/]+)\/?$/u.exec(pathname)?.[1]
+  if (!segment) return { kind: 'list' }
+  if (segment === 'new') return { kind: 'new' }
+  try { return { kind: 'edit', ruleId: decodeURIComponent(segment) } } catch { return { kind: 'edit', ruleId: segment } }
+}
+export const validateRuleSearch = (search: Record<string, unknown>): { source_mail?: string } => ({ source_mail: typeof search.source_mail === 'string' && search.source_mail.length <= 100 ? search.source_mail : undefined })
+/** `/settings/rules?source_mail=<id>` is the older link from a mail: it still opens the prefilled editor. */
+export function forwardRuleSource({ search }: { search: { source_mail?: string } }) {
+  if (search.source_mail) throw redirect({ to: '/settings/rules/new', search: { source_mail: search.source_mail }, replace: true })
 }
 
-function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) {
+const ruleDraft = (row: MailRule): RuleIn => ({ name: row.name, account_id: row.account_id, sender_address: row.sender_address, sender_domain: row.sender_domain, subject_contains: row.subject_contains, recipient: row.recipient, folder_id: row.folder_id, label_ids: row.label_ids ?? [], mark_read: row.mark_read, mark_unread: row.mark_unread, archive: row.archive, position: row.position, is_active: row.is_active })
+const emptyDraft = (): RuleIn => ({ name: '', is_active: true })
+// Opening a saved rule is not an edit: compare what the owner can change, with empty and missing values alike.
+const comparable = (draft: RuleIn) => JSON.stringify([draft.name, draft.account_id || '', draft.sender_address || '', draft.sender_domain || '', draft.subject_contains || '', draft.recipient || '', draft.folder_id || '',
+  [...(draft.label_ids ?? [])].sort(), Boolean(draft.mark_read), Boolean(draft.mark_unread), Boolean(draft.archive), draft.position ?? 0, draft.is_active ?? true])
+
+/**
+ * `/settings/rules` lists the rules first; `/settings/rules/new` and `/settings/rules/$ruleId` show the
+ * editor on its own. One component serves all three paths, so a draft survives the step from a deleted
+ * rule to „Als neue Regel behalten“. Saving and „Abbrechen“ return to the list without the leave
+ * dialog; every other way out of an edited draft asks first.
+ */
+export function RuleSettings() {
+  return <SettingsSaveScope><RuleSettingsForm /></SettingsSaveScope>
+}
+
+function RuleSettingsForm() {
   const { texts, locale } = useI18n(), t = texts.mailFiling
+  const view = ruleView(useLocation({ select: location => location.pathname }))
+  const editorOpen = view.kind !== 'list', viewRuleId = view.kind === 'edit' ? view.ruleId : undefined
+  const search: { source_mail?: string } = useSearch({ strict: false })
+  const sourceMessageId = view.kind === 'new' ? search.source_mail : undefined
+  const navigate = useNavigate(), coarse = useCoarsePointer()
+  const toList = () => { void navigate({ to: '/settings/rules', replace: true, ignoreBlocker: true }) }
+  const sourceParam = search.source_mail !== undefined
+  const onSourceUsed = useCallback(() => { if (sourceParam) void navigate({ to: '.', search: {}, replace: true }) }, [navigate, sourceParam])
   const client = useQueryClient(), destinations = useQuery(foldersQuery()), accounts = useQuery(accountsQuery())
   const rules = useQuery({ queryKey: ['mail-rules'], queryFn: () => unwrap(mailRulesList({ throwOnError: true })) })
-  const [draft, setDraft] = useState<RuleIn>({ name: '', is_active: true })
+  const [draft, setDraft] = useState<RuleIn>(emptyDraft)
   const [sourceActive, setSourceActive] = useState(Boolean(sourceMessageId))
   const [sourceMissing, setSourceMissing] = useState(false)
   const [sourceLoadFailed, setSourceLoadFailed] = useState(false)
   const draftTouched = useRef(false)
   const [sourceEnabled, setSourceEnabled] = useState({ sender_address: true, sender_domain: false, subject_contains: false })
-  const targetHintId = useId(), labelHintId = useId()
+  const targetHintId = useId(), labelHintId = useId(), rowIds = useId()
   const sourceLoaded = useRef<string | undefined>(undefined)
   const [sourceReadyId, setSourceReadyId] = useState<string>()
-  const formRef = useRef<HTMLFormElement>(null)
-  useEffect(() => { if (sourceMessageId) formRef.current?.scrollIntoView?.({ block: 'start' }) }, [sourceMessageId])
   const source = useQuery({ ...messageQuery(sourceMessageId ?? ''), enabled: Boolean(sourceMessageId && sourceActive), retry: false })
   const [editing, setEditing] = useState<MailRule>(), [applying, setApplying] = useState<MailRule>(), [deleting, setDeleting] = useState<MailRule>()
   const [showRuns, setShowRuns] = useState<string>(), [matched, setMatched] = useState<{ matched: number; already_filed: number }>()
@@ -119,7 +152,7 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
     if (source.isError || source.data?.local_reference_only) {
       sourceLoaded.current = sourceMessageId
       setSourceReadyId(sourceMessageId)
-      setSourceLoadFailed(true); setSourceActive(false); onSourceUsed?.()
+      setSourceLoadFailed(true); setSourceActive(false); onSourceUsed()
       return
     }
     if (!source.data) return
@@ -144,6 +177,9 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
   const prepared = (): RuleIn => sourceActive && !editing ? { ...draft,
     sender_address: sourceEnabled.sender_address ? draft.sender_address : '', sender_domain: sourceEnabled.sender_domain ? draft.sender_domain : '', subject_contains: sourceEnabled.subject_contains ? draft.subject_contains : '',
   } : draft
+  // Resets the editor without navigating; the leave dialog calls it before it moves on itself.
+  const discard = () => { draftTouched.current = false; setDraft(emptyDraft()); setEditing(undefined); setMatched(undefined); setEditorConflict(false); setConflictLoadError(false); setEditorMissing(false); setSourceActive(false); setSourceMissing(false) }
+  const cancel = () => { discard(); toList() }
   const execute = async (action: 'save' | 'preview' | 'apply' | 'delete') => {
     if (executing.current || sourceInitializing || (editorBlocked && (action === 'save' || action === 'preview'))) return
     if (action === 'save' && !(draft.folder_id || draft.label_ids?.length)) return
@@ -160,7 +196,7 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
         else if (sourceActive && sourceMessageId && source.data && !source.data.local_reference_only) await unwrap(mailRuleCreateFromMessage({ body: { ...prepared(), source_message_id: sourceMessageId, source_account_id: source.data.account_id }, throwOnError: true }))
         else if (!sourceActive) await unwrap(mailRuleCreate({ body: prepared(), throwOnError: true }))
         else throw new Error('Source unavailable')
-        setDraft({ name: '', is_active: true }); setEditing(undefined); setMatched(undefined); setSourceActive(false); onSourceUsed?.(); refresh()
+        discard(); refresh(); toList()
       }
       if (action === 'apply' && applying?.id && applying.version) {
         const result = await unwrap(mailRuleApply({ path: { rule_id: applying.id }, body: { expected_version: applying.version, confirm_apply: true, preview_message_ids: applyPreview.data?.message_ids }, throwOnError: true }))
@@ -187,7 +223,7 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
     } catch { setConflictLoadError(true) } finally { executing.current = false; setBusy(false) }
   }
   // Keeps the draft of a deleted rule as a new, unsaved rule; the owner still saves it explicitly.
-  const keepAsNewRule = () => { setEditing(undefined); setEditorMissing(false); setMatched(undefined); setSourceActive(false); setSourceMissing(false); onSourceUsed?.() }
+  const keepAsNewRule = () => { setEditing(undefined); setEditorMissing(false); setMatched(undefined); setSourceActive(false); setSourceMissing(false); void navigate({ to: '/settings/rules/new', replace: true, ignoreBlocker: true }) }
   const retryApplyPreview = async () => {
     const latest = (await rules.refetch()).data?.find(row => row.id === applying?.id)
     if (!latest) { setApplying(undefined); setApplyConflict(true); return }
@@ -195,11 +231,24 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
     if (latest.version !== applying?.version) { setApplyStale(false); setApplying(latest) }
     else if ((await applyPreview.refetch()).isSuccess) setApplyStale(false)
   }
-  const discard = () => { setDraft({ name: '', is_active: true }); setEditing(undefined); setMatched(undefined); setEditorConflict(false); setConflictLoadError(false); setEditorMissing(false); setSourceActive(false); setSourceMissing(false); onSourceUsed?.() }
-  const dirty = Boolean(editing || draft.name || draft.account_id || draft.sender_address || draft.sender_domain || draft.subject_contains || draft.recipient || draft.folder_id || draft.label_ids?.length || draft.mark_read || draft.mark_unread || draft.archive || draft.position || draft.is_active === false)
+  // A saved rule opens in its editor once the list has it; results of the other view do not carry over.
+  useEffect(() => {
+    if (!viewRuleId || editing?.id === viewRuleId) return
+    const row = rules.data?.find(item => item.id === viewRuleId)
+    if (!row) return
+    draftTouched.current = true; setEditing(row); setDraft(ruleDraft(row)); setMatched(undefined)
+  }, [viewRuleId, rules.data, editing?.id])
+  const discardRef = useRef(discard)
+  discardRef.current = discard
+  useEffect(() => {
+    setQueued(undefined); setApplyConflict(false); setInactiveError(false); setError(false)
+    if (view.kind === 'list') discardRef.current()
+  }, [view.kind, viewRuleId])
+  const dirty = editorOpen && (editing ? comparable(draft) !== comparable(ruleDraft(editing)) : comparable(draft) !== comparable(emptyDraft()))
   const enabledDraft = prepared()
   const sourceAccountAvailable = Boolean(source.data && accounts.data?.some(account => account.id === source.data?.account_id))
-  useSettingsSlice('mail-rule-form', { dirty, hideBar: true, canSave: Boolean(!editorBlocked && draft.name.trim() && (enabledDraft.account_id || enabledDraft.sender_address || enabledDraft.sender_domain || enabledDraft.subject_contains || enabledDraft.recipient) && (draft.folder_id || draft.label_ids?.length) && (!sourceActive || editing || source.data && !source.data.local_reference_only && !sourceMissing && sourceAccountAvailable)), busy, save: () => execute('save'), discard })
+  const saveBlocked = Boolean(sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable))
+  useSettingsSlice('mail-rule-form', { dirty, hideBar: true, canSave: Boolean(!editorBlocked && draft.name.trim() && (enabledDraft.account_id || enabledDraft.sender_address || enabledDraft.sender_domain || enabledDraft.subject_contains || enabledDraft.recipient) && (draft.folder_id || draft.label_ids?.length) && !saveBlocked), busy, save: () => execute('save'), discard })
   const rows = sortDestinations(destinations.data ?? [], locale)
   const choose = (key: 'account_id' | 'folder_id', label: string, options: { id?: string; name: string }[]) => {
     const selected = options.find(row => row.id === draft[key])?.name ?? (key === 'account_id' ? t.allAccounts : t.none)
@@ -208,13 +257,13 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
       ...options.filter(row => row.id).map(row => ({ label: row.name, checked: row.id === draft[key], onSelect: () => update({ [key]: row.id }) })),
     ]} /></div>
   }
-  const ruleSummary = (row: MailRule) => {
+  const ruleSummary = (row: MailRule, id: string) => {
     const account = (accounts.data ?? []).find(item => item.id === row.account_id)
     const folder = rows.find(item => item.id === row.folder_id), labels = rows.filter(item => row.label_ids?.includes(item.id ?? ''))
     const conditions = [row.account_id && `${t.account}: ${account?.display_name || account?.email_address || t.none}`, row.sender_address && `${t.sender}: ${row.sender_address}`, row.sender_domain && `${t.domain}: ${row.sender_domain}`, row.subject_contains && `${t.subject}: ${row.subject_contains}`, row.recipient && `${t.recipient}: ${row.recipient}`].filter(Boolean)
-    const actions = [folder && `${t.folder}: ${folder.name}`, ...labels.map(label => `${t.label}:\u00a0${label.name}`),
+    const actions = [folder && `${t.folder}: ${folder.name}`, ...labels.map(label => `${t.label}: ${label.name}`),
       row.mark_read && t.markRead, row.mark_unread && t.markUnread, row.archive && t.archive].filter(Boolean)
-    return <div className="le-filing-summary"><small>{row.is_active ? t.enabled : t.disabled}</small><small>{t.priority}: {row.position ?? 0}</small><small>{t.conditions}: {conditions.join(' · ')}</small>{actions.length > 0 && <small>{t.targets}: {actions.join(' · ')}</small>}</div>
+    return <div id={id} className="le-filing-summary"><small>{t.conditions}: {conditions.join(' · ')}</small>{actions.length > 0 && <small>{t.targets}: {actions.join(' · ')}</small>}<small>{t.priority}: {row.position ?? 0}</small></div>
   }
   const providerOutcomes = (value: string | undefined) => {
     try {
@@ -236,54 +285,74 @@ function RuleSettingsForm({ sourceMessageId, onSourceUsed }: RuleSettingsProps) 
     const account = (accounts.data ?? []).find(item => item.id === accountId)
     return account?.display_name || account?.email_address || t.none
   }
-  return <section className="le-prompts"><h2 className="heading">{t.rules}</h2><p>{t.ruleDelay}</p>
-    <form ref={formRef} className="le-filing-form" onSubmit={event => { event.preventDefault(); void execute('save') }}>
-      {sourceActive && !editing && <p>{t.sourceRuleHint}</p>}
-      {sourceInitializing && <><p role="status">{t.loading}</p><Button type="button" variant="secondary" onClick={discard}>{t.cancel}</Button></>}
-      {sourceLoadFailed && <Notice tone="info">{t.sourceLoadManual}</Notice>}
-      {sourceActive && !editing && (sourceMissing || source.error instanceof MessageNotFoundError || source.data?.local_reference_only) && <Notice tone="danger">{t.sourceGone}</Notice>}
-      {sourceActive && !editing && source.isError && !(source.error instanceof MessageNotFoundError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void source.refetch() } }}>{t.error}</Notice>}
-      {sourceActive && !editing && source.data && accounts.isSuccess && !sourceAccountAvailable && <Notice tone="danger">{t.sourceAccountGone}</Notice>}
-      {editorNotice && <div ref={editorNoticeRef} className="le-filing-notice" tabIndex={-1} role="group" aria-labelledby={editorNoticeId}>
-      {editorConflict && <Notice tone="danger" live={false}><span id={editorNoticeId}>{t.editorConflict}</span><div className="le-prompt-actions"><Button type="button" variant="secondary" disabled={busy} onClick={() => { void resolveEditorConflict(false) }}>{t.editorLoadSaved}</Button><Button type="button" variant="secondary" disabled={busy} onClick={() => { void resolveEditorConflict(true) }}>{t.editorKeepDraft}</Button></div>{conflictLoadError && <span role="alert">{t.editorLoadFailed}</span>}</Notice>}
-      {editorMissing && <Notice tone="danger" live={false}><span id={editorNoticeId}>{t.editorRuleMissing}</span><div className="le-prompt-actions"><Button type="button" variant="secondary" disabled={busy} onClick={discard}>{t.editorDiscardDraft}</Button><Button type="button" variant="secondary" disabled={busy} onClick={keepAsNewRule}>{t.editorKeepAsNew}</Button></div></Notice>}
-      </div>}
-      <fieldset className="le-filing-fields" disabled={sourceInitializing}>
-      <TextField label={t.ruleName} value={draft.name} onChange={event => update({ name: event.target.value })} maxLength={120} required />
-      {choose('account_id', t.account, (accounts.data ?? []).map(account => ({ id: account.id, name: account.display_name || account.email_address })))}
-      {(['sender_address', 'sender_domain', 'subject_contains', 'recipient'] as const).map((key, index) => <div key={key}><TextField label={[t.sender, t.domain, t.subject, t.recipient][index]!} value={draft[key] ?? ''} onChange={event => update({ [key]: event.target.value })} />{sourceActive && !editing && key !== 'recipient' && <Button type="button" variant={sourceEnabled[key] ? 'primary' : 'secondary'} role="switch" aria-label={t.useCondition([t.sender, t.domain, t.subject][index]!)} aria-checked={sourceEnabled[key]} onClick={() => { setSourceEnabled(old => ({ ...old, [key]: !old[key] })); setMatched(undefined) }}>{sourceEnabled[key] ? t.on : t.off}</Button>}</div>)}
-      {choose('folder_id', t.folder, rows.filter(row => row.kind === 'folder'))}
-      <fieldset className="le-field le-rule-labels" aria-describedby={labelHintId}><legend className="le-label">{t.ruleLabels}</legend><span id={labelHintId} className="le-hint">{t.ruleLabelsHint}</span>{rows.filter(row => row.kind === 'label' && row.id).map(row => <label key={row.id}><input className="le-check" type="checkbox" checked={draft.label_ids?.includes(row.id!) ?? false} disabled={!draft.label_ids?.includes(row.id!) && (draft.label_ids?.length ?? 0) >= 20} onChange={event => update({ label_ids: event.target.checked ? [...(draft.label_ids ?? []), row.id!] : (draft.label_ids ?? []).filter(id => id !== row.id) })} /><span>{row.name}</span></label>)}</fieldset>
-      <div className="le-prompt-actions">{([['mark_read', t.markRead], ['mark_unread', t.markUnread], ['archive', t.archive], ['is_active', t.active]] as const).map(([key, label]) => {
-        const checked = key === 'is_active' ? draft.is_active ?? true : draft[key] ?? false
-        return <Button key={key} type="button" variant={checked ? 'primary' : 'secondary'} role="switch" aria-checked={checked} onClick={() => update(key === 'mark_read' ? { mark_read: !checked, mark_unread: false } : key === 'mark_unread' ? { mark_unread: !checked, mark_read: false } : { [key]: !checked })}>{label} · {checked ? t.on : t.off}</Button>
-      })}</div>
-      <TextField type="number" label={t.priority} value={draft.position ?? 0} onChange={event => update({ position: Number(event.target.value) })} />
-      <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-describedby={!draft.folder_id && !draft.label_ids?.length ? targetHintId : undefined} disabled={busy || editorBlocked || !draft.name.trim() || !(draft.folder_id || draft.label_ids?.length) || Boolean(sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable))}>{editing ? t.save : t.addRule}</Button>
-      <Button type="button" variant="secondary" disabled={busy || editorBlocked || !draft.name.trim()} onClick={() => { void execute('preview') }}>{t.preview}</Button>
-      {(dirty || sourceActive) && !sourceInitializing && <Button type="button" variant="secondary" disabled={busy} onClick={discard}>{t.cancel}</Button>}</div>
-      {!draft.folder_id && !draft.label_ids?.length && <p id={targetHintId} className="le-hint">{editing ? t.ruleTargetRequiredEdit : t.ruleTargetRequired}</p>}
-      {matched !== undefined && <div role="status"><p>{t.matches(matched.matched)}</p>{matched.already_filed > 0 && <p>{t.alreadyFiledMatches(matched.already_filed)}</p>}</div>}
-      </fieldset>
-    </form>
+  const listNotices = <>
     {queued !== undefined && <p role="status">{t.applyResult(queued.app_changed, queued.provider_skipped, queued.provider_queued, queued.conflicts)}</p>}
     {applyConflict && <Notice tone="danger">{t.applyConflict}</Notice>}
     {inactiveError && <Notice tone="danger">{t.ruleInactive}</Notice>}
+  </>
+  if (editorOpen) {
+    const ruleGone = view.kind === 'edit' && rules.isSuccess && !editing && !rules.data.some(row => row.id === viewRuleId)
+    return <section className="le-prompts"><h2 className="heading">{view.kind === 'edit' ? t.editRule : t.newRule}</h2>
+      {view.kind === 'edit' && !editing && rules.isPending && <p role="status">{t.loading}</p>}
+      {ruleGone && <Notice tone="danger" action={{ label: texts.settingsNav.back, onClick: toList }}>{t.ruleNotFound}</Notice>}
+      {(error || (view.kind === 'edit' && !editing && rules.isError) || destinations.isError || accounts.isError) && <Notice tone="danger">{t.error}</Notice>}
+      {inactiveError && <Notice tone="danger">{t.ruleInactive}</Notice>}
+      {(view.kind === 'new' || editing) && <form className="le-filing-form" onSubmit={event => { event.preventDefault(); void execute('save') }}>
+        {sourceActive && !editing && <p>{t.sourceRuleHint}</p>}
+        {sourceInitializing && <p role="status">{t.loading}</p>}
+        {sourceLoadFailed && <Notice tone="info">{t.sourceLoadManual}</Notice>}
+        {sourceActive && !editing && (sourceMissing || source.error instanceof MessageNotFoundError || source.data?.local_reference_only) && <Notice tone="danger">{t.sourceGone}</Notice>}
+        {sourceActive && !editing && source.isError && !(source.error instanceof MessageNotFoundError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void source.refetch() } }}>{t.error}</Notice>}
+        {sourceActive && !editing && source.data && accounts.isSuccess && !sourceAccountAvailable && <Notice tone="danger">{t.sourceAccountGone}</Notice>}
+        {editorNotice && <div ref={editorNoticeRef} className="le-filing-notice" tabIndex={-1} role="group" aria-labelledby={editorNoticeId}>
+        {editorConflict && <Notice tone="danger" live={false}><span id={editorNoticeId}>{t.editorConflict}</span><div className="le-prompt-actions"><Button type="button" variant="secondary" disabled={busy} onClick={() => { void resolveEditorConflict(false) }}>{t.editorLoadSaved}</Button><Button type="button" variant="secondary" disabled={busy} onClick={() => { void resolveEditorConflict(true) }}>{t.editorKeepDraft}</Button></div>{conflictLoadError && <span role="alert">{t.editorLoadFailed}</span>}</Notice>}
+        {editorMissing && <Notice tone="danger" live={false}><span id={editorNoticeId}>{t.editorRuleMissing}</span><div className="le-prompt-actions"><Button type="button" variant="secondary" disabled={busy} onClick={cancel}>{t.editorDiscardDraft}</Button><Button type="button" variant="secondary" disabled={busy} onClick={keepAsNewRule}>{t.editorKeepAsNew}</Button></div></Notice>}
+        </div>}
+        <fieldset className="le-filing-fields" disabled={sourceInitializing}>
+        <TextField label={t.ruleName} value={draft.name} onChange={event => update({ name: event.target.value })} maxLength={120} required />
+        {choose('account_id', t.account, (accounts.data ?? []).map(account => ({ id: account.id, name: account.display_name || account.email_address })))}
+        {(['sender_address', 'sender_domain', 'subject_contains', 'recipient'] as const).map((key, index) => <div key={key} className="le-rule-condition"><TextField label={[t.sender, t.domain, t.subject, t.recipient][index]!} value={draft[key] ?? ''} onChange={event => update({ [key]: event.target.value })} />{sourceActive && !editing && key !== 'recipient' && <Switch checked={sourceEnabled[key]} label={t.useCondition([t.sender, t.domain, t.subject][index]!)} onChange={next => { setSourceEnabled(old => ({ ...old, [key]: next })); setMatched(undefined) }} />}</div>)}
+        {choose('folder_id', t.folder, rows.filter(row => row.kind === 'folder'))}
+        <fieldset className="le-field le-rule-labels" aria-describedby={labelHintId}><legend className="le-label">{t.ruleLabels}</legend><span id={labelHintId} className="le-hint">{t.ruleLabelsHint}</span>{rows.filter(row => row.kind === 'label' && row.id).map(row => <label key={row.id}><input className="le-check" type="checkbox" checked={draft.label_ids?.includes(row.id!) ?? false} disabled={!draft.label_ids?.includes(row.id!) && (draft.label_ids?.length ?? 0) >= 20} onChange={event => update({ label_ids: event.target.checked ? [...(draft.label_ids ?? []), row.id!] : (draft.label_ids ?? []).filter(id => id !== row.id) })} /><span>{row.name}</span></label>)}</fieldset>
+        <div className="le-rule-switches">{([['mark_read', t.markRead], ['mark_unread', t.markUnread], ['archive', t.archive], ['is_active', t.active]] as const).map(([key, label]) => {
+          const checked = key === 'is_active' ? draft.is_active ?? true : draft[key] ?? false
+          return <Switch key={key} checked={checked} label={label} onChange={next => update(key === 'mark_read' ? { mark_read: next, mark_unread: false } : key === 'mark_unread' ? { mark_unread: next, mark_read: false } : { [key]: next })} />
+        })}</div>
+        <TextField type="number" label={t.priority} value={draft.position ?? 0} onChange={event => update({ position: Number(event.target.value) })} />
+        </fieldset>
+        <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-describedby={!draft.folder_id && !draft.label_ids?.length ? targetHintId : undefined} disabled={busy || sourceInitializing || editorBlocked || !draft.name.trim() || !(draft.folder_id || draft.label_ids?.length) || saveBlocked}>{editing ? t.save : t.addRule}</Button>
+        <Button type="button" variant="secondary" disabled={busy || sourceInitializing || editorBlocked || !draft.name.trim()} onClick={() => { void execute('preview') }}>{t.preview}</Button>
+        <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>{t.cancel}</Button></div>
+        {!draft.folder_id && !draft.label_ids?.length && <p id={targetHintId} className="le-hint">{editing ? t.ruleTargetRequiredEdit : t.ruleTargetRequired}</p>}
+        {matched !== undefined && <div role="status"><p>{t.matches(matched.matched)}</p>{matched.already_filed > 0 && <p>{t.alreadyFiledMatches(matched.already_filed)}</p>}</div>}
+      </form>}
+    </section>
+  }
+  return <section className="le-prompts"><div className="le-prompt-actions"><h2 className="heading">{t.rules}</h2><Link className="le-btn le-btn--primary" to="/settings/rules/new">{t.addRule}</Link></div><p>{t.ruleDelay}</p>
+    {listNotices}
     {rules.isPending && <p role="status">{t.loading}</p>}{(error || rules.isError || destinations.isError || accounts.isError) && <Notice tone="danger">{t.error}</Notice>}
     {rules.data?.length === 0 && <p>{t.ruleEmpty}</p>}
-    {sortNamed(rules.data ?? [], locale).map(row => <div className="le-prompt-row le-filing-row" key={row.id}><strong>{row.name}</strong>{ruleSummary(row)}
-      <Button variant="secondary" disabled={busy || sourceInitializing || editorBlocked} onClick={() => { draftTouched.current = true; setEditing(row); setDraft(ruleDraft(row)); setMatched(undefined) }}>{t.editRule}</Button>
-      <Button variant="secondary" disabled={row.is_active === false} aria-describedby={row.is_active === false ? `rule-inactive-${row.id}` : undefined} onClick={() => { setQueued(undefined); setApplyConflict(false); setApplyStale(false); setInactiveError(false); setApplying(row) }}>{t.apply}</Button><Button variant="secondary" onClick={() => setDeleting(row)}>{t.deleteRule}</Button>
-      <Button variant="secondary" onClick={() => setShowRuns(showRuns === row.id ? undefined : row.id)}>{t.outcomes}</Button>
-      {row.is_active === false && <small className="le-rule-inactive-reason" id={`rule-inactive-${row.id}`}>{t.ruleInactive}</small>}
-      {showRuns === row.id && runs.isPending && <p role="status">{t.loading}</p>}
-      {showRuns === row.id && runs.isError && <p role="alert">{t.error}</p>}
-      {showRuns === row.id && runs.data?.length === 0 && <p>{t.noRuns}</p>}
-      {showRuns === row.id && runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : run.provider_results_json?.includes('overridden') ? t.folderOverridden : (run.provider_results_json?.includes('skipped_unsupported') || run.provider_results_json?.includes('skipped_permission')) ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
-        {run.status !== 'done' && run.provider_results_json?.includes('overridden') && <small>{t.folderOverridden}</small>}
-        {['done', 'local_done', 'unknown'].includes(run.status ?? '') && (!run.provider_results_json?.includes('overridden') || row.label_ids?.length) && <small>{t.localDone}</small>}
-        {providerOutcomes(run.provider_results_json).map(detail => <small key={detail}>{detail}</small>)}</div>)}
-    </div>)}
+    {rules.data && rules.data.length > 0 && <ul className="le-rule-list">{sortNamed(rules.data, locale).map((row, index) => {
+      const ids = `${rowIds}-${index}`, paused = row.is_active === false
+      return <li className="le-prompt-row le-rule-row" key={row.id}>
+        <div className="le-rule-head"><Link className="le-rule-link" to="/settings/rules/$ruleId" params={{ ruleId: row.id ?? '' }} aria-describedby={`${ids}-state ${ids}-summary`}><strong>{row.name}</strong></Link><Tag className="le-rule-state"><span id={`${ids}-state`}>{paused ? t.disabled : t.enabled}</span></Tag></div>
+        <Menu placement="down-end" trigger={props => <IconButton {...props} className="le-rule-more" label={t.moreRule(row.name)} icon="more-horizontal" size={coarse ? 'lg' : 'md'} />} items={[
+          { label: t.apply, icon: 'play', disabled: paused, hint: paused ? t.ruleInactive : undefined, onSelect: () => { setQueued(undefined); setApplyConflict(false); setApplyStale(false); setInactiveError(false); setApplying(row) } },
+          { label: t.outcomes, icon: 'clock', checkable: 'checkbox', checked: showRuns === row.id, onSelect: () => setShowRuns(showRuns === row.id ? undefined : row.id) },
+          { label: t.deleteRule, icon: 'trash-2', tone: 'danger', onSelect: () => setDeleting(row) },
+        ]} />
+        {ruleSummary(row, `${ids}-summary`)}
+        {showRuns === row.id && <div className="le-rule-runs" aria-label={t.outcomes} role="group">
+        {runs.isPending && <p role="status">{t.loading}</p>}
+        {runs.isError && <p role="alert">{t.error}</p>}
+        {runs.data?.length === 0 && <p>{t.noRuns}</p>}
+        {runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : run.provider_results_json?.includes('overridden') ? t.folderOverridden : (run.provider_results_json?.includes('skipped_unsupported') || run.provider_results_json?.includes('skipped_permission')) ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
+          {run.status !== 'done' && run.provider_results_json?.includes('overridden') && <small>{t.folderOverridden}</small>}
+          {['done', 'local_done', 'unknown'].includes(run.status ?? '') && (!run.provider_results_json?.includes('overridden') || row.label_ids?.length) && <small>{t.localDone}</small>}
+          {providerOutcomes(run.provider_results_json).map(detail => <small key={detail}>{detail}</small>)}</div>)}
+        </div>}
+      </li>
+    })}</ul>}
     {applying && <PreferenceDialog title={t.applyTitle} close={() => { if (!busy) setApplying(undefined) }}><p>{applying.name}. {t.applyDescription}</p>{applyPreview.isPending && <p role="status">{t.loading}</p>}{(applyStale || applyPreview.isError) && <Notice tone="danger" action={{ label: t.retryPreview, onClick: () => { void retryApplyPreview() } }}>{errorCode(applyPreview.error) === 'rule_inactive' ? t.ruleInactive : t.applyConflict}</Notice>}{!applyStale && !applyPreview.isError && applyPreview.data && <div role="status"><p>{t.matches(applyPreview.data.matched)}</p>{applyPreview.data.already_filed > 0 && <p>{t.alreadyFiledMatches(applyPreview.data.already_filed)}</p>}</div>}<div className="le-dialog-actions"><Button variant="secondary" onClick={() => setApplying(undefined)}>{t.cancel}</Button><Button variant="primary" disabled={busy || applyStale || applyPreview.isError || !applyPreview.data || applyPreview.isFetching} onClick={() => { void execute('apply') }}>{t.apply}</Button></div></PreferenceDialog>}
     {deleting && <PreferenceDialog title={t.deleteRule} close={() => { if (!busy) setDeleting(undefined) }}><p>{deleting.name}</p><div className="le-dialog-actions"><Button variant="secondary" onClick={() => setDeleting(undefined)}>{t.cancel}</Button><Button variant="danger" disabled={busy} onClick={() => { void execute('delete') }}>{t.remove}</Button></div></PreferenceDialog>}
   </section>

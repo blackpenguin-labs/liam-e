@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { client as api } from '../api/generated/client.gen'
 import * as sdk from '../api/generated/sdk.gen'
 import { spyOn, mock } from 'bun:test'
-import { FolderSettings } from './MailFiling'
+import { FolderSettings, RuleSettings, forwardRuleSource, validateRuleSearch } from './MailFiling'
 import { I18nProvider } from '../i18n/I18n'
 
 const original = globalThis.fetch, config = api.getConfig()
@@ -19,6 +19,28 @@ function inventoryPage(rows: { id: string; name: string; kind: string; color?: s
   const ordered = [...rows].sort((a, b) => a.id.localeCompare(b.id)).filter(row => !cursor || row.id > cursor)
   const items = ordered.slice(0, limit)
   return Response.json({ items, next_cursor: ordered.length > limit ? items.at(-1)?.id : null })
+}
+
+// Mounts the rules area as the app does: one layout route serves the list and both editor paths.
+function renderRules(client: QueryClient, path = '/settings/rules', locale?: 'en') {
+  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><Link to="/accounts">Leave</Link><Outlet /></QueryClientProvider> })
+  const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules', validateSearch: validateRuleSearch, component: RuleSettings })
+  const list = createRoute({ getParentRoute: () => rules, path: '/', beforeLoad: forwardRuleSource })
+  const editors = ['/new', '/$ruleId'].map(child => createRoute({ getParentRoute: () => rules, path: child }))
+  const other = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <p>Other</p> })
+  const router = createRouter({ routeTree: root.addChildren([rules.addChildren([list, ...editors]), other]), history: createMemoryHistory({ initialEntries: [path] }) })
+  render(locale ? <I18nProvider locale={locale}><RouterProvider router={router} /></I18nProvider> : <RouterProvider router={router} />)
+  return router
+}
+/** Opens the only listed rule and waits until its editor holds the saved values. */
+async function openRule(save = 'Speichern') {
+  fireEvent.click(await waitFor(() => { const link = document.querySelector<HTMLElement>('.le-rule-link'); if (!link) throw new Error('no rule listed'); return link }))
+  await screen.findByRole('button', { name: save })
+}
+/** Chooses an entry from the only listed rule's „Weitere Aktionen“. */
+async function ruleAction(action: string | RegExp, role: 'menuitem' | 'menuitemcheckbox' = 'menuitem') {
+  fireEvent.click(await screen.findByRole('button', { name: /^(Weitere Aktionen zu|More actions for) /u }))
+  fireEvent.click(await screen.findByRole(role, { name: action }))
 }
 
 test('folder deletion asks for confirmation and sends it explicitly', async () => {
@@ -135,7 +157,6 @@ test('editing a destination changes its colour without changing its kind', async
 })
 
 test('rules display alphabetically with their stored priority and do not mutate it', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   requests = []
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -146,9 +167,9 @@ test('rules display alphabetically with their stored priority and do not mutate 
     return Response.json([{ id: 'z', name: 'Zebra', position: 1, version: 1 }, { id: 'a', name: 'Alpha', position: 9, version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
+  renderRules(client)
   await screen.findByText('Alpha')
-  const rows = Array.from(document.querySelectorAll('.le-filing-row'))
+  const rows = Array.from(document.querySelectorAll('.le-rule-row'))
   expect(rows.map(row => row.querySelector('strong')?.textContent)).toEqual(['Alpha', 'Zebra'])
   expect(within(rows[0] as HTMLElement).getByText('Reihenfolge: 9')).toBeTruthy()
   expect(within(rows[1] as HTMLElement).getByText('Reihenfolge: 1')).toBeTruthy()
@@ -156,7 +177,6 @@ test('rules display alphabetically with their stored priority and do not mutate 
 })
 
 test('a mail offers editable rule conditions and saves only the selected ones', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailMessageGet').mockResolvedValue({ data: { id: 'canonical', account_id: 'account', sender_name: 'Example Sender', sender_address: 'person@example.org', subject: 'Example subject' } } as never)
   const create = spyOn(sdk, 'mailRuleCreateFromMessage').mockResolvedValue({ data: { id: 'rule', name: 'Example' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
@@ -168,8 +188,9 @@ test('a mail offers editable rule conditions and saves only the selected ones', 
     return Response.json([])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="old-id" /></QueryClientProvider>)
+  const router = renderRules(client, '/settings/rules/new?source_mail=old-id')
   await waitFor(() => expect((screen.getByLabelText('Absenderadresse') as HTMLInputElement).value).toBe('person@example.org'))
+  expect(screen.getByRole('heading', { name: 'Neue Regel' })).toBeTruthy()
   expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('Example Sender')
   expect(screen.queryByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeNull()
   expect((screen.getByLabelText('Absenderdomain') as HTMLInputElement).value).toBe('example.org')
@@ -195,10 +216,30 @@ test('a mail offers editable rule conditions and saves only the selected ones', 
   fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
   expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ source_message_id: 'old-id', source_account_id: 'account', account_id: null, sender_address: '', sender_domain: 'example.org', subject_contains: 'Edited subject', folder_id: 'folder' })
+  // Saving returns to the list without the leave dialog and drops the mail reference.
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(router.state.location.search).toEqual({})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(await screen.findByRole('link', { name: 'Regel anlegen' })).toBeTruthy()
+})
+
+test('an older rule link from a mail forwards to the prefilled editor', async () => {
+  spyOn(sdk, 'mailMessageGet').mockResolvedValue({ data: { id: 'mail', account_id: 'account', sender_name: 'Example Sender', sender_address: 'person@example.org', subject: 'Example' } } as never)
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = renderRules(client, '/settings/rules?source_mail=mail')
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/new'))
+  expect(router.state.location.search).toEqual({ source_mail: 'mail' })
+  await waitFor(() => expect((screen.getByLabelText('Absenderadresse') as HTMLInputElement).value).toBe('person@example.org'))
+  // Negative case: a reference longer than 100 characters is ignored and the list stays.
+  cleanup()
+  const second = renderRules(new QueryClient({ defaultOptions: { queries: { retry: false } } }), `/settings/rules?source_mail=${'x'.repeat(101)}`)
+  expect(await screen.findByRole('link', { name: 'Regel anlegen' })).toBeTruthy()
+  expect(second.state.location.pathname).toBe('/settings/rules')
 })
 
 test('a removed source blocks rule creation and remains visible to the owner', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailMessageGet').mockResolvedValue({ data: { id: 'mail', account_id: 'account', sender_address: 'person@example.org', subject: 'Example' } } as never)
   const create = spyOn(sdk, 'mailRuleCreateFromMessage').mockRejectedValue({ detail: { code: 'message_not_found' } })
   const ordinaryCreate = spyOn(sdk, 'mailRuleCreate')
@@ -211,7 +252,7 @@ test('a removed source blocks rule creation and remains visible to the owner', a
     return Response.json([])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" /></QueryClientProvider>)
+  renderRules(client, '/settings/rules/new?source_mail=mail')
   await waitFor(() => expect((screen.getByLabelText('Absenderadresse') as HTMLInputElement).value).toBe('person@example.org'))
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Example' } })
   fireEvent.click(screen.getByRole('button', { name: 'Ordner: Keine Auswahl' }))
@@ -224,13 +265,12 @@ test('a removed source blocks rule creation and remains visible to the owner', a
 })
 
 test('a missing source account is not silently presented as all accounts', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailMessageGet').mockResolvedValue({ data: { id: 'mail', account_id: 'removed', sender_address: 'person@example.org', subject: 'Example' } } as never)
   const create = spyOn(sdk, 'mailRuleCreateFromMessage')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" /></QueryClientProvider>)
+  renderRules(client, '/settings/rules/new?source_mail=mail')
   expect(await screen.findByText('Das Konto dieser Mail ist nicht mehr verfügbar. Erstelle bei Bedarf eine neue Regel ohne diesen Bezug.')).toBeTruthy()
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Example' } })
   expect((screen.getByRole('button', { name: 'Regel anlegen' }) as HTMLButtonElement).disabled).toBe(true)
@@ -238,27 +278,68 @@ test('a missing source account is not silently presented as all accounts', async
 })
 
 test('leaving a prefilled rule warns and keeps edits when the owner stays', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailMessageGet').mockResolvedValue({ data: { id: 'mail', account_id: 'account', sender_address: 'person@example.org', subject: 'Example' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><Link to="/accounts">Leave</Link><Outlet /></QueryClientProvider> })
-  const rules = createRoute({ getParentRoute: () => root, path: '/rules', component: () => <RuleSettings sourceMessageId="mail" /> })
-  const other = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <p>Other</p> })
-  const router = createRouter({ routeTree: root.addChildren([rules, other]), history: createMemoryHistory({ initialEntries: ['/rules'] }) })
-  render(<RouterProvider router={router} />)
+  const router = renderRules(client, '/settings/rules/new?source_mail=mail')
   await waitFor(() => expect((screen.getByLabelText('Absenderadresse') as HTMLInputElement).value).toBe('person@example.org'))
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Draft' } })
   fireEvent.click(screen.getByRole('link', { name: 'Leave' }))
   const dialog = await screen.findByRole('dialog')
   fireEvent.click(within(dialog).getByRole('button', { name: 'Weiter bearbeiten' }))
   expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('Draft')
-  expect(router.state.location.pathname).toBe('/rules')
+  expect(router.state.location.pathname).toBe('/settings/rules/new')
+  // „Zurück“ to the list asks too, and discarding leaves an empty list view behind.
+  act(() => { void router.navigate({ to: '/settings/rules' }) })
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Änderungen verwerfen' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(screen.queryByLabelText('Name der Regel')).toBeNull()
+  fireEvent.click(await screen.findByRole('link', { name: 'Regel anlegen' }))
+  expect(((await screen.findByLabelText('Name der Regel')) as HTMLInputElement).value).toBe('')
+})
+
+test('a saved rule opens from its row, and leaving it unchanged does not ask', async () => {
+  const update = spyOn(sdk, 'mailRuleUpdate')
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
+    if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Later', kind: 'label' }])
+    if (path.endsWith('/accounts')) return Response.json([])
+    return Response.json([{ id: 'rule', name: 'Projects', sender_domain: 'example.org', folder_id: 'folder', label_ids: ['label'], version: 2, is_active: true }])
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = renderRules(client)
+  const link = await screen.findByRole('link', { name: 'Projects' })
+  expect(link.getAttribute('aria-describedby')?.split(' ').map(id => document.getElementById(id)?.textContent)).toEqual(['Aktiv', expect.stringContaining('Absenderdomain: example.org')])
+  fireEvent.click(link)
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/rule'))
+  expect(await screen.findByRole('heading', { name: 'Regel bearbeiten' })).toBeTruthy()
+  await waitFor(() => expect((screen.getByLabelText('Absenderdomain') as HTMLInputElement).value).toBe('example.org'))
+  act(() => { void router.navigate({ to: '/settings/rules' }) })
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  // Negative case: a changed copy asks before it is dropped.
+  fireEvent.click(await screen.findByRole('link', { name: 'Projects' }))
+  fireEvent.click(await screen.findByRole('switch', { name: 'Als gelesen markieren' }))
+  act(() => { void router.navigate({ to: '/settings/rules' }) })
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  expect(update).not.toHaveBeenCalled()
+})
+
+test('an address of a rule that no longer exists explains it and leads back to the list', async () => {
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = renderRules(client, '/settings/rules/gone')
+  expect(await screen.findByText('Diese Regel gibt es nicht mehr.')).toBeTruthy()
+  expect(screen.queryByLabelText('Name der Regel')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Zurück' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(await screen.findByText('Noch keine Regeln. Erstelle eine Regel für neue Mails.')).toBeTruthy()
 })
 
 test('applying a rule to existing mail requires confirmation', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   requests = []
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -274,14 +355,14 @@ test('applying a rule to existing mail requires confirmation', async () => {
     return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', mark_read: true, is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
+  renderRules(client)
   await screen.findByText('Projects')
   expect(screen.getByText('Bedingungen: Absenderdomain: example.test')).toBeTruthy()
   expect(screen.getByText('Aktionen: Ordner: Filed · Als gelesen markieren')).toBeTruthy()
   expect(screen.getByText('Aktiv')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: 'Letzte Ausführungen' }))
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
   expect(await screen.findByText('Noch keine Ausführungen.')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+  await ruleAction('Auf vorhandene Mails anwenden')
   expect(requests.some(request => request.url.includes('/apply'))).toBe(false)
   expect(await within(screen.getByRole('dialog')).findByText(/1 passende Mail/)).toBeTruthy()
   expect(within(screen.getByRole('dialog')).getByText('1 bereits zugeordnet: Der Ordner bleibt erhalten.').tagName).toBe('P')
@@ -289,12 +370,11 @@ test('applying a rule to existing mail requires confirmation', async () => {
   await waitFor(() => expect(requests.some(request => request.url.includes('/apply') && (request.body as { confirm_apply: boolean }).confirm_apply)).toBe(true))
   expect((requests.find(request => request.url.includes('/apply'))?.body as { preview_message_ids: string[] }).preview_message_ids).toEqual(['synthetic-message'])
   expect(await screen.findByText('App-Zuordnungen geändert: 1. Anbieteraktionen bereits behandelt oder unklar: 1; vorgemerkt oder laufend: 0. Konflikte: 0 (Mails seit der Vorschau geändert; nicht überschrieben).')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+  await ruleAction('Auf vorhandene Mails anwenden')
   expect(screen.queryByText('App-Zuordnungen geändert: 1. Anbieteraktionen bereits behandelt oder unklar: 1; vorgemerkt oder laufend: 0. Konflikte: 0 (Mails seit der Vorschau geändert; nicht überschrieben).')).toBeNull()
 })
 
 test('a changed rule requires a fresh preview before applying', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let ruleReads = 0
   const previewVersions: number[] = []
   api.setConfig({ baseUrl: window.location.origin })
@@ -308,8 +388,8 @@ test('a changed rule requires a fresh preview before applying', async () => {
     return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+  renderRules(client)
+  await ruleAction('Auf vorhandene Mails anwenden')
   const dialog = screen.getByRole('dialog')
   expect(await within(dialog).findByText(/1 passende Mail/)).toBeTruthy()
   fireEvent.click(within(dialog).getByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
@@ -322,8 +402,7 @@ test('a changed rule requires a fresh preview before applying', async () => {
   expect((within(dialog).getByRole('button', { name: 'Auf vorhandene Mails anwenden' }) as HTMLButtonElement).disabled).toBe(false)
 })
 
-test('starting an editor preview clears an earlier apply result', async () => {
-  const { RuleSettings } = await import('./MailFiling')
+test('an earlier apply result stays on the list and does not follow into the editor preview', async () => {
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -335,21 +414,21 @@ test('starting an editor preview clears an earlier apply result', async () => {
     return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+  renderRules(client)
+  await ruleAction('Auf vorhandene Mails anwenden')
   const dialog = screen.getByRole('dialog')
   expect(await within(dialog).findByText('1 passende Mail')).toBeTruthy()
   fireEvent.click(within(dialog).getByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
   const result = 'App-Zuordnungen geändert: 1. Anbieteraktionen bereits behandelt oder unklar: 0; vorgemerkt oder laufend: 0. Konflikte: 0 (Mails seit der Vorschau geändert; nicht überschrieben).'
   expect(await screen.findByText(result)).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: 'Regel bearbeiten' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
+  await openRule()
   expect(screen.queryByText(result)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   expect(await screen.findByText('1 passende Mail')).toBeTruthy()
+  expect(screen.queryByText(result)).toBeNull()
 })
 
 test('failed preview refresh hides cached counts and disables confirmation until retry', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let calls = 0
   const preview = spyOn(sdk, 'mailRulesPreview').mockImplementation(async () => {
     calls++
@@ -366,8 +445,8 @@ test('failed preview refresh hides cached counts and disables confirmation until
     return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+  renderRules(client)
+  await ruleAction('Auf vorhandene Mails anwenden')
   const dialog = screen.getByRole('dialog')
   expect(await within(dialog).findByText('2 passende Mails')).toBeTruthy()
   expect(within(dialog).queryByText(/bereits zugeordnet/u)).toBeNull()
@@ -382,7 +461,6 @@ test('failed preview refresh hides cached counts and disables confirmation until
 })
 
 test('English apply preview omits zero filed mail and explains conflicts', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 1, already_filed: 0, message_ids: ['mail'] } } as never)
   spyOn(sdk, 'mailRuleApply').mockResolvedValue({ data: { matched: 0, app_changed: 0, provider_skipped: 0, provider_queued: 0, conflicts: 1 } } as never)
   api.setConfig({ baseUrl: window.location.origin })
@@ -394,8 +472,8 @@ test('English apply preview omits zero filed mail and explains conflicts', async
     return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<I18nProvider locale="en"><QueryClientProvider client={client}><RuleSettings /></QueryClientProvider></I18nProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Apply to existing emails' }))
+  renderRules(client, '/settings/rules', 'en')
+  await ruleAction('Apply to existing emails')
   const dialog = screen.getByRole('dialog')
   expect(await within(dialog).findByText('1 matching email')).toBeTruthy()
   expect(within(dialog).queryByText(/already filed/u)).toBeNull()
@@ -404,7 +482,6 @@ test('English apply preview omits zero filed mail and explains conflicts', async
 })
 
 test('paused rules show why manual application is disabled', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -414,20 +491,23 @@ test('paused rules show why manual application is disabled', async () => {
     return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  const button = await screen.findByRole('button', { name: 'Auf vorhandene Mails anwenden' }) as HTMLButtonElement
-  const reason = screen.getByText('Die Regel ist pausiert. Aktiviere sie, um fortzufahren.')
-  expect(button.disabled).toBe(true)
-  expect(button.getAttribute('aria-describedby')).toBe(reason.id)
-  const row = button.closest('.le-filing-row') as HTMLElement
-  expect(reason.parentElement).toBe(row)
-  expect(within(row).getByRole('button', { name: 'Letzte Ausführungen' }).compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  renderRules(client)
+  const row = (await screen.findByRole('link', { name: 'Paused' })).closest('.le-rule-row') as HTMLElement
+  expect(within(row).getByText('Pausiert')).toBeTruthy()
+  fireEvent.click(within(row).getByRole('button', { name: 'Weitere Aktionen zu Paused' }))
+  const apply = await screen.findByRole('menuitem', { name: /^Auf vorhandene Mails anwenden/u })
+  expect(apply.getAttribute('aria-disabled')).toBe('true')
+  expect(apply.textContent).toContain('Die Regel ist pausiert. Aktiviere sie, um fortzufahren.')
+  fireEvent.click(apply)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  // The row's link covers the row, and „Weitere Aktionen“ stays above it.
   const css = await Bun.file(new URL('../prompts/prompts.css', import.meta.url)).text()
-  expect(css).toMatch(/\.le-rule-inactive-reason\s*\{[^}]*flex-basis:\s*100%/u)
+  expect(css).toMatch(/\.le-rule-link::after\s*\{[^}]*position:\s*absolute;\s*inset:\s*0/u)
+  expect(css).toMatch(/\.le-rule-more, \.le-rule-runs\s*\{[^}]*z-index:\s*1/u)
+  expect(css).toMatch(/\.le-rule-row:has\(\.le-rule-link:focus-visible\)\s*\{[^}]*outline:/u)
 })
 
 test('a paused editor preview explains how to continue without referring to applying', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -438,15 +518,14 @@ test('a paused editor preview explains how to continue without referring to appl
     return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
-  await waitFor(() => expect(screen.getAllByText('Die Regel ist pausiert. Aktiviere sie, um fortzufahren.')).toHaveLength(2))
+  await waitFor(() => expect(screen.getAllByText('Die Regel ist pausiert. Aktiviere sie, um fortzufahren.')).toHaveLength(1))
   expect(screen.queryByText(/um sie anzuwenden/u)).toBeNull()
 })
 
 test('reactivating a paused draft previews its active values without saving', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const preview = spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 1, already_filed: 0, message_ids: ['mail'] } } as never)
   const save = spyOn(sdk, 'mailRuleUpdate')
   api.setConfig({ baseUrl: window.location.origin })
@@ -458,8 +537,8 @@ test('reactivating a paused draft previews its active values without saving', as
     return Response.json([{ id: 'rule', name: 'Paused', version: 2, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   fireEvent.click(screen.getByRole('switch', { name: /Regel aktiv/u }))
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   expect(await screen.findByText('1 passende Mail')).toBeTruthy()
@@ -469,7 +548,6 @@ test('reactivating a paused draft previews its active values without saving', as
 
 for (const stage of ['preview', 'apply'] as const) {
   test(`a stale tab shows the paused-rule reason during ${stage}`, async () => {
-    const { RuleSettings } = await import('./MailFiling')
     api.setConfig({ baseUrl: window.location.origin })
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init)
@@ -481,8 +559,8 @@ for (const stage of ['preview', 'apply'] as const) {
       return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
     }) as typeof fetch
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-    fireEvent.click(await screen.findByRole('button', { name: 'Auf vorhandene Mails anwenden' }))
+    renderRules(client)
+    await ruleAction('Auf vorhandene Mails anwenden')
     const dialog = screen.getByRole('dialog')
     if (stage === 'apply') {
       expect(await within(dialog).findByText(/1 passende Mail/)).toBeTruthy()
@@ -494,7 +572,6 @@ for (const stage of ['preview', 'apply'] as const) {
 }
 
 test('visible rule outcomes refresh after an initially empty result', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let runReads = 0
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -505,14 +582,13 @@ test('visible rule outcomes refresh after an initially empty result', async () =
     return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Letzte Ausführungen' }))
+  renderRules(client)
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
   expect(await screen.findByText('Noch keine Ausführungen.')).toBeTruthy()
   expect(await screen.findByText('Beim Anbieter übersprungen', {}, { timeout: 6000 })).toBeTruthy()
 })
 
 test('an overridden folder is not presented as a completed filing', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -522,8 +598,8 @@ test('an overridden folder is not presented as a completed filing', async () => 
     return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Letzte Ausführungen' }))
+  renderRules(client)
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
   expect(await screen.findByText('Ordner nicht zugeordnet: Eine höher priorisierte Regel hat Vorrang.')).toBeTruthy()
   expect(screen.queryByText('App-Zuordnung gespeichert')).toBeNull()
 })
@@ -532,7 +608,6 @@ test.each([
   ['skipped_imap_rebuild', /Nach dem Neuaufbau dieses IMAP-Postfachs.*Konto: Work/],
   ['skipped_initial_import', /Beim Import dieses Kontos ohne gespeicherten Synchronisationsstand.*Konto: Work/],
 ])('a %s notice names the account and offers manual application', async (status, notice) => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -543,26 +618,27 @@ test.each([
     return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Letzte Ausführungen' }))
+  renderRules(client)
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
   expect(await screen.findByText(notice)).toBeTruthy()
   expect(screen.getByText(/Zusammenfassungen für ungelesene Mails werden wie gewohnt erstellt/)).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Auf vorhandene Mails anwenden' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Example' }))
+  expect((await screen.findByRole('menuitem', { name: 'Auf vorhandene Mails anwenden' })).getAttribute('aria-disabled')).toBeNull()
 })
 
 
 test('source initialization blocks edits and later updates preserve the typed draft', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let resolveSource!: (value: unknown) => void
   spyOn(sdk, 'mailMessageGet').mockImplementation((() => new Promise(resolve => { resolveSource = resolve })) as never)
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }] } as never)
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'account', display_name: 'Work' }] } as never)
   spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Existing', version: 1 }] } as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" /></QueryClientProvider>)
-  const name = screen.getByLabelText('Name der Regel') as HTMLInputElement
+  renderRules(client, '/settings/rules/new?source_mail=mail')
+  const name = await screen.findByLabelText('Name der Regel') as HTMLInputElement
   expect(name.matches(':disabled')).toBe(true)
-  expect(await screen.findByRole('button', { name: 'Regel bearbeiten' })).toHaveProperty('disabled', true)
+  expect(screen.getByRole('button', { name: 'Regel anlegen' })).toHaveProperty('disabled', true)
+  expect(screen.getByRole('button', { name: 'Vorschau' })).toHaveProperty('disabled', true)
   expect(screen.getAllByRole('status').some(node => node.textContent?.includes('Wird geladen'))).toBe(true)
   const source = { id: 'mail', account_id: 'account', sender_name: 'Original', sender_address: 'person@example.org', subject: 'First' }
   await act(async () => { resolveSource({ data: source }); await Promise.resolve() })
@@ -574,7 +650,6 @@ test('source initialization blocks edits and later updates preserve the typed dr
 })
 
 test('late source updates never replace an existing rule draft or its save', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let resolveSource!: (value: unknown) => void
   spyOn(sdk, 'mailMessageGet').mockImplementation((() => new Promise(resolve => { resolveSource = resolve })) as never)
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }] } as never)
@@ -582,13 +657,14 @@ test('late source updates never replace an existing rule draft or its save', asy
   spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Existing', version: 3, sender_domain: 'example.org', folder_id: 'folder', is_active: true }] } as never)
   const update = spyOn(sdk, 'mailRuleUpdate').mockResolvedValue({ data: { id: 'rule' } } as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" /></QueryClientProvider>)
-  const edit = await screen.findByRole('button', { name: 'Regel bearbeiten' }) as HTMLButtonElement
-  expect(edit.disabled).toBe(true)
+  renderRules(client, '/settings/rules/new?source_mail=mail')
   const source = { id: 'mail', account_id: 'account', sender_name: 'Source', sender_address: 'person@example.org', subject: 'Original' }
+  await screen.findByLabelText('Name der Regel')
   await act(async () => { resolveSource({ data: source }); await Promise.resolve() })
-  await waitFor(() => expect(edit.disabled).toBe(false))
-  fireEvent.click(edit)
+  await waitFor(() => expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('Source'))
+  // The prefilled draft is dropped on the way to a saved rule: the list sits between them.
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  await openRule()
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Edited existing' } })
   act(() => client.setQueryData(['message', 'mail'], { ...source, sender_name: 'Late', subject: 'Unrelated' }))
   expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('Edited existing')
@@ -599,14 +675,16 @@ test('late source updates never replace an existing rule draft or its save', asy
 })
 
 test('source load failure unlocks an empty manual rule draft', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailMessageGet').mockRejectedValue(new Error('unavailable'))
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [] } as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" /></QueryClientProvider>)
+  const router = renderRules(client, '/settings/rules/new?source_mail=mail')
   expect(await screen.findByText('Die Quellmail konnte nicht geladen werden. Du kannst die Regel manuell erstellen.')).toBeTruthy()
+  // The failed reference leaves the address, so reloading the editor does not try it again.
+  await waitFor(() => expect(router.state.location.search).toEqual({}))
+  expect(router.state.location.pathname).toBe('/settings/rules/new')
   const name = screen.getByLabelText('Name der Regel') as HTMLInputElement
   expect(name.matches(':disabled')).toBe(false)
   expect(name.value).toBe('')
@@ -615,21 +693,22 @@ test('source load failure unlocks an empty manual rule draft', async () => {
 })
 
 
-test('cancel during source loading ignores a late response', async () => {
-  const { RuleSettings } = await import('./MailFiling')
+test('cancel during source loading returns to the list and ignores a late response', async () => {
   let resolveSource!: (value: unknown) => void
   spyOn(sdk, 'mailMessageGet').mockImplementation((() => new Promise(resolve => { resolveSource = resolve })) as never)
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [] } as never)
-  const sourceUsed = mock(() => {})
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings sourceMessageId="mail" onSourceUsed={sourceUsed} /></QueryClientProvider>)
-  const cancel = screen.getByRole('button', { name: 'Abbrechen' }) as HTMLButtonElement
+  const router = renderRules(client, '/settings/rules/new?source_mail=mail')
+  const cancel = await screen.findByRole('button', { name: 'Abbrechen' }) as HTMLButtonElement
   expect(cancel.matches(':disabled')).toBe(false)
   fireEvent.click(cancel)
-  expect(sourceUsed).toHaveBeenCalledTimes(1)
-  const name = screen.getByLabelText('Name der Regel') as HTMLInputElement
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(router.state.location.search).toEqual({})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(await screen.findByRole('link', { name: 'Regel anlegen' }))
+  const name = await screen.findByLabelText('Name der Regel') as HTMLInputElement
   expect(name.matches(':disabled')).toBe(false)
   fireEvent.change(name, { target: { value: 'Manual draft' } })
   await act(async () => { resolveSource({ data: { id: 'mail', account_id: 'account', sender_name: 'Late', sender_address: 'late@example.org', subject: 'Late' } }); await Promise.resolve() })
@@ -639,7 +718,6 @@ test('cancel during source loading ignores a late response', async () => {
 })
 
 test('rule history describes reconciliation, partial writes and permission independently', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
@@ -650,8 +728,8 @@ test('rule history describes reconciliation, partial writes and permission indep
     return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Letzte Ausführungen' }))
+  renderRules(client)
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
   expect(await screen.findByText(/Die Mail wurde nicht verschoben/)).toBeTruthy()
   expect(screen.queryByText(/Die Liste zeigt ihren aktuellen Ordner/)).toBeNull()
   expect(screen.getByText(/Der Anbieter hat nur einen Teil der Änderung ausgeführt/)).toBeTruthy()
@@ -659,7 +737,6 @@ test('rule history describes reconciliation, partial writes and permission indep
 })
 
 test('rule editor saves multiple labels and lists their names', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule', name: 'Example' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -670,10 +747,11 @@ test('rule editor saves multiple labels and lists their names', async () => {
     return Response.json([{ id: 'old', name: 'Existing', sender_domain: 'example.org', label_ids: ['one', 'two'], version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
+  renderRules(client)
+  const row = (await screen.findByRole('link', { name: 'Existing' })).closest('.le-rule-row') as HTMLElement
+  await waitFor(() => expect(within(row).getByText(/Important/).textContent).toContain('Work'))
+  fireEvent.click(screen.getByRole('link', { name: 'Regel anlegen' }))
   await screen.findByRole('checkbox', { name: 'Important' })
-  const row = screen.getByText('Existing').closest('.le-filing-row') as HTMLElement
-  expect(within(row).getByText(/Important/).textContent).toContain('Work')
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Example' } })
   fireEvent.change(screen.getByLabelText('Absenderdomain'), { target: { value: 'example.org' } })
   fireEvent.click(screen.getByRole('checkbox', { name: 'Important' }))
@@ -684,7 +762,6 @@ test('rule editor saves multiple labels and lists their names', async () => {
 })
 
 test('editing a rule restores all labels and saves the selected set', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const update = spyOn(sdk, 'mailRuleUpdate').mockResolvedValue({ data: { id: 'rule', name: 'Example' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -695,9 +772,9 @@ test('editing a rule restores all labels and saves the selected set', async () =
     return Response.json([{ id: 'rule', name: 'Example', sender_domain: 'example.org', label_ids: ['one', 'two'], version: 3 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
-  expect((screen.getByRole('checkbox', { name: 'Important' }) as HTMLInputElement).checked).toBe(true)
+  renderRules(client)
+  await openRule()
+  expect((await screen.findByRole('checkbox', { name: 'Important' }) as HTMLInputElement).checked).toBe(true)
   expect((screen.getByRole('checkbox', { name: 'Work' }) as HTMLInputElement).checked).toBe(true)
   fireEvent.click(screen.getByRole('checkbox', { name: 'Important' }))
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
@@ -707,20 +784,18 @@ test('editing a rule restores all labels and saves the selected set', async () =
 })
 
 test('rule preview explains already-filed matches keep their folders', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 3, already_filed: 2 } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json([])) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Example' } })
+  renderRules(client, '/settings/rules/new')
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Example' } })
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   expect(await screen.findByText('3 passende Mails')).toBeTruthy()
   expect(screen.getByText('2 bereits zugeordnet: Der Ordner bleibt erhalten.')).toBeTruthy()
 })
 
 test('previewing an edited saved rule sends its identity and current draft', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const preview = spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 1, already_filed: 0, message_ids: ['mail'] } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -731,8 +806,8 @@ test('previewing an edited saved rule sends its identity and current draft', asy
     return Response.json([{ id: 'rule', name: 'Example', sender_domain: 'example.org', folder_id: 'folder', version: 3, is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   fireEvent.change(screen.getByLabelText('Betreff enthält'), { target: { value: 'Changed subject' } })
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   await waitFor(() => expect(preview).toHaveBeenCalled())
@@ -743,7 +818,6 @@ test('previewing an edited saved rule sends its identity and current draft', asy
 for (const stage of ['preview', 'save'] as const) {
   for (const choice of ['keep', 'discard'] as const) {
     test(`rule ${stage} conflict lets the owner ${choice} a draft against the latest version`, async () => {
-      const { RuleSettings } = await import('./MailFiling')
       let current = { id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }
       spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: [current] })) as never)
       const preview = spyOn(sdk, 'mailRulesPreview').mockImplementation((async (options: { body: { expected_version: number } }) => {
@@ -760,8 +834,8 @@ for (const stage of ['preview', 'save'] as const) {
         return Response.json(path.endsWith('/folders') ? [{ id: 'folder', name: 'Projects', kind: 'folder' }] : [])
       }) as typeof fetch
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-      fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+      renderRules(client)
+      await openRule()
       fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
       current = { ...current, name: 'Changed elsewhere', version: 2 }
       fireEvent.click(screen.getByRole('button', { name: stage === 'preview' ? 'Vorschau' : 'Speichern' }))
@@ -781,7 +855,6 @@ for (const stage of ['preview', 'save'] as const) {
 }
 
 test('a failed conflict reload preserves the draft and blocks save', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   let missing = false
   spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: missing ? [] : [{ id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }] })) as never)
   spyOn(sdk, 'mailRulesPreview').mockRejectedValue({ detail: { code: 'rule_version_conflict' } } as never)
@@ -791,8 +864,8 @@ test('a failed conflict reload preserves the draft and blocks save', async () =>
     return Response.json(path.endsWith('/folders') ? [{ id: 'folder', name: 'Projects', kind: 'folder' }] : [])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   await screen.findByText(/Die Regel wurde an anderer Stelle geändert/u)
@@ -830,11 +903,10 @@ function deletedRuleSetup(failure: unknown) {
 for (const stage of ['preview', 'save'] as const) {
   for (const choice of ['discard', 'keep'] as const) {
     test(`a rule deleted elsewhere: ${stage} shows the missing notice and lets the owner ${choice} the draft`, async () => {
-      const { RuleSettings } = await import('./MailFiling')
       const { state, update, create } = deletedRuleSetup({ detail: { code: 'rule_not_found' } })
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-      fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+      const router = renderRules(client)
+      await openRule()
       fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
       state.deleted = true
       fireEvent.click(screen.getByRole('button', { name: stage === 'preview' ? 'Vorschau' : 'Speichern' }))
@@ -845,18 +917,23 @@ for (const stage of ['preview', 'save'] as const) {
       expect((screen.getByRole('button', { name: 'Vorschau' }) as HTMLButtonElement).disabled).toBe(true)
       expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('My draft')
       // The deleted rule leaves the list once it is reloaded.
-      await waitFor(() => expect(screen.queryByRole('button', { name: 'Regel bearbeiten' })).toBeNull())
+      await waitFor(() => expect(client.getQueryData(['mail-rules'])).toEqual([]))
       const updates = update.mock.calls.length
       if (choice === 'discard') {
         fireEvent.click(screen.getByRole('button', { name: 'Entwurf verwerfen' }))
-        await waitFor(() => expect(screen.queryByText(ruleMissingText)).toBeNull())
-        expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('')
-        expect(screen.queryByRole('button', { name: 'Speichern' })).toBeNull()
-        expect(screen.getByRole('button', { name: 'Regel anlegen' })).toBeTruthy()
+        await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(screen.queryByText(ruleMissingText)).toBeNull()
+        expect(screen.queryByLabelText('Name der Regel')).toBeNull()
+        expect(await screen.findByText('Noch keine Regeln. Erstelle eine Regel für neue Mails.')).toBeTruthy()
+        expect(screen.getByRole('link', { name: 'Regel anlegen' })).toBeTruthy()
         expect(create).not.toHaveBeenCalled()
       } else {
         fireEvent.click(screen.getByRole('button', { name: 'Als neue Regel behalten' }))
+        await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/new'))
+        expect(screen.queryByRole('dialog')).toBeNull()
         await waitFor(() => expect(screen.queryByText(ruleMissingText)).toBeNull())
+        expect(screen.getByRole('heading', { name: 'Neue Regel' })).toBeTruthy()
         expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('My draft')
         expect(screen.queryByRole('button', { name: 'Speichern' })).toBeNull()
         // Keeping the draft does not save it; the owner saves the new rule explicitly.
@@ -873,11 +950,10 @@ for (const stage of ['preview', 'save'] as const) {
 }
 
 test('negative case: other save failures keep the generic error and the edited rule', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const { update } = deletedRuleSetup({ detail: { code: 'rule_invalid' } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
   expect(await screen.findByText(genericRuleError)).toBeTruthy()
@@ -888,7 +964,6 @@ test('negative case: other save failures keep the generic error and the edited r
 })
 
 test('the English conflict notice ties the replacement to keeping the draft', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }] } as never)
   spyOn(sdk, 'mailRulesPreview').mockRejectedValue({ detail: { code: 'rule_version_conflict' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
@@ -897,8 +972,8 @@ test('the English conflict notice ties the replacement to keeping the draft', as
     return Response.json(path.endsWith('/folders') ? [{ id: 'folder', name: 'Projects', kind: 'folder' }] : [])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<I18nProvider locale="en"><QueryClientProvider client={client}><RuleSettings /></QueryClientProvider></I18nProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Edit rule' }))
+  renderRules(client, '/settings/rules', 'en')
+  await openRule('Save')
   fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
   const notice = await screen.findByText(/The rule was changed elsewhere/u)
   expect(notice.textContent).toContain('If you keep it, the next save replaces the newer version.')
@@ -918,12 +993,11 @@ const conflictText = /^Die Regel wurde an anderer Stelle geändert/u
 for (const stage of ['preview', 'save'] as const) {
   for (const code of ['rule_not_found', 'rule_version_conflict'] as const) {
     test(`${stage} with ${code} brings the editor notice into view and moves the focus to it`, async () => {
-      const { RuleSettings } = await import('./MailFiling')
       const { state } = deletedRuleSetup({ detail: { code } })
       const scrolls = trackScrolls()
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-      fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+      renderRules(client)
+      await openRule()
       fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
       state.deleted = true
       const button = screen.getByRole('button', { name: stage === 'preview' ? 'Vorschau' : 'Speichern' })
@@ -940,15 +1014,14 @@ for (const stage of ['preview', 'save'] as const) {
 }
 
 test('the editor notice scrolls without animation when the owner prefers reduced motion', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const { state } = deletedRuleSetup({ detail: { code: 'rule_not_found' } })
   const scrolls = trackScrolls()
   const matchMedia = window.matchMedia
   window.matchMedia = ((query: string) => ({ matches: query.includes('prefers-reduced-motion') || /min-width/u.test(query), media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} })) as unknown as typeof window.matchMedia
   try {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-    fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+    renderRules(client)
+    await openRule()
     state.deleted = true
     fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
     const group = await screen.findByRole('group', { name: ruleMissingText })
@@ -958,12 +1031,11 @@ test('the editor notice scrolls without animation when the owner prefers reduced
 })
 
 test('negative case: a generic save error leaves the focus and scroll position alone', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   deletedRuleSetup({ detail: { code: 'rule_invalid' } })
   const scrolls = trackScrolls()
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  renderRules(client)
+  await openRule()
   const save = screen.getByRole('button', { name: 'Speichern' })
   act(() => save.focus())
   fireEvent.click(save)
@@ -974,63 +1046,66 @@ test('negative case: a generic save error leaves the focus and scroll position a
 })
 
 test('a kept draft in create mode can be dropped with Abbrechen', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const { state, create } = deletedRuleSetup({ detail: { code: 'rule_not_found' } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  fireEvent.click(await screen.findByRole('button', { name: 'Regel bearbeiten' }))
+  const router = renderRules(client)
+  await openRule()
   fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'My draft' } })
   state.deleted = true
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Als neue Regel behalten' }))
-  expect(screen.getByRole('button', { name: 'Regel anlegen' })).toBeTruthy()
+  expect(await screen.findByRole('button', { name: 'Regel anlegen' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
-  expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('')
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(await screen.findByRole('link', { name: 'Regel anlegen' }))
+  expect((await screen.findByLabelText('Name der Regel') as HTMLInputElement).value).toBe('')
   expect((screen.getByLabelText('Absenderdomain') as HTMLInputElement).value).toBe('')
-  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
   expect(create).not.toHaveBeenCalled()
 })
 
-test('negative case: an empty create form offers no Abbrechen until it holds a draft', async () => {
-  const { RuleSettings } = await import('./MailFiling')
+test('negative case: an empty create form leaves without asking until it holds a draft', async () => {
   deletedRuleSetup({ detail: { code: 'rule_not_found' } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  await screen.findByRole('button', { name: 'Regel bearbeiten' })
-  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
-  fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'New rule' } })
-  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
-  expect((screen.getByLabelText('Name der Regel') as HTMLInputElement).value).toBe('')
-  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
+  const router = renderRules(client, '/settings/rules/new')
+  await screen.findByLabelText('Name der Regel')
+  fireEvent.click(screen.getByRole('link', { name: 'Leave' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/accounts'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  act(() => { void router.navigate({ to: '/settings/rules/new' }) })
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'New rule' } })
+  fireEvent.click(screen.getByRole('link', { name: 'Leave' }))
+  expect(await screen.findByRole('dialog')).toBeTruthy()
+  expect(router.state.location.pathname).toBe('/settings/rules/new')
 })
 
-test('switching off only "Regel aktiv" in an empty create form is a draft that Abbrechen discards', async () => {
-  const { RuleSettings } = await import('./MailFiling')
+test('switching off only "Regel aktiv" in an empty create form is a draft the leave dialog protects', async () => {
   const { create } = deletedRuleSetup({ detail: { code: 'rule_not_found' } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  await screen.findByRole('button', { name: 'Regel bearbeiten' })
-  const active = () => screen.getByRole('switch', { name: /Regel aktiv/u })
-  expect(active().getAttribute('aria-checked')).toBe('true')
-  fireEvent.click(active())
-  expect(active().getAttribute('aria-checked')).toBe('false')
+  const router = renderRules(client, '/settings/rules/new')
+  const active = async () => screen.findByRole('switch', { name: 'Regel aktiv' })
+  expect((await active()).getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(await active())
+  expect((await active()).getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(screen.getByRole('link', { name: 'Leave' }))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Weiter bearbeiten' }))
+  expect((await active()).getAttribute('aria-checked')).toBe('false')
   fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
-  expect(active().getAttribute('aria-checked')).toBe('true')
-  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
   expect(create).not.toHaveBeenCalled()
 })
 
 test('negative case: switching "Regel aktiv" off and on again leaves the create form clean', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   deletedRuleSetup({ detail: { code: 'rule_not_found' } })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  await screen.findByRole('button', { name: 'Regel bearbeiten' })
-  const active = () => screen.getByRole('switch', { name: /Regel aktiv/u })
-  fireEvent.click(active())
-  fireEvent.click(active())
-  expect(active().getAttribute('aria-checked')).toBe('true')
-  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
+  const router = renderRules(client, '/settings/rules/new')
+  const active = await screen.findByRole('switch', { name: 'Regel aktiv' })
+  fireEvent.click(active)
+  fireEvent.click(active)
+  expect(active.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(screen.getByRole('link', { name: 'Leave' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/accounts'))
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
 test('the focusable editor notice keeps room for its focus ring when scrolled into view', async () => {
@@ -1040,7 +1115,6 @@ test('the focusable editor notice keeps room for its focus ring when scrolled in
 })
 
 test('label group describes its hint and keeps the label prefix with a long name', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   const longName = 'SyntheticLongLabel'.repeat(4)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1051,17 +1125,17 @@ test('label group describes its hint and keeps the label prefix with a long name
     return Response.json([{ id: 'rule', name: 'Active', is_active: true, label_ids: ['label'], version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
+  renderRules(client)
+  const row = (await screen.findByRole('link', { name: 'Active' })).closest('.le-rule-row') as HTMLElement
+  await waitFor(() => expect(row.textContent).toContain(`Label:\u00a0${longName}`))
+  await openRule()
   expect(await screen.findByRole('checkbox', { name: longName })).toBeTruthy()
   const group = screen.getByRole('group', { name: 'Labels' })
   const hint = screen.getByText('Wähle bis zu 20 Labels.')
   expect(group.getAttribute('aria-describedby')).toBe(hint.id)
-  const row = screen.getByText('Active').closest('.le-filing-row') as HTMLElement
-  expect(row.textContent).toContain(`Label:\u00a0${longName}`)
 })
 
 test('paused rules omit empty actions and editing explains the save requirement', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -1070,10 +1144,10 @@ test('paused rules omit empty actions and editing explains the save requirement'
     return Response.json([{ id: 'rule', name: 'Paused', is_active: false, label_ids: [], version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><RuleSettings /></QueryClientProvider>)
-  const row = (await screen.findByText('Paused')).closest('.le-filing-row') as HTMLElement
+  renderRules(client)
+  const row = (await screen.findByRole('link', { name: 'Paused' })).closest('.le-rule-row') as HTMLElement
   expect(within(row).queryByText(/^Aktionen:/u)).toBeNull()
-  fireEvent.click(within(row).getByRole('button', { name: 'Regel bearbeiten' }))
+  await openRule()
   const hint = screen.getByText('Wähle einen Ordner oder ein Label, um die Regel zu speichern.')
   expect(screen.getByRole('button', { name: 'Speichern' }).getAttribute('aria-describedby')).toBe(hint.id)
 })
@@ -1088,7 +1162,6 @@ test('rule label and summary styles allow long words and leave focus-ring space'
 
 
 test('English rule editing uses the save hint and describes the label group', async () => {
-  const { RuleSettings } = await import('./MailFiling')
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
@@ -1097,12 +1170,17 @@ test('English rule editing uses the save hint and describes the label group', as
     return Response.json([{ id: 'rule', name: 'Paused', is_active: false, label_ids: [], version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<I18nProvider locale="en"><QueryClientProvider client={client}><RuleSettings /></QueryClientProvider></I18nProvider>)
+  renderRules(client, '/settings/rules', 'en')
+  expect(await screen.findByRole('link', { name: 'Add rule' })).toBeTruthy()
+  fireEvent.click(await screen.findByRole('button', { name: 'More actions for Paused' }))
+  const apply = await screen.findByRole('menuitem', { name: /^Apply to existing emails/u })
+  expect(apply.getAttribute('aria-disabled')).toBe('true')
+  expect(apply.textContent).toContain('The rule is paused. Activate it to continue.')
+  fireEvent.keyDown(apply, { key: 'Escape' })
+  await openRule('Save')
+  expect(screen.getByRole('heading', { name: 'Edit rule' })).toBeTruthy()
   const group = screen.getByRole('group', { name: 'Labels' })
   expect(group.getAttribute('aria-describedby')).toBe(screen.getByText('Choose up to 20 labels.').id)
-  expect(await screen.findByText('The rule is paused. Activate it to continue.')).toBeTruthy()
-  expect((screen.getByRole('button', { name: 'Apply to existing emails' }) as HTMLButtonElement).disabled).toBe(true)
-  fireEvent.click(await screen.findByRole('button', { name: 'Edit rule' }))
   expect(screen.getByText('Choose a folder or label to save the rule.')).toBeTruthy()
   expect(screen.queryByText('Actions:')).toBeNull()
 })

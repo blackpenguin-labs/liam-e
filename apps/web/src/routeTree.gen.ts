@@ -23,6 +23,7 @@ import { Route as AppChatConversationIdRouteImport } from './routes/_app/chat/$c
 import { Route as AppMailIndexRouteImport } from './routes/_app/mail/index'
 import { Route as AppMailMessageIdRouteImport } from './routes/_app/mail/$messageId'
 import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/index'
+import { Route as AppSettingsRulesRouteRouteImport } from './routes/_app/settings/rules/route'
 import { Route as AppTasksTaskIdRouteImport } from './routes/_app/tasks/$taskId'
 import { Route as AppSettingsAccessIndexRouteImport } from './routes/_app/settings/access/index'
 import { Route as AppSettingsCalendarIndexRouteImport } from './routes/_app/settings/calendar/index'
@@ -39,6 +40,8 @@ import { Route as AppSettingsPromptsIndexRouteImport } from './routes/_app/setti
 import { Route as AppSettingsPromptsPromptIdRouteImport } from './routes/_app/settings/prompts/$promptId'
 import { Route as AppSettingsPromptsNewRouteImport } from './routes/_app/settings/prompts/new'
 import { Route as AppSettingsRulesIndexRouteImport } from './routes/_app/settings/rules/index'
+import { Route as AppSettingsRulesRuleIdRouteImport } from './routes/_app/settings/rules/$ruleId'
+import { Route as AppSettingsRulesNewRouteImport } from './routes/_app/settings/rules/new'
 import { Route as AppSettingsSkillsIndexRouteImport } from './routes/_app/settings/skills/index'
 import { Route as AppSettingsTasksIndexRouteImport } from './routes/_app/settings/tasks/index'
 
@@ -109,6 +112,11 @@ const AppMailMessageIdRoute = AppMailMessageIdRouteImport.update({
 const AppSettingsIndexRoute = AppSettingsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsRulesRouteRoute = AppSettingsRulesRouteRouteImport.update({
+  id: '/rules',
+  path: '/rules',
   getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppTasksTaskIdRoute = AppTasksTaskIdRouteImport.update({
@@ -194,9 +202,19 @@ const AppSettingsPromptsNewRoute = AppSettingsPromptsNewRouteImport.update({
   getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppSettingsRulesIndexRoute = AppSettingsRulesIndexRouteImport.update({
-  id: '/rules/',
-  path: '/rules/',
-  getParentRoute: () => AppSettingsRoute,
+  id: '/',
+  path: '/',
+  getParentRoute: () => AppSettingsRulesRouteRoute,
+} as any)
+const AppSettingsRulesRuleIdRoute = AppSettingsRulesRuleIdRouteImport.update({
+  id: '/$ruleId',
+  path: '/$ruleId',
+  getParentRoute: () => AppSettingsRulesRouteRoute,
+} as any)
+const AppSettingsRulesNewRoute = AppSettingsRulesNewRouteImport.update({
+  id: '/new',
+  path: '/new',
+  getParentRoute: () => AppSettingsRulesRouteRoute,
 } as any)
 const AppSettingsSkillsIndexRoute = AppSettingsSkillsIndexRouteImport.update({
   id: '/skills/',
@@ -217,6 +235,7 @@ export interface FileRoutesByFullPath {
   '/mail': typeof AppMailRouteWithChildren
   '/settings': typeof AppSettingsRouteWithChildren
   '/tasks': typeof AppTasksRouteWithChildren
+  '/settings/rules': typeof AppSettingsRulesRouteRouteWithChildren
   '/calendar/$occurrenceId': typeof AppCalendarOccurrenceIdRoute
   '/chat/$conversationId': typeof AppChatConversationIdRoute
   '/mail/$messageId': typeof AppMailMessageIdRoute
@@ -228,6 +247,8 @@ export interface FileRoutesByFullPath {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
+  '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access/': typeof AppSettingsAccessIndexRoute
   '/settings/calendar/': typeof AppSettingsCalendarIndexRoute
   '/settings/chat/': typeof AppSettingsChatIndexRoute
@@ -258,6 +279,8 @@ export interface FileRoutesByTo {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
+  '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access': typeof AppSettingsAccessIndexRoute
   '/settings/calendar': typeof AppSettingsCalendarIndexRoute
   '/settings/chat': typeof AppSettingsChatIndexRoute
@@ -282,6 +305,7 @@ export interface FileRoutesById {
   '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/tasks': typeof AppTasksRouteWithChildren
   '/_app/': typeof AppIndexRoute
+  '/_app/settings/rules': typeof AppSettingsRulesRouteRouteWithChildren
   '/_app/calendar/$occurrenceId': typeof AppCalendarOccurrenceIdRoute
   '/_app/chat/$conversationId': typeof AppChatConversationIdRoute
   '/_app/mail/$messageId': typeof AppMailMessageIdRoute
@@ -293,6 +317,8 @@ export interface FileRoutesById {
   '/_app/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/_app/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/_app/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/_app/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
+  '/_app/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/_app/settings/access/': typeof AppSettingsAccessIndexRoute
   '/_app/settings/calendar/': typeof AppSettingsCalendarIndexRoute
   '/_app/settings/chat/': typeof AppSettingsChatIndexRoute
@@ -317,6 +343,7 @@ export interface FileRouteTypes {
     | '/mail'
     | '/settings'
     | '/tasks'
+    | '/settings/rules'
     | '/calendar/$occurrenceId'
     | '/chat/$conversationId'
     | '/mail/$messageId'
@@ -328,6 +355,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/rules/$ruleId'
+    | '/settings/rules/new'
     | '/settings/access/'
     | '/settings/calendar/'
     | '/settings/chat/'
@@ -358,6 +387,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/rules/$ruleId'
+    | '/settings/rules/new'
     | '/settings/access'
     | '/settings/calendar'
     | '/settings/chat'
@@ -381,6 +412,7 @@ export interface FileRouteTypes {
     | '/_app/settings'
     | '/_app/tasks'
     | '/_app/'
+    | '/_app/settings/rules'
     | '/_app/calendar/$occurrenceId'
     | '/_app/chat/$conversationId'
     | '/_app/mail/$messageId'
@@ -392,6 +424,8 @@ export interface FileRouteTypes {
     | '/_app/settings/preferences/new'
     | '/_app/settings/prompts/$promptId'
     | '/_app/settings/prompts/new'
+    | '/_app/settings/rules/$ruleId'
+    | '/_app/settings/rules/new'
     | '/_app/settings/access/'
     | '/_app/settings/calendar/'
     | '/_app/settings/chat/'
@@ -512,6 +546,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/rules': {
+      id: '/_app/settings/rules'
+      path: '/rules'
+      fullPath: '/settings/rules'
+      preLoaderRoute: typeof AppSettingsRulesRouteRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/tasks/$taskId': {
       id: '/_app/tasks/$taskId'
       path: '/$taskId'
@@ -619,10 +660,24 @@ declare module '@tanstack/react-router' {
     }
     '/_app/settings/rules/': {
       id: '/_app/settings/rules/'
-      path: '/rules'
+      path: '/'
       fullPath: '/settings/rules/'
       preLoaderRoute: typeof AppSettingsRulesIndexRouteImport
-      parentRoute: typeof AppSettingsRoute
+      parentRoute: typeof AppSettingsRulesRouteRoute
+    }
+    '/_app/settings/rules/$ruleId': {
+      id: '/_app/settings/rules/$ruleId'
+      path: '/$ruleId'
+      fullPath: '/settings/rules/$ruleId'
+      preLoaderRoute: typeof AppSettingsRulesRuleIdRouteImport
+      parentRoute: typeof AppSettingsRulesRouteRoute
+    }
+    '/_app/settings/rules/new': {
+      id: '/_app/settings/rules/new'
+      path: '/new'
+      fullPath: '/settings/rules/new'
+      preLoaderRoute: typeof AppSettingsRulesNewRouteImport
+      parentRoute: typeof AppSettingsRulesRouteRoute
     }
     '/_app/settings/skills/': {
       id: '/_app/settings/skills/'
@@ -668,7 +723,25 @@ const AppMailRouteChildren: AppMailRouteChildren = {
 const AppMailRouteWithChildren =
   AppMailRoute._addFileChildren(AppMailRouteChildren)
 
+interface AppSettingsRulesRouteRouteChildren {
+  AppSettingsRulesRuleIdRoute: typeof AppSettingsRulesRuleIdRoute
+  AppSettingsRulesNewRoute: typeof AppSettingsRulesNewRoute
+  AppSettingsRulesIndexRoute: typeof AppSettingsRulesIndexRoute
+}
+
+const AppSettingsRulesRouteRouteChildren: AppSettingsRulesRouteRouteChildren = {
+  AppSettingsRulesRuleIdRoute: AppSettingsRulesRuleIdRoute,
+  AppSettingsRulesNewRoute: AppSettingsRulesNewRoute,
+  AppSettingsRulesIndexRoute: AppSettingsRulesIndexRoute,
+}
+
+const AppSettingsRulesRouteRouteWithChildren =
+  AppSettingsRulesRouteRoute._addFileChildren(
+    AppSettingsRulesRouteRouteChildren,
+  )
+
 interface AppSettingsRouteChildren {
+  AppSettingsRulesRouteRoute: typeof AppSettingsRulesRouteRouteWithChildren
   AppSettingsIndexRoute: typeof AppSettingsIndexRoute
   AppSettingsPreferencesPreferenceIdRoute: typeof AppSettingsPreferencesPreferenceIdRoute
   AppSettingsPreferencesNewRoute: typeof AppSettingsPreferencesNewRoute
@@ -684,12 +757,12 @@ interface AppSettingsRouteChildren {
   AppSettingsModelsIndexRoute: typeof AppSettingsModelsIndexRoute
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
-  AppSettingsRulesIndexRoute: typeof AppSettingsRulesIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
   AppSettingsTasksIndexRoute: typeof AppSettingsTasksIndexRoute
 }
 
 const AppSettingsRouteChildren: AppSettingsRouteChildren = {
+  AppSettingsRulesRouteRoute: AppSettingsRulesRouteRouteWithChildren,
   AppSettingsIndexRoute: AppSettingsIndexRoute,
   AppSettingsPreferencesPreferenceIdRoute:
     AppSettingsPreferencesPreferenceIdRoute,
@@ -706,7 +779,6 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsModelsIndexRoute: AppSettingsModelsIndexRoute,
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
-  AppSettingsRulesIndexRoute: AppSettingsRulesIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,
   AppSettingsTasksIndexRoute: AppSettingsTasksIndexRoute,
 }
