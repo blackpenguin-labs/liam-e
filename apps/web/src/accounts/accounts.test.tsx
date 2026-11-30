@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import type { AccountOptionsOut, AccountOut, SourceOut } from '../api/generated/types.gen'
+import type { AccountOptionsOut, AccountOut } from '../api/generated/types.gen'
 import { AccountCard } from '../ds/AccountCard'
 import { AccountsPage } from './AccountsPage'
 import { redirect } from './redirect'
@@ -30,33 +30,24 @@ function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/acc
   return { router, list, view, client, optionList }
 }
 
-const calendarSource: SourceOut = { id: 'test-only', provider: 'ics', name: 'Verein', timezone: 'UTC', is_active: false, capabilities: ['read'], last_success_at: null, coverage_start: null, coverage_end: null, stale: true, incomplete: true }
-
-test('calendar management keeps setup unavailable and activates a paused source explicitly', async () => {
-  const { client } = setup('empty')
-  await waitFor(() => expect(client.getQueryData(['calendar', 'sources'])).toEqual([]))
-  act(() => client.setQueryData(['calendar', 'sources'], [calendarSource]))
-  await screen.findByText('Verein')
-  const update = spyOn(sdk, 'calendarSourceUpdate').mockResolvedValue({ data: { ...calendarSource, is_active: true }, response: new Response() } as never)
-  expect(screen.getByText('Abonnierter Kalender · Nur lesen')).toBeTruthy()
-  expect(screen.queryByRole('button', { name: 'Kalender verbinden' })).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: 'Aktivieren' }))
+test('accounts hold only mail accounts: no calendar heading, source or request', async () => {
+  setup()
+  await screen.findByRole('heading', { name: 'Verbundene Konten' })
   await settle()
-  expect(update.mock.calls[0]?.[0]).toEqual({ path: { source_id: 'test-only' }, body: { is_active: true } })
+  expect(screen.queryByRole('heading', { name: /Kalender/u })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Kalender abonnieren' })).toBeNull()
+  expect(document.getElementById('calendar-sources')).toBeNull()
+  expect(sdk.calendarSourcesList).not.toHaveBeenCalled()
 })
 
-test('calendar removal names historical consequences and Escape cancels without a request', async () => {
-  const { client } = setup('empty')
-  await waitFor(() => expect(client.getQueryData(['calendar', 'sources'])).toEqual([]))
-  act(() => client.setQueryData(['calendar', 'sources'], [calendarSource]))
-  await screen.findByText('Verein')
-  const remove = spyOn(sdk, 'calendarSourceDelete')
-  fireEvent.click(screen.getByRole('button', { name: 'Entfernen' }))
-  const dialog = screen.getByRole('dialog')
-  expect(dialog.textContent).toContain('Frühere Chatnachrichten und der Kalender beim Anbieter bleiben erhalten.')
-  fireEvent.keyDown(dialog, { key: 'Escape' })
-  expect(screen.queryByRole('dialog')).toBeNull()
-  expect(remove).not.toHaveBeenCalled()
+test('„Konto verbinden“ is the one primary action and leads to the provider choice', async () => {
+  setup()
+  const jump = await screen.findByRole('button', { name: 'Konto verbinden' })
+  expect(jump.className).toContain('le-btn--primary')
+  expect(document.querySelectorAll('.le-btn--primary')).toHaveLength(1)
+  expect(screen.getByRole('button', { name: 'Alle abrufen' }).className).not.toContain('le-btn--primary')
+  fireEvent.click(jump)
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Konto verbinden' }))
 })
 
 test('coarse pointer account actions and notice links use large touch targets', async () => {
@@ -103,22 +94,50 @@ test('the connect panel has 20 px inner padding on the 4 px grid', async () => {
   expect(css).toMatch(/\.le-accounts-connect \{[^}]*padding: calc\(var\(--space-4\) \+ var\(--space-1\)\);/u)
 })
 
-test('account cards have spaced lists and mobile actions below the content', async () => {
+test('account cards have spaced lists, and on phones only a visible button moves the actions below the content', async () => {
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
   expect(css).toMatch(/\.le-accounts-list > h2 \{[^}]*margin: 0 0 var\(--space-5\);/u)
   expect(css).toMatch(/\.le-accounts-list ul \{[^}]*display: flex;[^}]*flex-direction: column;[^}]*gap: var\(--space-3\);/u)
-  expect(css).toMatch(/@media \(max-width: 639px\) \{ \.le-account \{ grid-template-columns: auto minmax\(0, 1fr\); \} \.le-account-actions \{ grid-column: 2; flex-direction: row; \} \}/u)
+  expect(css).toMatch(/@media \(max-width: 639px\) \{ \.le-account:has\(\.le-account-actions \.le-btn\) \{ grid-template-columns: auto minmax\(0, 1fr\); \} \.le-account-actions:has\(\.le-btn\) \{ grid-column: 2; flex-direction: row; \} \}/u)
   const { container } = render(<AccountCard account={{ ...account, unread: 7, message_count: 23 }} {...props} />)
   expect(container.querySelector('.le-account-meta .le-badge')).toBeNull()
   expect(screen.getByText('23 Mails')).toBeTruthy()
   expect(screen.getByText('IMAP')).toBeTruthy()
 })
 
+test('„Abrufen“ waits for a new sign-in and says so, an account that is fine still fetches', () => {
+  const onSync = mock(() => {})
+  const { rerender } = render(<AccountCard account={{ ...account, state: 'auth_expired', error_code: 'auth_expired', connection: 'oauth', provider: 'google' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  const blocked = screen.getByRole('menuitem', { name: /^Abrufen/u })
+  expect(blocked.getAttribute('aria-disabled')).toBe('true')
+  expect(blocked.textContent).toContain('Erst nach einer neuen Anmeldung möglich')
+  fireEvent.click(blocked)
+  expect(onSync).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Erneut anmelden' })).toBeTruthy()
+  fireEvent.keyDown(blocked, { key: 'Escape' })
+  // An expired sign-in reported only as the error code blocks the same way.
+  rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'auth_expired' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  expect(screen.getByRole('menuitem', { name: /^Abrufen/u }).getAttribute('aria-disabled')).toBe('true')
+  fireEvent.keyDown(screen.getByRole('menuitem', { name: /^Abrufen/u }), { key: 'Escape' })
+  rerender(<AccountCard account={{ ...account, state: 'ok', error_code: '' }} {...props} onSync={onSync} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  const ready = screen.getByRole('menuitem', { name: 'Abrufen' })
+  expect(ready.getAttribute('aria-disabled')).toBeNull()
+  fireEvent.click(ready)
+  expect(onSync).toHaveBeenCalledTimes(1)
+})
+
 test('card shows each state and connection', () => {
   const { rerender } = render(<AccountCard account={account} {...props} />)
   expect(screen.getByText('Yahoo')).toBeTruthy(); expect(screen.getByText('IMAP')).toBeTruthy(); expect(screen.getByText('Noch nicht abgerufen')).toBeTruthy()
   rerender(<AccountCard account={{ ...account, state: 'syncing', connection: 'connector' }} {...props} />)
-  expect(screen.getByText('Wird abgerufen …')).toBeTruthy(); expect(screen.getByText('über Connector')).toBeTruthy(); expect((screen.getByRole('button', { name: 'Wird gerade abgerufen' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByText('Wird abgerufen …')).toBeTruthy(); expect(screen.getByText('über Connector')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  const fetching = screen.getByRole('menuitem', { name: /^Abrufen/u })
+  expect(fetching.getAttribute('aria-disabled')).toBe('true'); expect(fetching.textContent).toContain('Wird gerade abgerufen')
+  fireEvent.keyDown(fetching, { key: 'Escape' })
   rerender(<AccountCard account={{ ...account, state: 'auth_expired', connection: 'oauth', provider: 'microsoft' }} {...props} />)
   expect(screen.getByText('Anmeldung abgelaufen')).toBeTruthy(); expect(screen.getByText('Outlook')).toBeTruthy(); expect(screen.getByText('mit Anmeldung')).toBeTruthy()
   rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'login_failed', provider: 'gmail' }} {...props} />)
@@ -143,7 +162,11 @@ test('connected return syncs once and clears URL', async () => {
 test('sync one and all', async () => {
   const sync = spyOn(sdk, 'mailAccountSync').mockImplementation((async () => ({ response: { ok: true } })) as never)
   const all = spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ response: { ok: true } })) as never)
-  setup(); fireEvent.click(await screen.findByRole('button', { name: 'x@yahoo.com jetzt abrufen' })); await waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
+  setup()
+  // Fetching one account waits in „Weitere Aktionen“; the row has no own refresh button.
+  expect(screen.queryByRole('button', { name: 'x@yahoo.com jetzt abrufen' })).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Abrufen' })); await waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
   expect(sync.mock.calls[0]?.[0]?.path).toEqual({ account_id: 'a1' }); fireEvent.click(screen.getByRole('button', { name: 'Alle abrufen' })); await waitFor(() => expect(all).toHaveBeenCalledTimes(1))
 })
 test('oauth reconnect redirects and connector reconnect shows Studio notice', async () => {
@@ -375,12 +398,6 @@ test('IMAP reconnect selects provider and focuses the secret field', async () =>
   expect(document.activeElement).toBe(screen.getByLabelText('Secret mit dem App-Passwort'))
 })
 
-test('the calendar link in calendar management uses the touch-sized link style', async () => {
-  setup()
-  const link = await screen.findByRole('link', { name: 'Zum Kalender' })
-  expect(link.classList.contains('le-calendar-back')).toBe(true)
-})
-
 test('loading, retry and empty states', async () => {
   const loading = setup('loading'); await screen.findByText('Konten werden geladen …'); expect(loading.view.container.querySelectorAll('.le-account--placeholder')).toHaveLength(3); cleanup(); mock.restore()
   const failed = setup('error'); await screen.findByText('Die Konten konnten nicht geladen werden. Versuch es gleich noch mal.'); fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' })); await waitFor(() => expect(failed.list).toHaveBeenCalledTimes(2)); cleanup(); mock.restore()
@@ -390,7 +407,11 @@ test('loading, retry and empty states', async () => {
 test('Gmail connector limitations are visible on the account and before connecting', async () => {
   const gmail = { ...account, provider: 'gmail', connection: 'connector' as const, auth_type: 'mistral_connector', action_capabilities: mailCapabilities(false) }
   setup('row', '/accounts', gmail, [], { ...options, gmail_connector: true }, ['gmail'])
-  expect(await screen.findByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).toBeTruthy()
+  const limits = (await screen.findByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).closest('details')!
+  // On the account the limits wait closed inside its row, under their own summary.
+  expect(limits.open).toBe(false)
+  expect(limits.closest('.le-account')).toBeTruthy()
+  expect(limits.querySelector('summary')?.textContent).toBe('Was über den Gmail-Connector geht')
   fireEvent.click(screen.getByRole('button', { name: /Gmail/ }))
   expect(await screen.findAllByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).toHaveLength(2)
   expect(screen.getAllByText(/Spam sowie andere Ordner und Labels beim Anbieter/)).toHaveLength(2)

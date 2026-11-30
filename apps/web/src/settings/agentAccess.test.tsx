@@ -9,7 +9,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { formatListDate } from '../i18n/format'
 import { I18nProvider } from '../i18n/I18n'
-import { settingsSections } from '../prompts/Settings'
+import { settingsGroups } from './sections'
 import { AgentAccess } from './AgentAccess'
 import { AGENT_ACCESS_POLL_MS, agentAccessQuery } from './agentAccessApi'
 import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
@@ -100,6 +100,8 @@ function setup({
 }
 
 const refused = (status: number, code: string) => Response.json({ detail: { code, message: 'test-only' } }, { status })
+const accessSwitch = (texts: typeof de | typeof en = de) => screen.findByRole('switch', { name: texts.agentAccess.switchLabel })
+const isOn = (element: HTMLElement) => element.getAttribute('aria-checked') === 'true'
 
 afterEach(() => {
   cleanup()
@@ -107,52 +109,26 @@ afterEach(() => {
   api.setConfig(config)
 })
 
-test('settingsSections lists /settings/access directly after /settings/controls', () => {
-  const deSections = settingsSections(de)
-  const controlsIndex = deSections.findIndex(section => section.to === '/settings/controls')
-  expect(controlsIndex).toBeGreaterThanOrEqual(0)
-  expect(deSections[controlsIndex + 1]).toEqual({ to: '/settings/access', label: de.agentAccess.section })
-
-  const enSections = settingsSections(en)
-  expect(enSections[controlsIndex + 1]).toEqual({ to: '/settings/access', label: en.agentAccess.section })
+test('settings navigation lists Zugriff von außen under Zugriff und Datenschutz in both languages', () => {
+  for (const texts of [de, en]) {
+    const privacy = settingsGroups(texts).find(group => group.id === 'privacy')
+    expect(privacy?.label).toBe(texts.settingsNav.groups.privacy)
+    expect(privacy?.items.some(item => item.to === '/settings/access' && item.label === texts.settingsNav.items.access.label)).toBe(true)
+  }
 })
 
-test('shows "Aus" by default with explanation, limits note, always-reachable off button, and no save bar', async () => {
+test('shows the switch off by default with explanation, state line and limits, and offers no turn-off or save bar', async () => {
   setup()
-  expect(await screen.findByText(de.agentAccess.statusOff)).toBeTruthy()
+  const toggle = await accessSwitch()
+  expect(isOn(toggle)).toBe(false)
+  expect(screen.getByText(de.agentAccess.statusOff)).toBeTruthy()
   expect(screen.getByText(de.agentAccess.description)).toBeTruthy()
   expect(screen.getByText(de.agentAccess.limits)).toBeTruthy()
-  const turnOn = screen.getByRole('button', { name: de.agentAccess.turnOn })
-  const turnOff = screen.getByRole('button', { name: de.agentAccess.turnOff })
-  expect(turnOn.className).toContain('le-btn--primary')
-  expect(turnOff.className).toContain('le-btn--secondary')
-  // Negative cases: no connection notice while off, no shared save bar.
+  // Negative cases: the switch replaces both buttons, no connection notice while off, no shared save bar.
+  expect(screen.queryByRole('button', { name: de.agentAccess.turnOn })).toBeNull()
+  expect(screen.queryByRole('button', { name: de.agentAccess.turnOff })).toBeNull()
   expect(screen.queryByText(de.agentAccess.noConnection)).toBeNull()
   expect(screen.queryByText(de.settingsUi.unsaved)).toBeNull()
-})
-
-test('off action stays reachable and works in the off state without confirmation, advancing revision', async () => {
-  setup({ initial: defaultState({ enabled: false, revision: 3 }) })
-  const turnOff = await screen.findByRole('button', { name: de.agentAccess.turnOff })
-  expect((turnOff as HTMLButtonElement).disabled).toBe(false)
-  fireEvent.click(turnOff)
-
-  expect(screen.queryByRole('dialog')).toBeNull()
-  expect(await screen.findByText(de.agentAccess.turnedOff)).toBeTruthy()
-  expect(screen.getByText(de.agentAccess.statusOff)).toBeTruthy()
-  expect(requests.filter(r => r.method === 'POST')).toEqual([
-    { method: 'POST', path: '/api/v1/settings/agent-access/disable', body: undefined },
-  ])
-
-  // A subsequent turn-on sends the advanced revision returned by disable.
-  fireEvent.click(screen.getByRole('button', { name: de.agentAccess.turnOn }))
-  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
-  expect(await screen.findByText(de.agentAccess.turnedOn)).toBeTruthy()
-  expect(requests.filter(r => r.method === 'POST').at(-1)).toEqual({
-    method: 'POST',
-    path: '/api/v1/settings/agent-access/enable',
-    body: { expected_revision: 4 },
-  })
 })
 
 test('query refetches on mount and polls while visible so another device turning access on is shown', async () => {
@@ -169,8 +145,7 @@ test('query refetches on mount and polls while visible so another device turning
   expect(await screen.findByText(de.agentAccess.statusOff)).toBeTruthy()
   setState(defaultState({ enabled: true, revision: 2, changed_at: changedAt, verifier_configured: false }))
   expect(await screen.findByText(de.agentAccess.statusOnSince(expectedWhen))).toBeTruthy()
-  expect(screen.getByRole('button', { name: de.agentAccess.turnOff }).className).toContain('le-btn--primary')
-  expect(screen.queryByRole('button', { name: de.agentAccess.turnOn })).toBeNull()
+  expect(isOn(await accessSwitch())).toBe(true)
 
   // Mounting over stale cached "Aus" data immediately refetches the server's "An" state.
   cleanup()
@@ -214,7 +189,7 @@ test('when on, shows formatted "An seit …" date and noConnection notice if ver
   setup({ initial: defaultState({ enabled: true, revision: 2, changed_at: changedAt, verifier_configured: false }) })
   expect(await screen.findByText(de.agentAccess.statusOnSince(expectedWhen))).toBeTruthy()
   expect(screen.getByText(de.agentAccess.noConnection)).toBeTruthy()
-  expect(screen.getByRole('button', { name: de.agentAccess.turnOff })).toBeTruthy()
+  expect(isOn(await accessSwitch())).toBe(true)
 
   cleanup()
   setup({ initial: defaultState({ enabled: true, revision: 2, changed_at: changedAt, verifier_configured: true }) })
@@ -224,13 +199,14 @@ test('when on, shows formatted "An seit …" date and noConnection notice if ver
 
 test('turning off acts with one click, no dialog, and shows the notice even when owner is unbound', async () => {
   setup({ initial: defaultState({ enabled: true, revision: 3, changed_at: new Date().toISOString(), owner_bound: false }) })
-  const turnOff = await screen.findByRole('button', { name: de.agentAccess.turnOff })
-  expect((turnOff as HTMLButtonElement).disabled).toBe(false)
-  fireEvent.click(turnOff)
+  const toggle = await accessSwitch()
+  expect((toggle as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(toggle)
 
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(await screen.findByText(de.agentAccess.turnedOff)).toBeTruthy()
   expect(screen.getByText(de.agentAccess.statusOff)).toBeTruthy()
+  expect(isOn(await accessSwitch())).toBe(false)
   expect(requests.filter(r => r.method === 'POST')).toEqual([
     { method: 'POST', path: '/api/v1/settings/agent-access/disable', body: undefined },
   ])
@@ -239,10 +215,10 @@ test('turning off acts with one click, no dialog, and shows the notice even when
 
 test('turning on after turning off sends the revision the turn-off returned', async () => {
   setup({ initial: defaultState({ enabled: true, revision: 6, changed_at: new Date().toISOString() }) })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOff }))
+  fireEvent.click(await accessSwitch())
   expect(await screen.findByText(de.agentAccess.turnedOff)).toBeTruthy()
 
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect(await screen.findByText(de.agentAccess.turnedOn)).toBeTruthy()
   expect(requests.filter(r => r.method === 'POST')).toEqual([
@@ -251,40 +227,58 @@ test('turning on after turning off sends the revision the turn-off returned', as
   ])
 })
 
-test('turning on opens confirmation dialog; "Abbrechen" and Escape send nothing and return focus', async () => {
+test('turning on opens confirmation dialog; "Abbrechen" and Escape send nothing, keep access off and return focus', async () => {
   setup()
-  const turnOn = await screen.findByRole('button', { name: de.agentAccess.turnOn })
-  act(() => turnOn.focus())
-  fireEvent.click(turnOn)
+  const toggle = await accessSwitch()
+  act(() => toggle.focus())
+  fireEvent.click(toggle)
 
   const dialog = await screen.findByRole('dialog', { name: de.agentAccess.confirmTitle })
   expect(dialog.textContent).toContain(de.agentAccess.confirmBody)
   expect(dialog.contains(document.activeElement)).toBe(true)
+  // The switch stays off while the owner decides.
+  expect(isOn(toggle)).toBe(false)
 
   // Negative case: Cancel sends no POST.
   fireEvent.click(within(dialog).getByRole('button', { name: de.agentAccess.confirmCancel }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).toBe(turnOn)
+  expect(document.activeElement).toBe(toggle)
+  expect(isOn(toggle)).toBe(false)
   expect(requests.some(r => r.method === 'POST')).toBe(false)
 
   // Negative case: Escape sends no POST.
-  fireEvent.click(turnOn)
+  fireEvent.click(toggle)
   await screen.findByRole('dialog', { name: de.agentAccess.confirmTitle })
   fireEvent.keyDown(document, { key: 'Escape' })
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).toBe(turnOn)
+  expect(document.activeElement).toBe(toggle)
+  expect(isOn(toggle)).toBe(false)
   expect(requests.some(r => r.method === 'POST')).toBe(false)
 })
 
-test('confirming turn-on sends expected_revision, updates status, and shows notice', async () => {
-  setup({ initial: defaultState({ enabled: false, revision: 1 }) })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+test('confirming turn-on sends expected_revision, shows „an“ only once the API answers, and shows notice', async () => {
+  let release = () => {}
+  setup({
+    initial: defaultState({ enabled: false, revision: 1 }),
+    respond: request => request.path.endsWith('/enable')
+      ? new Promise(resolve => { release = () => resolve(Response.json(defaultState({ enabled: true, revision: 2, changed_at: new Date().toISOString() }))) })
+      : undefined,
+  })
+  fireEvent.click(await accessSwitch())
   const dialog = await screen.findByRole('dialog', { name: de.agentAccess.confirmTitle })
   fireEvent.click(within(dialog).getByRole('button', { name: de.agentAccess.turnOn }))
 
-  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  // Negative case: while the request runs the switch is busy and still off.
+  await waitFor(() => expect(requests.some(r => r.method === 'POST')).toBe(true))
+  const pending = await accessSwitch()
+  expect(isOn(pending)).toBe(false)
+  expect(pending.getAttribute('aria-busy')).toBe('true')
+  expect((pending as HTMLButtonElement).disabled).toBe(true)
+
+  await act(async () => { release() })
   expect(await screen.findByText(de.agentAccess.turnedOn)).toBeTruthy()
-  expect(screen.getByRole('button', { name: de.agentAccess.turnOff })).toBeTruthy()
+  await waitFor(async () => expect(isOn(await accessSwitch())).toBe(true))
+  expect(screen.queryByRole('dialog')).toBeNull()
   expect(requests.filter(r => r.method === 'POST')).toEqual([
     { method: 'POST', path: '/api/v1/settings/agent-access/enable', body: { expected_revision: 1 } },
   ])
@@ -292,7 +286,7 @@ test('confirming turn-on sends expected_revision, updates status, and shows noti
 
 test('an open confirmation keeps its revision after a background refetch and conflicts without retrying', async () => {
   const { client, setState } = setup({ pollIntervalMs: false })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   const dialog = await screen.findByRole('dialog', { name: de.agentAccess.confirmTitle })
   setState(defaultState({ revision: 2 }))
   // Deterministically run the same query refetch used by polling and focus changes.
@@ -308,7 +302,7 @@ test('an open confirmation keeps its revision after a background refetch and con
 
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
   await act(async () => { await client.refetchQueries({ queryKey: agentAccessQuery().queryKey }); await new Promise(resolve => setTimeout(resolve, 0)) })
-  fireEvent.click(screen.getByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect(await screen.findByText(de.agentAccess.turnedOn)).toBeTruthy()
   expect(requests.filter(r => r.method === 'POST').at(-1)?.body).toEqual({ expected_revision: 2 })
@@ -316,12 +310,12 @@ test('an open confirmation keeps its revision after a background refetch and con
 
 test('cancel and reopen captures the current revision instead of the discarded dialog revision', async () => {
   const { client, setState } = setup({ pollIntervalMs: false })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.confirmCancel }))
   expect(requests.some(r => r.method === 'POST')).toBe(false)
   setState(defaultState({ revision: 2 }))
   await act(async () => { await client.refetchQueries({ queryKey: agentAccessQuery().queryKey }); await new Promise(resolve => setTimeout(resolve, 0)) })
-  fireEvent.click(screen.getByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect(await screen.findByText(de.agentAccess.turnedOn)).toBeTruthy()
   expect(requests.filter(r => r.method === 'POST')).toEqual([
@@ -336,12 +330,14 @@ test('a turn-on Mistral cannot confirm names the sign-in, not the switch state (
         ? Response.json({ detail: 'caller_identity_unavailable' }, { status: 503, headers: { 'Retry-After': '5' } })
         : undefined,
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   const alert = (await screen.findByRole('alert')).textContent
   expect(alert).toContain(de.errors.caller_identity_unavailable)
   expect(alert).not.toContain(de.agentAccess.errorUnavailable)
-  expect(screen.getByRole('button', { name: de.agentAccess.turnOn })).toBeTruthy()
+  const toggle = await accessSwitch()
+  expect(isOn(toggle)).toBe(false)
+  expect((toggle as HTMLButtonElement).disabled).toBe(false)
 })
 
 test('a page that cannot load the switch still turns access off (#200)', async () => {
@@ -355,11 +351,13 @@ test('a page that cannot load the switch still turns access off (#200)', async (
   const alert = (await screen.findByRole('alert')).textContent
   expect(alert).toContain(de.errors.caller_identity_unavailable)
   expect(alert).not.toContain(de.agentAccess.errorUnavailable)
-  expect(screen.queryByRole('button', { name: de.agentAccess.turnOn })).toBeNull()
+  // Without a state there is no switch to show, only the turn-off.
+  expect(screen.queryByRole('switch')).toBeNull()
   expect(screen.getByRole('button', { name: de.chat.retry })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: de.agentAccess.turnOff }))
   // The turn-off answer is the new state, so the page shows it while the GET still fails.
   expect(await screen.findByText(de.agentAccess.statusOff)).toBeTruthy()
+  expect(isOn(await accessSwitch())).toBe(false)
   expect(screen.getByRole('status').textContent).toContain(de.agentAccess.turnedOff)
   expect(requests.filter(r => r.method === 'POST').map(r => r.path.split('/').pop())).toEqual(['disable'])
 
@@ -380,13 +378,12 @@ test('maps 409 conflict, 409 owner_unbound, 403 owner error, and 503 unavailable
         ? refused(409, 'agent_access_conflict')
         : undefined,
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect((await screen.findByRole('alert')).textContent).toContain(de.agentAccess.errorConflict)
   setState(defaultState({ enabled: true, revision: 5, changed_at: new Date().toISOString() }))
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
-  await waitFor(() => expect(screen.queryByRole('button', { name: de.agentAccess.turnOn })).toBeNull())
-  expect(screen.getByRole('button', { name: de.agentAccess.turnOff }).className).toContain('le-btn--primary')
+  await waitFor(async () => expect(isOn(await accessSwitch())).toBe(true))
 
   // 409 agent_access_owner_unbound
   cleanup()
@@ -396,7 +393,7 @@ test('maps 409 conflict, 409 owner_unbound, 403 owner error, and 503 unavailable
         ? refused(409, 'agent_access_owner_unbound')
         : undefined,
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect((await screen.findByRole('alert')).textContent).toContain(de.agentAccess.errorUnbound)
 
@@ -408,7 +405,7 @@ test('maps 409 conflict, 409 owner_unbound, 403 owner error, and 503 unavailable
         ? refused(403, 'agent_access_owner_required')
         : undefined,
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch())
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.agentAccess.turnOn }))
   expect((await screen.findByRole('alert')).textContent).toContain(de.agentAccess.errorOwner)
 
@@ -421,17 +418,21 @@ test('maps 409 conflict, 409 owner_unbound, 403 owner error, and 503 unavailable
         ? refused(503, 'agent_access_unavailable')
         : undefined,
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.agentAccess.turnOff }))
+  fireEvent.click(await accessSwitch())
   expect((await screen.findByRole('alert')).textContent).toContain(de.agentAccess.errorUnavailable)
+  expect(isOn(await accessSwitch())).toBe(true)
 })
 
-test('when owner_bound is false and switch is off, disables turn-on with explanation while keeping turn-off enabled', async () => {
+test('without a bound owner the switch cannot be turned on and says why', async () => {
   setup({ initial: defaultState({ enabled: false, owner_bound: false }) })
-  const turnOn = await screen.findByRole('button', { name: de.agentAccess.turnOn })
-  const turnOff = screen.getByRole('button', { name: de.agentAccess.turnOff })
-  expect((turnOn as HTMLButtonElement).disabled).toBe(true)
-  expect((turnOff as HTMLButtonElement).disabled).toBe(false)
-  expect(screen.getByText(de.agentAccess.errorUnbound)).toBeTruthy()
+  const toggle = await accessSwitch()
+  expect((toggle as HTMLButtonElement).disabled).toBe(true)
+  const hintIds = toggle.getAttribute('aria-describedby')?.split(' ') ?? []
+  expect(hintIds.map(id => document.getElementById(id)?.textContent)).toContain(de.agentAccess.errorUnbound)
+  // Negative case: a click opens no dialog and sends nothing.
+  fireEvent.click(toggle)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(requests.some(r => r.method === 'POST')).toBe(false)
 })
 
 test('English locale renders all texts and confirmation dialog', async () => {
@@ -442,19 +443,38 @@ test('English locale renders all texts and confirmation dialog', async () => {
   expect(screen.getByText(en.agentAccess.noConnection)).toBeTruthy()
   expect(screen.getByText(en.agentAccess.limits)).toBeTruthy()
 
-  fireEvent.click(screen.getByRole('button', { name: en.agentAccess.turnOff }))
+  fireEvent.click(await accessSwitch(en))
   expect(await screen.findByText(en.agentAccess.turnedOff)).toBeTruthy()
   expect(screen.getByText(en.agentAccess.statusOff)).toBeTruthy()
 
-  fireEvent.click(screen.getByRole('button', { name: en.agentAccess.turnOn }))
+  fireEvent.click(await accessSwitch(en))
   const dialog = await screen.findByRole('dialog', { name: en.agentAccess.confirmTitle })
   expect(dialog.textContent).toContain(en.agentAccess.confirmBody)
   expect(within(dialog).getByRole('button', { name: en.agentAccess.confirmCancel })).toBeTruthy()
 })
 
-test('access card wraps on narrow screens and keeps 44 px actions on touch screens', () => {
+test('the switch sits on a soft card and the turn-off button keeps 44 px on touch screens', () => {
   const css = readFileSync(new URL('./settings.css', import.meta.url), 'utf8')
-  expect(css).toMatch(/\.le-access-card \{[^}]*flex-wrap: wrap/u)
-  expect(css).toMatch(/\.le-access-status \{[^}]*min-width: 0/u)
+  expect(css).toMatch(/\.le-access-card \{[^}]*background: var\(--surface-soft\)/u)
   expect(css).toMatch(/@media \(pointer: coarse\) \{ \.le-access-actions \.le-btn \{ min-height: var\(--control-height-lg\); \} \}/u)
+})
+
+test('„Zugriff von außen“ shows the switch first and the MCP accounts below it', async () => {
+  const { AccessSettings } = await import('./AgentAccess')
+  requests = []
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(req.url)
+    if (url.pathname.endsWith('/mail/accounts')) return Response.json([])
+    if (url.pathname.endsWith('/settings/mcp')) return Response.json({ account_ids: [], version: 1 })
+    return Response.json(defaultState())
+  }) as typeof fetch
+  const { createMemoryHistory, createRootRoute, createRouter, RouterProvider } = await import('@tanstack/react-router')
+  const root = createRootRoute({ component: () => <I18nProvider locale="de"><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><SettingsSaveProvider><AccessSettings /><SettingsSaveBar /></SettingsSaveProvider></QueryClientProvider></I18nProvider> })
+  render(<RouterProvider router={createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/settings/access'] }) })} />)
+  const toggle = await accessSwitch()
+  const mcp = await screen.findByRole('heading', { name: de.mcpAccounts.title })
+  expect(toggle.compareDocumentPosition(mcp) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(screen.getByRole('heading', { name: de.agentAccess.title })).toBeTruthy()
 })

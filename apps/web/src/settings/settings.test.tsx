@@ -40,7 +40,7 @@ afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(ori
 
 test('the controls section link is marked as the current page', async () => {
   setup('/settings/controls')
-  expect((await screen.findByRole('link', { name: 'Bedienung' })).getAttribute('aria-current')).toBe('page')
+  expect((await screen.findByRole('link', { name: de.settingsNav.items.controls.label })).getAttribute('aria-current')).toBe('page')
 })
 
 test('the loading state precedes the confirmed assignment', async () => {
@@ -424,12 +424,20 @@ test('a background refetch of chat grants never advances the version of an exist
   })
 })
 
+// The settings page lists the same sources twice: as default choices and as connected calendars.
+const sourceShape = { provider: 'ics', timezone: 'UTC', revision: 1, capabilities: ['read'], coverage_start: null, coverage_end: null, last_success_at: null, stale: false, incomplete: false }
 const calendarOptions = [
-  { id: 'work', name: 'Team', is_active: true, chat_access: 'writable' },
-  { id: 'personal', name: 'Privat', is_active: true, chat_access: 'writable' },
-  { id: 'feed', name: 'Ferien', is_active: true, chat_access: 'read_only' },
-  { id: 'old', name: 'Veraltet', is_active: false, chat_access: 'paused' },
+  { ...sourceShape, id: 'work', name: 'Team', is_active: true, chat_access: 'writable' },
+  { ...sourceShape, id: 'personal', name: 'Privat', is_active: true, chat_access: 'writable' },
+  { ...sourceShape, id: 'feed', name: 'Ferien', is_active: true, chat_access: 'read_only' },
+  { ...sourceShape, id: 'old', name: 'Veraltet', is_active: false, chat_access: 'paused' },
 ]
+// The default calendar is a chip menu named by its heading; the chip shows the current choice.
+const defaultCalendar = () => screen.findByRole('button', { name: de.calendarSettings.title })
+async function chooseCalendar(name: string) {
+  fireEvent.click(await defaultCalendar())
+  fireEvent.click(await screen.findByRole('menuitemradio', { name }))
+}
 
 function calendarForm(initial: string | null = null, sources = calendarOptions) {
   let stored = { version: 1, default_source_id: initial }
@@ -448,17 +456,24 @@ function calendarForm(initial: string | null = null, sources = calendarOptions) 
 
 test('the calendar default can be set and cleared while read-only and paused choices explain their status', async () => {
   const { query } = calendarForm()
-  const select = await screen.findByRole<HTMLSelectElement>('combobox', { name: de.calendarSettings.title })
-  expect(select.value).toBe('')
-  for (const label of ['Ferien · Nur lesbar', 'Veraltet · Pausiert']) {
-    expect((screen.getByRole('option', { name: label }) as HTMLOptionElement).disabled).toBe(true)
+  const chip = await defaultCalendar()
+  expect(screen.queryByRole('combobox')).toBeNull()
+  expect(chip.textContent).toBe(de.calendarSettings.clear)
+  fireEvent.click(chip)
+  for (const [name, reason] of [['Ferien', 'Nur lesbar'], ['Veraltet', 'Pausiert']] as const) {
+    const item = screen.getByRole('menuitemradio', { name: new RegExp(`^${name}`, 'u') })
+    expect(item.getAttribute('aria-disabled')).toBe('true')
+    expect(item.textContent).toContain(reason)
   }
-  fireEvent.change(select, { target: { value: 'work' } })
+  // A disabled choice changes nothing.
+  fireEvent.click(screen.getByRole('menuitemradio', { name: /^Ferien/u }))
+  expect(screen.queryByRole('button', { name: de.settingsUi.save })).toBeNull()
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Team' }))
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.save }))
   await screen.findByText(de.settingsUi.saved)
   await act(() => query.refetchQueries({ queryKey: ['calendar-settings'] }))
-  expect(select.value).toBe('work')
-  fireEvent.change(select, { target: { value: '' } })
+  expect((await defaultCalendar()).textContent).toBe('Team')
+  await chooseCalendar(de.calendarSettings.clear)
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.save }))
   await screen.findByText(de.settingsUi.saved)
   expect(requests.filter(r => r.method === 'PATCH').map(r => r.body)).toEqual([
@@ -468,14 +483,13 @@ test('the calendar default can be set and cleared while read-only and paused cho
 
 test('a conflicting calendar edit can reload the other device’s default via reload or discard', async () => {
   const { changeElsewhere } = calendarForm()
-  const select = await screen.findByRole<HTMLSelectElement>('combobox', { name: de.calendarSettings.title })
-  fireEvent.change(select, { target: { value: 'work' } })
+  await chooseCalendar('Team')
   changeElsewhere()
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.save }))
   expect(await screen.findByText(de.calendarSettings.conflict)).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.discard }))
-  await waitFor(() => expect(select.value).toBe('personal'))
-  fireEvent.change(select, { target: { value: 'work' } })
+  await waitFor(async () => expect((await defaultCalendar()).textContent).toBe('Privat'))
+  await chooseCalendar('Team')
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.save }))
   await screen.findByText(de.settingsUi.saved)
   expect(requests.filter(r => r.method === 'PATCH').map(r => r.body)).toEqual([
@@ -486,8 +500,7 @@ test('a conflicting calendar edit can reload the other device’s default via re
 
 test('a removed default stays visible until the owner changes it', async () => {
   calendarForm('removed')
-  const select = await screen.findByRole<HTMLSelectElement>('combobox', { name: de.calendarSettings.title })
-  expect(select.selectedOptions[0]?.textContent).toBe(de.calendarSettings.missing)
+  expect((await defaultCalendar()).textContent).toBe(de.calendarSettings.missing)
   expect(screen.queryByRole('button', { name: de.settingsUi.save })).toBeNull()
   expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
 })
@@ -498,7 +511,7 @@ test('leaving a settings page with unsaved changes warns and lets the owner stay
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'In den Papierkorb' }))
   expect(screen.getByRole('region', { name: de.settingsUi.unsaved })).toBeTruthy()
 
-  fireEvent.click(screen.getByRole('link', { name: 'Chat' }))
+  fireEvent.click(screen.getByRole('link', { name: de.settingsNav.items.chat.label }))
   const dialog = await screen.findByRole('dialog', { name: de.settingsUi.leaveTitle })
   expect(dialog.textContent).toContain(de.settingsUi.leaveDescription)
   expect(router.state.location.pathname).toBe('/settings/controls')
@@ -508,7 +521,7 @@ test('leaving a settings page with unsaved changes warns and lets the owner stay
   expect(router.state.location.pathname).toBe('/settings/controls')
   expect(screen.getByRole('button', { name: 'Nach links wischen' }).textContent).toContain('In den Papierkorb')
 
-  fireEvent.click(screen.getByRole('link', { name: 'Chat' }))
+  fireEvent.click(screen.getByRole('link', { name: de.settingsNav.items.chat.label }))
   await screen.findByRole('dialog', { name: de.settingsUi.leaveTitle })
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.discardAndLeave }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings/chat'))
@@ -523,12 +536,20 @@ test('a paused or read-only saved default displays an explanatory notice', async
 test('the owner can select the second calendar with the same name by its stable identifier', async () => {
   const twin = { ...calendarOptions[0]!, id: 'second-team' }
   calendarForm(null, [calendarOptions[0]!, twin])
-  const select = await screen.findByRole<HTMLSelectElement>('combobox', { name: de.calendarSettings.title })
-  expect(screen.getByRole<HTMLOptionElement>('option', { name: 'Team · work' }).value).toBe('work')
-  const target = screen.getByRole<HTMLOptionElement>('option', { name: 'Team · second-team' })
-  fireEvent.change(select, { target: { value: target.value } })
+  fireEvent.click(await defaultCalendar())
+  expect(screen.getByRole('menuitemradio', { name: 'Team · work' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Team · second-team' }))
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.save }))
   await screen.findByText(de.settingsUi.saved)
-  expect(select.selectedOptions[0]?.textContent).toBe('Team · second-team')
+  expect((await defaultCalendar()).textContent).toBe('Team · second-team')
   expect(requests.filter(r => r.method === 'PATCH').map(r => r.body)).toEqual([{ default_source_id: 'second-team', expected_version: 1 }])
+})
+
+test('Settings › Kalender holds the default calendar and, below it, the connected calendars', async () => {
+  calendarForm()
+  await defaultCalendar()
+  const sources = await screen.findByRole('heading', { name: de.calendarSettings.sources })
+  const preference = screen.getByRole('heading', { name: de.calendarSettings.title })
+  expect(preference.compareDocumentPosition(sources) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })

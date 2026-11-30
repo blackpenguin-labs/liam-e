@@ -53,6 +53,8 @@ test('lists built-in skills first, then custom ones, with command, description, 
   expect(within(rows[1]!).getByRole('button', { name: de.skillSettings.removeName('Offene Rechnungen') })).toBeTruthy()
   // Negative case: a built-in skill offers only the switch, never a delete action.
   expect([...rows[0]!.querySelectorAll('button')].map(button => button.getAttribute('role'))).toEqual(['switch'])
+  // Commands read in the body font, and the switch is no filled button.
+  for (const row of rows) expect(row.querySelector('code, .le-btn--primary')).toBeNull()
   expect(screen.queryByRole('button', { name: de.skillSettings.removeName(de.skills.builtin.daily_briefing.name) })).toBeNull()
 })
 

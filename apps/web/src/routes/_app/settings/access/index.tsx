@@ -1,4 +1,4 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { AgentAccess } from '../../../../settings/AgentAccess'
+import { AccessSettings } from '../../../../settings/AgentAccess'
 
-export const Route = createFileRoute('/_app/settings/access/')({ component: AgentAccess })
+export const Route = createFileRoute('/_app/settings/access/')({ component: AccessSettings })

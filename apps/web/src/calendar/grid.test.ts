@@ -10,6 +10,10 @@ test('visible ranges, titles and navigation use calendar dates', () => {
   expect(monthCells('2026-11-18')).toHaveLength(42)
   expect(shift('week', '2026-12-30', 1)).toBe('2027-01-06')
   expect(periodTitle('week', '2026-11-18')).toBe('16.–22. November 2026')
+  // Phones drop the year for day and week, never for the month.
+  expect(periodTitle('day', '2026-11-18', 'de', true)).toBe('Mi., 18. Nov.')
+  expect(periodTitle('week', '2026-11-18', 'de', true)).toBe('16.–22. Nov.')
+  expect(periodTitle('month', '2026-11-18', 'de', true)).toBe('November 2026')
 })
 test('overlap groups and midnight clipping', () => {
   const rows = [timed('a', '2026-11-18T08:00:00Z', '2026-11-18T10:00:00Z'), timed('b', '2026-11-18T09:00:00Z', '2026-11-18T11:00:00Z'), timed('c', '2026-11-18T12:00:00Z', '2026-11-18T13:00:00Z')]

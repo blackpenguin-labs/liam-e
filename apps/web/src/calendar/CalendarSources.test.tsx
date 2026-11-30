@@ -14,8 +14,8 @@ function setup(sources: SourceOut[] = [source]) {
   const query = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   const invalidated = spyOn(query, 'invalidateQueries')
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><CalendarSources /></QueryClientProvider> })
-  const page = createRoute({ getParentRoute: () => root, path: '/accounts' })
-  const router = createRouter({ routeTree: root.addChildren([page]), history: createMemoryHistory({ initialEntries: ['/accounts'] }) })
+  const page = createRoute({ getParentRoute: () => root, path: '/settings/calendar' })
+  const router = createRouter({ routeTree: root.addChildren([page]), history: createMemoryHistory({ initialEntries: ['/settings/calendar'] }) })
   render(<RouterProvider router={router} />)
   return { invalidated, query, list }
 }
@@ -95,4 +95,50 @@ test.each(['pause', 'remove'] as const)('confirmed %s still restricts the source
   await screen.findByText(de.calendar.error)
   const cached = query.getQueryData<SourceOut[]>(['calendar', 'sources'])
   expect(cached?.filter(s => s.is_active)).toEqual([])
+})
+
+test('the connected calendars sit in Settings under their own heading, with a touch-sized way back to the calendar', async () => {
+  setup()
+  expect(await screen.findByRole('heading', { name: de.calendarSettings.sources })).toBeTruthy()
+  expect(screen.getByRole('link', { name: de.calendar.back }).classList.contains('le-calendar-back')).toBe(true)
+})
+
+test('a paused subscription is activated explicitly and offers no provider setup of its own', async () => {
+  setup([{ ...source, is_active: false }])
+  await screen.findByText('Verein')
+  const update = spyOn(sdk, 'calendarSourceUpdate').mockResolvedValue({ data: { ...source, is_active: true }, response: new Response() } as never)
+  expect(screen.getByText(de.calendar.ics)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Kalender verbinden' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.activate }))
+  await waitFor(() => expect(update.mock.calls[0]?.[0]).toEqual({ path: { source_id: 'test-only' }, body: { is_active: true } }))
+})
+
+test('removal names historical consequences and Escape cancels without a request', async () => {
+  setup()
+  const remove = spyOn(sdk, 'calendarSourceDelete')
+  fireEvent.click(await screen.findByRole('button', { name: de.calendar.remove }))
+  const dialog = screen.getByRole('dialog')
+  expect(dialog.textContent).toContain(de.calendar.removeNote)
+  fireEvent.keyDown(dialog, { key: 'Escape' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(remove).not.toHaveBeenCalled()
+})
+
+test('a stand from today shows only its time, an older one its day', async () => {
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 8, 57)
+  const yesterday = new Date(today.getTime() - 86_400_000)
+  setup([{ ...source, id: 'a', name: 'Heute', last_success_at: today.toISOString() }, { ...source, id: 'b', name: 'Gestern', last_success_at: yesterday.toISOString() }])
+  expect(await screen.findByText('Stand 08:57')).toBeTruthy()
+  expect(screen.getByText('Stand Gestern, 08:57')).toBeTruthy()
+  expect(screen.queryByText(/Gespeicherter Stand/u)).toBeNull()
+})
+
+test('„Kalender verwalten“ on the calendar leads to Settings › Kalender, not to the accounts', async () => {
+  const { SourceBar } = await import('./SourceBar')
+  const root = createRootRoute({ component: () => <SourceBar sources={[source]} selected={[]} onToggle={() => {}} from="2027-01-01" to="2027-01-08" /> })
+  const router = createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/calendar'] }) })
+  render(<RouterProvider router={router} />)
+  expect((await screen.findByRole('link', { name: de.calendar.manage })).getAttribute('href')).toBe('/settings/calendar')
+  for (const file of ['./SourceBar.tsx', './CalendarPage.tsx']) expect(await Bun.file(new URL(file, import.meta.url)).text()).not.toContain('to="/accounts"')
 })

@@ -164,12 +164,10 @@ test('period and incomplete notices keep date-only days in a western time zone',
   try {
     for (const detail of [false, true]) {
       setup(detail, detail, true, '/tasks', () => new Promise(() => {}))
-      const period = await screen.findByText(/^Zeitraum:/)
       const notice = await screen.findByText(/^Fälligkeiten werden ergänzt/)
-      for (const element of [period, notice]) {
-        expect(element.textContent).toContain('1.3.2027')
-        expect(element.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}/)
-      }
+      expect(notice.textContent).toContain('1.3.2027')
+      expect(notice.textContent).not.toMatch(/\d{4}-\d{2}-\d{2}/)
+      expect(screen.queryByText(/^Zeitraum/)).toBeNull()
       cleanup()
     }
   } finally {
@@ -226,25 +224,30 @@ test('normal reconciliation hides the banner when its final request finishes', a
   await waitFor(() => expect(screen.queryByText(/^Fälligkeiten werden ergänzt/)).toBeNull())
 })
 
-test('the delete confirmation traps focus and names irreversible history loss', async () => {
-  setup(true)
-  const trigger = await screen.findByRole('button', { name: 'Endgültig löschen' })
+// „Endgültig löschen“ sits in „Weitere Aktionen“; the menu hands the focus back to its trigger.
+async function openDelete() {
+  const trigger = await screen.findByRole('button', { name: 'Weitere Aktionen' })
   trigger.focus()
   fireEvent.click(trigger)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Endgültig löschen' }))
+  return trigger
+}
+
+test('the delete confirmation traps focus and names irreversible history loss', async () => {
+  setup(true)
+  const trigger = await openDelete()
   const dialog = screen.getByRole('dialog')
   expect(dialog.textContent).toContain('Die Aufgabe und ihr Verlauf werden endgültig gelöscht.')
   expect(dialog.contains(document.activeElement)).toBe(true)
   fireEvent.keyDown(document, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(document.activeElement).toBe(trigger)
-  expect(within(document.body).getByRole('button', { name: 'Endgültig löschen' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Endgültig löschen' })).toBeNull()
 })
 
 test('delete dialog closes on the scrim, but not inside the dialog', async () => {
   setup(true)
-  const trigger = await screen.findByRole('button', { name: 'Endgültig löschen' })
-  trigger.focus()
-  fireEvent.click(trigger)
+  const trigger = await openDelete()
   const dialog = screen.getByRole('dialog')
   const scrim = dialog.parentElement!
   fireEvent.mouseDown(within(dialog).getByText('Die Aufgabe und ihr Verlauf werden endgültig gelöscht.'))
@@ -258,7 +261,7 @@ test('delete dialog closes on the scrim, but not inside the dialog', async () =>
 
 test('editing targets the selected occurrence and sends both versions and scope', async () => {
   setup(true, true)
-  fireEvent.click(await screen.findByRole('button', { name: 'Fälligkeit bearbeiten' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Fälligkeit ändern' }))
   fireEvent.click(screen.getByRole('button', { name: 'Änderung gilt für' }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Diese und folgende' }))
   fireEvent.click(screen.getByRole('button', { name: 'Änderung speichern' }))
@@ -276,16 +279,25 @@ test('a version conflict blocks further actions until the current state is expli
   await waitFor(() => expect((screen.getByRole('button', { name: 'Überspringen' }) as HTMLButtonElement).disabled).toBe(false))
 })
 
-test('the page follows the shared layout: page title, status filter as pressed chips, spaced button rows', async () => {
+test('the page follows the shared layout: one primary button, status as a segmented control beside the source', async () => {
   setup(false, false, false, '/tasks?status=completed')
   const title = await screen.findByRole('heading', { level: 1, name: 'Aufgaben' })
   expect(title.className).toBe('title')
+  const status = screen.getByRole('group', { name: 'Status' })
+  expect(status.className).toBe('le-segmented')
   for (const [name, pressed] of [['Offen', 'false'], ['Erledigt', 'true'], ['Archiviert', 'false']] as const) {
-    const chip = screen.getByRole('button', { name })
-    expect(chip.classList.contains('le-chip')).toBe(true)
-    expect(chip.getAttribute('aria-pressed')).toBe(pressed)
+    const option = within(status).getByRole('button', { name })
+    expect(option.classList.contains('le-chip')).toBe(false)
+    expect(option.getAttribute('aria-pressed')).toBe(pressed)
   }
-  for (const name of ['Aufgabe anlegen', 'Früherer Zeitraum']) expect(screen.getByRole('button', { name }).parentElement!.className).toBe('le-tasks-controls')
+  expect(status.parentElement!.contains(screen.getByRole('button', { name: 'Quelle' }))).toBe(true)
+  expect(document.querySelectorAll('.le-btn--primary')).toHaveLength(1)
+  expect(screen.getByRole('button', { name: 'Aufgabe anlegen' }).className).toContain('le-btn--primary')
+  // The window shifts from the end of the list; no technical „Zeitraum“ line stays.
+  const earlier = screen.getByRole('button', { name: 'Frühere anzeigen' }), later = screen.getByRole('button', { name: 'Spätere anzeigen' })
+  expect(earlier.parentElement).toBe(later.parentElement)
+  expect(earlier.parentElement).toBe(document.querySelector('main')!.lastElementChild as HTMLElement | null)
+  expect(screen.queryByText(/^Zeitraum/)).toBeNull()
 })
 
 const googleConnection = {

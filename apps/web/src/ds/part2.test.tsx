@@ -122,6 +122,15 @@ test('the urgency dot stays visible and reachable while the row shows its action
   }
 })
 
+test('a long subject ends with an ellipsis on an inner block, since a button ignores text-overflow on its own text', async () => {
+  const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
+  const { container } = render(<MailRow mail={mail} selected={false} coarse={false} onOpen={() => {}} onArchive={() => {}} onToggleRead={() => {}} onTrash={() => {}} />)
+  const subject = container.querySelector('button.le-mailrow-subject')!
+  expect(subject.firstElementChild?.className).toBe('le-mailrow-subject-text')
+  expect(css).toMatch(/\.le-mailrow-subject-text \{ display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; \}/u)
+  expect(css).toMatch(/\.le-mailrow-subject \{ display: block; width: 100%; min-width: 0;/u)
+})
+
 test('selected mail row is current and keeps its selected styling', async () => {
   const props = { mail, coarse: true, onOpen: () => {}, onArchive: () => {}, onToggleRead: () => {}, onTrash: () => {} }
   const { container, rerender } = render(<MailRow {...props} selected />)
@@ -187,7 +196,8 @@ test('account status reflects syncing and login errors', () => {
   const props = { onSync: () => {}, onReconnect: reconnect, onRename: () => {}, onRemove: () => {} }
   const { rerender } = render(<AccountCard account={account} {...props} />)
   expect(screen.getByText('Wird abgerufen …')).toBeTruthy()
-  expect((screen.getByRole('button', { name: 'Wird gerade abgerufen' }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  expect(screen.getByRole('menuitem', { name: /^Abrufen/u }).getAttribute('aria-disabled')).toBe('true')
   rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'auth_expired' }} {...props} />)
   expect(screen.getByText('Die Anmeldung ist abgelaufen. Melde dich noch mal beim Anbieter an.')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Erneut anmelden' }))

@@ -28,7 +28,8 @@ function setup(conflict = false) {
     if (req.method === 'POST' && url.pathname.endsWith('/archive')) { series = { ...series, archived: true, version: 8 }; return Response.json(series) }
     if (req.method === 'DELETE') { deleted = true; return new Response(null, { status: 204 }) }
     if (deleted) return Response.json({ detail: { code: 'task_not_found' } }, { status: 404 })
-    return Response.json({ window: { due_from: '2027-01-01', due_to: '2027-12-31' }, series, occurrences: { items: [occurrence], next_cursor: null } })
+    const status = url.searchParams.get('status')
+    return Response.json({ window: { due_from: '2027-01-01', due_to: '2027-12-31' }, series, occurrences: { items: [occurrence].filter(item => !status || item.status === status), next_cursor: null } })
   }) as typeof fetch
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
@@ -51,17 +52,22 @@ test('skip and reopen use the current occurrence version and refresh the display
   expect(screen.queryByText(/Übersprungen/)).toBeNull()
 })
 
-test('archive sends the series version and displays the archived status', async () => {
+test('archive sits in „Weitere Aktionen“, sends the series version and displays the archived status', async () => {
   const { calls } = setup()
-  fireEvent.click(await screen.findByRole('button', { name: 'Archivieren' }))
+  expect(screen.queryByRole('button', { name: 'Archivieren' })).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: 'Weitere Aktionen' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Archivieren' }))
   await screen.findByText('Archiviert')
   expect(calls.find(call => call.path.endsWith('/tasks/series/archive'))).toMatchObject({ method: 'POST', body: { expected_version: 7 } })
-  expect(screen.queryByRole('button', { name: 'Archivieren' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen' }))
+  expect(screen.queryByRole('menuitem', { name: 'Archivieren' })).toBeNull()
+  expect(screen.getByRole('menuitem', { name: 'Endgültig löschen' })).toBeTruthy()
 })
 
 test('confirmed deletion sends the version and history confirmation, then navigates', async () => {
   const { calls, router } = setup()
-  fireEvent.click(await screen.findByRole('button', { name: 'Endgültig löschen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Weitere Aktionen' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Endgültig löschen' }))
   expect(calls.some(call => call.method === 'DELETE')).toBe(false)
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Endgültig löschen' }))
   await screen.findByText('Aufgabenliste')

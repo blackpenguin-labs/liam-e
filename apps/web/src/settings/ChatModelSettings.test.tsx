@@ -72,22 +72,16 @@ function setup(respond?: (request: Request) => Promise<Response | undefined>) {
   const query = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
   const settings = createRoute({ getParentRoute: () => root, path: '/settings', component: Settings })
-  const chat = createRoute({
-    getParentRoute: () => settings,
-    path: '/chat',
-    component: () => <>
-      <ChatModelSettings />
-      <ChatAccountSettings />
-    </>,
-  })
-  const router = createRouter({ routeTree: root.addChildren([settings.addChildren([chat])]), history: createMemoryHistory({ initialEntries: ['/settings/chat'] }) })
+  const models = createRoute({ getParentRoute: () => settings, path: '/models', component: ChatModelSettings })
+  const chat = createRoute({ getParentRoute: () => settings, path: '/chat', component: ChatAccountSettings })
+  const router = createRouter({ routeTree: root.addChildren([settings.addChildren([models, chat])]), history: createMemoryHistory({ initialEntries: ['/settings/models'] }) })
   render(<RouterProvider router={router} />)
   return { query, router }
 }
 
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
-test('selecting, saving and resetting default chat model refreshes models cache and navigates via Chat tab', async () => {
+test('selecting, saving and resetting default chat model refreshes models cache and marks Modelle und Stimme as current', async () => {
   let state: ChatModelSettingsOut = {
     version: 1,
     default_model: null,
@@ -116,7 +110,7 @@ test('selecting, saving and resetting default chat model refreshes models cache 
     return undefined
   })
 
-  expect((await screen.findByRole('link', { name: 'Chat' })).getAttribute('aria-current')).toBe('page')
+  expect((await screen.findByRole('link', { name: de.settingsNav.items.models.label })).getAttribute('aria-current')).toBe('page')
   const picker = await screen.findByRole('button', { name: de.chatModel.choiceLabel })
   expect(picker.textContent).toContain('App-Vorgabe (Mistral Medium)')
   const reset = screen.getByRole('button', { name: de.chatModel.reset }) as HTMLButtonElement

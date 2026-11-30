@@ -10,6 +10,7 @@
 .le-menu--grouped:not(.le-menu--mailrow) { width: 24rem; }
 .le-menu--mailrow .le-menu-group-label { overflow-wrap: anywhere; }
 .le-menu-group-label { padding: var(--space-2) var(--space-3); font-size: var(--font-size-small); font-weight: 600; color: var(--ink-muted); }
+.le-menu-title > .le-dot { margin-inline-end: var(--space-2); vertical-align: middle; }
 .le-menu--grouped > * + * { margin-top: var(--space-2); border-top: 1px solid var(--line); }
 .le-menu--grouped a.le-menu-item { color: var(--accent); text-decoration: none; }
 .le-chat-model-actions { display: grid; grid-template-columns: minmax(0, auto) auto; gap: var(--space-2); align-items: center; max-width: 100%; }
@@ -98,10 +99,15 @@
 .le-accounts-note { margin: var(--space-4) var(--space-1) 0; }
 .le-accounts-connect { flex: 1 1 400px; min-width: 0; max-width: 520px; background: var(--surface-soft); border-radius: var(--radius-lg); padding: calc(var(--space-4) + var(--space-1)); }
 .le-account-content { min-width: 0; flex: 1; }
+.le-account-limits { margin-top: var(--space-2); }
+.le-account-limits summary { width: fit-content; cursor: pointer; color: var(--ink-muted); font-size: var(--font-size-small); }
+.le-account-limits p { margin: var(--space-2) 0 0; color: var(--ink-muted); }
+@media (pointer: coarse) { .le-account-limits summary { min-height: var(--control-height-lg); align-content: center; } }
 .le-account-name, .le-account-address { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-account--placeholder span { display: block; background: var(--surface-soft); border-radius: var(--radius-sm); height: var(--space-5); flex: 1; }
 @media (max-width: 1023px) { .le-accounts-layout { display: block; } .le-accounts-connect { max-width: none; margin-top: var(--space-6); } }
-@media (max-width: 639px) { .le-account { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions { grid-column: 2; flex-direction: row; } }
+/* On phones only a visible button („Erneut anmelden“) moves the actions below the content; „Weitere Aktionen“ alone stays beside it. */
+@media (max-width: 639px) { .le-account:has(.le-account-actions .le-btn) { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions:has(.le-btn) { grid-column: 2; flex-direction: row; } }
 @media (pointer: coarse) { .le-accounts-refresh, .le-account-actions .le-btn, .le-account-rename .le-btn, .le-dialog-actions .le-btn, .le-connect-option, .le-connect-actions .le-btn { min-height: var(--control-height-lg); } .le-notice .le-link { display: inline-flex; align-items: center; min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
 .le-connect-options, .le-imap-form, .le-connect-detail { display: flex; flex-direction: column; gap: var(--space-3); }
 .le-connect-options { margin-top: var(--space-4); }
@@ -196,11 +202,13 @@
 .le-inbox-reading { display: flex; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
 .le-inbox-select { margin: auto; }
 .le-inbox-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); }
-.le-inbox-topbar { flex-wrap: wrap; }
+/* One line from tablet up (#220): title and „Stand“ stacked on the left, the controls on the right;
+   a long folder name ends with „…“ and keeps its full name as `title`. */
+.le-inbox-topbar { flex-wrap: nowrap; }
 .le-inbox-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; }
-.le-inbox-topbar .le-inbox-controls { flex-basis: 100%; justify-content: flex-end; }
-.le-inbox-topbar .le-inbox-title { display: block; flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
-.le-inbox-topbar .le-muted { flex: none; }
+.le-inbox-topbar .le-inbox-controls { flex: none; flex-wrap: nowrap; }
+.le-inbox-heading { display: grid; flex: 1 1 auto; min-width: 0; }
+.le-inbox-topbar .le-inbox-title { display: block; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .le-inbox-search { padding: var(--space-2) var(--space-4); }
 .le-inbox-search .le-input { width: 100%; }
 .le-filing-tags { display: flex; flex-wrap: wrap; gap: var(--space-1); min-width: 0; }
@@ -258,12 +266,17 @@
 @media (max-width: 639px) { .le-inbox-filters { flex-wrap: nowrap; overflow-x: auto; } .le-inbox-filters > * { flex-shrink: 0; } }
 
 .le-mail-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
-.le-mail-topbar { flex-shrink: 0; }
+/* The split view's top bar holds five icons and both chat buttons on one line at 1280 px (#220). */
+.le-mail-topbar { flex-shrink: 0; gap: var(--space-2); }
 .le-mail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
 .le-mail-action-notice { max-width: 720px; margin: 0 auto var(--space-4); }
 .le-mail-article { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--space-4); }
 .le-mail-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
-.le-mail-quick { min-width: 0; padding: var(--space-2) var(--space-4); }
+.le-mail-filing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-width: 0; }
+.le-mail-filing:empty { display: none; }
+.le-mail-filing .le-quick-actions { align-items: center; }
+.le-quick-label { flex: none; align-self: center; font-size: var(--font-size-small); color: var(--ink-muted); }
+.le-mail-meta { display: flex; align-items: center; gap: var(--space-2); min-width: 0; margin-top: var(--space-1); }
 .le-mail-sender { flex: 1; min-width: 0; }
 .le-mail-sender > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-mail-header time { flex-shrink: 0; }

@@ -112,7 +112,7 @@ hides the notice on `/settings/access`), while workspace-key callers can already
   `x-api-key` headers, calls `caller_identity(request, allow_stale=False)`, requires
   `CallerKind.USER` matching `user_id`, `organization_id`, and `workspace_id`, and loads the grant
   from `mcp_settings.effective_account_ids()` (503 `mcp_grant_unavailable` on DB failure).
-- **Grant (`mcp_settings`):** installation-wide account list managed at `/settings/mcp`
+- **Grant (`mcp_settings`):** installation-wide account list managed under "Mailkonten für MCP" on `/settings/access`
   (`GET`/`PATCH /api/v1/settings/mcp`, browser-only GET and mutating PATCH), intersected with
   active accounts and cleaned up in the same transaction when `mail_account.delete_account` runs.
 - **Guards:** `apps/api/tests/test_mcp_transport.py` verifies the closed non-OpenAPI route/mount

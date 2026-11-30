@@ -4,7 +4,12 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 The UI under `apps/web/src/tasks/` uses the generated task endpoints. Creation shows a
 server-side preview; `reconcile.ts` limits each fetch to a fixed horizon and resumes stored
-progress on the next opening.
+progress on the next opening. „Offen“ joins the open occurrences with their series and shows each
+series once with its earliest open occurrence (`tasks/TaskRow.tsx`, `firstPerSeries`); its round
+button completes exactly that occurrence with its `version`, and a `409` blocks further completes
+until the current state is loaded, as in the detail. The detail reads its „Nächste Fälligkeit“ on
+its own (`taskNextQuery`: `status=open`, `limit=1`, the window of „Offen“), so a full history page
+or another period cannot hide it. Layout and wording: [DESIGN.md §7.7](../../DESIGN.md#77-tasks).
 
 `api/tasks/` contains series creation, RRULE evaluation, reconciliation and state transitions.
 The task routers create series and materialize the first bounded reconcile page in the same

@@ -32,11 +32,13 @@ export function useQuickActions(messages: FilingState[], onSuccess?: () => void)
   return { actions, file, busy, error, setError, query, t, texts }
 }
 
-export function QuickActions({ messageId, messages, showEmpty = false, onSuccess, limit }: { messageId?: string; messages?: FilingState[]; showEmpty?: boolean; onSuccess?: () => void; limit?: number }) {
+// `labelled` shows „Schnell zuordnen“ before the buttons where they stand beside the filing tags (opened mail).
+export function QuickActions({ messageId, messages, showEmpty = false, onSuccess, limit, labelled = false }: { messageId?: string; messages?: FilingState[]; showEmpty?: boolean; onSuccess?: () => void; limit?: number; labelled?: boolean }) {
   const { actions, file, busy, error, setError, query, t, texts } = useQuickActions(messages ?? (messageId ? [{ id: messageId }] : []), onSuccess)
   if (query.isError && !showEmpty && !error && !actions.length) return null
   if (!actions.length && !error && !query.isError) return showEmpty && !query.isPending && !query.data?.length ? <p className="le-hint">{t.quickEmpty}</p> : null
   return <div className="le-quick-actions" role="group" aria-label={t.quickActions}>
+    {labelled && actions.length > 0 && <span className="le-quick-label" aria-hidden="true">{t.quickActions}</span>}
     {actions.slice(0, limit).map(({ destination }) => destination.id && <Tooltip key={destination.id} content={destination.name}><Button variant="secondary" icon={destination.kind === 'folder' ? 'folder' : 'tag'} aria-label={`${destination.kind === 'folder' ? t.folder : t.label}: ${destination.name}`} disabled={busy} onClick={event => { event.stopPropagation(); void file(destination.id!, destination.kind) }}><span>{destination.name}</span></Button></Tooltip>)}
     {(error || query.isError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setError(false); void query.refetch() } }}>{t.quickError}</Notice>}
   </div>

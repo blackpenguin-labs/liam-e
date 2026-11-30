@@ -44,7 +44,7 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const index = createRoute({ getParentRoute: () => inbox, path: '/', component: () => <div>Inbox index</div> })
   const detail = createRoute({ getParentRoute: () => inbox, path: '$messageId', component: () => { const { messageId } = useParams({ strict: false }) as { messageId: string }; return <MailView id={messageId} /> } })
   const home = createRoute({ getParentRoute: () => root, path: '/', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Home</div> })
-  const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Rule editor</div> })
+  const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules/new', validateSearch: (s: Record<string, unknown>) => s, component: () => <div>Rule editor</div> })
   const chat = createRoute({ getParentRoute: () => root, path: '/chat/$conversationId', component: () => <div>Chat</div> })
   const accounts = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <div>Accounts</div> })
   const router = createRouter({ routeTree: root.addChildren([home, inbox.addChildren([index, detail]), chat, rules, accounts]), history: createMemoryHistory({ initialEntries: [path] }) })
@@ -66,20 +66,41 @@ test('mobile reader offers direct label filing without provider actions', async 
   expect(action).not.toHaveBeenCalled()
 })
 
-test('opened mail creates a label only after save and opens a source-bound rule editor', async () => {
+test('opened mail creates a label only after save and opens a source-bound rule editor from the one filing menu', async () => {
   const create = spyOn(sdk, 'mailFolderCreateAndAssign').mockResolvedValue({ data: { id: 'new', name: 'Important', kind: 'label' } } as never)
   const { router, action } = setup({ mobile: true })
   fireEvent.click(await screen.findByRole('button', { name: 'Weitere Aktionen' }))
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Neues Label anlegen und zuordnen' }))
+  for (const name of ['Neuen Ordner anlegen und zuordnen', 'Neues Label anlegen und zuordnen', 'Regel aus dieser Mail erstellen']) expect(screen.queryByRole('menuitem', { name })).toBeNull()
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+  const filing = screen.getByRole('button', { name: 'Zuordnen' }) as HTMLButtonElement
+  await waitFor(() => expect(filing.disabled).toBe(false))
+  fireEvent.click(filing)
+  const created = within(screen.getByRole('menu')).getByRole('group', { name: 'Neu' })
+  expect(within(created).getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Neuen Ordner anlegen und zuordnen', 'Neues Label anlegen und zuordnen', 'Regel aus dieser Mail erstellen'])
+  fireEvent.click(within(created).getByRole('menuitem', { name: 'Neues Label anlegen und zuordnen' }))
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Important' } })
   expect(create).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
   await waitFor(() => expect(create.mock.calls[0]?.[0]?.body).toEqual({ message_id: 'm1', name: 'Important', kind: 'label' }))
   expect(action).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Zuordnen' }))
   fireEvent.click(screen.getByRole('menuitem', { name: 'Regel aus dieser Mail erstellen' }))
-  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/new'))
   expect(router.state.location.search).toMatchObject({ source_mail: 'm1' })
+})
+
+test.each([{ mobile: true }, { mobile: false }])('the time sits below the sender name only on phones, where the address stays hidden (%o)', async ({ mobile }) => {
+  const original = mail.internal_date
+  ;(mail as { internal_date: string | null }).internal_date = '2026-11-14T08:57:00Z'
+  try {
+    const { view } = setup({ mobile }); await screen.findByRole('heading', { name: 'Termin' })
+    const sender = view.container.querySelector('.le-mail-sender')!
+    const time = view.container.querySelector('.le-mail-header time')!
+    expect(time).toBeTruthy()
+    expect(sender.contains(time)).toBe(mobile)
+    expect(sender.querySelector('.le-mail-meta') !== null).toBe(mobile)
+    expect(sender.querySelector('.le-mail-address') !== null).toBe(!mobile)
+  } finally { (mail as { internal_date: string | null }).internal_date = original }
 })
 
 test('task proposal starts a fresh chat with explicit mail and task account scope', async () => {
@@ -574,7 +595,8 @@ test('insight shows loading then up to three literal points and a deadline', asy
   expect(within(section).getByText('Frist Fr., 20.11.')).toBeTruthy()
   expect(within(section).queryByText('Vierter Punkt')).toBeNull()
   expect(within(section).queryByText('Dritter Vorschlag')).toBeNull()
-  expect(view.container.querySelector('.le-mail-header')?.nextElementSibling).toBe(section)
+  expect(view.container.querySelector('.le-mail-header')?.nextElementSibling?.classList.contains('le-mail-filing')).toBe(true)
+  expect(view.container.querySelector('.le-mail-filing')?.nextElementSibling).toBe(section)
   expect(section.nextElementSibling?.classList.contains('le-mail-text')).toBe(true)
 })
 

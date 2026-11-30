@@ -2,21 +2,21 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
-import { tasksCreate } from '../api/generated/sdk.gen'
-import type { TaskCreate } from '../api/generated/types.gen'
+import { tasksCreate, tasksOccurrenceComplete } from '../api/generated/sdk.gen'
+import type { ApiRoutersApiV1TasksSchemasOccurrenceOut as Occurrence, SeriesOut, TaskCreate } from '../api/generated/types.gen'
 import { accountsQuery, taskListQuery, taskOccurrencesQuery } from '../api/queries'
 import { unwrap } from '../api/unwrap'
-import { Button, Chip, Notice } from '../ds'
+import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { GoogleTaskExport } from './GoogleTaskExport'
 import { GoogleTasksView } from './GoogleTasksView'
 import { googleTasksQuery } from './googleTasksApi'
 import { TaskForm } from './TaskForm'
 import { TaskSelect } from './TaskSelect'
-import { localToday, taskWindow } from './window'
+import { localToday, taskWindow, weekEnd } from './window'
 import { reconcileTask } from './reconcile'
-import { SourceMail } from './SourceMail'
-import { formatTaskDue, formatTaskRule } from './format'
+import { formatTaskDue } from './format'
+import { firstPerSeries, TaskRow } from './TaskRow'
 import type { TaskSearch } from './filters'
 import './tasks.css'
 
@@ -31,6 +31,7 @@ export function TasksPage() {
   const source = search.source === 'account' ? search.source_account_id! : search.source ?? 'all'
   const changeSearch = (change: Partial<TaskSearch>) => { void navigate({ to: '/tasks', search: previous => ({ ...previous, ...change }), replace: true }) }
   const [retryReconcile, setRetryReconcile] = useState(0)
+  const [completing, setCompleting] = useState<string>(), [conflict, setConflict] = useState(false), [actionError, setActionError] = useState<string>()
   const [period, setPeriod] = useState(0), [base] = useState(() => new Date())
   const window = taskWindow(base, period)
   const client = useQueryClient(), accounts = useQuery(accountsQuery())
@@ -114,20 +115,36 @@ export function TasksPage() {
   const visible = rows.filter(row => status !== 'archived' || row.archived)
   const seriesById = new Map(visible.map(row => [row.id, row]))
   const joined = entries.flatMap(item => { const row = seriesById.get(item.series_id); return row ? [{ row, item }] : [] })
-  const groups = [t.overdue, t.today, t.later] as const
-  const group = (day: string, zone: string | null) => { const today = localToday(zone); return day < today ? t.overdue : day === today ? t.today : t.later }
+  const groups = [t.overdue, t.today, t.thisWeek, t.later] as const
+  const group = (day: string, zone: string | null) => { const today = localToday(zone); return day < today ? t.overdue : day === today ? t.today : day <= weekEnd(today) ? t.thisWeek : t.later }
+  const shown = status === 'open' ? firstPerSeries(joined) : joined.map(entry => ({ ...entry, further: 0 }))
+  const complete = async (item: Occurrence) => {
+    if (completing || conflict) return
+    setCompleting(item.id); setActionError(undefined)
+    try {
+      const response = await tasksOccurrenceComplete({ path: { occurrence_id: item.id }, body: { version: item.version } })
+      if (!response.response?.ok) { if (response.response?.status === 409) { setConflict(true); setActionError(t.conflict) } else setActionError(t.saveError); return }
+      await client.invalidateQueries({ queryKey: ['tasks'] })
+    } catch { setActionError(t.saveError) } finally { setCompleting(undefined) }
+  }
+  const reload = () => { void Promise.all([series.refetch(), occurrences.refetch()]).then(results => { if (results.every(result => !result.isError)) { setConflict(false); setActionError(undefined) } }) }
+  const row = (entry: { row: SeriesOut; item?: Occurrence; further: number }) => <TaskRow key={entry.item?.id ?? entry.row.id} {...entry} listed={status}
+    onComplete={status === 'open' && entry.item ? () => { void complete(entry.item!) } : undefined} disabled={!!completing || conflict} />
   return <main className="le-tasks"><h1 className="title">{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button>{google.data?.binding_id && google.data.export_list_id && <Button variant="secondary" onClick={() => {
     if (google.data?.binding_id) setExportBinding({ binding_id: google.data.binding_id, revision: google.data.revision })
   }}>{texts.googleTasks.previewExport}</Button>}</div>
-    <div className="le-tasks-controls">{(['open', 'completed', 'archived'] as const).map(value => <Chip key={value} pressed={status === value} onClick={() => changeSearch({ status: value === 'open' ? undefined : value })}>{value === 'open' ? t.open : value === 'completed' ? t.completed : t.archived}</Chip>)}</div>
-    {sourceControl}
-    <p>{t.period}: {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p><div className="le-tasks-controls"><Button variant="secondary" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="secondary" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button></div>
+    <div className="le-tasks-filters"><div className="le-segmented" role="group" aria-label={t.status}>{(['open', 'completed', 'archived'] as const).map(value => <Button key={value} variant="ghost" aria-pressed={status === value} onClick={() => changeSearch({ status: value === 'open' ? undefined : value })}>{value === 'open' ? t.open : value === 'completed' ? t.completed : t.archived}</Button>)}</div>
+      {sourceControl}</div>
     {loading && <><p role="status">{t.loading}</p>{[0, 1, 2].map(i => <div key={i} className="le-prompt-placeholder" aria-hidden="true" />)}</>}
     {failed && <Notice tone="danger" action={{ label: t.retry, onClick: () => { void series.refetch(); void occurrences.refetch(); if (skippedActive) void skipped.refetch() } }}>{t.error}</Notice>}
+    {actionError && <Notice tone="danger" action={conflict ? { label: t.refresh, onClick: reload } : undefined}>{actionError}</Notice>}
     {(reconciling || incomplete) && <p role="status">{t.incomplete} {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p>}
     {reconcileError && <Notice tone="danger" action={{ label: t.retry, onClick: () => { seen.current.clear(); setReconcileError(false); setRetryReconcile(value => value + 1) } }}>{t.error}</Notice>}
     {!loading && !failed && status !== 'archived' && !joined.length && !hasMore && !reconciling && !incomplete && <p>{status === 'completed' ? t.emptyCompleted : t.empty}</p>}
-    {status === 'archived' ? <ul>{visible.map(row => <li key={row.id}><Link className="le-link" to="/tasks/$taskId" params={{ taskId: row.id }} search={true}>{row.title}</Link>{row.schedule && <> · {formatTaskDue(row.schedule.start_local, locale)} · {formatTaskRule(row.schedule.rrule, locale)}</>}{row.source_message_id && <> · <SourceMail id={row.source_message_id} /></>}</li>)}</ul> : groups.map(label => { const items = joined.filter(({ row, item }) => group(item.due_local.slice(0, 10), row.schedule?.timezone ?? null) === label); return items.length ? <section key={label}><h2 className="heading">{label}</h2><ul>{items.map(({ row, item }) => <li key={item.id}><Link className="le-link" to="/tasks/$taskId" params={{ taskId: row.id }} search={true}>{row.title}</Link> · {formatTaskDue(item.due_local, locale)} · {formatTaskRule(row.schedule?.rrule, locale)}{item.status === 'skipped' && <> · {t.skipped}</>}{row.source_message_id && <> · <SourceMail id={row.source_message_id} /></>}</li>)}</ul></section> : null })}
+    {status === 'archived' ? <ul className="le-task-list">{visible.map(entry => row({ row: entry, further: 0 }))}</ul>
+      : status === 'completed' ? shown.length > 0 && <ul className="le-task-list">{shown.map(row)}</ul>
+        : groups.map(label => { const items = shown.filter(({ row, item }) => group(item.due_local.slice(0, 10), row.schedule?.timezone ?? null) === label); return items.length ? <section key={label}><h2 className="heading">{label}</h2><ul className="le-task-list">{items.map(row)}</ul></section> : null })}
     {hasMore && <Button variant="secondary" onClick={() => { if (series.hasNextPage) void series.fetchNextPage(); if (occurrences.hasNextPage) void occurrences.fetchNextPage(); if (skippedActive && skipped.hasNextPage) void skipped.fetchNextPage() }}>{t.more}</Button>}
+    <div className="le-tasks-controls"><Button variant="ghost" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="ghost" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button></div>
   </main>
 }

@@ -6,7 +6,7 @@ import type { SkillOut } from '../api/generated/types.gen'
 import { skillsQuery } from '../api/queries'
 import { errorCode, unwrap } from '../api/unwrap'
 import { skillDescription, skillName } from '../chat/skill-selection'
-import { Button, Notice } from '../ds'
+import { Button, Notice, Switch } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from './Preferences'
 import './settings.css'
@@ -73,19 +73,19 @@ export function SkillSettings() {
         return <li className="le-prompt-row le-skill-row" key={skill.id}>
           <div className="le-skill-row-info">
             <strong>{name}</strong>
-            <span className="le-skill-command"><span className="le-sr">{t.command}: </span><code>/{skill.slug}</code></span>
+            <span className="le-skill-command"><span className="le-sr">{t.command}: </span>/{skill.slug}</span>
             <span className="le-skill-description">{skillDescription(skill, texts)}</span>
             <small>{t.version(skill.version)} · {t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
           </div>
           <div className="le-skill-row-actions">
-            <Button variant={active ? 'primary' : 'secondary'} role="switch" aria-checked={active} aria-label={t.useName(name)} disabled={busy} onClick={() => { void toggle(skill) }}>{t.use}</Button>
+            <Switch checked={active} label={t.use} name={t.useName(name)} disabled={busy} busy={busy} onChange={() => { void toggle(skill) }} />
             {skill.origin === 'custom' && <Button variant="secondary" aria-label={t.removeName(name)} disabled={busy} onClick={() => setDeleting(skill)}>{t.remove}</Button>}
           </div>
         </li>
       })}
     </ul>}
     {deleting && <PreferenceDialog title={t.removeTitle} close={() => { if (!busy) setDeleting(undefined) }}>
-      <p><strong>{skillName(deleting, texts)}</strong> <code>/{deleting.slug}</code></p>
+      <p><strong>{skillName(deleting, texts)}</strong> /{deleting.slug}</p>
       <p>{t.removeDescription}</p>
       <div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setDeleting(undefined)}>{texts.controls.cancel}</Button><Button variant="danger" disabled={busy} onClick={() => { void remove(deleting) }}>{t.remove}</Button></div>
     </PreferenceDialog>}

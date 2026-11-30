@@ -55,6 +55,9 @@ export async function cacheUiSettings(client: QueryClient, saved: UiSettingsOut)
 export const taskListQuery = (query: Omit<TasksListData['query'], 'cursor'>) => infiniteQueryOptions({ queryKey: ['tasks', 'list', query], initialPageParam: undefined as string | undefined, queryFn: ({ pageParam }) => unwrap(tasksList({ query: { ...query, cursor: pageParam }, throwOnError: true })), getNextPageParam: page => page.next_cursor ?? undefined })
 export const taskOccurrencesQuery = (query: Omit<NonNullable<TasksOccurrencesListData['query']>, 'cursor'>) => infiniteQueryOptions({ queryKey: ['tasks', 'occurrences', query], initialPageParam: undefined as string | undefined, queryFn: ({ pageParam }) => unwrap(tasksOccurrencesList({ query: { ...query, cursor: pageParam }, throwOnError: true })), getNextPageParam: page => page.next_cursor ?? undefined })
 export const taskDetailQuery = (id: string, query: Omit<TasksGetData['query'], 'cursor'>) => infiniteQueryOptions({ queryKey: ['tasks', 'detail', id, query], initialPageParam: undefined as string | undefined, queryFn: ({ pageParam }) => unwrap(tasksGet({ path: { series_id: id }, query: { ...query, cursor: pageParam }, throwOnError: true })), getNextPageParam: page => page.occurrences.next_cursor ?? undefined })
+// „Nächste Fälligkeit“: the earliest open occurrence in a window, read on its own so a long history page
+// or another period in the history cannot hide it (#217). The server orders by due date.
+export const taskNextQuery = (id: string, window: { due_from: string; due_to: string }) => queryOptions({ queryKey: ['tasks', 'detail', id, 'next', window], queryFn: () => unwrap(tasksGet({ path: { series_id: id }, query: { ...window, status: 'open', limit: 1 }, throwOnError: true })) })
 
 // Calendar reads use the index only; refreshes are explicit management operations.
 export const calendarSourcesQuery = () => queryOptions({

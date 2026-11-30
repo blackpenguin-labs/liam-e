@@ -328,7 +328,7 @@ Quoted German labels and the German icon names in this section are UI text.
   `currentColor`. Sizes 19 px (standard) and 16 px (small): icons beside text in buttons, chips,
   tags and notices are 16 px; icon buttons, navigation items and quick actions use 19 px. No emojis,
   no provider logos.
-- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `at-sign` Konten · `archive`
+- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `calendar` Kalender · `calendar-plus` Neuer Termin (Handy) · `at-sign` Konten · `archive`
   Archivieren · `trash-2` In den Papierkorb · `reply` Antworten · `pencil` Antwort
   entwerfen · `forward` Weiterleiten · `ban` Als Spam markieren · `file-code` Original anzeigen · `mail-open` Gelesen/Ungelesen · `refresh-cw` Abrufen · `more-horizontal`
   Weitere Aktionen · `external-link` Mail öffnen · `arrow-up` Senden · `square` (gefüllt)
@@ -336,7 +336,12 @@ Quoted German labels and the German icon names in this section are UI text.
   Frist · `paperclip` Anhang · `check`, `circle-alert`, `info` in notices · `menu` Menü
   öffnen · `x` Schließen · `arrow-left` Zurück · `plus` Neue Unterhaltung · `search` Suchen
   · `chevron-down` Auswahl · `list-checks` Auswählen · `link` Connector · `key-round` Anmeldung beim Anbieter ·
-  `sun-moon` Darstellung; `check` also marks the selected row in a menu.
+  `sun-moon` Darstellung · `settings` Einstellungen · `chevron-right` öffnet einen Bereich; `check` also marks the
+  selected row in a menu.
+- **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
+  `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
+  `sliders-horizontal` Modelle und Stimme · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
+  Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
   stroke whose hyphen runs into the crossbar of a lowercase e. `BrandMark` (class `le-mark`)
   draws it in `on-accent` on the `accent` circle beside the name in the sidebar and the drawer.
@@ -346,7 +351,7 @@ Quoted German labels and the German icon names in this section are UI text.
 - **Components** (classes `le-*`, description and preview in the design system): BrandMark, Button,
   IconButton, Chip (with tag, badge, dot), Tooltip, Notice, AppShell, NavItem, Menu, QuickAction,
   Composer, ChatMessage, MailReference, ConfirmCard, MailRow, Avatar, TextField, AccountCard,
-  Drawer and NavButton (navigation item opening a drawer, „Unterhaltungen“ on tablet). In the app
+  Switch, Drawer and NavButton (navigation item opening a drawer, „Unterhaltungen“ on tablet). In the app
   they live under `apps/web/src/ds/` with the same names. Screens under `src/routes/` and app-wide
   error and notice pages (`src/root-screens/de.tsx`: new version, error, page not found) do not
   build their own controls from raw `<button>` or `<input>` and do not use Tailwind sizes;
@@ -369,6 +374,12 @@ Quoted German labels and the German icon names in this section are UI text.
     the keyboard shortcut in parentheses to the tooltip.
   - Chip pressed (`aria-pressed`, active filter) and `quiet` (without border on `surface-soft`,
     for selection chips such as account and model).
+  - Switch (`role="switch"`, `aria-checked`): an on/off setting with its label on the left (the
+    label toggles it too), an optional description and a `hint` that explains a disabled switch.
+    The thumb's position and the `accent` track both show „an“; off is `line-strong`. The track is
+    42 × 26 px, its hit area 44 px tall with a coarse pointer. In a collect-then-save view a switch
+    changes the draft and the save bar commits it; elsewhere the view applies it at once and says
+    so. A switch never stands in for a command („Senden“, „Löschen“); those stay buttons.
   - Notice `info`, `success`, `danger`, optionally with an action as a link or a trailing
     control. The icon and trailing control stay beside the first line. Wrapped lines align
     with the start of the text. Inbox permission guidance stays visible until dismissed;
@@ -385,6 +396,10 @@ Quoted German labels and the German icon names in this section are UI text.
     scroll margin so the whole focus ring and the corners stay in view. A notice that takes
     the focus has no live role, so it is announced once. „Abbrechen“ discards any unsaved rule
     draft, in create mode too; switching „Regel aktiv“ away from its default is such a draft.
+  - Segmented control (`le-segmented`, a named `role="group"` of ghost buttons with
+    `aria-pressed`): one view out of two to four, such as the task status. The chosen segment is
+    quiet in `accent-soft` with `accent` text, never filled like a primary button; segments are
+    32 px tall, 44 px with a coarse pointer. The calendar's view switch (§7.6) looks the same.
   - Tag `default`, `warm` (deadline, with `clock`) and `on-surface` (account in lists, with account dot).
   - Avatar `md` and `lg` (account card).
   - Badge shows „999+“ from 1,000.
@@ -445,7 +460,9 @@ Quoted German labels in this section are UI text.
   („Posteingang, 47 ungelesen“).
 - `mobile`: the main surface fills the screen without frame, rounding or shadow. Header with menu
   button left, title and „Neue Unterhaltung“ right; in an open mail (`/mail/<id>`) it replaces
-  the mail bar with „Zurück“. The menu opens a drawer with navigation and conversations, with
+  the mail bar with „Zurück“. In a settings area „Zurück“ (`arrow-left`) takes the menu button's
+  place and the title names the area; it leads to the settings list, from an editor to its area
+  (§9.7). The menu opens a drawer with navigation and conversations, with
   dimmed background. No bottom navigation bar: the composer belongs at the bottom edge.
 - The drawer is 308 px wide, at most `100vw - 48px`, with 12 px padding, 24 px rounding on the
   right and `shadow-overlay`; a close button sits in the brand row.
@@ -453,8 +470,11 @@ Quoted German labels in this section are UI text.
 
 ### 7.4 Inbox by breakpoint
 
-- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“, status, select
-  (`list-checks`), search (`search`) and fetch (`refresh-cw`). Below are filter chips: account
+- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“ with the status below it
+  and, on the same line, select (`list-checks`), search (`search`) and fetch (`refresh-cw`); on
+  `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
+  long folder name ends with „…“.
+  Subjects in rows end with „…“ on one line. Below are filter chips: account
   (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. On `mobile` the header
   carries the title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
@@ -469,11 +489,15 @@ Quoted German labels in this section are UI text.
   range. „Alle auswählen“ selects at most 100 loaded mails. Escape ends selection. Swiping and row
   actions are disabled during selection.
 - `desktop`: list (`list-width`) and reading pane side by side. All mail actions are in the top
-  bar of the reading pane: archive, read/unread, trash and „Weitere Aktionen“, with „Im Chat fragen“
-  and „Antwort entwerfen“ as small buttons (`le-btn--sm`) to the right.
-- `tablet` and `mobile`: list only; a mail opens as its own view with back. Archive, read/unread,
-  trash and „Weitere Aktionen“ are in the top bar; „Im Chat fragen“ and „Antwort entwerfen“ are in
-  a bar at the bottom.
+  bar of the reading pane: „Zuordnen“ (`folder`), archive, read/unread, trash and „Weitere
+  Aktionen“, with „Im Chat fragen“ and „Antwort entwerfen“ as small buttons (`le-btn--sm`) to the
+  right. At 1280 px the bar stays on one line.
+- `tablet` and `mobile`: list only; a mail opens as its own view with back. „Zuordnen“, archive,
+  read/unread, trash and „Weitere Aktionen“ are in the top bar; „Im Chat fragen“ and „Antwort
+  entwerfen“ are in a bar at the bottom.
+- The opened mail's header shows the sender with the address below it; on `mobile` the account tag
+  and the time take that second line, so the name keeps the first. Filing tags follow, and on the
+  same line „Schnell zuordnen“ with the suggested destinations.
 - On `mobile` and with `pointer: coarse`, every mail row has a visible „Weitere Aktionen“ button;
   a chat button beside it opens the composer for that mail in one tap. With a mouse the action
   bar appears on hover on `tablet` and `desktop` (§7.2). It sits over the
@@ -508,9 +532,18 @@ Quoted German labels in this section are UI text.
   with a writable calendar), the view switch „Monat | Woche | Tag | Liste“ as a segmented control
   with `aria-pressed`, and „Abrufen“. The toolbar wraps; the title never runs under the buttons.
   Below it the calendars as toggles with a coloured dot and the name. Colours repeat from the fifth
-  calendar, so the name identifies it. Calendar notices collapse into one line „Kalenderstand
+  calendar, so the name identifies it. Calendar notices collapse into one closed line „Kalenderstand
   anzeigen“. In „Liste“ the toolbar keeps only „Neuer Termin“ and the view switch: the list has its
-  own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page.
+  own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page. „Bis“ names the
+  last day shown. The appointments come first; „Kalenderstand anzeigen“ follows them, closed, and a
+  refresh result names its calendar. With an invalid range the line stays and counts only each
+  calendar's own state (paused, error, incomplete, old), never coverage of the invalid dates.
+- On `mobile` the header names the page, so the calendar shows no title of its own. The toolbar has
+  two rows: the short period („Mi., 18. Nov.“; the month keeps its year) with previous, next and
+  „Heute“; then the view switch, „Neuer Termin“ as `calendar-plus` (only with a writable calendar)
+  and „Weitere Aktionen“ with „Abrufen“, „Kalender verwalten“ and „Angezeigte Kalender“ as
+  checkboxes, which replace the toggle row. The day view drops the column's day label under the
+  seven-day strip. At 375 × 812 the grid starts above 300 px.
 - `desktop` and `tablet` open in week, `mobile` in day with a seven-day strip on top. Week and day:
   an all-day row, then an hour grid in its own scroll area, scrolled to 07:00 or to the hour before
   now; a now-line in today's column; overlapping appointments share the column width, counting
@@ -534,6 +567,54 @@ Quoted German labels in this section are UI text.
   that appointment, can start.
 - Every appointment is a link whose accessible name holds title, day, time and calendar. With
   `pointer: coarse` targets are at least 44 px; nothing is hover-only.
+
+### 7.7 Tasks
+
+- The list has one primary button, „Aufgabe anlegen“; „Google-Übertragung ansehen“ (with a
+  Google export list) sits beside it as `secondary`. Below, the status „Offen | Erledigt | Archiviert“ as a
+  segmented control and the source menu with its label in the same row; the row wraps on
+  `mobile`.
+- „Offen“ lists every series once, with its earliest open due date, in the groups „Überfällig“,
+  „Heute“, „Diese Woche“ (to Sunday of the current week, in the task's time zone) and „Später“.
+  When further due dates of that series are overdue, the row says „+N weitere überfällig“.
+  „Erledigt“ keeps one row per completed or skipped due date in due order, „Archiviert“ one row
+  per series; neither has groups or a complete button.
+- A row is `surface-soft` in `radius-md`: a round 44 px button with `check` that completes exactly
+  the shown due date (its name „<Titel> als erledigt markieren“), the title, the due date as a
+  tag (overdue: `warm` with `clock`), the repetition as a tag when there is one, „Übersprungen“
+  or „Archiviert“ as tags where they apply, and a `mail` icon link to the source mail. The title
+  link stretches over the row and opens the detail; the button and the mail icon lie above it.
+  After completing, the row moves to the series' next open due date. A version conflict shows the
+  conflict notice with „Aktuellen Stand laden“ and disables every complete button until then.
+- The loaded window has no visible „Zeitraum“ line: „Weitere Fälligkeiten laden“ follows the
+  list, then „Frühere anzeigen“ and „Spätere anzeigen“ as ghost buttons at its end.
+- The detail opens with „Zurück zu Aufgaben“, the title (with an „Archiviert“ tag) and „Weitere
+  Aktionen“ holding „Archivieren“ and „Endgültig löschen“ (danger; it still asks in a dialog).
+  Below, labelled facts: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs
+  from the device's, and „Quellmail“. The block „Nächste Fälligkeit“ on `surface-soft` shows the
+  earliest open due date in the window of „Offen“, whatever history page or period is shown, with
+  „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“ (ghost, not for archived tasks).
+  Without one it names the dates it checked („Keine offene Fälligkeit im Zeitraum …“); while due
+  dates are still being added it says only that. „Fälligkeiten und Verlauf“ lists every due date with its state:
+  later open ones put the same three actions in their own „Weitere Aktionen“ menu, completed and
+  skipped ones offer „Wieder öffnen“.
+
+### 7.8 Accounts
+
+- „Konten“ holds mail accounts only; calendars live in Settings › Kalender, and „Kalender
+  verwalten“ in the calendar leads there. The bar carries „Alle abrufen“ (ghost) and the one primary
+  button „Konto verbinden“, which moves the focus to the provider choice: beside the list from
+  1024 px, below it otherwise.
+- A row shows the avatar in the account colour, name and address, the provider tag, a state line
+  („Stand 08:57“, the mail count, the connection) and „Weitere Aktionen“ with „Abrufen“ (disabled
+  with „Wird gerade abgerufen“ while it runs), „Umbenennen“, „Erneut anmelden“ and „Entfernen“
+  (with its dialog). An account that needs a new sign-in shows „Erneut anmelden“ as a secondary
+  button beside the menu and leaves it out of the menu; its „Abrufen“ stays disabled with „Erst nach
+  einer neuen Anmeldung möglich“. Below 640 px „Weitere Aktionen“ stays top
+  right; only a row with that button moves its actions below the content.
+- Provider limits wait in a closed disclosure inside the affected row („Was über den
+  Gmail-Connector geht“); a paused permission stays an open notice with „Mail-Aktionen erneut
+  erlauben“, because it asks for action.
 
 ## 8. Accessibility
 
@@ -734,11 +815,23 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   liam-e's inbox, labels do not, and neither changes the provider. Deletion names the consequence
   and needs a confirmation dialog; a folder used by a rule cannot be deleted. Deleting a label
   removes it from rules and pauses rules left without a folder or label.
-  Search and the type filter apply to the complete inventory, with 20 rows per page and previous
-  and next controls. Changing a search or filter returns to the first page; deletion cannot leave
+  „Ordner anlegen“ and „Label anlegen“ open the form with its kind; the form takes the focus and
+  gives it back to its opener after saving, „Abbrechen“ or Escape, and „Umbenennen“ opens the same
+  form for a row. Search and the type filter apply to the complete inventory, with 20 rows per page;
+  previous and next controls appear only with more than one page. Changing a search or filter returns to the first page; deletion cannot leave
   the user on an invalid page. Empty inventories and searches with no matches have distinct text.
 - `/settings/rules` manages ordered, versioned rules with account, sender, domain, subject and
-  recipient conditions. Each rule can select up to 20 labels using clearly labelled checkboxes;
+  recipient conditions. The list comes first: the heading with the primary „Regel anlegen“, the note
+  on execution delay, then one `surface-soft` row per rule with its name, an „Aktiv“ or „Pausiert“
+  tag, the conditions, targets and stored order. The whole row opens the rule's editor (the name's
+  link stretches over it and names the tag and summary as its description); the row's „Weitere
+  Aktionen“ (`more-horizontal`, above the link) holds „Auf vorhandene Mails anwenden“, „Letzte
+  Ausführungen“ and „Regel löschen“. The editor is its own view: `/settings/rules/new` („Neue
+  Regel“) and `/settings/rules/$ruleId` („Regel bearbeiten“), with „Zurück“ to the list (§7.3). Its
+  toggles are switches (§6) and it keeps its own buttons, „Regel anlegen“ or „Speichern“,
+  „Vorschau“ and the ghost „Abbrechen“. Saving and „Abbrechen“ return to the list without asking;
+  every other way out of a changed draft asks first, and opening a saved rule without changing it is
+  no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels using clearly labelled checkboxes;
   label-group hint is linked as its accessible description; long names wrap without horizontal
   overflow, focus rings have space and label prefixes stay with names. Empty action summaries are
   omitted, and the required-target hint distinguishes creating from editing. Rule summaries and
@@ -747,14 +840,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   saved rule's editor preview evaluates its current draft in place of its saved copy. Applying to
   existing mail needs a separate dialog with a saved-rule preview: show counts separately, omit the
   already-filed line when it is zero, and disable confirmation after a failed refresh until a fresh
-  preview succeeds. Clear an earlier result when a new preview or application starts. The result
+  preview succeeds. Clear an earlier result when a new preview or application starts or the editor opens. The result
   reports actual app changes, previously handled or queued provider actions and explains that
   conflicts are mail changed since preview and left untouched. A changed rule requires a fresh preview.
   Paused saved rules cannot be applied or previewed for application; their editor can preview an active
-  draft without saving it. The disabled Apply button uses the neutral disabled style with readable
-  light and dark text, and its visible, accessible reason sits on its own line after the row actions, also shown
-  if a stale tab tries to apply a rule that has since been paused. Rule rows summarize their conditions, targets
-  and active state. Open run outcomes refresh while visible and identify skipped provider actions
+  draft without saving it. For a paused rule the apply entry in „Weitere Aktionen“ is disabled and carries
+  the reason as its visible hint, which is part of its accessible name; the same reason is shown if a
+  stale tab tries to apply a rule that has since been paused. Open run outcomes refresh while visible and identify skipped provider actions
   and folder assignments overridden by a higher-priority rule.
   Filing menus show shared assignments and identify partially assigned labels.
   Show unsupported provider actions as skipped and uncertain provider outcomes as unknown. Explain
@@ -779,10 +871,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   with their full text available to assistive technology and in a tooltip. Show at most five on
   desktop, three on tablet and two on mobile; actions never trigger row navigation. The reader
   explains an empty history and the ordinary filing menu remains available.
-  The opened mail's action menu can create a folder or label and assign that mail in one explicit
+  The opened mail's „Zuordnen“ menu ends with the group „Neu“, which stays available while the
+  destinations load or fail. It can create a folder or label and assign that mail in one explicit
   save, or open a new rule with editable account, sender, domain and subject suggestions. The owner
   chooses which suggested conditions to use; initialization completes before editing and failure opens
-  an empty manual draft. Loading can be cancelled, discarding the pending prefill. The sender
+  an empty manual draft. „Abbrechen“ during loading returns to the list and discards the pending
+  prefill. The menu opens `/settings/rules/new?source_mail=<id>`; the older `/settings/rules?source_mail=`
+  forwards there. The sender
   suggests a name and the form has one Save
   action. A folder or label is required, with a visible explanation until chosen. Leaving with edits
   asks for confirmation. A missing source
@@ -790,23 +885,54 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   Destination choices and tags use locale-aware name order within each kind, ignoring case and
   accents and comparing digit runs numerically; fixed commands stay first. Rule rows sort by name and display the stored execution
   priority, which is independent of their visual order.
-- „Einstellungen“ is accessible in sidebar, toolbar and mobile drawer. `/settings` shows the template
-  library, as does `/settings/prompts`. Further completed areas can be added to `settingsSections`;
-  there are no empty landing pages. The current area is marked in section navigation like the current
-  sidebar entry.
+- „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
+  four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
+  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Vorlagen, Skills,
+  Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
+  mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
+  are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
+  „Darstellung“ menu in the shell; there is no separate settings area for them.
+- Below 1024 px `/settings` is a grouped list: a caption per group, one `surface-soft` block per group
+  and rows of at least 56 px with icon, name, a one-line description that ends with an ellipsis and
+  `chevron-right`. An area opens on its own: on phones the header carries „Zurück“ and the area's name
+  (§7.3), on tablets the page starts with a ghost „Zurück“ and the name as title. Editors go back to
+  their area.
+- From 1024 px the main surface holds a settings column (15 rem: „Einstellungen“, the group captions
+  and one pill per area) beside the area's pane (at most 45 rem). The current area, editors included,
+  carries `accent-soft` with `accent` text and is never filled, so the filled sidebar entry stays the
+  only fill and no entry looks like a primary button. `/settings` opens Sprache.
 - Direct settings sections (`/settings/chat`, `/settings/calendar`, `/settings/controls`,
-  `/settings/preferences` personalization toggles, `/settings/language` including speech speed) do not
-  render per-setting save buttons. Instead, unsaved changes are detected across the active settings
-  view and surfaced in a global sticky bar („Ungespeicherte Änderungen“ / “Unsaved changes”) with
-  „Auswahl speichern“ (“Save choices”) and „Verwerfen“ (“Discard”). Existing endpoint revision and
+  `/settings/preferences` personalization toggles, `/settings/language`, `/settings/models` with the
+  default model, voice model, voices and speech speed) do not render per-setting save buttons.
+  Instead, unsaved changes are detected across the active settings view and surfaced in a global bar
+  („Ungespeicherte Änderungen“ / “Unsaved changes”) with „Auswahl speichern“ (“Save choices”) and
+  „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
+  fixed above the safe area with both buttons side by side, and the page keeps room below its
+  content; from 640 px it sticks to the bottom of the pane. Changes that apply at once (skills, the
+  switch „Zugriff von außen“) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
+- „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
+  cannot take new appointments stay disabled and name the reason as their hint, and the save bar
+  commits the choice. Below it, „Verbundene Kalender“ lists the Google calendars and subscriptions
+  with „Kalender abonnieren“ and „Google Kalender verbinden“; „Aktivieren“/„Pausieren“, „Abrufen“,
+  „Adresse ersetzen“ and „Entfernen“ (with its dialog) act at once. A source's stand reads
+  „Stand 22:36“ on the same day and „Stand Gestern, 22:36“ before.
+- „Zugriff von außen“ (`/settings/access`) starts with the switch „Assistenten von außen dürfen lesen“
+  on a `surface-soft` card, its state line („Aus“, „An seit 27.11.“) as description. Turning it on
+  opens the confirmation dialog bound to the current revision, and the switch reads „an“ only once
+  the API answers; turning it off acts at once. Without a bound owner the switch stays disabled and
+  its hint says why. While the state cannot load, the card gives way to the error with „Zugriff
+  ausschalten“ as a button. „Mailkonten für MCP“ follows on the same page: the accounts as `.le-check`
+  boxes for the save bar, one notice on what a client reads, and a closed disclosure „Werkzeuge und
+  Zugriff beenden“. `/settings/mcp` redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
+  holds only the chat accounts, also as `.le-check` boxes.
 - The library shows name, short preview, version and, if known, modification date. Create and edit
   open separate views (`/settings/prompts/new`, `/settings/prompts/$promptId`), including on desktop.
   These dedicated create/edit views (and `/settings/preferences/new`,
   `/settings/preferences/$preferenceId`) retain their own form save, pause and delete actions.
 - `/settings/skills` („Skills“) lists built-in skills first, then custom ones by name. Each row shows
-  name, command (`/slug`), description and „Version 2 · Integriert/Eigener Skill · Aktiv/Deaktiviert“;
+  name, command (`/slug`, in the body font), description and „Version 2 · Integriert/Eigener Skill · Aktiv/Deaktiviert“;
   text wraps rather than truncates and the actions move below it on narrow screens. A switch
   „Verwenden“ (name „„Name“ verwenden“) turns a skill on or off at once; built-in skills offer only
   this switch, custom skills also „Löschen“. Deleting asks in a dialog that names the consequences:
@@ -839,10 +965,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Von dir im Chat bestätigt“. Under „Vorschläge“ are open remember candidates and enabled
   suggestions from new own messages, not yet active preferences. „Vorschlag prüfen“ opens a card
   only when the conversation slot is free; otherwise a notice explains the open card. An already
-  associated card is linked with „Karte öffnen“, never duplicated. „Aus meinen Nachrichten
-  Vorschläge machen“ turns automatic suggestions on or off independently of usage. Beside it,
-  before enabling, state: selected new own messages are transmitted to Mistral and do not remain
-  only in the app database. Earlier messages are not backfilled. State is also shown as text.
+  associated card is linked with „Karte öffnen“, never duplicated. The list shows two switches
+  for the save bar: „Präferenzen verwenden“ (state line „Präferenzen aus“ or „Verwendung
+  eingeschaltet“; turning it on asks in the dialog first) and „Aus meinen Nachrichten Vorschläge
+  machen“, which turns automatic suggestions on or off independently of usage. Its description,
+  visible before enabling, states: selected new own messages are transmitted to Mistral and do not
+  remain only in the app database. Earlier messages are not backfilled. After a manual save the
+  editor keeps the notice with „Verwendung einschalten“.
   Automatic suggestions carry „Aus deinem Chatbeitrag vorgeschlagen“, never open a card themselves
   and take effect only after confirmation and separately enabling usage.
 - Preference cards load the value via their candidate reference. They show field, account and

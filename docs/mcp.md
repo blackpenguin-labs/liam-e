@@ -69,7 +69,7 @@ All five conditions must hold before an MCP client can read indexed mail:
    owner's browser session (`AUDIO_STUDIO_OWNER`, which includes `origin`). While off, every
    `/api/mcp` request — including `initialize` and `tools/list` — answers `403 agent_access_disabled`
    with `Cache-Control: no-store` before any verifier runs.
-5. **MCP account grant (`/settings/mcp`).** Empty by default and stored in `mcp_settings`
+5. **MCP account grant ("Mailkonten für MCP" on `/settings/access`).** Empty by default and stored in `mcp_settings`
    independently of chat mail grants. Select only the active mail accounts an MCP client may read.
    Deleting an account removes it from the MCP grant in the same transaction.
 
@@ -97,7 +97,7 @@ The MCP server (`apps/api/src/api/mcp/server.py`) generates its tool list direct
 
 | Tool | Behaviour |
 | --- | --- |
-| `liam_mail_accounts` | Lists only the active mail accounts granted in `/settings/mcp`. |
+| `liam_mail_accounts` | Lists only the active mail accounts granted under "Mailkonten für MCP" (`/settings/access`). |
 | `liam_mail_search` | Searches the local `INBOX` index of granted accounts (max 50 hits per page, 1,000-character query limit, scope-bound cursor). |
 | `liam_mail_read` | Reads stored plaintext (up to 20,000 characters) of one `INBOX` message without contacting a provider or marking it read. |
 | `liam_mail_summary` | Counts total and unread messages in the local `INBOX` index of granted accounts with no model or provider call. |
@@ -138,7 +138,7 @@ commit real values, IDs, or hostnames to git.
    reads `module_host=set`, as it did on both deployments on 29 November 2026.
 4. **Deploy / restart** the `liam-e-test` app (seeded with synthetic data) so the environment
    variables take effect.
-5. **Select a test mail account:** open `/settings/mcp`, check one synthetic test account, and save.
+5. **Select a test mail account:** open `/settings/access`, check one synthetic test account under "Mailkonten für MCP", and save.
 6. **Enable outside access:** open `/settings/access`, turn on "Zugriff von außen" / "Outside
    access", and confirm the notice about missing assistant sign-in disappears
    (`verifier_configured=true`).
@@ -202,7 +202,7 @@ metadata names. That is the app origin, and #157 found that the sign-in complete
 What applies to every client:
 
 - **One grant for all clients.** Each client signs in as the owner, so liam-e cannot tell them
-  apart. All of them read the accounts selected in `/settings/mcp` with the same four tools, and
+  apart. All of them read the accounts selected under "Mailkonten für MCP" (`/settings/access`) with the same four tools, and
   they count against the same per-principal rate limit (`MCP_RATE_LIMIT_REQUESTS`).
 - **Read mail leaves liam-e.** Whatever a tool returns goes to the client and to the model it
   works with. Both may store it, and liam-e cannot take it back.
@@ -242,7 +242,7 @@ Observed with Vibe Code `3.1.2` during the live smoke on 29 November 2026:
 
 ## Revoking access
 
-- **Remove individual accounts:** uncheck accounts in `/settings/mcp` and save. The reduced grant
+- **Remove individual accounts:** uncheck accounts under "Mailkonten für MCP" (`/settings/access`) and save. The reduced grant
   applies on the next MCP call; an empty grant returns empty results.
 - **Immediate app-side stop:** open `/settings/access` and turn off outside access. Every new
   request across all app instances immediately receives `403 agent_access_disabled`.

@@ -67,6 +67,54 @@ function renderAgenda(sources = [coveredSource()]) {
   return { client, list }
 }
 
+test('„Bis“ names the last day shown, so one day is a valid range and the day before „Von“ is not (#220)', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  renderAgenda()
+  const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
+  expect(de.calendar.to).toBe('Bis')
+  expect(until.value).toBe(addDays(todayLocal(), 6))
+  fireEvent.change(until, { target: { value: todayLocal() } })
+  expect(until.value).toBe(todayLocal())
+  expect(screen.queryByText(de.calendar.range)).toBeNull()
+  fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
+  expect(screen.getByText(de.calendar.range)).toBeTruthy()
+})
+
+test('appointments come first; the calendars’ state waits below them in one closed line (#220)', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [{ id: 'occurrence-a', source_id: source.id, title: 'Termin A', start_date: todayLocal(), end_date: addDays(todayLocal(), 1), start_at: null, end_at: null, timezone: 'UTC' }], next_cursor: null } } as never)
+  renderAgenda([{ ...coveredSource(), incomplete: true }])
+  const link = await screen.findByRole('link', { name: /Termin A/ })
+  const details = document.querySelector<HTMLDetailsElement>('details.le-calendar-issues')!
+  expect(details.open).toBe(false)
+  expect(details.querySelector('summary')?.textContent).toBe(`${de.calendar.sourceDetails} (1)`)
+  expect(link.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(details.textContent).toContain(de.calendar.incomplete)
+})
+
+test('an invalid range keeps the calendars’ own state but checks no coverage (#220)', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  renderAgenda([{ ...coveredSource(), id: 'broken', name: 'Feed', last_error: 'sync_failed' }, coveredSource()])
+  const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
+  fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
+  expect(screen.getByText(de.calendar.range)).toBeTruthy()
+  const details = document.querySelector<HTMLDetailsElement>('details.le-calendar-issues')!
+  // Only the calendar with an error counts; the healthy one is not called uncovered for the invalid dates.
+  expect(details.querySelector('summary')?.textContent).toBe(`${de.calendar.sourceDetails} (1)`)
+  expect(details.textContent).toContain(de.calendar.googleProviderError)
+  expect(details.textContent).not.toContain(de.calendar.uncovered)
+})
+
+test('a healthy calendar shows no state line, with a valid or an invalid range', async () => {
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  renderAgenda()
+  const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
+  await waitFor(() => expect(sdk.calendarOccurrencesList).toHaveBeenCalled())
+  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+  fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
+  expect(screen.getByText(de.calendar.range)).toBeTruthy()
+  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+})
+
 test('an empty first page with a cursor does not claim there are no events', async () => {
   const occurrences = spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: 'test-only-next' } } as never)
   renderAgenda()
@@ -135,7 +183,8 @@ test.each(['not-due', 'queued', 'error'])('automatic catch-up stays silent (%s);
     expect(screen.queryByText(message)).toBeNull()
   }
   fireEvent.click(screen.getByRole('button', { name: de.calendar.refresh }))
-  expect(await screen.findByText(outcome === 'error' ? de.calendar.refreshError : outcome === 'queued' ? de.calendar.queued : de.calendar.feedNotQueued)).toBeTruthy()
+  // The list names the calendar in its notice, since the status lines below the appointments start closed.
+  expect(await screen.findByText(`${source.name}: ${outcome === 'error' ? de.calendar.refreshError : outcome === 'queued' ? de.calendar.queued : de.calendar.feedNotQueued}`)).toBeTruthy()
   expect(sync).toHaveBeenLastCalledWith({ path: { source_id: source.id }, query: { due_only: false } })
 })
 

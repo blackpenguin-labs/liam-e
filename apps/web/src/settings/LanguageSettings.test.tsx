@@ -4,9 +4,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import type { UiSettingsOut } from '../api/generated/types.gen'
 import { AppLocale } from '../i18n/AppLocale'
+import { de } from '../i18n/de'
 import { useI18n } from '../i18n/I18n'
 import { LOCALE_COOKIE } from '../i18n/locales'
-import { LanguageSettings } from './LanguageSettings'
+import { LanguageSettings, type LanguageSettingsPart } from './LanguageSettings'
 
 const browserDefaults: UiSettingsOut = {
   locale: 'browser', speech_pace: 'normal', swipe_left: 'archive', swipe_right: 'toggle_read', revision: 1, updated_at: '2026-01-01T00:00:00Z',
@@ -17,9 +18,11 @@ beforeEach(() => {
   spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_123', name: 'Example', languages: ['en'] }, { id: 'voice_481', name: 'Heidi', languages: ['de'] }, { id: 'voice_478', name: 'Sheila', languages: ['en'] }] } } as never)
 })
 
-function open(client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })) {
+// Sprache and „Modelle und Stimme“ are separate views of one form (#215); by default both render, as
+// two forms with their own save scopes, so a conflict in one shows how the other reloads.
+function open(client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } }), parts: LanguageSettingsPart[] = ['language', 'voice']) {
   const view = render(<QueryClientProvider client={client}>
-    <AppLocale initial={{ page: 'de', browser: 'de' }}><LanguageSettings /></AppLocale>
+    <AppLocale initial={{ page: 'de', browser: 'de' }}>{parts.map(part => <LanguageSettings key={part} part={part} />)}</AppLocale>
   </QueryClientProvider>)
   return { client, view }
 }
@@ -100,30 +103,26 @@ test('speech speed saves via the global bar and persists when returning from voi
   expect(await screen.findByRole('button', { name: /Speech speed Fast/ })).toBeTruthy()
 })
 
-test('changing language and speech speed together saves both atomically with one revision and can be discarded', async () => {
+test('the language view and the voice view each show and save only their own fields', async () => {
   spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
-  const save = spyOn(sdk, 'settingsUiUpdate').mockResolvedValue({ data: { ...browserDefaults, locale: 'en', speech_pace: 'fast', revision: 2 } } as never)
-  open()
+  const save = spyOn(sdk, 'settingsUiUpdate').mockResolvedValue({ data: { ...browserDefaults, speech_pace: 'fast', revision: 2 } } as never)
+  const { view } = open(undefined, ['language'])
+  expect(await screen.findByRole('button', { name: /Sprache des Browsers verwenden/ })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /Sprechtempo/ })).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Modell für Sprachmodus' })).toBeNull()
+  view.unmount()
 
-  fireEvent.click(await screen.findByRole('button', { name: /Sprache des Browsers verwenden/ }))
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Englisch' }))
-  fireEvent.click(screen.getByRole('button', { name: /Sprechtempo Normal/ }))
+  open(undefined, ['voice'])
+  fireEvent.click(await screen.findByRole('button', { name: /Sprechtempo Normal/ }))
+  expect(screen.queryByRole('button', { name: /Sprache des Browsers verwenden/ })).toBeNull()
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Schnell' }))
-  expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
-
   fireEvent.click(screen.getByRole('button', { name: 'Verwerfen' }))
   expect(screen.queryByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeNull()
-  expect(screen.getByRole('button', { name: /Sprache des Browsers verwenden/ })).toBeTruthy()
-  expect(screen.getByRole('button', { name: /Sprechtempo Normal/ })).toBeTruthy()
-
-  fireEvent.click(screen.getByRole('button', { name: /Sprache des Browsers verwenden/ }))
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Englisch' }))
   fireEvent.click(screen.getByRole('button', { name: /Sprechtempo Normal/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Schnell' }))
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  await waitFor(() => expect(save.mock.calls[0]?.[0]?.body).toEqual({ expected_revision: 1, locale: 'en', speech_pace: 'fast' }))
-  expect(await screen.findByText('Language saved.')).toBeTruthy()
-  expect(screen.getByText('Speed saved.')).toBeTruthy()
+  await waitFor(() => expect(save.mock.calls[0]?.[0]?.body).toEqual({ expected_revision: 1, speech_pace: 'fast' }))
+  expect(await screen.findByText(de.speechPace.success)).toBeTruthy()
 })
 
 test('a confirmed settings read reports the browser language for background jobs', async () => {

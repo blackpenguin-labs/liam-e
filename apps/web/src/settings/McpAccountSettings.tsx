@@ -95,9 +95,7 @@ function McpAccountSettingsForm() {
   return <section className="le-swipe" aria-labelledby="le-mcp-accounts-title">
     <h2 id="le-mcp-accounts-title" className="heading">{t.title}</h2>
     <p className="le-swipe-intro">{t.description}</p>
-    <Notice tone="info" live={false}>{t.inactiveNotice}</Notice>
-    <Notice tone="info" live={false}>{t.privacyNotice}</Notice>
-    <Notice tone="info" live={false}>{t.sessionNotice}</Notice>
+    <Notice tone="info" live={false}><span className="le-mcp-notice"><span>{t.privacyNotice}</span><span>{t.sessionNotice}</span></span></Notice>
     {settings.isError || accounts.isError
       ? <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: () => { void reload() } }}>{texts.settingsUi.error}</Notice>
       : !shown || accounts.isPending ? <p role="status">{texts.settingsUi.loading}</p>
@@ -106,6 +104,7 @@ function McpAccountSettingsForm() {
           <legend className="le-sr">{t.title}</legend>
           {choices.map(account => <label key={account.id}>
             <input
+              className="le-check"
               type="checkbox"
               checked={shown.account_ids.includes(account.id)}
               onChange={event => toggle(account.id, event.target.checked)}
@@ -121,14 +120,14 @@ function McpAccountSettingsForm() {
         {status === 'error' && <Notice tone="danger">{texts.settingsUi.saveError}</Notice>}
         {status === 'conflict' && <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: () => { void reload() } }}>{t.conflict}</Notice>}
       </div>}
-    <div className="le-mcp-details">
+    <details className="le-mcp-details">
+      <summary>{t.details}</summary>
       <h3>{t.toolsHeading}</h3>
       <ul className="le-mcp-tools">
         {t.tools.map(item => <li key={item}>{item}</li>)}
       </ul>
       <h3>{t.revokeTitle}</h3>
       <p>{t.revokeBody}</p>
-      <div><Link to="/settings/access" className="le-btn le-btn--secondary">{t.openAccessSwitch}</Link></div>
-    </div>
+    </details>
   </section>
 }

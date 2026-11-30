@@ -9,6 +9,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import { settingsSections } from '../prompts/Settings'
+import { Route as McpRoute } from '../routes/_app/settings/mcp/index'
 import { McpAccountSettings } from './McpAccountSettings'
 import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
 
@@ -109,22 +110,41 @@ afterEach(() => {
   api.setConfig(originalConfig)
 })
 
-test('settings navigation registers /settings/mcp in both languages', () => {
-  expect(settingsSections(de).some(section => section.to === '/settings/mcp' && section.label === de.mcpAccounts.section)).toBe(true)
-  expect(settingsSections(en).some(section => section.to === '/settings/mcp' && section.label === en.mcpAccounts.section)).toBe(true)
+test('the MCP accounts have no settings item of their own: „Zugriff von außen“ holds them in both languages', () => {
+  for (const texts of [de, en]) {
+    expect(settingsSections(texts).some(section => section.to === '/settings/mcp')).toBe(false)
+    expect(settingsSections(texts).some(section => section.to === '/settings/access')).toBe(true)
+  }
 })
 
-test('explains the four read-only tools, inactive status, data leaving liam-e, the session rule, and revocation', async () => {
-  renderMcpSettings({ locale: 'en' })
+test('/settings/mcp lands on /settings/access', async () => {
+  const root = createRootRoute()
+  const mcp = createRoute({ getParentRoute: () => root, path: '/settings/mcp', beforeLoad: McpRoute.options.beforeLoad as unknown as () => void })
+  const access = createRoute({ getParentRoute: () => root, path: '/settings/access', component: () => <p>Zugriff von außen</p> })
+  const router = createRouter({ routeTree: root.addChildren([mcp, access]), history: createMemoryHistory({ initialEntries: ['/settings/mcp'] }) })
+  render(<RouterProvider router={router} />)
+  await screen.findByText('Zugriff von außen')
+  expect(router.state.location.pathname).toBe('/settings/access')
+})
+
+test('one notice says what a client reads; tools and the steps to end access wait in a closed disclosure', async () => {
+  const { container } = renderMcpSettings({ locale: 'en' })
   await screen.findByLabelText(/Work Example/)
-  expect(screen.getByText(en.mcpAccounts.inactiveNotice)).toBeTruthy()
-  expect(screen.getByText(en.mcpAccounts.privacyNotice)).toBeTruthy()
-  expect(screen.getByText(en.mcpAccounts.sessionNotice)).toBeTruthy()
-  expect(screen.getByText(en.mcpAccounts.revokeBody)).toBeTruthy()
+  expect(screen.getByText(en.mcpAccounts.description)).toBeTruthy()
+  const notices = container.querySelectorAll('.le-notice')
+  expect(notices.length).toBe(1)
+  expect(notices[0]?.textContent).toContain(en.mcpAccounts.privacyNotice)
+  expect(notices[0]?.textContent).toContain(en.mcpAccounts.sessionNotice)
+  const details = container.querySelector<HTMLDetailsElement>('details.le-mcp-details')
+  expect(details?.open).toBe(false)
+  expect(details?.querySelector('summary')?.textContent).toBe(en.mcpAccounts.details)
+  expect(details?.textContent).toContain(en.mcpAccounts.revokeBody)
   for (const name of ['liam_mail_accounts', 'liam_mail_search', 'liam_mail_read', 'liam_mail_summary']) {
-    expect(screen.getByText(new RegExp(name))).toBeTruthy()
+    expect(details?.textContent).toContain(name)
   }
-  expect(screen.getByRole('link', { name: en.mcpAccounts.openAccessSwitch })).toBeTruthy()
+  // Negative: the switch sits on the same page, so there is no link to it.
+  expect(screen.queryByRole('link', { name: /Outside access/ })).toBeNull()
+  for (const box of screen.getAllByRole('checkbox')) expect(box.className).toContain('le-check')
 })
 
 test('toggling an account uses the sticky save bar and sends expected_version', async () => {

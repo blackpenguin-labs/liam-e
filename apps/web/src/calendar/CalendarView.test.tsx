@@ -1,6 +1,6 @@
 // i18n-exempt: route paths and technical identifiers.
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import * as sdk from '../api/generated/sdk.gen'
@@ -53,6 +53,45 @@ test('mobile defaults to day and offers seven dates with the selected day presse
   expect(buttons).toHaveLength(7)
   expect([...buttons].every(button => /(?:Mo|Di|Mi|Do|Fr|Sa|So)/.test(button.textContent ?? '') && /\d/.test(button.textContent ?? ''))).toBe(true)
   expect([...buttons].filter(button => button.getAttribute('aria-pressed') === 'true')).toHaveLength(1)
+})
+test('on phones two toolbar rows carry the period and the view, and „Weitere Aktionen“ holds refresh, management and the calendars (#220)', async () => {
+  mobile()
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ ...source, capabilities: ['read', 'write'] }] } as never)
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [event('a')], next_cursor: null } } as never)
+  const sync = spyOn(sdk, 'calendarSourceSync').mockResolvedValue({ data: { queued: false }, response: { ok: true } } as never)
+  const router = setup('/calendar?date=2026-11-18')
+  expect(await screen.findByRole('link', { name: /Termin a/ })).toBeTruthy()
+  expect(screen.getByRole('heading', { level: 1, name: de.calendar.title }).className).toBe('le-sr')
+  expect(screen.getByRole('heading', { level: 2, name: 'Mittwoch, 18. November 2026' }).textContent).toBe('Mi., 18. Nov.')
+  const [first, second] = [...document.querySelectorAll<HTMLElement>('.le-calendar-toolbar-row')]
+  for (const name of [de.calendar.previous, de.calendar.next, de.calendar.today]) expect(within(first!).getByRole('button', { name })).toBeTruthy()
+  for (const name of [de.calendar.day, de.calendar.addEvent, de.calendar.moreActions]) expect(within(second!).getByRole('button', { name })).toBeTruthy()
+  expect(document.querySelector('.le-calendar-sources-row')).toBeNull()
+  fireEvent.click(within(second!).getByRole('button', { name: de.calendar.moreActions }))
+  const shown = within(screen.getByRole('menu')).getByRole('group', { name: de.calendar.shown })
+  const toggle = within(shown).getByRole('menuitemcheckbox', { name: source.name })
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(toggle)
+  await waitFor(() => expect(screen.queryByRole('link', { name: /Termin a/ })).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.moreActions }))
+  expect(screen.getByRole('menuitemcheckbox', { name: source.name }).getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(screen.getByRole('menuitemcheckbox', { name: source.name }))
+  expect(await screen.findByRole('link', { name: /Termin a/ })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.moreActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: de.calendar.refresh }))
+  await waitFor(() => expect(sync).toHaveBeenLastCalledWith({ path: { source_id: source.id }, query: { due_only: false } }))
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.moreActions }))
+  fireEvent.click(screen.getByRole('menuitem', { name: de.calendar.manage }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/calendar'))
+})
+test('on phones a calendar without a writable source offers no „Neuer Termin“', async () => {
+  mobile()
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [source] } as never)
+  spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [], next_cursor: null } } as never)
+  spyOn(sdk, 'calendarSourceSync').mockResolvedValue({ data: { queued: false }, response: { ok: true } } as never)
+  setup('/calendar?date=2026-11-18')
+  expect(await screen.findByRole('button', { name: de.calendar.moreActions })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.calendar.addEvent })).toBeNull()
 })
 test('mobile month shows dots and the selected day appointments', async () => {
   mobile()
