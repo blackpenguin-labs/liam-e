@@ -32,7 +32,9 @@ def fake_google(monkeypatch):
                 state["refreshes"] += 1
                 if state["revoked"]:
                     return httpx.Response(400, json={"error": "invalid_grant"})
-                return httpx.Response(200, json={"access_token": "test-only-refresh", "expires_in": 3600})
+                return httpx.Response(200, json={
+                    "access_token": f"test-only-refresh-{state['refreshes']}", "expires_in": 3600,
+                })
             assert form["code_verifier"][0]
             return httpx.Response(200, json={
                 "access_token": "test-only", "refresh_token": "test-only-offline",
@@ -46,7 +48,12 @@ def fake_google(monkeypatch):
             return httpx.Response(200, json={"items": [{"id": "other", "title": "Other"}], "nextPageToken": "second"})
         assert request.url.path.endswith("/selected/tasks")
         assert request.url.params["showDeleted"] == request.url.params["showHidden"] == "true"
-        if request.url.params.get("pageToken"):
+        page = request.url.params.get("pageToken")
+        auth = request.headers.get("Authorization")
+        state.setdefault("task_pages", []).append((page, auth))
+        if page:
+            if auth == state.get("expired_auth") or state.get("reject_all_access"):
+                return httpx.Response(401)
             if state["page_failure"]:
                 return httpx.Response(503)
             return httpx.Response(200, json={"items": [
@@ -54,7 +61,7 @@ def fake_google(monkeypatch):
                 {"id": "undated", "status": "completed", "title": "Without date"},
             ]})
         return httpx.Response(200, json={
-            "items": [{"id": "dated", "title": "With date", "due": "2026-11-29T00:00:00Z", "status": "needsAction"}],
+            "items": [{"id": "dated", "title": state.get("dated_title", "With date"), "due": "2026-11-29T00:00:00Z", "status": "needsAction"}],
             "nextPageToken": "next",
         })
 
@@ -142,5 +149,47 @@ def test_refresh_rejection_keeps_connection_transaction_open(pg_db, fake_google)
         with pytest.raises(google.ReconnectRequired):
             await connection.available_lists()
         assert (await connection.get()).needs_reconnect
+
+    asyncio.run(run())
+
+
+
+@pytest.mark.parametrize("outcome", ["renewed", "revoked", "still_unauthorized"])
+def test_snapshot_can_retry_an_expired_token_without_publishing_a_partial_read(pg_db, fake_google, outcome):
+    async def run():
+        initial = await connect()
+        assert initial.binding_id
+        selected = await connection.select_lists(initial.binding_id, initial.revision, ["selected"], None)
+        cached = await connection.refresh_snapshot(initial.binding_id, selected.revision)
+        _, token = fake_google["task_pages"][-1]
+        assert token
+        fake_google["task_pages"].clear()
+        fake_google.update(
+            expired_auth=token, dated_title="New title", revoked=outcome == "revoked",
+            reject_all_access=outcome == "still_unauthorized",
+        )
+
+        if outcome == "renewed":
+            refreshed = await connection.refresh_snapshot(initial.binding_id, selected.revision)
+            assert {task.title for task in refreshed.snapshot[0].tasks} == {"New title", "Without date"}
+            assert not (await connection.get()).needs_reconnect
+        else:
+            expected = google.ReconnectRequired if outcome == "revoked" else google.ProviderUnavailable
+            with pytest.raises(expected):
+                await connection.refresh_snapshot(initial.binding_id, selected.revision)
+            assert (await connection.get_snapshot()) == cached
+            assert (await connection.get()).needs_reconnect == (outcome == "revoked")
+
+        assert fake_google["refreshes"] == 2
+        pages = fake_google["task_pages"]
+        assert pages[:2] == [(None, token), ("next", token)]
+        if outcome == "revoked":
+            assert len(pages) == 2
+        else:
+            assert len(pages) == 3 and pages[-1][0] == "next" and pages[-1][1] != token
+        if outcome == "still_unauthorized":
+            fake_google["reject_all_access"] = False
+            await connection.refresh_snapshot(initial.binding_id, selected.revision)
+            assert fake_google["refreshes"] == 2
 
     asyncio.run(run())

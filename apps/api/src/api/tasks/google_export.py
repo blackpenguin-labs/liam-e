@@ -124,7 +124,7 @@ async def preview(binding_id: str, revision: int) -> Preview:
     # SQL bounds the scan to the outer date window. Each row is then checked in its own zone.
     before = (now.date() + timedelta(days=32)).isoformat()
     async with get_session_maker()() as session:
-        row = await bindings.get(session, lock=True)
+        row = await bindings.get(session, lock=True, include_snapshot=False)
         account_key, list_id = _target(row, binding_id, revision)
         try:
             access = await connection.require_live(row)
@@ -178,7 +178,7 @@ async def execute(
     # All export claims serialize under the connection lock, including duplicate submissions
     # from a different browser tab using a different client-generated UUID.
     async with get_session_maker()() as session:
-        row = await bindings.get(session, lock=True)
+        row = await bindings.get(session, lock=True, include_snapshot=False)
         account_key, list_id = _target(row, binding_id, revision)
         claimed = await writes.get(session, write_id)
         if claimed:
@@ -203,7 +203,7 @@ async def execute(
         await session.commit()
 
     async with get_session_maker()() as session:
-        row = await bindings.get(session, lock=True)
+        row = await bindings.get(session, lock=True, include_snapshot=False)
         record = await writes.get(session, write_id)
         assert record is not None
         if record.status != "running":
@@ -256,7 +256,7 @@ async def _dispatch(
 
 async def check(binding_id: str, revision: int, write_id: str) -> ExportOut:
     async with get_session_maker()() as session:
-        row = await bindings.get(session, lock=True)
+        row = await bindings.get(session, lock=True, include_snapshot=False)
         account_key, list_id = _target(row, binding_id, revision)
         record = await writes.get(session, write_id)
         if record is None or (record.account_key, record.list_id) != (account_key, list_id):

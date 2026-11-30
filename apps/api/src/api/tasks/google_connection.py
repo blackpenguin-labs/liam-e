@@ -149,15 +149,19 @@ def require_current(row: GoogleTasksConnection, binding_id: str, revision: int) 
         raise StaleConnection()
 
 
-async def require_live(row: GoogleTasksConnection) -> str:
+async def require_live(row: GoogleTasksConnection, *, force_refresh: bool = False) -> str:
     if row.needs_reconnect or not row.encrypted_grant:
         raise google.ReconnectRequired()
     try:
         grant = google.Grant(**_unseal(row.encrypted_grant))
-        if grant.expires <= datetime.now(UTC).timestamp() + 60:
+        if force_refresh or grant.expires <= datetime.now(UTC).timestamp() + 60:
             grant = await google.token({"grant_type": "refresh_token", "refresh_token": grant.refresh},
                                        previous_refresh=grant.refresh)
-            if await google.subject(grant.access) != row.subject:
+            try:
+                subject = await google.subject(grant.access)
+            except google.ReconnectRequired:
+                raise google.ProviderUnavailable() from None
+            if subject != row.subject:
                 raise google.ReconnectRequired()
             row.encrypted_grant = _seal(asdict(grant))
         return grant.access
@@ -208,16 +212,32 @@ async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
         require_current(row, binding_id, revision)
         if not row.import_list_ids:
             return snapshot(row)
+        access: str
+        renewed = False
+
+        async def renew_access() -> str:
+            nonlocal access, renewed
+            if renewed:
+                raise google.ProviderUnavailable()
+            renewed = True
+            access = await require_live(row, force_refresh=True)
+            return access
+
         try:
             access = await require_live(row)
-            choices = {item.id: item.title for item in await google.lists(access)}
+            choices = {item.id: item.title for item in await google.lists(access, refresh_access=renew_access)}
             fresh = {}
             for list_id in row.import_list_ids:
                 if list_id in choices:
-                    tasks = await google.tasks(access, list_id)
+                    tasks = await google.tasks(access, list_id, refresh_access=renew_access)
                     fresh[list_id] = SnapshotList(id=list_id, title=choices[list_id], tasks=tasks).model_dump(mode="json")
         except google.ReconnectRequired:
             await reconnect(session, row)
+            raise
+        except google.ProviderUnavailable:
+            # Keep a successfully renewed grant, including any rotated refresh token.
+            # No snapshot data has been assigned, so the last complete read stays visible.
+            await session.commit()
             raise
         row.snapshot = fresh
         row.refreshed_at = datetime.now(UTC)

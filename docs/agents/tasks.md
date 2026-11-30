@@ -113,9 +113,10 @@ Google, remove the app's access in the Google account settings.
 
 The Google source reads a separate cached snapshot of selected lists. The app reads every page,
 keeps open and completed entries including undated tasks, and excludes deleted, hidden and
-assigned tasks. A failed refresh retains the last complete snapshot. External items do not create
-task series or occurrences. All Google Tasks endpoints remain browser-only and outside the Studio
-HTTP import and native MCP registries.
+assigned tasks. A failed refresh retains the last complete snapshot. A read that returns `401`
+can renew the access token once per snapshot and retry the failed page. A rejected refresh grant
+requires reconnecting. External items do not create task series or occurrences. All Google Tasks
+endpoints remain browser-only and outside the Studio HTTP import and native MCP registries.
 
 The Google export preview resumes local occurrence materialization for the next 30 days.
 It shows open overdue occurrences as unselected and marks timed occurrences as skipped.

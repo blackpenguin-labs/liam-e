@@ -341,3 +341,27 @@ def test_completed_one_offs_do_not_consume_export_preparation_budget(pg_db, prov
         assert all(item.overdue for item in second.items)
 
     asyncio.run(run())
+
+
+
+def test_export_claim_and_dispatch_do_not_load_the_imported_snapshot(pg_db, provider, monkeypatch):
+    from sqlalchemy import inspect
+
+    async def run():
+        binding, revision = await _seed()
+        item = next(item for item in (await export.preview(binding, revision)).items if not item.timed)
+        original_get = bindings.get
+        unloaded = []
+
+        async def observe(session, **options):
+            row = await original_get(session, **options)
+            assert options["lock"]
+            unloaded.append(inspect(row).unloaded)
+            return row
+
+        monkeypatch.setattr(bindings, "get", observe)
+        assert (await _send(binding, revision, item)).status == "done"
+        assert len(unloaded) == 2
+        assert all("snapshot" in attrs and "encrypted_grant" not in attrs for attrs in unloaded)
+
+    asyncio.run(run())

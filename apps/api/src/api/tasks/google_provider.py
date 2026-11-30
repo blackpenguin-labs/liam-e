@@ -1,6 +1,6 @@
 """Google Tasks and OAuth requests. Provider bodies and exceptions stay private."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from urllib.parse import quote
@@ -14,6 +14,7 @@ AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 TASKS = "https://tasks.googleapis.com/tasks/v1"
+RefreshAccess = Callable[[], Awaitable[str]]
 
 
 class ProviderUnavailable(Exception):
@@ -122,10 +123,22 @@ async def subject(access: str) -> str:
     return value
 
 
-async def pages(url: str, access: str, params: dict) -> AsyncIterator[dict]:
+async def pages(
+    url: str, access: str, params: dict, *, refresh_access: RefreshAccess | None = None,
+) -> AsyncIterator[dict]:
     seen: set[str] = set()
     while True:
-        data = await _request("GET", url, access=access, params=params)
+        try:
+            data = await _request("GET", url, access=access, params=params)
+        except ReconnectRequired:
+            if refresh_access is None:
+                raise
+            access = await refresh_access()
+            try:
+                data = await _request("GET", url, access=access, params=params)
+            except ReconnectRequired:
+                # A second read refusal does not prove the refresh grant was rejected.
+                raise ProviderUnavailable() from None
         items = data.get("items", [])
         if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
             raise ProviderUnavailable()
@@ -148,9 +161,9 @@ def _text(data: dict, key: str, limit: int) -> str:
     return value
 
 
-async def lists(access: str) -> list[ListOut]:
+async def lists(access: str, *, refresh_access: RefreshAccess | None = None) -> list[ListOut]:
     return [ListOut(id=_text(item, "id", 1024), title=_text(item, "title", 1024))
-            async for item in pages(f"{TASKS}/users/@me/lists", access, {"maxResults": 1000})]
+            async for item in pages(f"{TASKS}/users/@me/lists", access, {"maxResults": 1000}, refresh_access=refresh_access)]
 
 
 async def task_list(access: str, list_id: str) -> ListOut:
@@ -175,12 +188,12 @@ def task_date(value: object) -> date | None:
         raise ProviderUnavailable() from None
 
 
-async def tasks(access: str, list_id: str) -> list[RemoteTask]:
+async def tasks(access: str, list_id: str, *, refresh_access: RefreshAccess | None = None) -> list[RemoteTask]:
     found: dict[str, RemoteTask] = {}
     async for item in pages(task_url(list_id), access, {
         "maxResults": 100, "showCompleted": "true", "showHidden": "true",
         "showDeleted": "true", "showAssigned": "false",
-    }):
+    }, refresh_access=refresh_access):
         item_id = _text(item, "id", 1024)
         if item.get("deleted") is True or item.get("hidden") is True or item.get("assignmentInfo"):
             found.pop(item_id, None)
