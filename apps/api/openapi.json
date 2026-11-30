@@ -2735,10 +2735,12 @@
         "type": "object"
       },
       "ErrorEvent": {
+        "description": "`model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until\naccess or credit is restored in the Mistral account. `model_unavailable`: any other model failure.",
         "properties": {
           "code": {
             "enum": [
               "model_unavailable",
+              "model_access",
               "aborted",
               "internal",
               "context_revoked",

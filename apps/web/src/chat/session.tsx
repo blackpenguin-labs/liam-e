@@ -8,7 +8,9 @@ import { createTypewriter } from './typewriter'
 import { chatSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
 import type { ActiveSkillSelection } from './skill-selection'
 
-type ErrorCode = 'model_unavailable' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
+type ErrorCode = 'model_unavailable' | 'model_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
+/** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
+export const retryHelps = (code: ErrorCode | undefined) => code !== 'model_access'
 type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'error'; status?: StatusEvent; text: string; mails: MailRefOut[]; calendars?: CalendarRefOut[]; proposal: ChatMessageOut | null; suggestions: string[]; errorCode?: ErrorCode; conversationId?: string; messageId?: string; userMessageId?: string; model?: string; request?: ChatStreamRequest }
 export type TaskScope = { source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'

@@ -15,7 +15,7 @@ from api.calendar.chat_target import choice_for_clarification, previous_choice
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
-from api.mail.chat_client import mistral_client
+from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
 from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
@@ -345,10 +345,12 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 if isinstance(args, str): item['function']['arguments'] += args
             except (asyncio.CancelledError, GeneratorExit): raise
             except Exception as error:
-                logger.warning('%s', type(error).__name__)
+                # Class and status only: the error text may quote the provider's answer.
+                status = status_code(error)
+                logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
                 if all_text: await save(True)
                 saved = True
-                yield ErrorEvent(code='model_unavailable')
+                yield ErrorEvent(code='model_access' if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
                 return
             finally:
                 if model_started is not None and voice_metrics is not None:

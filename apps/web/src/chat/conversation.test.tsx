@@ -122,6 +122,23 @@ for (const phase of ['stopped', 'error'] as const) test(`saved partial answer is
   expect(screen.getByRole('button', { name: phase === 'stopped' ? 'Noch mal fragen' : 'Noch mal versuchen' })).toBeTruthy()
 })
 
+test.each([
+  ['de', 'model_access', false],
+  ['en', 'model_access', false],
+  ['de', 'model_unavailable', true],
+  ['en', 'model_unavailable', true],
+] as const)('a %s %s error names its cause and offers a retry only when one can help', async (locale, code, retry) => {
+  const texts = locale === 'de' ? de : en
+  setup('/chat/c', false, null, false, locale)
+  fireEvent.change(await screen.findByPlaceholderText(texts.chat.placeholder), { target: { value: 'Meine Frage' } })
+  fireEvent.click(screen.getByRole('button', { name: texts.controls.send }))
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'error', code }) })
+  const notice = await screen.findByText(texts.errors[code])
+  expect(within(notice.closest('[role="alert"]') as HTMLElement).queryByRole('button', { name: texts.chat.retry }) !== null).toBe(retry)
+  expect(screen.queryByRole('button', { name: texts.chat.retry }) !== null).toBe(retry)
+  if (!retry) expect(notice.textContent).not.toMatch(/Versuch es gleich|Try again in a moment/u)
+})
+
 test('coarse pointer chat controls use the large touch target token', async () => {
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
   const rule = css.match(/@media \(pointer: coarse\) \{ ([^{}]+)\{ ([^{}]+) \} \}/u)

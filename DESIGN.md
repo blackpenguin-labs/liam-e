@@ -739,6 +739,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - **Error** with its own cause and next step, e.g. model unreachable („Das Modell antwortet gerade
   nicht. Versuch es gleich noch mal.“), interruption mid-answer („Die Antwort ist abgebrochen.“ with
   button „Noch mal versuchen“), account unreachable (notice names the account; other accounts continue).
+  When Mistral refuses access (`model_access`: missing access or credit), the notice says so and that a
+  new try helps only once that is sorted out in the Mistral account; it offers no retry.
 - **Cited mail:** a citation that the conversation may no longer read (404, revoked context or an
   older grant) says calmly „Diese Mail ist in dieser Unterhaltung nicht verfügbar.“ without retry
   wording or action. Only a transient failure (network, server error) invites another try. While the

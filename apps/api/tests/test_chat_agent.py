@@ -1,12 +1,15 @@
 """Contract tests for streamed chat turns."""
 import json
+import logging
 from datetime import UTC, date, datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import httpx2
 import pytest
 from fastapi import FastAPI
+from mistralai.client.errors import SDKError
 from mistralai.client.models import DeltaMessage, FunctionCall, ToolCall
 from db.models.chat_conversation import ChatConversation
 from db.models.chat_context import ChatContext
@@ -355,6 +358,58 @@ async def test_model_failure_persists_partial_answer(store, monkeypatch):
     events, _ = await run(store, monkeypatch, [['Anfang', RuntimeError('secret')]])
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
     assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
+
+
+PROVIDER_TEXT = 'provider detail that must never reach a log or an answer'
+
+
+def http_error(status):
+    """The SDK's own error for a synthetic model API answer, so the status is read as in production."""
+    return SDKError('API error occurred', httpx2.Response(status, text=PROVIDER_TEXT))
+
+
+@pytest.mark.parametrize('status', [401, 402, 403])
+async def test_model_access_error_ends_the_turn_with_its_own_code(store, monkeypatch, caplog, status):
+    with caplog.at_level(logging.INFO, logger='api.mail.agent'):
+        events, _ = await run(store, monkeypatch, [http_error(status)])
+    assert events[-1].event == 'error' and events[-1].code == 'model_access'
+    assert f'Chat model call failed: SDKError status={status}' in caplog.text
+    assert PROVIDER_TEXT not in caplog.text and 'Hallo' not in caplog.text
+    assert [r.role for r in store.rows] == ['user']
+
+
+@pytest.mark.parametrize('error, logged', [
+    (http_error(429), 'SDKError status=429'),
+    (http_error(500), 'SDKError status=500'),
+    (http_error(503), 'SDKError status=503'),
+    (TimeoutError(), 'TimeoutError status=none'),
+    (RuntimeError(PROVIDER_TEXT), 'RuntimeError status=none'),
+])
+async def test_other_model_errors_stay_model_unavailable(store, monkeypatch, caplog, error, logged):
+    with caplog.at_level(logging.INFO, logger='api.mail.agent'):
+        events, _ = await run(store, monkeypatch, [error])
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert f'Chat model call failed: {logged}' in caplog.text
+    assert PROVIDER_TEXT not in caplog.text
+
+
+async def test_model_access_error_mid_answer_keeps_the_partial_answer(store, monkeypatch):
+    events, _ = await run(store, monkeypatch, [['Anfang', http_error(402)]])
+    assert events[-1].event == 'error' and events[-1].code == 'model_access'
+    assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
+
+
+@pytest.mark.parametrize('status, code', [(401, 'model_access'), (402, 'model_access'), (403, 'model_access'), (500, 'model_unavailable')])
+async def test_post_names_a_model_access_error(store, monkeypatch, status, code):
+    from api.routers.api.v1.chat.route import router
+    monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[http_error(status)]))
+    app = FastAPI()
+    app.include_router(router, prefix='/api/v1/chat')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/api/v1/chat', json={'message': 'Hallo'})
+    assert response.status_code == 503 and response.json()['detail']['code'] == code
+    assert PROVIDER_TEXT not in response.text
+    assert [r.role for r in store.rows] == ['user']
 
 
 def sdk_delta(*calls):
