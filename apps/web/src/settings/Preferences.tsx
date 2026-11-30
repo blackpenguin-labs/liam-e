@@ -7,7 +7,7 @@ import { preferenceCreate, preferenceUpdate, preferenceDelete, settingsUpdate } 
 import type { PreferenceOut, PreferenceCreate } from '../api/generated/types.gen'
 import { summaryQuery } from '../api/queries'
 import { errorCode, unwrap } from '../api/unwrap'
-import { Button, Chip, Menu, Notice, TextField } from '../ds'
+import { Button, Chip, Menu, Notice, Switch, TextField } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { preferencesQuery, personalizationQuery } from './preferenceQueries'
@@ -23,7 +23,7 @@ function useRefresh() {
 export function Personalization({ saved = false }: { saved?: boolean }) {
   const { texts } = useI18n()
   const t = texts.preferences
-  const query = useQuery(personalizationQuery()), refresh = useRefresh(), explanationId = useId()
+  const query = useQuery(personalizationQuery()), refresh = useRefresh()
   const [confirm, setConfirm] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
   const [draft, setDraft] = useState<{
     use_preferences: boolean
@@ -103,21 +103,25 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   })
 
   if (!config) return query.isPending ? <p role="status">{t.loading}</p> : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{t.error}</Notice>
-  return <div className="le-prompts">
-    <Notice tone="info" action={{ label: shownUse ? t.disable : t.enable, onClick: () => {
-      if (busy) return
-      if (shownUse) {
-        if (saved) void changeImmediate(false)
-        else stageChange(false, shownSuggest)
-      } else {
-        setConfirm(true)
-      }
-    } }}>{saved ? shownUse ? t.saved : t.savedOff : shownUse ? t.on : t.off}</Notice>
-    <Button variant="secondary" role="switch" aria-checked={shownSuggest} aria-describedby={explanationId} disabled={busy} onClick={() => {
-      if (saved) void changeImmediate(!shownSuggest, 'suggest_preferences')
-      else stageChange(shownUse, !shownSuggest)
-    }}>{t.suggestionsSwitch}</Button>
-    <p id={explanationId} className="le-hint">{shownSuggest ? t.suggestionsOn : t.suggestionsOff} {t.suggestionsExplanation}</p>
+  // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
+  // list shows both choices as switches for the save bar. Turning usage on always asks first, and the
+  // suggestions switch keeps its transmission note visible before it is turned on.
+  return <div className="le-prompts le-personalization">
+    {saved
+      ? <Notice tone="info" action={{ label: shownUse ? t.disable : t.enable, onClick: () => {
+          if (busy) return
+          if (shownUse) void changeImmediate(false)
+          else setConfirm(true)
+        } }}>{shownUse ? t.saved : t.savedOff}</Notice>
+      : <Switch checked={shownUse} label={t.useSwitch} description={shownUse ? t.on : t.off} disabled={busy} onChange={next => {
+          if (busy) return
+          if (next) setConfirm(true)
+          else stageChange(false, shownSuggest)
+        }} />}
+    <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation} disabled={busy} onChange={next => {
+      if (saved) void changeImmediate(next, 'suggest_preferences')
+      else stageChange(shownUse, next)
+    }} />
     {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true)

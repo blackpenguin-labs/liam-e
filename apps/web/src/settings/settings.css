@@ -58,9 +58,9 @@
 .le-skill-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .le-skill-row:hover { background: var(--surface-soft); }
 .le-skill-row-info { display: grid; gap: var(--space-1); flex: 1 1 18rem; min-width: 0; }
-.le-skill-command code { font-size: var(--font-size-small); overflow-wrap: anywhere; }
+.le-skill-command { font-size: var(--font-size-small); overflow-wrap: anywhere; }
 .le-skill-description, .le-skill-row small { color: var(--ink-muted); }
-.le-skill-row-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.le-skill-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .le-skill-outcome { border-radius: var(--radius-md); scroll-margin-block: var(--space-2); }
 @media (pointer: coarse) { .le-skill-row-actions .le-btn { min-height: var(--control-height-lg); } }
 

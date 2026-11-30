@@ -21,7 +21,7 @@ export function Sidebar({ collapsed = false, hideBrand = false, onConversations,
     {!hideBrand && <div className="le-brand"><BrandMark />{!collapsed && texts.assistant.name}</div>}
     <NavItem to="/" icon="message-circle" label={texts.shell.chat} tip={texts.shell.chatTip} collapsed={collapsed} current={path === '/' || path.startsWith('/chat/')} />
     <NavItem to="/mail" icon="inbox" label={texts.shell.inbox} tip={texts.shell.inboxTip} badge={data?.unread_total || undefined} badgeLabel={data?.unread_total ? texts.shell.unread(data.unread_total) : undefined} collapsed={collapsed} />
-    <NavItem to="/calendar" icon="clock" label={texts.calendar.title} tip={texts.calendar.tip} collapsed={collapsed} current={path.startsWith('/calendar')} />
+    <NavItem to="/calendar" icon="calendar" label={texts.calendar.title} tip={texts.calendar.tip} collapsed={collapsed} current={path.startsWith('/calendar')} />
     <NavItem to="/tasks" icon="check" label={texts.tasks.title} tip={texts.tasks.tip} collapsed={collapsed} current={path === '/tasks' || path.startsWith('/tasks/')} />
     <NavItem to="/accounts" icon="at-sign" label={texts.shell.accounts} tip={texts.shell.accountsTip} collapsed={collapsed} />
     <NavItem to="/settings" icon="settings" label={texts.prompts.settings} tip={texts.prompts.settingsTip} collapsed={collapsed} current={path.startsWith('/settings')} />

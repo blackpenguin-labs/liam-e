@@ -80,7 +80,9 @@ test('folder settings search and filter the whole inventory and reset pagination
   fireEvent.change(screen.getByRole('searchbox', { name: 'Ordner und Labels suchen' }), { target: { value: 'special' } })
   expect(screen.getByText('Special label')).toBeTruthy()
   expect(screen.queryByText('Folder 021')).toBeNull()
-  expect(screen.getByText('Seite 1 von 1')).toBeTruthy()
+  // Negative case: one page of matches needs no page controls.
+  expect(screen.queryByRole('button', { name: 'Nächste Seite' })).toBeNull()
+  expect(screen.queryByText('Seite 1 von 1')).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Suche löschen' }))
   fireEvent.click(screen.getByRole('button', { name: 'Alle Arten' }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Nur Labels' }))
@@ -105,7 +107,7 @@ test('deleting the last item on a later page returns to a valid page', async () 
   fireEvent.click(screen.getByRole('button', { name: 'Folder 20 löschen' }))
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Löschen' }))
   await waitFor(() => expect(screen.queryByText('Folder 20') === null).toBe(true))
-  expect(screen.getByText('Seite 1 von 1')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Vorherige Seite' })).toBeNull()
   expect(screen.getByText('Folder 00')).toBeTruthy()
 })
 
@@ -120,6 +122,7 @@ test('folder settings save a named palette colour with a destination', async () 
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(<QueryClientProvider client={client}><FolderSettings /></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Ordner anlegen' }))
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Projects' } })
   fireEvent.click(screen.getByRole('button', { name: 'Farbe: Keine Farbe' }))
   expect(screen.getByRole('menuitemradio', { name: 'Moos' }).querySelector('.le-destination-moss')).toBeTruthy()
@@ -127,6 +130,36 @@ test('folder settings save a named palette colour with a destination', async () 
   expect(screen.getByRole('button', { name: 'Farbe: Moos' }).querySelector('.le-destination-moss')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Anlegen' }))
   await waitFor(() => expect(requests.find(request => request.method === 'POST')?.body).toEqual({ name: 'Projects', kind: 'folder', color: 'moss' }))
+})
+
+test('the create form stays closed until „Ordner anlegen“ or „Label anlegen“ opens it with its kind', async () => {
+  requests = []
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    requests.push({ method: req.method, url: req.url, body: req.method === 'POST' ? await req.clone().json() : undefined })
+    if (req.method === 'POST') return Response.json({ id: 'new', name: 'Later', kind: 'label', color: 'none' })
+    return inventoryPage([{ id: 'folder', name: 'Projects', kind: 'folder' }], req)
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><FolderSettings /></QueryClientProvider>)
+  await screen.findByText('Projects')
+  expect(screen.queryByLabelText('Name')).toBeNull()
+  // Cancelling with Escape sends nothing and returns the focus to the opener.
+  const folderButton = screen.getByRole('button', { name: 'Ordner anlegen' })
+  fireEvent.click(folderButton)
+  expect(document.activeElement).toBe(screen.getByLabelText('Name'))
+  fireEvent.keyDown(screen.getByLabelText('Name'), { key: 'Escape' })
+  await waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Ordner anlegen' }))
+  // „Label anlegen“ creates a label and closes the form again.
+  fireEvent.click(screen.getByRole('button', { name: 'Label anlegen' }))
+  expect(screen.getByRole('form', { name: 'Label anlegen' })).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Later' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Anlegen' }))
+  await waitFor(() => expect(requests.find(request => request.method === 'POST')?.body).toEqual({ name: 'Later', kind: 'label', color: 'none' }))
+  await waitFor(() => expect(screen.queryByLabelText('Name')).toBeNull())
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Label anlegen' }))
 })
 
 test('editing a destination changes its colour without changing its kind', async () => {

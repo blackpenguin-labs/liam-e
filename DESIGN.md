@@ -328,7 +328,7 @@ Quoted German labels and the German icon names in this section are UI text.
   `currentColor`. Sizes 19 px (standard) and 16 px (small): icons beside text in buttons, chips,
   tags and notices are 16 px; icon buttons, navigation items and quick actions use 19 px. No emojis,
   no provider logos.
-- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `at-sign` Konten · `archive`
+- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `calendar` Kalender · `at-sign` Konten · `archive`
   Archivieren · `trash-2` In den Papierkorb · `reply` Antworten · `pencil` Antwort
   entwerfen · `forward` Weiterleiten · `ban` Als Spam markieren · `file-code` Original anzeigen · `mail-open` Gelesen/Ungelesen · `refresh-cw` Abrufen · `more-horizontal`
   Weitere Aktionen · `external-link` Mail öffnen · `arrow-up` Senden · `square` (gefüllt)
@@ -796,8 +796,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   liam-e's inbox, labels do not, and neither changes the provider. Deletion names the consequence
   and needs a confirmation dialog; a folder used by a rule cannot be deleted. Deleting a label
   removes it from rules and pauses rules left without a folder or label.
-  Search and the type filter apply to the complete inventory, with 20 rows per page and previous
-  and next controls. Changing a search or filter returns to the first page; deletion cannot leave
+  „Ordner anlegen“ and „Label anlegen“ open the form with its kind; the form takes the focus and
+  gives it back to its opener after saving, „Abbrechen“ or Escape, and „Umbenennen“ opens the same
+  form for a row. Search and the type filter apply to the complete inventory, with 20 rows per page;
+  previous and next controls appear only with more than one page. Changing a search or filter returns to the first page; deletion cannot leave
   the user on an invalid page. Empty inventories and searches with no matches have distinct text.
 - `/settings/rules` manages ordered, versioned rules with account, sender, domain, subject and
   recipient conditions. The list comes first: the heading with the primary „Regel anlegen“, the note
@@ -910,7 +912,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   These dedicated create/edit views (and `/settings/preferences/new`,
   `/settings/preferences/$preferenceId`) retain their own form save, pause and delete actions.
 - `/settings/skills` („Skills“) lists built-in skills first, then custom ones by name. Each row shows
-  name, command (`/slug`), description and „Version 2 · Integriert/Eigener Skill · Aktiv/Deaktiviert“;
+  name, command (`/slug`, in the body font), description and „Version 2 · Integriert/Eigener Skill · Aktiv/Deaktiviert“;
   text wraps rather than truncates and the actions move below it on narrow screens. A switch
   „Verwenden“ (name „„Name“ verwenden“) turns a skill on or off at once; built-in skills offer only
   this switch, custom skills also „Löschen“. Deleting asks in a dialog that names the consequences:
@@ -943,10 +945,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Von dir im Chat bestätigt“. Under „Vorschläge“ are open remember candidates and enabled
   suggestions from new own messages, not yet active preferences. „Vorschlag prüfen“ opens a card
   only when the conversation slot is free; otherwise a notice explains the open card. An already
-  associated card is linked with „Karte öffnen“, never duplicated. „Aus meinen Nachrichten
-  Vorschläge machen“ turns automatic suggestions on or off independently of usage. Beside it,
-  before enabling, state: selected new own messages are transmitted to Mistral and do not remain
-  only in the app database. Earlier messages are not backfilled. State is also shown as text.
+  associated card is linked with „Karte öffnen“, never duplicated. The list shows two switches
+  for the save bar: „Präferenzen verwenden“ (state line „Präferenzen aus“ or „Verwendung
+  eingeschaltet“; turning it on asks in the dialog first) and „Aus meinen Nachrichten Vorschläge
+  machen“, which turns automatic suggestions on or off independently of usage. Its description,
+  visible before enabling, states: selected new own messages are transmitted to Mistral and do not
+  remain only in the app database. Earlier messages are not backfilled. After a manual save the
+  editor keeps the notice with „Verwendung einschalten“.
   Automatic suggestions carry „Aus deinem Chatbeitrag vorgeschlagen“, never open a card themselves
   and take effect only after confirmation and separately enabling usage.
 - Preference cards load the value via their candidate reference. They show field, account and

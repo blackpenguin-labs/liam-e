@@ -16,22 +16,36 @@ import { useCoarsePointer } from '../shell/useBreakpoint'
 
 const destinationColors = ['none', 'moss', 'olive', 'teal', 'lake', 'denim', 'indigo', 'plum', 'berry'] as const satisfies readonly NonNullable<MailFolder['color']>[]
 
+// „Ordner anlegen“ and „Label anlegen“ open the form with its kind; „Umbenennen“ opens it for a row. The
+// form takes the focus and gives it back to the button that opened it (#220).
 export function FolderSettings() {
   const { texts, locale } = useI18n(), t = texts.mailFiling
   const client = useQueryClient(), query = useQuery(folderInventoryQuery())
-  const [name, setName] = useState(''), [kind, setKind] = useState<'folder' | 'label'>('folder')
+  const [name, setName] = useState(''), [kind, setKind] = useState<'folder' | 'label'>()
+  const [restore, setRestore] = useState<string>()
+  const sectionRef = useRef<HTMLElement>(null), formRef = useRef<HTMLFormElement>(null)
   const [color, setColor] = useState<NonNullable<MailFolder['color']>>('none')
   const [search, setSearch] = useState(''), [filter, setFilter] = useState<'all' | 'folder' | 'label'>('all'), [page, setPage] = useState(0)
   const [editing, setEditing] = useState<MailFolder>(), [deleting, setDeleting] = useState<MailFolder>()
   const [busy, setBusy] = useState(false), [error, setError] = useState(false)
   const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) }
+  const formOpen = Boolean(editing || kind)
+  useEffect(() => { if (formOpen) formRef.current?.querySelector('input')?.focus() }, [formOpen, editing?.id])
+  useEffect(() => {
+    if (!restore) return
+    const opener = [...(sectionRef.current?.querySelectorAll<HTMLElement>('[data-restore]') ?? [])].find(element => element.dataset.restore === restore)
+    opener?.focus()
+    setRestore(undefined)
+  }, [restore])
+  const openCreate = (next: 'folder' | 'label') => { setEditing(undefined); setKind(next); setName(''); setColor('none'); setError(false) }
+  const closeForm = () => { setRestore(editing?.id ? `rename-${editing.id}` : kind ? `create-${kind}` : undefined); setEditing(undefined); setKind(undefined); setName(''); setColor('none') }
   const save = async () => {
     if (busy || !name.trim()) return
     setBusy(true); setError(false)
     try {
       if (editing?.id) await unwrap(mailFolderUpdate({ path: { destination_id: editing.id }, body: { name, color }, throwOnError: true }))
-      else await unwrap(mailFolderCreate({ body: { name, kind, color }, throwOnError: true }))
-      setName(''); setColor('none'); setEditing(undefined); refresh()
+      else if (kind) await unwrap(mailFolderCreate({ body: { name, kind, color }, throwOnError: true }))
+      closeForm(); refresh()
     } catch { setError(true) } finally { setBusy(false) }
   }
   const remove = async () => {
@@ -46,14 +60,17 @@ export function FolderSettings() {
   const currentPage = Math.min(page, totalPages - 1)
   const visible = matches.slice(currentPage * 20, (currentPage + 1) * 20)
   useEffect(() => { setPage(previous => Math.min(previous, totalPages - 1)) }, [totalPages])
-  return <section className="le-prompts"><h2 className="heading">{t.folders}</h2><p>{t.localOnly}</p>
-    <form className="le-filing-form" onSubmit={event => { event.preventDefault(); void save() }}>
+  return <section className="le-prompts" ref={sectionRef}><h2 className="heading">{t.folders}</h2><p>{t.localOnly}</p>
+    <div className="le-prompt-actions">
+      <Button variant="secondary" icon="plus" data-restore="create-folder" aria-expanded={kind === 'folder'} disabled={busy} onClick={() => openCreate('folder')}>{t.createFolder}</Button>
+      <Button variant="secondary" icon="plus" data-restore="create-label" aria-expanded={kind === 'label'} disabled={busy} onClick={() => openCreate('label')}>{t.createLabel}</Button>
+    </div>
+    {formOpen && <form ref={formRef} className="le-filing-form le-filing-editor" aria-label={editing ? t.renameName(editing.name) : kind === 'label' ? t.createLabel : t.createFolder} onSubmit={event => { event.preventDefault(); void save() }} onKeyDown={event => { if (event.key === 'Escape' && !busy) { event.preventDefault(); closeForm() } }}>
       <TextField label={t.name} value={name} maxLength={120} onChange={event => setName(event.target.value)} required />
-      {!editing && <div className="le-field"><span className="le-label">{t.kind}</span><Menu trigger={props => <Chip {...props} quiet aria-label={`${t.kind}: ${kind === 'folder' ? t.folder : t.label}`}>{kind === 'folder' ? t.folder : t.label}<Icon name="chevron-down" size="sm" /></Chip>} items={(['folder', 'label'] as const).map(value => ({ label: value === 'folder' ? t.folder : t.label, checked: kind === value, onSelect: () => setKind(value) }))} /></div>}
       <div className="le-field"><span className="le-label">{t.color}</span><Menu trigger={props => <Chip {...props} quiet aria-label={`${t.color}: ${t.colors[color]}`}><span aria-hidden="true" className={`le-filing-swatch${color === 'none' ? '' : ` le-destination-${color}`}`} />{t.colors[color]}<Icon name="chevron-down" size="sm" /></Chip>} items={destinationColors.map(value => ({ label: t.colors[value], leading: <span aria-hidden="true" className={`le-filing-swatch${value === 'none' ? '' : ` le-destination-${value}`}`} />, checked: color === value, onSelect: () => setColor(value) }))} /></div>
       <div className="le-prompt-actions"><Button type="submit" variant="primary" disabled={busy || !name.trim()}>{editing ? t.save : t.add}</Button>
-      {editing && <Button type="button" variant="secondary" onClick={() => { setEditing(undefined); setName(''); setColor('none') }}>{t.cancel}</Button>}</div>
-    </form>
+      <Button type="button" variant="ghost" disabled={busy} onClick={closeForm}>{t.cancel}</Button></div>
+    </form>}
     {query.isPending && <p role="status">{t.loading}</p>}
     {(query.isError || error) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setError(false); void query.refetch() } }}>{t.error}</Notice>}
     {query.data?.length === 0 && <p>{t.empty}</p>}
@@ -64,9 +81,9 @@ export function FolderSettings() {
       ] as const).map(([value, label]) => ({ label, checked: filter === value, onSelect: () => { setFilter(value); setPage(0) } }))} /></div>
       {!matches.length && <p>{t.noMatches}</p>}</>}
     {visible.map(row => <div className="le-prompt-row le-filing-row" key={row.id}><div className="le-filing-row-info"><span className="le-filing-row-name" title={row.name}><Icon name={row.kind === 'folder' ? 'folder' : 'tag'} size="sm" /><strong>{row.name}</strong></span><small><span>{row.kind === 'folder' ? t.folder : t.label} ·</span><span aria-hidden="true" className={`le-filing-swatch${row.color && row.color !== 'none' ? ` le-destination-${row.color}` : ''}`} /><span>{t.colors[row.color ?? 'none']}</span></small></div>
-      <div className="le-filing-row-actions"><Button variant="secondary" onClick={() => { setEditing(row); setName(row.name); setColor(row.color ?? 'none') }}>{t.rename}</Button>
+      <div className="le-filing-row-actions"><Button variant="secondary" data-restore={`rename-${row.id}`} onClick={() => { setKind(undefined); setEditing(row); setName(row.name); setColor(row.color ?? 'none') }}>{t.rename}</Button>
       <Button variant="secondary" aria-label={t.removeName(row.name)} onClick={() => setDeleting(row)}>{t.remove}</Button></div></div>)}
-    {matches.length > 0 && <div className="le-prompt-actions"><Button variant="secondary" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>{t.previousPage}</Button><span aria-live="polite">{t.page(currentPage + 1, totalPages)}</span><Button variant="secondary" disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)}>{t.nextPage}</Button></div>}
+    {totalPages > 1 && <div className="le-prompt-actions"><Button variant="secondary" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>{t.previousPage}</Button><span aria-live="polite">{t.page(currentPage + 1, totalPages)}</span><Button variant="secondary" disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)}>{t.nextPage}</Button></div>}
     {deleting && <PreferenceDialog title={t.removeTitle} close={() => { if (!busy) setDeleting(undefined) }}><p>{deleting.name}. {deleting.kind === 'label' ? t.labelRemoveDescription : t.removeDescription}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setDeleting(undefined)}>{t.cancel}</Button><Button variant="danger" disabled={busy} onClick={() => { void remove() }}>{t.remove}</Button></div></PreferenceDialog>}
   </section>
 }
@@ -338,7 +355,7 @@ function RuleSettingsForm() {
         <div className="le-rule-head"><Link className="le-rule-link" to="/settings/rules/$ruleId" params={{ ruleId: row.id ?? '' }} aria-describedby={`${ids}-state ${ids}-summary`}><strong>{row.name}</strong></Link><Tag className="le-rule-state"><span id={`${ids}-state`}>{paused ? t.disabled : t.enabled}</span></Tag></div>
         <Menu placement="down-end" trigger={props => <IconButton {...props} className="le-rule-more" label={t.moreRule(row.name)} icon="more-horizontal" size={coarse ? 'lg' : 'md'} />} items={[
           { label: t.apply, icon: 'play', disabled: paused, hint: paused ? t.ruleInactive : undefined, onSelect: () => { setQueued(undefined); setApplyConflict(false); setApplyStale(false); setInactiveError(false); setApplying(row) } },
-          { label: t.outcomes, icon: 'clock', checkable: 'checkbox', checked: showRuns === row.id, onSelect: () => setShowRuns(showRuns === row.id ? undefined : row.id) },
+          { label: t.outcomes, icon: 'list-checks', checkable: 'checkbox', checked: showRuns === row.id, onSelect: () => setShowRuns(showRuns === row.id ? undefined : row.id) },
           { label: t.deleteRule, icon: 'trash-2', tone: 'danger', onSelect: () => setDeleting(row) },
         ]} />
         {ruleSummary(row, `${ids}-summary`)}
