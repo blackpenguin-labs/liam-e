@@ -28,7 +28,8 @@ function setup(conflict = false) {
     if (req.method === 'POST' && url.pathname.endsWith('/archive')) { series = { ...series, archived: true, version: 8 }; return Response.json(series) }
     if (req.method === 'DELETE') { deleted = true; return new Response(null, { status: 204 }) }
     if (deleted) return Response.json({ detail: { code: 'task_not_found' } }, { status: 404 })
-    return Response.json({ window: { due_from: '2027-01-01', due_to: '2027-12-31' }, series, occurrences: { items: [occurrence], next_cursor: null } })
+    const status = url.searchParams.get('status')
+    return Response.json({ window: { due_from: '2027-01-01', due_to: '2027-12-31' }, series, occurrences: { items: [occurrence].filter(item => !status || item.status === status), next_cursor: null } })
   }) as typeof fetch
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })

@@ -1,12 +1,12 @@
 // i18n-exempt: route paths, CSS classes and API values.
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useEffect, useId, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { tasksArchive, tasksDelete, tasksOccurrenceComplete, tasksOccurrenceReopen, tasksOccurrenceSkip, tasksUpdate } from '../api/generated/sdk.gen'
 import type { ApiRoutersApiV1TasksSchemasOccurrenceOut as Occurrence } from '../api/generated/types.gen'
-import { taskDetailQuery } from '../api/queries'
+import { taskDetailQuery, taskNextQuery } from '../api/queries'
 import { Button, IconButton, Menu, Notice, Tag, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { reconcileTask } from './reconcile'
@@ -23,6 +23,9 @@ export function TaskDetail({ id }: { id: string }) {
   const navigate = useNavigate()
   const window = taskWindow(base, period)
   const query = useInfiniteQuery(taskDetailQuery(id, { ...window, limit: 100 }))
+  // The next due date reads the window of „Offen“, whatever history page or period is shown.
+  const [nextWindow] = useState(() => taskWindow(base))
+  const nextQuery = useQuery(taskNextQuery(id, nextWindow))
   const [busy, setBusy] = useState(false), [error, setError] = useState<string>(), [conflict, setConflict] = useState(false)
   const [reconciling, setReconciling] = useState(false), [reconcileFailed, setReconcileFailed] = useState(false), [attempt, setAttempt] = useState(0)
   const [editing, setEditing] = useState<Occurrence>(), [start, setStart] = useState(''), [scope, setScope] = useState<'occurrence' | 'this_and_following'>('occurrence'), [deleting, setDeleting] = useState(false)
@@ -44,14 +47,15 @@ export function TaskDetail({ id }: { id: string }) {
       await client.invalidateQueries({ queryKey: ['tasks'] }); done?.()
     } catch { setDeleting(false); setError(t.saveError) } finally { setBusy(false) }
   }
-  const refresh = () => { void query.refetch().then(result => { if (!result.isError) { setConflict(false); setError(undefined); setEditing(undefined); setDeleting(false) } }) }
+  const refresh = () => { void Promise.all([query.refetch(), nextQuery.refetch()]).then(results => { if (results.every(result => !result.isError)) { setConflict(false); setError(undefined); setEditing(undefined); setDeleting(false) } }) }
   if (!series) return <main className="le-tasks"><Link to="/tasks" search={true} className="le-link">{t.back}</Link>{query.isPending ? <p role="status">{t.loading}</p> : <Notice tone="danger" action={{ label: t.retry, onClick: refresh }}>{t.error}</Notice>}</main>
   const occurrences = query.data?.pages.flatMap(page => page.occurrences.items) ?? []
   const transition = (item: Occurrence, kind: 'complete' | 'skip' | 'reopen') => {
     const fn = kind === 'complete' ? tasksOccurrenceComplete : kind === 'skip' ? tasksOccurrenceSkip : tasksOccurrenceReopen
     void run(() => fn({ path: { occurrence_id: item.id }, body: { version: item.version } }))
   }
-  const next = occurrences.find(item => item.status === 'open')
+  const next = nextQuery.data?.occurrences.items[0]
+  const nextRange = `${formatTaskDue(nextWindow.due_from, locale)} – ${formatTaskDue(nextWindow.due_to, locale)}`
   const zone = series.schedule?.timezone, device = deviceZone()
   const blocked = busy || conflict
   const edit = (item: Occurrence) => { setEditing(item); setStart(item.due_local); setScope('occurrence') }
@@ -70,7 +74,10 @@ export function TaskDetail({ id }: { id: string }) {
     {error && <Notice tone="danger" action={conflict ? { label: t.refresh, onClick: refresh } : undefined}>{error}</Notice>}
     <section className="le-task-next" aria-labelledby={nextHeading}><h2 className="heading" id={nextHeading}>{t.nextDue}</h2>
       {next ? <><p>{formatTaskDue(next.due_local, locale)}</p><div className="le-tasks-controls"><Button variant="primary" disabled={blocked} onClick={() => transition(next, 'complete')}>{t.complete}</Button><Button variant="secondary" disabled={blocked} onClick={() => transition(next, 'skip')}>{t.skip}</Button>{!series.archived && <Button variant="ghost" disabled={blocked} onClick={() => edit(next)}>{t.edit}</Button>}</div></>
-        : <p>{t.noNextDue}</p>}</section>
+        : nextQuery.isPending ? <p role="status">{t.loading}</p>
+        : nextQuery.isError ? <Notice tone="danger" action={{ label: t.retry, onClick: () => { void nextQuery.refetch() } }}>{t.error}</Notice>
+        // Without an open due date, say which dates were checked, and claim nothing while they are still being added.
+        : nextQuery.data.series.complete ? <p>{t.noNextDue(nextRange)}</p> : <p role="status">{t.incomplete} {nextRange}</p>}</section>
     {editing && <form className="le-task-edit" onSubmit={event => { event.preventDefault(); void run(() => tasksUpdate({ path: { series_id: id }, body: { expected_version: series.version, occurrence_id: editing.id, expected_occurrence_version: editing.version, scope, start, ...(scope === 'this_and_following' ? { timezone: series.schedule?.timezone ?? 'UTC' } : {}) } }), () => setEditing(undefined)) }}><h2 className="heading">{t.edit}</h2><TaskSelect label={t.scope} value={scope} onChange={value => setScope(value as typeof scope)} options={[{ value: 'occurrence', label: t.onlyThis }, { value: 'this_and_following', label: t.following }]} /><TextField label={t.date} type={editing.due_local.includes('T') ? 'datetime-local' : 'date'} value={start} onChange={event => setStart(event.target.value)} required /><div className="le-tasks-controls"><Button variant="primary" type="submit" disabled={blocked}>{t.saveEdit}</Button><Button variant="ghost" onClick={() => setEditing(undefined)}>{t.cancel}</Button></div></form>}
     <section aria-labelledby={historyHeading}><h2 className="heading" id={historyHeading}>{t.detail}</h2>
       <ul className="le-task-history">{occurrences.map(item => <li key={item.id}><span>{formatTaskDue(item.due_local, locale)}</span><span className="le-task-state">{statusLabel(item)}</span>

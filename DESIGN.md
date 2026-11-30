@@ -591,8 +591,10 @@ Quoted German labels in this section are UI text.
   Aktionen“ holding „Archivieren“ and „Endgültig löschen“ (danger; it still asks in a dialog).
   Below, labelled facts: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs
   from the device's, and „Quellmail“. The block „Nächste Fälligkeit“ on `surface-soft` shows the
-  earliest open due date with „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“
-  (ghost, not for archived tasks). „Fälligkeiten und Verlauf“ lists every due date with its state:
+  earliest open due date in the window of „Offen“, whatever history page or period is shown, with
+  „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“ (ghost, not for archived tasks).
+  Without one it names the dates it checked („Keine offene Fälligkeit im Zeitraum …“); while due
+  dates are still being added it says only that. „Fälligkeiten und Verlauf“ lists every due date with its state:
   later open ones put the same three actions in their own „Weitere Aktionen“ menu, completed and
   skipped ones offer „Wieder öffnen“.
 
