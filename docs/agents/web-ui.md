@@ -43,11 +43,15 @@ confirms it with the API. It lets subsequent documents start in that language du
 A new device starts with its browser preference until its first settings read. Re-focusing a tab
 reloads the setting from the server.
 
-`AppLocale` reads `ui_settings` at the app root, so the cache often holds the row before a lazily
-loaded route hydrates; the server never has it. A view that renders from that query keeps the
-server's loading state until `useHydrated()` (`shell/useHydrated.ts`) turns true, as
-`SwipeSettings` and `LanguageSettings` do; otherwise a direct load of /settings/controls,
-/settings/language or /settings/models fails hydration (#223, `settings/hydration.test.tsx`).
+The app shell reads `ui_settings` (`AppLocale`), the mail summary and the conversations (`_app`,
+`Sidebar`) at the app root, so the cache often holds them before a lazily loaded route hydrates;
+the server never has them. A view that renders from one of these queries keeps the server's loading
+state until `useHydrated()` (`shell/useHydrated.ts`) turns true, as `SwipeSettings` and
+`LanguageSettings` do; otherwise a direct load of /settings/controls, /settings/language or
+/settings/models fails hydration (#223, `settings/hydration.test.tsx`). To check a page, load it
+directly in headless Chromium and read the console for React hydration errors. The Vite dev server
+reproduces this race, most reliably with the route chunks (`?tsr-split` requests) delayed; a local
+production build did not reproduce it (#226).
 
 Chat and insight requests send the browser language. The saved override always takes precedence;
 in browser mode requests use their browser hint, and background jobs use the last confirmed
