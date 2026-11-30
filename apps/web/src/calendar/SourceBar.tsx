@@ -7,11 +7,17 @@ import { useI18n } from '../i18n/I18n'
 import { SourceStatus } from './CalendarPage'
 import { covers, oldSource } from './state'
 
-type Props = { sources: SourceOut[]; selected: string[]; onToggle(id: string): void; from: string; to: string }
-export function SourceBar({ sources, selected, onToggle, from, to }: Props) {
+// `compact` (phones) leaves the toggles and „Kalender verwalten“ to the toolbar's „Weitere Aktionen“.
+type Props = { sources: SourceOut[]; selected: string[]; onToggle(id: string): void; from: string; to: string; compact?: boolean }
+export function SourceBar({ sources, selected, onToggle, from, to, compact = false }: Props) {
+  const { texts } = useI18n()
+  return <>{!compact && <div className="le-calendar-sources-row">{sources.filter(s => s.is_active).map((s, i) => <Chip quiet key={s.id} pressed={selected.includes(s.id)} onClick={() => onToggle(s.id)}><Dot colorIndex={i} />{s.name}</Chip>)}<Link to="/settings/calendar" className="le-link le-calendar-manage">{texts.calendar.manage}</Link></div>}
+    <SourceIssues sources={sources} from={from} to={to} />
+  </>
+}
+// Paused, failing, old or uncovered calendars collapse into one closed line, in the grid and in the list.
+export function SourceIssues({ sources, from, to }: { sources: SourceOut[]; from: string; to: string }) {
   const { texts } = useI18n()
   const issues = sources.filter(s => !s.is_active || !!s.last_error || oldSource(s) || !covers(s, from, to))
-  return <><div className="le-calendar-sources-row">{sources.filter(s => s.is_active).map((s, i) => <Chip quiet key={s.id} pressed={selected.includes(s.id)} onClick={() => onToggle(s.id)}><Dot colorIndex={i} />{s.name}</Chip>)}<Link to="/settings/calendar" className="le-link le-calendar-manage">{texts.calendar.manage}</Link></div>
-    {issues.length > 0 && <details className="le-calendar-issues"><summary>{texts.calendar.sourceDetails} ({issues.length})</summary>{issues.map(s => <SourceStatus key={s.id} source={s} from={from} to={to} />)}</details>}
-  </>
+  return issues.length > 0 && <details className="le-calendar-issues"><summary>{texts.calendar.sourceDetails} ({issues.length})</summary>{issues.map(s => <SourceStatus key={s.id} source={s} from={from} to={to} />)}</details>
 }

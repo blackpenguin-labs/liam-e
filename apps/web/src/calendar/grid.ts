@@ -18,13 +18,14 @@ export function shift(view: CalendarView, date: string, step: -1 | 1): string {
   d.setUTCDate(Math.min(Number(date.slice(8, 10)), end))
   return d.toISOString().slice(0, 10)
 }
-export function periodTitle(view: CalendarView, date: string, locale: Locale = REFERENCE_LOCALE): string {
+// `short` fits a phone's first toolbar row: day and week drop the year and abbreviate; the month keeps it.
+export function periodTitle(view: CalendarView, date: string, locale: Locale = REFERENCE_LOCALE, short = false): string {
   const format = (day: string, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(intlLocale[locale], { ...options, timeZone: 'UTC' }).format(new Date(day))
   if (view === 'month') return format(date, { month: 'long', year: 'numeric' })
-  if (view === 'day') return format(date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  if (view === 'day') return format(date, short ? { weekday: 'short', day: 'numeric', month: 'short' } : { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
   const { from, to } = visibleRange(view, date)
   const end = addDays(to, -1)
-  return new Intl.DateTimeFormat(intlLocale[locale], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).formatRange(new Date(from), new Date(end)).replace(/\s*–\s*/, '–')
+  return new Intl.DateTimeFormat(intlLocale[locale], { day: 'numeric', month: short ? 'short' : 'long', ...(short ? {} : { year: 'numeric' }), timeZone: 'UTC' }).formatRange(new Date(from), new Date(end)).replace(/\s*–\s*/, '–')
 }
 export function monthCells(date: string): { day: string; inMonth: boolean }[] {
   const { from } = visibleRange('month', date)

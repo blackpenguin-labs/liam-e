@@ -204,7 +204,9 @@ small { font-size: var(--font-size-small); }
 .le-mailrow-main { min-width: 0; display: flex; flex-direction: column; gap: 0; }
 .le-mailrow-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .le-mailrow-from { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.le-mailrow-subject { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A button lays its text out in an inner box, so the ellipsis sits on a block span inside it. */
+.le-mailrow-subject { display: block; width: 100%; min-width: 0; text-align: start; }
+.le-mailrow-subject-text { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .le-mailrow.is-unread .le-mailrow-from, .le-mailrow.is-unread .le-mailrow-subject { font-weight: 700; }
 .le-mailrow-snippet-slot { position: relative; min-width: 0; height: 24px; display: flex; align-items: center; }
 .le-mailrow-snippet { min-width: 0; font-size: var(--font-size-small); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

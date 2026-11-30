@@ -5,7 +5,8 @@ import { useState } from 'react'
 import { calendarSourcesQuery } from '../api/queries'
 import { CalendarAccessLost, calendarSourceInterval } from './cache'
 import { useCalendarRefresh } from './useCalendarRefresh'
-import { Button, Chip, IconButton, Notice } from '../ds'
+import { Button, Chip, IconButton, Menu, Notice } from '../ds'
+import { Dot } from '../ds/Chip'
 import { formatShortWeekday } from '../i18n/format'
 import { useI18n } from '../i18n/I18n'
 import { useBreakpoint } from '../shell/useBreakpoint'
@@ -46,9 +47,26 @@ export function CalendarView() {
   const start = localBoundary(range.from), end = localBoundary(range.to)
   const rows = page.rows.filter(row => row.start_date && row.end_date ? row.start_date < range.to && row.end_date > range.from : row.start_at && row.end_at && Date.parse(row.start_at) < end && (Date.parse(row.end_at) > start || (row.start_at === row.end_at && Date.parse(row.start_at) >= start)))
   if (sources.isSuccess && sources.data.length === 0) return <section className="le-calendar-agenda"><h1 className="title">{texts.calendar.title}</h1><Notice tone="info">{texts.calendar.noSources}</Notice><CalendarSetup primary /></section>
-  return <section className="le-calendar-grid-page" aria-label={texts.calendar.title}>
-    <h1 className="title">{texts.calendar.title}</h1>
-    <div className="le-calendar-toolbar">
+  const toggle = (id: string) => setExcluded(current => current.includes(id) ? current.filter(x => x !== id) : [...current, id])
+  const active = (visibleSources ?? []).filter(s => s.is_active)
+  const switcher = <div className="le-calendar-switch" role="group" aria-label={texts.calendar.view}>{(['month', 'week', 'day', 'list'] as const).map(v => <Button variant="ghost" key={v} aria-pressed={v === view} onClick={() => change(v, date)}>{texts.calendar[v]}</Button>)}</div>
+  // Phones (#220): the header names the page; the period with its arrows and „Heute“ fill the first row, the view
+  // switch, „Neuer Termin“ and „Weitere Aktionen“ (Abrufen, Kalender verwalten, calendars to show) the second.
+  const toolbar = mobile ? <div className="le-calendar-toolbar le-calendar-toolbar--mobile">
+    {view !== 'list' && <div className="le-calendar-toolbar-row">
+      <h2 className="le-calendar-period" aria-label={periodTitle(view, date, locale)}>{periodTitle(view, date, locale, true)}</h2>
+      <IconButton className="le-calendar-prev" size="lg" icon="chevron-left" label={texts.calendar.previous} onClick={() => change(view, shift(view, date, -1))} />
+      <IconButton className="le-calendar-next" size="lg" icon="chevron-right" label={texts.calendar.next} onClick={() => change(view, shift(view, date, 1))} />
+      <Button className="le-calendar-today le-btn--sm" variant="secondary" onClick={() => change(view, todayLocal())}>{texts.calendar.today}</Button>
+    </div>}
+    <div className="le-calendar-toolbar-row">
+      {switcher}
+      {writable.length > 0 && <IconButton className="le-calendar-add" size="lg" icon="calendar-plus" label={texts.calendar.addEvent} disabled={creating} onClick={() => onSlot({ date, minute: 540 })} />}
+      {view !== 'list' && <Menu placement="down-end" label={texts.calendar.moreActions} trigger={props => <IconButton {...props} className="le-calendar-more" size="lg" icon="more-horizontal" label={texts.calendar.moreActions} />}
+        groups={[{ label: texts.calendar.title, items: [{ label: texts.calendar.refresh, icon: 'refresh-cw', disabled: !selected.length || refreshing, onSelect: () => { void refresh(selected) } }, { label: texts.calendar.manage, icon: 'settings', onSelect: () => { void navigate({ to: '/settings/calendar' }) } }] },
+          ...(active.length ? [{ label: texts.calendar.shown, items: active.map((s, i) => ({ label: s.name, leading: <Dot colorIndex={i} />, checkable: 'checkbox' as const, checked: !excluded.includes(s.id), onSelect: () => toggle(s.id) })) }] : [])]} />}
+    </div>
+  </div> : <div className="le-calendar-toolbar">
       {/* The list keeps its own from/to range; a period here would contradict it. */}
       {view !== 'list' && <>
         <Button className="le-calendar-today le-btn--sm" variant="secondary" onClick={() => change(view, todayLocal())}>{texts.calendar.today}</Button>
@@ -57,14 +75,17 @@ export function CalendarView() {
         <h2 className="heading le-calendar-period">{periodTitle(view, date, locale)}</h2>
       </>}
       {writable.length > 0 && <Button className="le-calendar-add le-btn--sm" variant="secondary" icon="plus" disabled={creating} onClick={() => onSlot({ date, minute: 540 })}>{texts.calendar.addEvent}</Button>}
-      <div className="le-calendar-switch" role="group" aria-label={texts.calendar.view}>{(['month', 'week', 'day', 'list'] as const).map(v => <Button variant="ghost" key={v} aria-pressed={v === view} onClick={() => change(v, date)}>{texts.calendar[v]}</Button>)}</div>
+      {switcher}
       {view !== 'list' && <IconButton className="le-calendar-refresh" icon="refresh-cw" label={texts.calendar.refresh} disabled={!selected.length || refreshing} onClick={() => { void refresh(selected) }} />}
     </div>
+  return <section className="le-calendar-grid-page" aria-label={texts.calendar.title}>
+    <h1 className={mobile ? 'le-sr' : 'title'}>{texts.calendar.title}</h1>
+    {toolbar}
     <UnresolvedNotice writes={unresolved} />
     {view === 'list' ? <ListView /> : <>
     {sources.isPending && <p role="status">{texts.calendar.loading}</p>}
     {sources.isError && <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice>}
-    <SourceBar sources={visibleSources ?? []} selected={selected.map(s => s.id)} onToggle={id => setExcluded(current => current.includes(id) ? current.filter(x => x !== id) : [...current, id])} from={range.from} to={range.to} />
+    <SourceBar sources={visibleSources ?? []} selected={selected.map(s => s.id)} onToggle={toggle} from={range.from} to={range.to} compact={mobile} />
     {selected.map(s => notices[s.id] && <Notice key={s.id} tone="info">{s.name}: {notices[s.id]}</Notice>)}
     {page.isPending && <p role="status">{texts.calendar.loading}</p>}
     {page.isRefetching && <p role="status">{texts.calendar.updating}</p>}

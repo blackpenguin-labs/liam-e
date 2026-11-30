@@ -328,7 +328,7 @@ Quoted German labels and the German icon names in this section are UI text.
   `currentColor`. Sizes 19 px (standard) and 16 px (small): icons beside text in buttons, chips,
   tags and notices are 16 px; icon buttons, navigation items and quick actions use 19 px. No emojis,
   no provider logos.
-- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `calendar` Kalender · `at-sign` Konten · `archive`
+- **Lexicon:** `message-circle` Chat · `messages-square` Unterhaltungen (Symbolleiste am Tablet) · `inbox` Posteingang · `calendar` Kalender · `calendar-plus` Neuer Termin (Handy) · `at-sign` Konten · `archive`
   Archivieren · `trash-2` In den Papierkorb · `reply` Antworten · `pencil` Antwort
   entwerfen · `forward` Weiterleiten · `ban` Als Spam markieren · `file-code` Original anzeigen · `mail-open` Gelesen/Ungelesen · `refresh-cw` Abrufen · `more-horizontal`
   Weitere Aktionen · `external-link` Mail öffnen · `arrow-up` Senden · `square` (gefüllt)
@@ -470,8 +470,11 @@ Quoted German labels in this section are UI text.
 
 ### 7.4 Inbox by breakpoint
 
-- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“, status, select
-  (`list-checks`), search (`search`) and fetch (`refresh-cw`). Below are filter chips: account
+- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“ with the status below it
+  and, on the same line, select (`list-checks`), search (`search`) and fetch (`refresh-cw`); on
+  `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
+  long folder name ends with „…“.
+  Subjects in rows end with „…“ on one line. Below are filter chips: account
   (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. On `mobile` the header
   carries the title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
@@ -486,11 +489,15 @@ Quoted German labels in this section are UI text.
   range. „Alle auswählen“ selects at most 100 loaded mails. Escape ends selection. Swiping and row
   actions are disabled during selection.
 - `desktop`: list (`list-width`) and reading pane side by side. All mail actions are in the top
-  bar of the reading pane: archive, read/unread, trash and „Weitere Aktionen“, with „Im Chat fragen“
-  and „Antwort entwerfen“ as small buttons (`le-btn--sm`) to the right.
-- `tablet` and `mobile`: list only; a mail opens as its own view with back. Archive, read/unread,
-  trash and „Weitere Aktionen“ are in the top bar; „Im Chat fragen“ and „Antwort entwerfen“ are in
-  a bar at the bottom.
+  bar of the reading pane: „Zuordnen“ (`folder`), archive, read/unread, trash and „Weitere
+  Aktionen“, with „Im Chat fragen“ and „Antwort entwerfen“ as small buttons (`le-btn--sm`) to the
+  right. At 1280 px the bar stays on one line.
+- `tablet` and `mobile`: list only; a mail opens as its own view with back. „Zuordnen“, archive,
+  read/unread, trash and „Weitere Aktionen“ are in the top bar; „Im Chat fragen“ and „Antwort
+  entwerfen“ are in a bar at the bottom.
+- The opened mail's header shows the sender with the address below it; on `mobile` the account tag
+  and the time take that second line, so the name keeps the first. Filing tags follow, and on the
+  same line „Schnell zuordnen“ with the suggested destinations.
 - On `mobile` and with `pointer: coarse`, every mail row has a visible „Weitere Aktionen“ button;
   a chat button beside it opens the composer for that mail in one tap. With a mouse the action
   bar appears on hover on `tablet` and `desktop` (§7.2). It sits over the
@@ -525,9 +532,17 @@ Quoted German labels in this section are UI text.
   with a writable calendar), the view switch „Monat | Woche | Tag | Liste“ as a segmented control
   with `aria-pressed`, and „Abrufen“. The toolbar wraps; the title never runs under the buttons.
   Below it the calendars as toggles with a coloured dot and the name. Colours repeat from the fifth
-  calendar, so the name identifies it. Calendar notices collapse into one line „Kalenderstand
+  calendar, so the name identifies it. Calendar notices collapse into one closed line „Kalenderstand
   anzeigen“. In „Liste“ the toolbar keeps only „Neuer Termin“ and the view switch: the list has its
-  own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page.
+  own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page. „Bis“ names the
+  last day shown. The appointments come first; „Kalenderstand anzeigen“ follows them, closed, and a
+  refresh result names its calendar.
+- On `mobile` the header names the page, so the calendar shows no title of its own. The toolbar has
+  two rows: the short period („Mi., 18. Nov.“; the month keeps its year) with previous, next and
+  „Heute“; then the view switch, „Neuer Termin“ as `calendar-plus` (only with a writable calendar)
+  and „Weitere Aktionen“ with „Abrufen“, „Kalender verwalten“ and „Angezeigte Kalender“ as
+  checkboxes, which replace the toggle row. The day view drops the column's day label under the
+  seven-day strip. At 375 × 812 the grid starts above 300 px.
 - `desktop` and `tablet` open in week, `mobile` in day with a seven-day strip on top. Week and day:
   an all-day row, then an hour grid in its own scroll area, scrolled to 07:00 or to the hour before
   now; a now-line in today's column; overlapping appointments share the column width, counting
@@ -852,7 +867,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   with their full text available to assistive technology and in a tooltip. Show at most five on
   desktop, three on tablet and two on mobile; actions never trigger row navigation. The reader
   explains an empty history and the ordinary filing menu remains available.
-  The opened mail's action menu can create a folder or label and assign that mail in one explicit
+  The opened mail's „Zuordnen“ menu ends with the group „Neu“, which stays available while the
+  destinations load or fail. It can create a folder or label and assign that mail in one explicit
   save, or open a new rule with editable account, sender, domain and subject suggestions. The owner
   chooses which suggested conditions to use; initialization completes before editing and failure opens
   an empty manual draft. „Abbrechen“ during loading returns to the list and discards the pending
