@@ -7,6 +7,7 @@ import { cacheUiSettings, uiSettingsQuery } from '../api/queries'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Chip, Icon, Menu, Notice, Tooltip, type IconName } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { useHydrated } from '../shell/useHydrated'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import type { SwipeAction } from './useSwipeSettings'
 import './settings.css'
@@ -20,8 +21,10 @@ const codeOf = (cause: unknown) => errorCode(cause instanceof Error ? cause.caus
 export function SwipeSettings() {
   const { texts } = useI18n()
   const query = useQuery(uiSettingsQuery())
-  if (!query.data) return <section className="le-swipe"><h2 className="heading">{texts.settingsUi.title}</h2>
-    {query.isPending ? <><p role="status">{texts.settingsUi.loading}</p>{[0, 1].map(index => <div key={index} className="le-swipe-placeholder" aria-hidden="true" />)}</>
+  // The server renders the loading state; `AppLocale` may have cached the settings before this lazy view hydrates.
+  const hydrated = useHydrated()
+  if (!hydrated || !query.data) return <section className="le-swipe"><h2 className="heading">{texts.settingsUi.title}</h2>
+    {!hydrated || query.isPending ? <><p role="status">{texts.settingsUi.loading}</p>{[0, 1].map(index => <div key={index} className="le-swipe-placeholder" aria-hidden="true" />)}</>
       : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{texts.settingsUi.error}</Notice>}
   </section>
   return <SettingsSaveScope><SwipeSettingsForm settings={query.data} reload={async () => {
