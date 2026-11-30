@@ -1,6 +1,36 @@
 .le-tasks { display: grid; align-content: start; gap: var(--space-4); min-width: 0; min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-5); }
-.le-tasks > section > ul { margin: var(--space-2) 0 0; }
 .le-tasks-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.le-tasks-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.le-tasks-filters .le-field { display: flex; align-items: center; gap: var(--space-2); }
+/* A row opens its detail through the title link stretched over it (DESIGN.md §7.7); the complete
+   button and the mail icon lie above that link. */
+.le-task-list { display: grid; gap: var(--space-2); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.le-task-row { position: relative; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); }
+.le-task-row:hover { background: var(--accent-soft); }
+.le-task-row:has(.le-task-link:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.le-task-main { display: grid; gap: var(--space-1); flex: 1; min-width: 0; }
+.le-task-link { color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+.le-task-link::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
+.le-task-link:focus-visible { outline: none; }
+.le-task-tags { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.le-task-further { font-size: var(--font-size-caption); color: var(--ink-muted); }
+.le-task-done, .le-task-mail { position: relative; z-index: 1; flex-shrink: 0; }
+.le-task-done { border: 2px solid var(--line-strong); color: var(--line-strong); }
+.le-task-done:hover { border-color: var(--accent); }
+.le-task-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
+.le-task-head .title { min-width: 0; overflow-wrap: anywhere; }
+.le-task-head > .le-menu-anchor { margin-left: auto; }
+.le-task-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--space-1) var(--space-4); margin: 0; }
+.le-task-meta > div { display: contents; }
+.le-task-meta dt { color: var(--ink-muted); }
+.le-task-meta dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.le-task-next { display: grid; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); }
+.le-task-next > * { margin: 0; }
+.le-task-edit { display: grid; gap: var(--space-3); }
+.le-task-history { display: grid; gap: var(--space-1); margin: var(--space-2) 0; padding: 0; list-style: none; }
+.le-task-history li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); min-height: 36px; }
+.le-task-state { color: var(--ink-muted); font-size: var(--font-size-small); }
+.le-task-history .le-menu-anchor, .le-task-history .le-btn { margin-left: auto; }
 @media (max-width: 639px) { .le-tasks { padding: var(--space-4); } }
 
 @media (pointer: coarse) {

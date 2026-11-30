@@ -396,6 +396,10 @@ Quoted German labels and the German icon names in this section are UI text.
     scroll margin so the whole focus ring and the corners stay in view. A notice that takes
     the focus has no live role, so it is announced once. „Abbrechen“ discards any unsaved rule
     draft, in create mode too; switching „Regel aktiv“ away from its default is such a draft.
+  - Segmented control (`le-segmented`, a named `role="group"` of ghost buttons with
+    `aria-pressed`): one view out of two to four, such as the task status. The chosen segment is
+    quiet in `accent-soft` with `accent` text, never filled like a primary button; segments are
+    32 px tall, 44 px with a coarse pointer. The calendar's view switch (§7.6) looks the same.
   - Tag `default`, `warm` (deadline, with `clock`) and `on-surface` (account in lists, with account dot).
   - Avatar `md` and `lg` (account card).
   - Badge shows „999+“ from 1,000.
@@ -547,6 +551,35 @@ Quoted German labels in this section are UI text.
   that appointment, can start.
 - Every appointment is a link whose accessible name holds title, day, time and calendar. With
   `pointer: coarse` targets are at least 44 px; nothing is hover-only.
+
+### 7.7 Tasks
+
+- The list has one primary button, „Aufgabe anlegen“; „Google-Übertragung ansehen“ (with a
+  Google export list) sits beside it as `secondary`. Below, the status „Offen | Erledigt | Archiviert“ as a
+  segmented control and the source menu with its label in the same row; the row wraps on
+  `mobile`.
+- „Offen“ lists every series once, with its earliest open due date, in the groups „Überfällig“,
+  „Heute“, „Diese Woche“ (to Sunday of the current week, in the task's time zone) and „Später“.
+  When further due dates of that series are overdue, the row says „+N weitere überfällig“.
+  „Erledigt“ keeps one row per completed or skipped due date in due order, „Archiviert“ one row
+  per series; neither has groups or a complete button.
+- A row is `surface-soft` in `radius-md`: a round 44 px button with `check` that completes exactly
+  the shown due date (its name „<Titel> als erledigt markieren“), the title, the due date as a
+  tag (overdue: `warm` with `clock`), the repetition as a tag when there is one, „Übersprungen“
+  or „Archiviert“ as tags where they apply, and a `mail` icon link to the source mail. The title
+  link stretches over the row and opens the detail; the button and the mail icon lie above it.
+  After completing, the row moves to the series' next open due date. A version conflict shows the
+  conflict notice with „Aktuellen Stand laden“ and disables every complete button until then.
+- The loaded window has no visible „Zeitraum“ line: „Weitere Fälligkeiten laden“ follows the
+  list, then „Frühere anzeigen“ and „Spätere anzeigen“ as ghost buttons at its end.
+- The detail opens with „Zurück zu Aufgaben“, the title (with an „Archiviert“ tag) and „Weitere
+  Aktionen“ holding „Archivieren“ and „Endgültig löschen“ (danger; it still asks in a dialog).
+  Below, labelled facts: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs
+  from the device's, and „Quellmail“. The block „Nächste Fälligkeit“ on `surface-soft` shows the
+  earliest open due date with „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“
+  (ghost, not for archived tasks). „Fälligkeiten und Verlauf“ lists every due date with its state:
+  later open ones put the same three actions in their own „Weitere Aktionen“ menu, completed and
+  skipped ones offer „Wieder öffnen“.
 
 ## 8. Accessibility
 

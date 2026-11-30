@@ -18,7 +18,7 @@ export function isTimeZone(zone: string): boolean {
 }
 export function formatTaskRule(rule: string | null | undefined, locale: Locale = REFERENCE_LOCALE): string {
   const labels = catalogue(locale).tasks
-  if (!rule) return labels.none
+  if (!rule) return labels.once
   const parts = Object.fromEntries(rule.split(';').map(part => part.split('=')))
   if (Object.keys(parts).some(key => !['FREQ', 'INTERVAL'].includes(key)) || (parts.INTERVAL && parts.INTERVAL !== '1')) return labels.custom
   return parts.FREQ === 'DAILY' ? labels.daily : parts.FREQ === 'WEEKLY' ? labels.weekly : parts.FREQ === 'MONTHLY' ? labels.monthly : labels.custom
