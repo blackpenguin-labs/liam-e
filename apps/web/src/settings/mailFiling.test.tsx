@@ -8,10 +8,11 @@ import * as sdk from '../api/generated/sdk.gen'
 import { spyOn, mock } from 'bun:test'
 import { FolderSettings, RuleSettings, forwardRuleSource, validateRuleSearch } from './MailFiling'
 import { I18nProvider } from '../i18n/I18n'
+import { Shell, resetShellSyncForTest } from '../routes/_app'
 
 const original = globalThis.fetch, config = api.getConfig()
 let requests: { method: string; url: string; body?: unknown }[] = []
-afterEach(() => { cleanup(); mock.restore(); globalThis.fetch = original; api.setConfig(config) })
+afterEach(() => { cleanup(); mock.restore(); resetShellSyncForTest(); globalThis.fetch = original; api.setConfig(config) })
 
 function inventoryPage(rows: { id: string; name: string; kind: string; color?: string }[], request: Request) {
   const params = new URL(request.url).searchParams
@@ -22,8 +23,9 @@ function inventoryPage(rows: { id: string; name: string; kind: string; color?: s
 }
 
 // Mounts the rules area as the app does: one layout route serves the list and both editor paths.
-function renderRules(client: QueryClient, path = '/settings/rules', locale?: 'en') {
-  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><Link to="/accounts">Leave</Link><Outlet /></QueryClientProvider> })
+function renderRules(client: QueryClient, path = '/settings/rules', locale?: 'en', shell = false) {
+  // `shell` mounts the real app shell, whose keyed page wrapper decides what survives a path change.
+  const root = createRootRoute({ component: () => <QueryClientProvider client={client}>{shell ? <Shell /> : <><Link to="/accounts">Leave</Link><Outlet /></>}</QueryClientProvider> })
   const rules = createRoute({ getParentRoute: () => root, path: '/settings/rules', validateSearch: validateRuleSearch, component: RuleSettings })
   const list = createRoute({ getParentRoute: () => rules, path: '/', beforeLoad: forwardRuleSource })
   const editors = ['/new', '/$ruleId'].map(child => createRoute({ getParentRoute: () => rules, path: child }))
@@ -981,6 +983,31 @@ for (const stage of ['preview', 'save'] as const) {
     })
   }
 }
+
+test('inside the app shell „Als neue Regel behalten“ keeps the draft on the step to the new rule', async () => {
+  const { state, create } = deletedRuleSetup({ detail: { code: 'rule_not_found' } })
+  const rules = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
+    if (path === '/api/v1/mail/summary') return Response.json({ accounts: [], unread_total: 0, last_sync_at: null })
+    if (path === '/api/v1/chat/conversations' || path === '/api/v1/mail/sync') return Response.json(path.endsWith('/sync') ? {} : [])
+    return rules(input, init)
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = renderRules(client, '/settings/rules', undefined, true)
+  await openRule()
+  const name = screen.getByLabelText('Name der Regel')
+  fireEvent.change(name, { target: { value: 'My draft' } })
+  state.deleted = true
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Als neue Regel behalten' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules/new'))
+  expect(screen.getByRole('heading', { name: 'Neue Regel' })).toBeTruthy()
+  // The same field, not a fresh form: the page wrapper kept the rules area mounted.
+  expect(screen.getByLabelText('Name der Regel')).toBe(name)
+  expect((name as HTMLInputElement).value).toBe('My draft')
+  expect(create).not.toHaveBeenCalled()
+})
 
 test('negative case: other save failures keep the generic error and the edited rule', async () => {
   const { update } = deletedRuleSetup({ detail: { code: 'rule_invalid' } })
