@@ -27,6 +27,12 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 The list covers every route under `apps/web/src/routes/`; the route files stay authoritative, and the linked notes describe each area. Add an entry here with every new route.
 
+Moved pages and sections keep their old links. A page that moved redirects in its route (`/settings/mcp`, `/settings/rules?source_mail=`). A section that moved keeps its old anchor through the table in `shell/movedAnchors.ts`, which the app shell forwards in the browser, since a fragment never reaches the server:
+- `/accounts#calendar-sources` goes to `/settings/calendar` (#218).
+- The voice anchors of `/settings/language` and `/settings/chat#le-chat-model-title` go to `/settings/models` (#215).
+
+When a section moves, add its anchors to that table.
+
 ## App language
 
 `/settings/language` saves the single owner’s language in the shared `ui_settings` row with the

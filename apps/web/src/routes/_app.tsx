@@ -11,6 +11,7 @@ import { useBreakpoint } from '../shell/useBreakpoint'
 import { ChatSessionProvider } from '../chat/session'
 import { foldersQuery } from '../settings/mailQueries'
 import { settingsLocation } from '../settings/sections'
+import { useMovedAnchors } from '../shell/movedAnchors'
 
 let started = false
 export function resetShellSyncForTest() { started = false }
@@ -19,6 +20,7 @@ export function Shell() {
   const breakpoint = useBreakpoint()
   const [open, setOpen] = useState(false)
   const navigate = useNavigate()
+  useMovedAnchors()
   const [modelSlot, setModelSlot] = useState<HTMLSpanElement | null>(null)
   const client = useQueryClient()
   const { data: summary } = useQuery(summaryQuery())
