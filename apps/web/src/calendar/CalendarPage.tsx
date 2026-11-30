@@ -7,6 +7,7 @@ import { calendarOccurrenceLive } from '../api/generated/sdk.gen'
 import type { SourceOut } from '../api/generated/types.gen'
 import { Button, Chip, IconButton, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { formatStamp } from '../i18n/format'
 import { addDays, browserZone, calendarDate, calendarTime, covers, inLocalWindow, occurrenceDay, oldSource, todayLocal, validWindow } from './state'
 import './calendar.css'
 import { AskAboutCalendar } from '../chat/CalendarContext'
@@ -30,7 +31,7 @@ export function SourceStatus({ source, from, to }: { source: SourceOut; from?: s
   return <div className="le-calendar-status">
     <strong>{source.name}</strong>
     <span>{source.provider === 'ics' ? texts.calendar.ics : source.provider === 'google' ? (source.capabilities.includes('write') ? texts.calendar.googleWritable : texts.calendar.google) : texts.calendar.readOnly}</span>
-    <span>{source.last_success_at ? `${texts.calendar.stored}: ${calendarDate(source.last_success_at, undefined, locale)} ${calendarTime(source.last_success_at, undefined, locale)}` : texts.calendar.never}</span>
+    <span>{source.last_success_at ? texts.calendar.stored(formatStamp(new Date(source.last_success_at), new Date(), undefined, locale)) : texts.calendar.never}</span>
     {!source.is_active ? <Notice tone="info">{texts.calendar.paused}</Notice> : <>
       {source.last_error && <Notice tone="danger">{source.provider === 'google' ? googleError : source.last_error === 'address_check' ? texts.calendar.feedAddressError : texts.calendar.feedSyncError}</Notice>}
       {source.incomplete && <Notice tone="info">{texts.calendar.incomplete}</Notice>}
@@ -102,7 +103,7 @@ export function CalendarAgenda() {
     <div className="le-calendar-controls">
       <Button variant="secondary" onClick={() => { setFrom(todayLocal()); setTo(addDays(todayLocal(), 7)) }}>{texts.calendar.today}</Button>
       <Button variant="ghost" icon="refresh-cw" disabled={!selected.length || refreshing} onClick={() => { void refresh(selected) }}>{texts.calendar.refresh}</Button>
-      <Link className="le-link" to="/accounts">{texts.calendar.manage}</Link>
+      <Link className="le-link" to="/settings/calendar">{texts.calendar.manage}</Link>
     </div>
     <div className="le-calendar-range">
       <TextField label={texts.calendar.from} type="date" value={from} onChange={e => { setFrom(e.target.value) }} />

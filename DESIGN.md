@@ -581,6 +581,22 @@ Quoted German labels in this section are UI text.
   later open ones put the same three actions in their own „Weitere Aktionen“ menu, completed and
   skipped ones offer „Wieder öffnen“.
 
+### 7.8 Accounts
+
+- „Konten“ holds mail accounts only; calendars live in Settings › Kalender, and „Kalender
+  verwalten“ in the calendar leads there. The bar carries „Alle abrufen“ (ghost) and the one primary
+  button „Konto verbinden“, which moves the focus to the provider choice: beside the list from
+  1024 px, below it otherwise.
+- A row shows the avatar in the account colour, name and address, the provider tag, a state line
+  („Stand 08:57“, the mail count, the connection) and „Weitere Aktionen“ with „Abrufen“ (disabled
+  with „Wird gerade abgerufen“ while it runs), „Umbenennen“, „Erneut anmelden“ and „Entfernen“
+  (with its dialog). An account that needs a new sign-in shows „Erneut anmelden“ as a secondary
+  button beside the menu and leaves it out of the menu. Below 640 px „Weitere Aktionen“ stays top
+  right; only a row with that button moves its actions below the content.
+- Provider limits wait in a closed disclosure inside the affected row („Was über den
+  Gmail-Connector geht“); a paused permission stays an open notice with „Mail-Aktionen erneut
+  erlauben“, because it asks for action.
+
 ## 8. Accessibility
 
 The quoted key label is UI text.
@@ -874,6 +890,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   (skills, outside access) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
+- „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
+  cannot take new appointments stay disabled and name the reason as their hint, and the save bar
+  commits the choice. Below it, „Verbundene Kalender“ lists the Google calendars and subscriptions
+  with „Kalender abonnieren“ and „Google Kalender verbinden“; „Aktivieren“/„Pausieren“, „Abrufen“,
+  „Adresse ersetzen“ and „Entfernen“ (with its dialog) act at once. A source's stand reads
+  „Stand 22:36“ on the same day and „Stand Gestern, 22:36“ before.
 - The library shows name, short preview, version and, if known, modification date. Create and edit
   open separate views (`/settings/prompts/new`, `/settings/prompts/$promptId`), including on desktop.
   These dedicated create/edit views (and `/settings/preferences/new`,

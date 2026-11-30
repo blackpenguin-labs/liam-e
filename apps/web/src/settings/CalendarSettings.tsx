@@ -4,14 +4,16 @@ import { calendarSettingsUpdate } from '../api/generated/sdk.gen'
 import type { CalendarSettingsOut } from '../api/generated/types.gen'
 import { calendarSettingsQuery, chatCalendarSourcesQuery } from '../api/queries'
 import { errorCode } from '../api/unwrap'
+import { CalendarSources } from '../calendar/CalendarSources'
 import { calendarTargetLabel } from '../calendar/state'
-import { Notice } from '../ds'
+import { Chip, Icon, Menu, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import './settings.css'
 
+// The default calendar collects its change for the save bar; the connected calendars below act at once.
 export function CalendarSettings() {
-  return <SettingsSaveScope><CalendarSettingsForm /></SettingsSaveScope>
+  return <><SettingsSaveScope><CalendarSettingsForm /></SettingsSaveScope><CalendarSources /></>
 }
 
 function CalendarSettingsForm() {
@@ -75,6 +77,13 @@ function CalendarSettingsForm() {
 
   useSettingsSlice('calendar-default', { dirty, canSave, busy: status === 'saving', save, discard })
 
+  function choose(nextId: string | null) {
+    if (!shown) return
+    if (settings.data && shown.version === settings.data.version && nextId === settings.data.default_source_id) setEdit(undefined)
+    else setEdit({ version: shown.version, default_source_id: nextId })
+    setStatus(undefined)
+  }
+
   const retry = { label: texts.settingsUi.reload, onClick: () => { void reload() } }
   return <section className="le-swipe" aria-labelledby="le-default-calendar">
     <h2 className="heading" id="le-default-calendar">{t.title}</h2>
@@ -82,22 +91,12 @@ function CalendarSettingsForm() {
     {settings.isError || sources.isError ? <Notice tone="danger" action={retry}>{texts.settingsUi.error}</Notice>
       : !shown || sources.isPending ? <p role="status">{texts.settingsUi.loading}</p>
       : <div className="le-swipe-fields">
-        <select className="le-input" aria-label={t.title} value={shown.default_source_id ?? ''}
-          disabled={status === 'conflict' || status === 'saving'} onChange={event => {
-            const nextId = event.target.value || null
-            if (settings.data && shown.version === settings.data.version && nextId === settings.data.default_source_id) {
-              setEdit(undefined)
-            } else {
-              setEdit({ version: shown.version, default_source_id: nextId })
-            }
-            setStatus(undefined)
-          }}>
-          <option value="">{t.clear}</option>
-          {missing && <option disabled value={shown.default_source_id!}>{t.missing}</option>}
-          {choices.map(source => <option value={source.id} key={source.id} disabled={source.chat_access !== 'writable'}>
-            {calendarTargetLabel(source, choices)}{source.chat_access !== 'writable' && ' · ' + t.reason[source.chat_access ?? 'unreadable']}
-          </option>)}
-        </select>
+        <Menu trigger={props => <Chip {...props} quiet disabled={status === 'conflict' || status === 'saving'} aria-labelledby="le-default-calendar">{selected ? calendarTargetLabel(selected, choices) : missing ? t.missing : t.clear}<Icon name="chevron-down" size="sm" /></Chip>}
+          items={[{ label: t.clear, checked: !shown.default_source_id, onSelect: () => choose(null) },
+            ...(missing ? [{ label: t.missing, checked: true, disabled: true, onSelect: () => {} }] : []),
+            ...choices.map(source => ({ label: calendarTargetLabel(source, choices), checked: shown.default_source_id === source.id,
+              disabled: source.chat_access !== 'writable', hint: source.chat_access !== 'writable' ? t.reason[source.chat_access ?? 'unreadable'] : undefined,
+              onSelect: () => choose(source.id) }))]} />
         {selected && selected.chat_access !== 'writable' && <Notice tone="info">{t.defaultUnavailable(selected.name, t.reason[selected.chat_access ?? 'unreadable'])}</Notice>}
         {!choices.some(source => source.chat_access === 'writable') && <Notice tone="info">{t.noWritable}</Notice>}
         {status === 'conflict' && <Notice tone="danger" action={retry}>{t.conflict}</Notice>}

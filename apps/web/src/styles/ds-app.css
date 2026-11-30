@@ -98,10 +98,15 @@
 .le-accounts-note { margin: var(--space-4) var(--space-1) 0; }
 .le-accounts-connect { flex: 1 1 400px; min-width: 0; max-width: 520px; background: var(--surface-soft); border-radius: var(--radius-lg); padding: calc(var(--space-4) + var(--space-1)); }
 .le-account-content { min-width: 0; flex: 1; }
+.le-account-limits { margin-top: var(--space-2); }
+.le-account-limits summary { width: fit-content; cursor: pointer; color: var(--ink-muted); font-size: var(--font-size-small); }
+.le-account-limits p { margin: var(--space-2) 0 0; color: var(--ink-muted); }
+@media (pointer: coarse) { .le-account-limits summary { min-height: var(--control-height-lg); align-content: center; } }
 .le-account-name, .le-account-address { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-account--placeholder span { display: block; background: var(--surface-soft); border-radius: var(--radius-sm); height: var(--space-5); flex: 1; }
 @media (max-width: 1023px) { .le-accounts-layout { display: block; } .le-accounts-connect { max-width: none; margin-top: var(--space-6); } }
-@media (max-width: 639px) { .le-account { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions { grid-column: 2; flex-direction: row; } }
+/* On phones only a visible button („Erneut anmelden“) moves the actions below the content; „Weitere Aktionen“ alone stays beside it. */
+@media (max-width: 639px) { .le-account:has(.le-account-actions .le-btn) { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions:has(.le-btn) { grid-column: 2; flex-direction: row; } }
 @media (pointer: coarse) { .le-accounts-refresh, .le-account-actions .le-btn, .le-account-rename .le-btn, .le-dialog-actions .le-btn, .le-connect-option, .le-connect-actions .le-btn { min-height: var(--control-height-lg); } .le-notice .le-link { display: inline-flex; align-items: center; min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
 .le-connect-options, .le-imap-form, .le-connect-detail { display: flex; flex-direction: column; gap: var(--space-3); }
 .le-connect-options { margin-top: var(--space-4); }

@@ -40,6 +40,11 @@ export function formatListDate(d: Date, now: Date, timeZone?: string, locale: Lo
   return calendarDay(d, timeZone, locale) === calendarDay(now, timeZone, locale) ? formatTime(d, timeZone, locale) : formatRelativeDay(d, now, timeZone, locale)
 }
 
+// The time of a stand (DESIGN.md §2.5): „22:36“ today, otherwise with its day („Gestern, 22:36“).
+export function formatStamp(d: Date, now: Date, timeZone?: string, locale: Locale = REFERENCE_LOCALE): string {
+  return calendarDay(d, timeZone, locale) === calendarDay(now, timeZone, locale) ? formatTime(d, timeZone, locale) : formatMailTime(d, now, timeZone, locale)
+}
+
 export function formatBytes(n: number, locale: Locale = REFERENCE_LOCALE): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'] // i18n-exempt
   let value = n, unit = 0

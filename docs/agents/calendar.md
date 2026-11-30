@@ -159,7 +159,9 @@ adapter execution.
 
 “Im Chat fragen” passes the selected instance as `context_occurrence_id`. Each new turn
 automatically includes all active, connected sources with read permission. The settings page
-`/settings/calendar` lets the owner choose or clear a writable default for new appointments.
+`/settings/calendar` lets the owner choose or clear a writable default for new appointments, and
+below it manages the connected sources (`calendar/CalendarSources.tsx`; until #218 this lived on
+`/accounts`).
 Updates require the displayed settings version. A removed or paused default remains identifiable
 as unavailable until the owner changes it. The owner can name another writable calendar in a
 request. A scheduling clarification keeps the resolved source and connection with the pending

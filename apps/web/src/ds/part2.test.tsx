@@ -187,7 +187,8 @@ test('account status reflects syncing and login errors', () => {
   const props = { onSync: () => {}, onReconnect: reconnect, onRename: () => {}, onRemove: () => {} }
   const { rerender } = render(<AccountCard account={account} {...props} />)
   expect(screen.getByText('Wird abgerufen …')).toBeTruthy()
-  expect((screen.getByRole('button', { name: 'Wird gerade abgerufen' }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  expect(screen.getByRole('menuitem', { name: /^Abrufen/u }).getAttribute('aria-disabled')).toBe('true')
   rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'auth_expired' }} {...props} />)
   expect(screen.getByText('Die Anmeldung ist abgelaufen. Melde dich noch mal beim Anbieter an.')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Erneut anmelden' }))

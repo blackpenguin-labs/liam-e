@@ -61,7 +61,7 @@ export function CalendarSources() {
     finally { setPending(current => current.filter(id => id !== source.id)) }
   }
   return <section id="calendar-sources" className="le-calendar-sources" aria-labelledby="calendar-sources-title">
-    <h2 className="heading" id="calendar-sources-title" tabIndex={-1} ref={heading}>{texts.calendar.title}</h2>
+    <h2 className="heading" id="calendar-sources-title" tabIndex={-1} ref={heading}>{texts.calendarSettings.sources}</h2>
     <div className="le-calendar-controls"><CalendarSetup /><Link to="/calendar" className="le-link le-calendar-back">{texts.calendar.back}</Link></div>
     {sources.isPending && <p role="status">{texts.calendar.loading}</p>}
     {sources.isError && <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice>}

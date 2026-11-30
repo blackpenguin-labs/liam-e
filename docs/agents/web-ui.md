@@ -7,7 +7,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `/` — chat start with greeting, account status, quick actions and composer; optionally with mail context.
 - `/chat/$conversationId` — conversation with history, replies and proposal cards.
 - `/mail` — inbox with list and filters; `/mail/$messageId` — opened mail with reading pane.
-- `/accounts` — account overview, connect, sign in again and remove.
+- `/accounts` — mail accounts only: overview, connect, fetch, sign in again, rename and remove ([DESIGN.md §7.8](../../DESIGN.md#78-accounts)).
 - `/tasks` and `/tasks/$taskId` — task list, manual creation and due dates with history.
 - `/calendar` and `/calendar/$occurrenceId` — calendar with month, week, day and list views (`view` and `date` as search parameters) and an opened occurrence, shown beside the calendar on desktop and wide screens and in its place otherwise ([calendar.md](calendar.md)).
 - `/settings` — the settings in four groups (Allgemein, Konten und Daten, Assistent, Zugriff und Datenschutz, #215). Below 1024 px it lists the areas and each area opens on its own with „Zurück“; from 1024 px a settings column sits beside the area and `/settings` opens `/settings/language`. `settingsGroups` in `apps/web/src/settings/sections.ts` is the single list of areas; add an area there only once its route exists ([DESIGN.md §9.7](../../DESIGN.md#97-templates-and-settings)).
@@ -18,7 +18,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `/settings/chat` — the mail accounts the chat may use ([chat.md](chat.md#chat-mail-access-80)).
 - `/settings/models` — „Modelle und Stimme“: default model for new conversations, voice-mode model, voices and speech pace; the last three share the `ui_settings` revision with `/settings/language`.
 - `/settings/tasks` — „Google Aufgaben“: the Google Tasks connection, the lists shown as a read-only source and the export list ([tasks.md](tasks.md#google-tasks-connection-and-read-only-source)).
-- `/settings/calendar` — choose or clear the writable default calendar for new appointments ([calendar.md](calendar.md#calendar-in-chat)).
+- `/settings/calendar` — choose or clear the writable default calendar for new appointments ([calendar.md](calendar.md#calendar-in-chat)), and below it the connected Google calendars and ICS subscriptions (`calendar/CalendarSources.tsx`).
 - `/settings/controls` — left and right swipe actions in the mail list (`none`, `archive`, `toggle_read` or `trash`), stored in `ui_settings`.
 - `/settings/access` — owner outside-access switch ("Zugriff von außen", #197), stored in `agent_access` ([agent-read-facade.md](agent-read-facade.md#agent-access-switch)).
 - `/settings/mcp` — mail accounts granted to external MCP clients (read-only inbox index, #36), with tool list, data-disclosure notice and revocation steps, stored in `mcp_settings` ([mcp.md](../mcp.md)).
