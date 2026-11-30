@@ -23,6 +23,11 @@ confirmed (`409 proposal_context_revoked`). The atomic claim is decisive: a revo
 thereafter does not undo an already accepted confirmation. The agent checks revocation immediately
 before each model call and tool and every ten deltas during streaming; a revoked stream is closed
 and reports `context_revoked`. For a history, associated contexts are loaded in one database query.
+A failed model call ends the turn with `model_access` when the model API answers 401, 402 or 403
+(a retry cannot help until access or credit is restored in the Mistral account; the web offers no
+retry) and with `model_unavailable` otherwise; `POST /api/v1/chat` answers both with 503. The log
+names only the exception class and HTTP status (`api.mail.chat_client.status_code`, shared with
+insights).
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
 

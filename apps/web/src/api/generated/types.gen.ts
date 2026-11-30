@@ -1509,12 +1509,15 @@ export type DoneEvent = {
 
 /**
  * ErrorEvent
+ *
+ * `model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until
+ * access or credit is restored in the Mistral account. `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
     /**
      * Event
      */

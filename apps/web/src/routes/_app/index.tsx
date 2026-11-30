@@ -7,7 +7,7 @@ import { CalendarReference, readableCalendar } from '../../chat/CalendarContext'
 import { ChatComposer } from '../../chat/Conversation'
 import { ModelMenu } from '../../chat/ModelMenu'
 import { ChatHeader } from '../../chat/ChatHeader'
-import { composerDraftKey, useChatSession, useTaskScope } from '../../chat/session'
+import { composerDraftKey, retryHelps, useChatSession, useTaskScope } from '../../chat/session'
 import { SKILL_REFUSALS } from '../../chat/transport'
 import { Button as ActionButton, IconButton, MailReference, Notice, QuickAction } from '../../ds'
 import { providerLabel } from '../../ds/providerLabel'
@@ -138,7 +138,7 @@ function Greeting() {
     {about && <h1 className="le-sr">{texts.mail.askInChat}</h1>}
     {(!about || turnError || summary.isError) && <div className="le-chat-messages le-chat-thread le-chat-start-scroll"><div className="le-chat-start">
       {!about && <h1 className="display le-greeting">{texts.chat.greetingFirst}<br /><span>{texts.chat.greetingSecond}</span></h1>}
-      {turnError && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : modelGone || skillGone ? undefined : state.errorCode === 'chat_account_not_granted' && search.chatAccount ? { label: texts.shell.newConversation, onClick: resetFocus } : { label: texts.chat.retry, onClick: () => { void retry() } }}>{texts.errors[state.errorCode ?? 'internal']}</Notice>}
+      {turnError && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : modelGone || skillGone || !retryHelps(state.errorCode) ? undefined : state.errorCode === 'chat_account_not_granted' && search.chatAccount ? { label: texts.shell.newConversation, onClick: resetFocus } : { label: texts.chat.retry, onClick: () => { void retry() } }}>{texts.errors[state.errorCode ?? 'internal']}</Notice>}
       {invalidFocusedAccount && <Notice tone="info" action={{ label: texts.shell.newConversation, onClick: resetFocus }}>{texts.errors.chat_account_not_granted}</Notice>}
       {summary.isPending && <p className="le-hint">{texts.chat.loadingSummary}</p>}
       {summary.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void summary.refetch() } }}>{texts.chat.summaryError}</Notice>}

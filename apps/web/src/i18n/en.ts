@@ -732,6 +732,7 @@ export const en = {
     ui_settings_invalid: 'Check the language or swipe action. Choose at least one setting to change.',
     request_failed: 'The request didn’t go through. Try again.',
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
+    model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_unknown: 'This model is no longer available. Choose another.',
     model_catalog_unavailable: 'The model list couldn’t be loaded. Try again in a moment.',
     aborted: 'The answer was interrupted.',

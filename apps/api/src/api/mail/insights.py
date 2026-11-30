@@ -11,7 +11,7 @@ from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 from pydantic import BaseModel, ValidationError, field_validator
-from api.mail.chat_client import mistral_client
+from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
 
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.agent_prompt import ENGLISH_TERMS_AND_FORMATS, TERMS_AND_FORMATS
@@ -27,18 +27,12 @@ BERLIN = ZoneInfo("Europe/Berlin")
 # That job, and every insight job that meets the pause, goes back into the queue until the pause ends
 # (InsightsPaused) without using up its retries. Any answer from the model clears the pause, from a
 # job or from an on-demand insight, which is never paused. A restart forgets it, like the body re-read
-# backoff in api.mail.sync.
-ACCESS_ERROR_STATUSES = frozenset({401, 402, 403})
+# backoff in api.mail.sync. ACCESS_ERROR_STATUSES and status_code live in api.mail.chat_client, which
+# chat turns share.
 ACCESS_PAUSE = timedelta(minutes=5)
 ACCESS_PAUSE_MAX = timedelta(hours=1)
 # Consecutive access errors and when job-driven insights may call the model again.
 _access_pause: dict[str, tuple[int, datetime]] = {}
-
-
-def status_code(error: BaseException) -> int | None:
-    """The HTTP status the SDK reports on an error answer, or None (timeouts, connection errors)."""
-    status = getattr(error, "status_code", None)
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
 def failure_codes(error: BaseException) -> tuple[str, str]:

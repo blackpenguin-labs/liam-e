@@ -645,6 +645,14 @@ test('an excluded mail cannot start a reply from the reader', async () => {
   expect(requests).toHaveLength(0)
 })
 
+test('refused model access in the reader explains itself without a retry', async () => {
+  setup()
+  globalThis.fetch = ((_url: unknown, _init: RequestInit) => Promise.resolve(new Response('event: error\ndata: {"event":"error","code":"model_access"}\n\n'))) as typeof fetch
+  fireEvent.click(await screen.findByRole('button', { name: 'Antwort entwerfen' }))
+  expect(await screen.findByText(de.errors.model_access)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+})
+
 test('reading Gmail Studio mail leaves UNREAD untouched and disables label actions', async () => {
   const { action } = setup({ unread: true, limited: true })
   const notice = 'Mail-Aktionen sind für dieses Gmail-Konto erst nach Prüfung der Verbindung verfügbar.'

@@ -8,6 +8,7 @@ import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Chip, Icon, Menu, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import type { LocalePreference } from '../i18n/locales'
+import { useHydrated } from '../shell/useHydrated'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import './settings.css'
 
@@ -23,10 +24,12 @@ export function LanguageSettings({ part = 'language' }: { part?: LanguageSetting
   const { texts } = useI18n()
   const client = useQueryClient()
   const query = useQuery(uiSettingsQuery())
-  if (!query.data) {
+  // The server renders the loading state; `AppLocale` may have cached the settings before this lazy view hydrates.
+  const hydrated = useHydrated()
+  if (!hydrated || !query.data) {
     return <section className="le-swipe" aria-labelledby="le-language-title">
       <h2 id="le-language-title" className="heading">{part === 'voice' ? texts.voiceModel.title : texts.language.title}</h2>
-      {query.isPending
+      {!hydrated || query.isPending
         ? <p role="status">{texts.settingsUi.loading}</p>
         : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{texts.settingsUi.error}</Notice>}
     </section>

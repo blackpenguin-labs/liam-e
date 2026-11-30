@@ -157,6 +157,21 @@ test('a failed start shows a retry that sends the same text', async () => {
   expect(requests.map(item => item.text)).toEqual(['Was steht drin?', 'Was steht drin?'])
 })
 
+test('refused model access on the start page explains itself without a retry', async () => {
+  setup()
+  const requests: unknown[] = []
+  globalThis.fetch = ((_url: unknown, init: RequestInit) => {
+    requests.push(init.body)
+    return Promise.resolve(new Response('event: error\ndata: {"event":"error","code":"model_access"}\n\n'))
+  }) as typeof fetch
+  const composer = await screen.findByPlaceholderText(de.chat.placeholder)
+  fireEvent.change(composer, { target: { value: 'Was steht drin?' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
+  expect((await screen.findByRole('alert')).textContent).toContain(de.errors.model_access)
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect(requests).toHaveLength(1)
+})
+
 const twoModels: ChatModelOut[] = [{ id: 'm', label: 'Standardmodell', group: 'general', description: 'Alltag', is_default: true }, { id: 'big', label: 'Großmodell', group: 'general', description: 'Gründlich', is_default: false }]
 
 test.each(['de', 'en'] as const)('model choices stay brief and pricing details open without changing the choice in %s', async locale => {

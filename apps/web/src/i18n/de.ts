@@ -722,6 +722,7 @@ export const de = {
     ui_settings_invalid: 'Prüfe die Sprache oder die Wischaktion. Gib mindestens eine Einstellung an.',
     request_failed: 'Die Anfrage hat nicht geklappt.',
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
+    model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_unknown: 'Dieses Modell gibt es nicht mehr. Wähle ein anderes.',
     model_catalog_unavailable: 'Die Modellliste konnte nicht geladen werden. Versuch es noch einmal.',
     aborted: 'Die Antwort ist abgebrochen.',
