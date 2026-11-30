@@ -15,13 +15,17 @@ const choices: LocalePreference[] = ['browser', 'de', 'en']
 type Pace = 'slow' | 'normal' | 'fast'
 const paces: Pace[] = ['slow', 'normal', 'fast']
 
-export function LanguageSettings() {
+// One `ui_settings` form in two views (#215): `language` holds the app language under Sprache,
+// `voice` the voice model, voices and pace under „Modelle und Stimme“. Each view saves only its fields.
+export type LanguageSettingsPart = 'language' | 'voice'
+
+export function LanguageSettings({ part = 'language' }: { part?: LanguageSettingsPart } = {}) {
   const { texts } = useI18n()
   const client = useQueryClient()
   const query = useQuery(uiSettingsQuery())
   if (!query.data) {
     return <section className="le-swipe" aria-labelledby="le-language-title">
-      <h2 id="le-language-title" className="heading">{texts.language.title}</h2>
+      <h2 id="le-language-title" className="heading">{part === 'voice' ? texts.voiceModel.title : texts.language.title}</h2>
       {query.isPending
         ? <p role="status">{texts.settingsUi.loading}</p>
         : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{texts.settingsUi.error}</Notice>}
@@ -29,6 +33,7 @@ export function LanguageSettings() {
   }
   return <SettingsSaveScope>
     <LanguageAndPaceForm
+      part={part}
       settings={query.data}
       reload={async () => {
         await client.refetchQueries({ queryKey: uiSettingsQuery().queryKey, exact: true }, { throwOnError: true })
@@ -38,11 +43,11 @@ export function LanguageSettings() {
   </SettingsSaveScope>
 }
 
-function LanguageAndPaceForm({ settings, reload }: { settings: UiSettingsOut; reload: () => Promise<UiSettingsOut> }) {
+function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSettingsPart; settings: UiSettingsOut; reload: () => Promise<UiSettingsOut> }) {
   const { texts, locale: displayLocale } = useI18n()
   const client = useQueryClient()
-  const catalogue = useQuery(modelsQuery())
-  const voices = useQuery({ queryKey: ['audio', 'voices'], queryFn: () => unwrap(audioVoicesList({ throwOnError: true })) })
+  const catalogue = useQuery({ ...modelsQuery(), enabled: part === 'voice' })
+  const voices = useQuery({ queryKey: ['audio', 'voices'], queryFn: () => unwrap(audioVoicesList({ throwOnError: true })), enabled: part === 'voice' })
   const [voiceDe, setVoiceDe] = useState<string | null>(settings.voice_de ?? null)
   const [voiceEn, setVoiceEn] = useState<string | null>(settings.voice_en ?? null)
   const [previewBusy, setPreviewBusy] = useState(false)
@@ -167,29 +172,29 @@ function LanguageAndPaceForm({ settings, reload }: { settings: UiSettingsOut; re
     } catch { if (!controller.signal.aborted) setPreviewError(true) } finally { if (!controller.signal.aborted) setPreviewBusy(false) }
   }
 
-  useSettingsSlice('ui-language', { dirty, canSave, busy, save, discard })
+  useSettingsSlice(`ui-${part}`, { dirty, canSave, busy, save, discard })
 
+  if (part === 'language') return <section className="le-swipe" aria-labelledby="le-language-title">
+    <h2 id="le-language-title" className="heading">{texts.language.title}</h2>
+    <p className="le-swipe-intro">{texts.language.description}</p>
+    <Menu
+      trigger={props => <Chip {...props} quiet disabled={busy} aria-labelledby="le-language-title le-language-choice"><span id="le-language-choice">{texts.language.options[locale]}</span><Icon name="chevron-down" size="sm" /></Chip>}
+      items={choices.map(preference => ({
+        label: texts.language.options[preference],
+        checked: preference === locale,
+        onSelect: () => {
+          setLocale(preference)
+          setOutcome(undefined)
+        },
+      }))}
+    />
+    {outcome === 'saved' && touchedFields.locale && <Notice tone="success">{texts.language.success}</Notice>}
+    {outcome === 'error' && touchedFields.locale && <Notice tone="danger">{texts.settingsUi.saveError}</Notice>}
+    {outcome === 'conflict' && touchedFields.locale && <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: discard }}>
+      {texts.language.conflict(texts.language.options[settings.locale ?? 'browser'])}
+    </Notice>}
+  </section>
   return <>
-    <section className="le-swipe" aria-labelledby="le-language-title">
-      <h2 id="le-language-title" className="heading">{texts.language.title}</h2>
-      <p className="le-swipe-intro">{texts.language.description}</p>
-      <Menu
-        trigger={props => <Chip {...props} quiet disabled={busy} aria-labelledby="le-language-title le-language-choice"><span id="le-language-choice">{texts.language.options[locale]}</span><Icon name="chevron-down" size="sm" /></Chip>}
-        items={choices.map(preference => ({
-          label: texts.language.options[preference],
-          checked: preference === locale,
-          onSelect: () => {
-            setLocale(preference)
-            setOutcome(undefined)
-          },
-        }))}
-      />
-      {outcome === 'saved' && touchedFields.locale && <Notice tone="success">{texts.language.success}</Notice>}
-      {outcome === 'error' && touchedFields.locale && <Notice tone="danger">{texts.settingsUi.saveError}</Notice>}
-      {outcome === 'conflict' && touchedFields.locale && <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: discard }}>
-        {texts.language.conflict(texts.language.options[settings.locale ?? 'browser'])}
-      </Notice>}
-    </section>
     <section className="le-swipe" aria-labelledby="le-voice-model-title">
       <h2 id="le-voice-model-title" className="heading">{texts.voiceModel.title}</h2>
       <p className="le-swipe-intro">{texts.voiceModel.description}</p>

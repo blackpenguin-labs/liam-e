@@ -9,7 +9,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { formatListDate } from '../i18n/format'
 import { I18nProvider } from '../i18n/I18n'
-import { settingsSections } from '../prompts/Settings'
+import { settingsGroups } from './sections'
 import { AgentAccess } from './AgentAccess'
 import { AGENT_ACCESS_POLL_MS, agentAccessQuery } from './agentAccessApi'
 import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
@@ -107,14 +107,12 @@ afterEach(() => {
   api.setConfig(config)
 })
 
-test('settingsSections lists /settings/access directly after /settings/controls', () => {
-  const deSections = settingsSections(de)
-  const controlsIndex = deSections.findIndex(section => section.to === '/settings/controls')
-  expect(controlsIndex).toBeGreaterThanOrEqual(0)
-  expect(deSections[controlsIndex + 1]).toEqual({ to: '/settings/access', label: de.agentAccess.section })
-
-  const enSections = settingsSections(en)
-  expect(enSections[controlsIndex + 1]).toEqual({ to: '/settings/access', label: en.agentAccess.section })
+test('settings navigation lists Zugriff von außen under Zugriff und Datenschutz in both languages', () => {
+  for (const texts of [de, en]) {
+    const privacy = settingsGroups(texts).find(group => group.id === 'privacy')
+    expect(privacy?.label).toBe(texts.settingsNav.groups.privacy)
+    expect(privacy?.items.some(item => item.to === '/settings/access' && item.label === texts.settingsNav.items.access.label)).toBe(true)
+  }
 })
 
 test('shows "Aus" by default with explanation, limits note, always-reachable off button, and no save bar', async () => {

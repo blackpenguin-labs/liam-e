@@ -40,7 +40,7 @@ afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(ori
 
 test('the controls section link is marked as the current page', async () => {
   setup('/settings/controls')
-  expect((await screen.findByRole('link', { name: 'Bedienung' })).getAttribute('aria-current')).toBe('page')
+  expect((await screen.findByRole('link', { name: de.settingsNav.items.controls.label })).getAttribute('aria-current')).toBe('page')
 })
 
 test('the loading state precedes the confirmed assignment', async () => {
@@ -498,7 +498,7 @@ test('leaving a settings page with unsaved changes warns and lets the owner stay
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'In den Papierkorb' }))
   expect(screen.getByRole('region', { name: de.settingsUi.unsaved })).toBeTruthy()
 
-  fireEvent.click(screen.getByRole('link', { name: 'Chat' }))
+  fireEvent.click(screen.getByRole('link', { name: de.settingsNav.items.chat.label }))
   const dialog = await screen.findByRole('dialog', { name: de.settingsUi.leaveTitle })
   expect(dialog.textContent).toContain(de.settingsUi.leaveDescription)
   expect(router.state.location.pathname).toBe('/settings/controls')
@@ -508,7 +508,7 @@ test('leaving a settings page with unsaved changes warns and lets the owner stay
   expect(router.state.location.pathname).toBe('/settings/controls')
   expect(screen.getByRole('button', { name: 'Nach links wischen' }).textContent).toContain('In den Papierkorb')
 
-  fireEvent.click(screen.getByRole('link', { name: 'Chat' }))
+  fireEvent.click(screen.getByRole('link', { name: de.settingsNav.items.chat.label }))
   await screen.findByRole('dialog', { name: de.settingsUi.leaveTitle })
   fireEvent.click(screen.getByRole('button', { name: de.settingsUi.discardAndLeave }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings/chat'))

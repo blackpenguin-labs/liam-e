@@ -24,7 +24,7 @@ export function Sidebar({ collapsed = false, hideBrand = false, onConversations,
     <NavItem to="/calendar" icon="clock" label={texts.calendar.title} tip={texts.calendar.tip} collapsed={collapsed} current={path.startsWith('/calendar')} />
     <NavItem to="/tasks" icon="check" label={texts.tasks.title} tip={texts.tasks.tip} collapsed={collapsed} current={path === '/tasks' || path.startsWith('/tasks/')} />
     <NavItem to="/accounts" icon="at-sign" label={texts.shell.accounts} tip={texts.shell.accountsTip} collapsed={collapsed} />
-    <NavItem to="/settings" icon="pencil" label={texts.prompts.settings} tip={texts.prompts.settingsTip} collapsed={collapsed} current={path.startsWith('/settings')} />
+    <NavItem to="/settings" icon="settings" label={texts.prompts.settings} tip={texts.prompts.settingsTip} collapsed={collapsed} current={path.startsWith('/settings')} />
     {collapsed ? <NavButton icon="messages-square" label={texts.shell.conversations} tip={texts.shell.conversationsTip} collapsed onClick={onConversations} /> :<div className="le-shell-conversations"><Conversations onNavigate={onNavigate} /></div>}
     <div className={`le-shell-status${collapsed ? ' le-shell-status--collapsed' : ''}`}>{!collapsed && data && <small className="le-muted le-shell-stand"><span className="le-dot le-dot--accent" aria-hidden="true" />{data.last_sync_at ? formatStand(count, new Date(data.last_sync_at), undefined, locale) : texts.shell.accountCount(count)}</small>}<ThemeMenu placement={collapsed ? 'up-start' : 'up-end'} /></div>
   </div>

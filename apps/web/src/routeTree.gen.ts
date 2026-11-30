@@ -31,6 +31,7 @@ import { Route as AppSettingsControlsIndexRouteImport } from './routes/_app/sett
 import { Route as AppSettingsFoldersIndexRouteImport } from './routes/_app/settings/folders/index'
 import { Route as AppSettingsLanguageIndexRouteImport } from './routes/_app/settings/language/index'
 import { Route as AppSettingsMcpIndexRouteImport } from './routes/_app/settings/mcp/index'
+import { Route as AppSettingsModelsIndexRouteImport } from './routes/_app/settings/models/index'
 import { Route as AppSettingsPreferencesIndexRouteImport } from './routes/_app/settings/preferences/index'
 import { Route as AppSettingsPreferencesPreferenceIdRouteImport } from './routes/_app/settings/preferences/$preferenceId'
 import { Route as AppSettingsPreferencesNewRouteImport } from './routes/_app/settings/preferences/new'
@@ -153,6 +154,11 @@ const AppSettingsMcpIndexRoute = AppSettingsMcpIndexRouteImport.update({
   path: '/mcp/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsModelsIndexRoute = AppSettingsModelsIndexRouteImport.update({
+  id: '/models/',
+  path: '/models/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsPreferencesIndexRoute =
   AppSettingsPreferencesIndexRouteImport.update({
     id: '/preferences/',
@@ -229,6 +235,7 @@ export interface FileRoutesByFullPath {
   '/settings/folders/': typeof AppSettingsFoldersIndexRoute
   '/settings/language/': typeof AppSettingsLanguageIndexRoute
   '/settings/mcp/': typeof AppSettingsMcpIndexRoute
+  '/settings/models/': typeof AppSettingsModelsIndexRoute
   '/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
@@ -258,6 +265,7 @@ export interface FileRoutesByTo {
   '/settings/folders': typeof AppSettingsFoldersIndexRoute
   '/settings/language': typeof AppSettingsLanguageIndexRoute
   '/settings/mcp': typeof AppSettingsMcpIndexRoute
+  '/settings/models': typeof AppSettingsModelsIndexRoute
   '/settings/preferences': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
@@ -292,6 +300,7 @@ export interface FileRoutesById {
   '/_app/settings/folders/': typeof AppSettingsFoldersIndexRoute
   '/_app/settings/language/': typeof AppSettingsLanguageIndexRoute
   '/_app/settings/mcp/': typeof AppSettingsMcpIndexRoute
+  '/_app/settings/models/': typeof AppSettingsModelsIndexRoute
   '/_app/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
@@ -326,6 +335,7 @@ export interface FileRouteTypes {
     | '/settings/folders/'
     | '/settings/language/'
     | '/settings/mcp/'
+    | '/settings/models/'
     | '/settings/preferences/'
     | '/settings/prompts/'
     | '/settings/rules/'
@@ -355,6 +365,7 @@ export interface FileRouteTypes {
     | '/settings/folders'
     | '/settings/language'
     | '/settings/mcp'
+    | '/settings/models'
     | '/settings/preferences'
     | '/settings/prompts'
     | '/settings/rules'
@@ -388,6 +399,7 @@ export interface FileRouteTypes {
     | '/_app/settings/folders/'
     | '/_app/settings/language/'
     | '/_app/settings/mcp/'
+    | '/_app/settings/models/'
     | '/_app/settings/preferences/'
     | '/_app/settings/prompts/'
     | '/_app/settings/rules/'
@@ -556,6 +568,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsMcpIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/models/': {
+      id: '/_app/settings/models/'
+      path: '/models'
+      fullPath: '/settings/models/'
+      preLoaderRoute: typeof AppSettingsModelsIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/preferences/': {
       id: '/_app/settings/preferences/'
       path: '/preferences'
@@ -662,6 +681,7 @@ interface AppSettingsRouteChildren {
   AppSettingsFoldersIndexRoute: typeof AppSettingsFoldersIndexRoute
   AppSettingsLanguageIndexRoute: typeof AppSettingsLanguageIndexRoute
   AppSettingsMcpIndexRoute: typeof AppSettingsMcpIndexRoute
+  AppSettingsModelsIndexRoute: typeof AppSettingsModelsIndexRoute
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
   AppSettingsRulesIndexRoute: typeof AppSettingsRulesIndexRoute
@@ -683,6 +703,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsFoldersIndexRoute: AppSettingsFoldersIndexRoute,
   AppSettingsLanguageIndexRoute: AppSettingsLanguageIndexRoute,
   AppSettingsMcpIndexRoute: AppSettingsMcpIndexRoute,
+  AppSettingsModelsIndexRoute: AppSettingsModelsIndexRoute,
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
   AppSettingsRulesIndexRoute: AppSettingsRulesIndexRoute,

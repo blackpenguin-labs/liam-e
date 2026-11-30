@@ -1,4 +1,4 @@
-import { createFileRoute, Outlet, useLocation, useParams } from '@tanstack/react-router'
+import { createFileRoute, Outlet, useLocation, useNavigate, useParams } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { mailSyncAll } from '../api/generated/sdk.gen'
@@ -10,6 +10,7 @@ import { MobileHeader, MobileModelSlot } from '../shell/MobileHeader'
 import { useBreakpoint } from '../shell/useBreakpoint'
 import { ChatSessionProvider } from '../chat/session'
 import { foldersQuery } from '../settings/mailQueries'
+import { settingsLocation } from '../settings/sections'
 
 let started = false
 export function resetShellSyncForTest() { started = false }
@@ -17,6 +18,7 @@ export function Shell() {
   const { texts } = useI18n()
   const breakpoint = useBreakpoint()
   const [open, setOpen] = useState(false)
+  const navigate = useNavigate()
   const [modelSlot, setModelSlot] = useState<HTMLSpanElement | null>(null)
   const client = useQueryClient()
   const { data: summary } = useQuery(summaryQuery())
@@ -45,7 +47,8 @@ export function Shell() {
   const mobile = breakpoint === 'mobile', tablet = breakpoint === 'tablet'
   const destinations = useQuery({ ...foldersQuery(), enabled: mobile && path === '/mail' && Boolean(search.app_folder || search.app_label) })
   const destination = destinations.data?.find(row => row.id === (search.app_folder ?? search.app_label))
-  const title = path.startsWith('/calendar') ? texts.calendar.title : path.startsWith('/settings') ? texts.prompts.settings : path.startsWith('/mail') ? destination ? `${destination.kind === 'folder' ? texts.mailFiling.folder : texts.mailFiling.label}: ${destination.name}` : texts.shell.inbox : path.startsWith('/accounts') ? texts.shell.accounts : path.startsWith('/tasks') ? texts.tasks.title : texts.shell.chat
-  return <ChatSessionProvider><MobileModelSlot value={mobile ? modelSlot : null}><AppShell sidebar={mobile ? null : <Sidebar collapsed={tablet} onConversations={() => setOpen(true)} />} header={mobile && !(path.startsWith('/mail/') && path !== '/mail/') ? <MobileHeader title={title} conversationId={conversationId} onMenu={() => setOpen(true)} modelSlotRef={path === '/' || conversationId ? setModelSlot : undefined} /> : undefined}><div key={path === '/' || path.startsWith('/chat/') ? 'chat' : path.startsWith('/mail') ? 'mail' : path.startsWith('/calendar') ? 'calendar' : path} className="le-page-fade"><Outlet /></div></AppShell></MobileModelSlot><Drawer open={open} onClose={() => setOpen(false)} label={mobile ? texts.shell.menu : texts.shell.conversations}><div className="le-brand le-drawer-brand"><BrandMark /><span className="le-grow">{texts.assistant.name}</span><IconButton icon="x" label={texts.shell.closeMenu} onClick={() => setOpen(false)} /></div>{mobile ? <Sidebar hideBrand onNavigate={() => setOpen(false)} /> : <Conversations onNavigate={() => setOpen(false)} />}</Drawer></ChatSessionProvider>
+  const settingsAt = path.startsWith('/settings') ? settingsLocation(path, texts) : undefined
+  const title = path.startsWith('/calendar') ? texts.calendar.title : path.startsWith('/settings') ? settingsAt?.item.label ?? texts.prompts.settings : path.startsWith('/mail') ? destination ? `${destination.kind === 'folder' ? texts.mailFiling.folder : texts.mailFiling.label}: ${destination.name}` : texts.shell.inbox : path.startsWith('/accounts') ? texts.shell.accounts : path.startsWith('/tasks') ? texts.tasks.title : texts.shell.chat
+  return <ChatSessionProvider><MobileModelSlot value={mobile ? modelSlot : null}><AppShell sidebar={mobile ? null : <Sidebar collapsed={tablet} onConversations={() => setOpen(true)} />} header={mobile && !(path.startsWith('/mail/') && path !== '/mail/') ? <MobileHeader title={title} conversationId={conversationId} onMenu={() => setOpen(true)} onBack={settingsAt ? () => { void navigate({ to: settingsAt.back }) } : undefined} modelSlotRef={path === '/' || conversationId ? setModelSlot : undefined} /> : undefined}><div key={path === '/' || path.startsWith('/chat/') ? 'chat' : path.startsWith('/mail') ? 'mail' : path.startsWith('/calendar') ? 'calendar' : path} className="le-page-fade"><Outlet /></div></AppShell></MobileModelSlot><Drawer open={open} onClose={() => setOpen(false)} label={mobile ? texts.shell.menu : texts.shell.conversations}><div className="le-brand le-drawer-brand"><BrandMark /><span className="le-grow">{texts.assistant.name}</span><IconButton icon="x" label={texts.shell.closeMenu} onClick={() => setOpen(false)} /></div>{mobile ? <Sidebar hideBrand onNavigate={() => setOpen(false)} /> : <Conversations onNavigate={() => setOpen(false)} />}</Drawer></ChatSessionProvider>
 }
 export const Route = createFileRoute('/_app')({ component: Shell })

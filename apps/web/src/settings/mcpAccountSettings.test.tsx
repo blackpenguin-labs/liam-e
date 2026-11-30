@@ -110,8 +110,8 @@ afterEach(() => {
 })
 
 test('settings navigation registers /settings/mcp in both languages', () => {
-  expect(settingsSections(de).some(section => section.to === '/settings/mcp' && section.label === de.mcpAccounts.section)).toBe(true)
-  expect(settingsSections(en).some(section => section.to === '/settings/mcp' && section.label === en.mcpAccounts.section)).toBe(true)
+  expect(settingsSections(de).some(section => section.to === '/settings/mcp' && section.label === de.settingsNav.items.mcp.label)).toBe(true)
+  expect(settingsSections(en).some(section => section.to === '/settings/mcp' && section.label === en.settingsNav.items.mcp.label)).toBe(true)
 })
 
 test('explains the four read-only tools, inactive status, data leaving liam-e, the session rule, and revocation', async () => {

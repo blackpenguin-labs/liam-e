@@ -63,3 +63,25 @@ test('the phone plus carries state from a conversation path in any spelling', as
   const start = await screen.findByTestId('start')
   expect(start.dataset.draft).toBe('Noch offen')
 })
+
+// #215: a settings area shows „Zurück“ in place of the menu button and its own title.
+test('in a settings area the phone header goes back to the settings list', async () => {
+  width = 375
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: summary })) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(['summary'], summary)
+  client.setQueryData(['conversations'], conversations)
+  const root = createRootRoute({ component: Shell })
+  const settings = createRoute({ getParentRoute: () => root, path: '/settings', component: () => <p>Liste</p> })
+  const controls = createRoute({ getParentRoute: () => root, path: '/settings/controls', component: () => <p>Wischen</p> })
+  const router = createRouter({ routeTree: root.addChildren([settings, controls]), history: createMemoryHistory({ initialEntries: ['/settings/controls'] }) })
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
+  expect(await screen.findByText('Wischen')).toBeTruthy()
+  expect(screen.getByText('Wischgesten')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Menü öffnen' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Zurück' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings'))
+  expect(await screen.findByRole('button', { name: 'Menü öffnen' })).toBeTruthy()
+  expect(screen.getByText('Einstellungen')).toBeTruthy()
+})

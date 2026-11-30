@@ -336,7 +336,12 @@ Quoted German labels and the German icon names in this section are UI text.
   Frist · `paperclip` Anhang · `check`, `circle-alert`, `info` in notices · `menu` Menü
   öffnen · `x` Schließen · `arrow-left` Zurück · `plus` Neue Unterhaltung · `search` Suchen
   · `chevron-down` Auswahl · `list-checks` Auswählen · `link` Connector · `key-round` Anmeldung beim Anbieter ·
-  `sun-moon` Darstellung; `check` also marks the selected row in a menu.
+  `sun-moon` Darstellung · `settings` Einstellungen · `chevron-right` öffnet einen Bereich; `check` also marks the
+  selected row in a menu.
+- **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
+  `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
+  `sliders-horizontal` Modelle und Stimme · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
+  Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen · `link` Mailkonten für MCP.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
   stroke whose hyphen runs into the crossbar of a lowercase e. `BrandMark` (class `le-mark`)
   draws it in `on-accent` on the `accent` circle beside the name in the sidebar and the drawer.
@@ -346,7 +351,7 @@ Quoted German labels and the German icon names in this section are UI text.
 - **Components** (classes `le-*`, description and preview in the design system): BrandMark, Button,
   IconButton, Chip (with tag, badge, dot), Tooltip, Notice, AppShell, NavItem, Menu, QuickAction,
   Composer, ChatMessage, MailReference, ConfirmCard, MailRow, Avatar, TextField, AccountCard,
-  Drawer and NavButton (navigation item opening a drawer, „Unterhaltungen“ on tablet). In the app
+  Switch, Drawer and NavButton (navigation item opening a drawer, „Unterhaltungen“ on tablet). In the app
   they live under `apps/web/src/ds/` with the same names. Screens under `src/routes/` and app-wide
   error and notice pages (`src/root-screens/de.tsx`: new version, error, page not found) do not
   build their own controls from raw `<button>` or `<input>` and do not use Tailwind sizes;
@@ -369,6 +374,12 @@ Quoted German labels and the German icon names in this section are UI text.
     the keyboard shortcut in parentheses to the tooltip.
   - Chip pressed (`aria-pressed`, active filter) and `quiet` (without border on `surface-soft`,
     for selection chips such as account and model).
+  - Switch (`role="switch"`, `aria-checked`): an on/off setting with its label on the left (the
+    label toggles it too), an optional description and a `hint` that explains a disabled switch.
+    The thumb's position and the `accent` track both show „an“; off is `line-strong`. The track is
+    42 × 26 px, its hit area 44 px tall with a coarse pointer. In a collect-then-save view a switch
+    changes the draft and the save bar commits it; elsewhere the view applies it at once and says
+    so. A switch never stands in for a command („Senden“, „Löschen“); those stay buttons.
   - Notice `info`, `success`, `danger`, optionally with an action as a link or a trailing
     control. The icon and trailing control stay beside the first line. Wrapped lines align
     with the start of the text. Inbox permission guidance stays visible until dismissed;
@@ -445,7 +456,9 @@ Quoted German labels in this section are UI text.
   („Posteingang, 47 ungelesen“).
 - `mobile`: the main surface fills the screen without frame, rounding or shadow. Header with menu
   button left, title and „Neue Unterhaltung“ right; in an open mail (`/mail/<id>`) it replaces
-  the mail bar with „Zurück“. The menu opens a drawer with navigation and conversations, with
+  the mail bar with „Zurück“. In a settings area „Zurück“ (`arrow-left`) takes the menu button's
+  place and the title names the area; it leads to the settings list, from an editor to its area
+  (§9.7). The menu opens a drawer with navigation and conversations, with
   dimmed background. No bottom navigation bar: the composer belongs at the bottom edge.
 - The drawer is 308 px wide, at most `100vw - 48px`, with 12 px padding, 24 px rounding on the
   right and `shadow-overlay`; a close button sits in the brand row.
@@ -790,15 +803,31 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   Destination choices and tags use locale-aware name order within each kind, ignoring case and
   accents and comparing digit runs numerically; fixed commands stay first. Rule rows sort by name and display the stored execution
   priority, which is independent of their visual order.
-- „Einstellungen“ is accessible in sidebar, toolbar and mobile drawer. `/settings` shows the template
-  library, as does `/settings/prompts`. Further completed areas can be added to `settingsSections`;
-  there are no empty landing pages. The current area is marked in section navigation like the current
-  sidebar entry.
+- „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
+  four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
+  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Vorlagen, Skills,
+  Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen, Mailkonten
+  für MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
+  are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
+  „Darstellung“ menu in the shell; there is no separate settings area for them.
+- Below 1024 px `/settings` is a grouped list: a caption per group, one `surface-soft` block per group
+  and rows of at least 56 px with icon, name, a one-line description that ends with an ellipsis and
+  `chevron-right`. An area opens on its own: on phones the header carries „Zurück“ and the area's name
+  (§7.3), on tablets the page starts with a ghost „Zurück“ and the name as title. Editors go back to
+  their area.
+- From 1024 px the main surface holds a settings column (15 rem: „Einstellungen“, the group captions
+  and one pill per area) beside the area's pane (at most 45 rem). The current area, editors included,
+  carries `accent-soft` with `accent` text and is never filled, so the filled sidebar entry stays the
+  only fill and no entry looks like a primary button. `/settings` opens Sprache.
 - Direct settings sections (`/settings/chat`, `/settings/calendar`, `/settings/controls`,
-  `/settings/preferences` personalization toggles, `/settings/language` including speech speed) do not
-  render per-setting save buttons. Instead, unsaved changes are detected across the active settings
-  view and surfaced in a global sticky bar („Ungespeicherte Änderungen“ / “Unsaved changes”) with
-  „Auswahl speichern“ (“Save choices”) and „Verwerfen“ (“Discard”). Existing endpoint revision and
+  `/settings/preferences` personalization toggles, `/settings/language`, `/settings/models` with the
+  default model, voice model, voices and speech speed) do not render per-setting save buttons.
+  Instead, unsaved changes are detected across the active settings view and surfaced in a global bar
+  („Ungespeicherte Änderungen“ / “Unsaved changes”) with „Auswahl speichern“ (“Save choices”) and
+  „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
+  fixed above the safe area with both buttons side by side, and the page keeps room below its
+  content; from 640 px it sticks to the bottom of the pane. Views that apply a change at once
+  (skills, outside access) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
 - The library shows name, short preview, version and, if known, modification date. Create and edit
