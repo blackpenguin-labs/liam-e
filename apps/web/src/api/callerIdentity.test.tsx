@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { QueryClient, QueryClientProvider, useQuery, type Query } from '@tanstack/react-query'
+import { environmentManager, QueryClient, QueryClientProvider, useQuery, type Query } from '@tanstack/react-query'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { ChatStreamError, streamChatTurn } from '../chat/transport'
 import { de } from '../i18n/de'
@@ -138,6 +138,22 @@ describe('retries', () => {
       retryDelay: 1,
     })).rejects.toBeInstanceOf(ApiError)
     expect(seen).toHaveLength(1)
+  })
+
+  test('server rendering never retries a read, as TanStack Query\'s own default', async () => {
+    environmentManager.setIsServer(() => true)
+    try {
+      const queryClient = createQueryClient()
+      const { client, seen } = apiClient(() => Response.json({ detail: 'request_failed' }, { status: 500 }))
+      await expect(queryClient.fetchQuery({
+        queryKey: ['probe-server'],
+        queryFn: () => unwrap(client.get({ url: '/api/v1/mail/summary', throwOnError: true })),
+        retryDelay: 1,
+      })).rejects.toBeDefined()
+      expect(seen).toHaveLength(1)
+    } finally {
+      environmentManager.setIsServer(() => false)
+    }
   })
 
   test('the app\'s queries still retry other failures', async () => {
