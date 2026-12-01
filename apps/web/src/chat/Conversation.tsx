@@ -282,7 +282,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
         <TaskScopeSelector conversationId={conversationId} contextMail={contextMail} disabled={busy || audioDraftLocked} />
       </>}
       audioControls={<><LiveVoice conversationId={conversationId} contextKey={liveVoiceContext} disabled={busy || !ready || !tasks.ready || audioDraftLocked} registerStop={registerVoiceStop} onStart={onRecordingStart} onActiveChange={onVoiceActiveChange}
-        stopChat={stop} send={(text, voiceAudio, sttElapsedMs, targetConversationId, onConversationId) => {
+        stopChat={stop} send={(text, voiceAudio, sttElapsedMs, targetConversationId, onConversationId, onError) => {
           const currentConversationId = targetConversationId ?? conversationId
           const skillEntry = (currentConversationId ? selectedSkills[currentConversationId] : undefined) ?? activeSkillEntry
           if (!currentConversationId) onSend?.()
@@ -298,7 +298,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
             task_source_account_id: tasks.scope.account_id,
             ...(!currentConversationId ? { model, prompt_revision_id: promptRevisionId } : {}),
             ...(skillEntry ? { skill_id: skillEntry.skill.id, skill_revision_id: skillEntry.skill.revision_id } : {}),
-          }, { preserveDraft: true, voiceAudio, onConversationCreated: onConversationId })
+          }, { preserveDraft: true, voiceAudio, onConversationCreated: onConversationId, onError })
         }} />
         {stt && format && <AudioRecorder key={voiceContext} format={format}
         limits={stt.app_limits} disabled={busy || !ready || !tasks.ready}

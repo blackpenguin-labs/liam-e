@@ -45,6 +45,11 @@ class VoiceRevoked(Exception):
     pass
 
 
+class VoiceChatEnded(VoiceRevoked):
+    """The chat already sent this turn's last event (its error or a stopped reply), so the bridge
+    stops like a revocation but must not add `context_revoked` after it (#225)."""
+
+
 class VoiceProviderFailure(Exception):
     """A failure of a provider operation, rather than local delivery or validation."""
 
@@ -87,12 +92,12 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             if event.event == 'error':
                 chat_finished = True
                 await send(event.model_dump(mode='json'))
-                raise VoiceRevoked()
+                raise VoiceChatEnded()
             if event.event == 'done':
                 chat_finished = True
                 if event.stopped:
                     await send(event.model_dump(mode='json'))
-                    raise VoiceRevoked()
+                    raise VoiceChatEnded()
                 done = event
                 await send({'event': 'voice_text_done', 'conversation_id': event.conversation_id, 'message_id': event.message_id})
                 if buffer.strip():
@@ -233,6 +238,8 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
         finished, _ = await asyncio.wait({completion, tasks[2], tasks[3]}, return_when=asyncio.FIRST_COMPLETED)
         for task in finished:
             task.result()
+    except VoiceChatEnded:
+        pass
     except VoiceRevoked:
         with suppress(Exception):
             await send({'event': 'error', 'code': 'context_revoked'})

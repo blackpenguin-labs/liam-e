@@ -5,6 +5,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
@@ -40,6 +41,26 @@ logger = logging.getLogger(__name__)
 REVOCATION_DELTA_INTERVAL = 10
 VOICE_SELECTED_CATALOG_TIMEOUT = 10
 VOICE_CHAT_CATALOG_TIMEOUT = 2
+
+
+class _ModelCallFailed(Exception):
+    """The model call or its stream failed; the SDK's error is the ``__cause__``."""
+
+
+async def _model_deltas(client, kwargs: dict):
+    """Start the model's stream and yield the delta of each chunk.
+
+    Any failure of the call, of reading the stream or of a chunk without a delta is raised as
+    _ModelCallFailed. A turn maps only these to `model_access` or `model_unavailable` (#225); its own
+    steps around the call (tool schemas, the client, revocation checks) fail as `internal`.
+    """
+    try:
+        stream = await client.chat.stream_async(**kwargs)
+        async with stream:
+            async for event in stream:
+                yield event.data.choices[0].delta
+    except Exception as error:
+        raise _ModelCallFailed from error
 
 
 def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=None):
@@ -283,36 +304,34 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             calls = []
             calls_by_index = {}
             round_text = ''
-            model_started = None
+            # This turn's own steps: an error here reaches the outer handler as `internal`.
+            turn_tools = tools_for_context(ctx)
+            kwargs = {'model': model, 'messages': list(messages)}
+            if voice_response and reasoning_effort is not None:
+                kwargs['reasoning_effort'] = reasoning_effort
+            if turn_tools:
+                kwargs['tools'] = turn_tools
+            last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
+            if last and turn_tools: kwargs['tool_choice'] = 'none'
+            if client is None:
+                client = mistral_client()
+            if not await chat_context.is_live(snapshot.id):
+                if all_text: await save(True)
+                yield ErrorEvent(code='context_revoked')
+                return
+            if voice_metrics is not None:
+                voice_metrics.reasoning_effort = kwargs.get('reasoning_effort')
+            model_started = time.monotonic()
+            if voice_metrics is not None: voice_metrics.model_started = model_started
             try:
-                turn_tools = tools_for_context(ctx)
-                kwargs = {'model': model, 'messages': list(messages)}
-                if voice_response and reasoning_effort is not None:
-                    kwargs['reasoning_effort'] = reasoning_effort
-                if turn_tools:
-                    kwargs['tools'] = turn_tools
-                last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
-                if last and turn_tools: kwargs['tool_choice'] = 'none'
-                if client is None:
-                    client = mistral_client()
-                if not await chat_context.is_live(snapshot.id):
-                    if all_text: await save(True)
-                    yield ErrorEvent(code='context_revoked')
-                    return
-                if voice_metrics is not None:
-                    voice_metrics.reasoning_effort = kwargs.get('reasoning_effort')
-                model_started = time.monotonic()
-                if voice_metrics is not None: voice_metrics.model_started = model_started
-                stream = await client.chat.stream_async(**kwargs)
-                async with stream:
+                async with aclosing(_model_deltas(client, kwargs)) as deltas:
                     delta_count = 0
-                    async for event in stream:
+                    async for delta in deltas:
                         delta_count += 1
                         if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await chat_context.is_live(snapshot.id):
                             if all_text: await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
-                        delta = event.data.choices[0].delta
                         content = getattr(delta, 'content', None)
                         if isinstance(content, list):
                             if voice_metrics is not None:
@@ -343,8 +362,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 if isinstance(name, str) and name and not item['function']['name']: item['function']['name'] = name
                                 if isinstance(args, dict): args = json.dumps(args)
                                 if isinstance(args, str): item['function']['arguments'] += args
-            except (asyncio.CancelledError, GeneratorExit): raise
-            except Exception as error:
+            except _ModelCallFailed as failure:
+                error = failure.__cause__
                 # Class and status only: the error text may quote the provider's answer.
                 status = status_code(error)
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
@@ -353,7 +372,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 yield ErrorEvent(code='model_access' if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
                 return
             finally:
-                if model_started is not None and voice_metrics is not None:
+                if voice_metrics is not None:
                     voice_metrics.model_ms += (time.monotonic() - model_started) * 1000
                     voice_metrics.model_started = None
             if not calls:
