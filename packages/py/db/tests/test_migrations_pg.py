@@ -461,3 +461,23 @@ def test_google_task_export_downgrade_preserves_latest_claim_and_archives_attemp
     command.upgrade(config, "heads")
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM google_task_export")) == 0
     command.check(config)
+
+
+def test_audio_settings_migration_creates_an_empty_all_off_table_and_reverts(scratch: tuple[Config, str]) -> None:
+    """The audio switches start absent: no row, every column off, and the downgrade drops them again."""
+    config, url = scratch
+    command.upgrade(config, "2d8c225427e2")
+    assert asyncio.run(_scalar(url, "SELECT to_regclass('public.audio_settings')")) is None
+
+    command.upgrade(config, "heads")
+    assert asyncio.run(_scalar(url, "SELECT count(*) FROM audio_settings")) == 0
+    asyncio.run(_admin_on(url, "INSERT INTO audio_settings (owner_scope, revision) VALUES ('installation', 1)"))
+    assert asyncio.run(_scalar(
+        url, "SELECT voice_mode OR dictation OR read_aloud OR stt_probe IS NOT NULL OR tts_probe IS NOT NULL "
+             "OR upload_limit IS NOT NULL FROM audio_settings",
+    )) is False
+
+    command.downgrade(config, "2d8c225427e2")
+    assert asyncio.run(_scalar(url, "SELECT to_regclass('public.audio_settings')")) is None
+    command.upgrade(config, "heads")
+    assert asyncio.run(_scalar(url, "SELECT count(*) FROM audio_settings")) == 0
