@@ -67,7 +67,9 @@ row means off.
   needs the gateway's sign-in. It is a bearer secret like a session cookie, though: a
   workspace-key caller holding a stolen pass passes the gate as a user while the owner's tab keeps
   it fresh. A re-check that runs on one of that caller's requests, or a known key answer for its
-  token, revokes the pass, but a caller who sends rarely can avoid both. Taking the pass needs a
+  token, revokes the pass, but a caller who sends rarely can avoid both, a revocation lasts only
+  until the owner's next request registers the pass again, and a pause, which stops re-checks,
+  lets the pass ride its 15-minute grace. Taking the pass needs a
   position that already holds more: script in the app's origin or the browser, which can use the
   owner's own sign-in directly, or the gateway-to-app leg. The pass never leaves the tab's memory
   and the app's own origin, the app echoes no request header, and the pass is never logged. The
