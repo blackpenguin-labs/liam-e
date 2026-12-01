@@ -1,3 +1,4 @@
+import { callerPassHeaders, noteIfIdentityRefusal } from '../api/callerIdentity'
 import { apiBaseUrl } from '../api/client-config'
 import type { ChatEvent, ChatStreamRequest } from '../api/generated/types.gen'
 import { parseSse } from './sse'
@@ -21,8 +22,9 @@ const isAbort = (error: unknown): boolean =>
 
 export async function* streamChatTurn(body: ChatStreamRequest, signal: AbortSignal): AsyncIterable<ChatEvent> {
   try {
-    const response = await fetch(`${apiBaseUrl()}/api/v1/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' }, body: JSON.stringify(body), signal })
+    const response = await fetch(`${apiBaseUrl()}/api/v1/chat/stream`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...callerPassHeaders() }, body: JSON.stringify(body), signal })
     if (!response.ok) {
+      await noteIfIdentityRefusal(response)
       let detailCode: string | undefined
       try {
         const json = await response.json()

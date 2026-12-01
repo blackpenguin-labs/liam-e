@@ -562,6 +562,7 @@ export const en = {
     unread: n => plural(n, { zero: 'nothing unread', one: '# unread', other: '# unread' }),
     theme: 'Appearance', themeTip: 'Shows liam-e in light, dark, or your system’s appearance',
     themes: { light: 'Light', dark: 'Dark', system: 'Use system setting' },
+    identityPaused: 'Mistral can’t confirm your sign-in right now. liam-e will try again in a moment.',
   },
   audio: {
     liveStart: 'Start voice mode', liveStop: 'End voice mode', liveStarting: 'Starting microphone',

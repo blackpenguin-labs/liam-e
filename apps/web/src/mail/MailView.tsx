@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
+import { retryUnlessIdentityRefused } from '../api/callerIdentity'
 import type { MessagePageOut } from '../api/generated/types.gen'
 import { MessageNotFoundError, messageQuery, messagesInfiniteQuery, summaryQuery } from '../api/queries'
 import { retryHelps, useChatSession } from '../chat/session'
@@ -29,7 +30,7 @@ export function MailView({ id }: { id: string }) {
   const search = useSearch({ strict: false }) as InboxSearch
   const breakpoint = useBreakpoint(), coarse = useCoarsePointer()
   const split = breakpoint === 'desktop' || breakpoint === 'wide'
-  const message = useQuery({ ...messageQuery(id), retry: (count, error) => !(error instanceof MessageNotFoundError) && count < 2 })
+  const message = useQuery({ ...messageQuery(id), retry: retryUnlessIdentityRefused(2, error => !(error instanceof MessageNotFoundError)) })
   const summary = useQuery(summaryQuery())
   const destinations = useQuery(foldersQuery())
   const { run, checkCapacity, notify } = useMailActionsContext()

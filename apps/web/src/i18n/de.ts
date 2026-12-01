@@ -552,6 +552,7 @@ export const de = {
     unread: (n: number) => plural(n, { zero: 'nichts ungelesen', one: '# ungelesen', other: '# ungelesen' }),
     theme: 'Darstellung', themeTip: 'Zeigt liam-e hell, dunkel oder wie im System eingestellt',
     themes: { light: 'Hell', dark: 'Dunkel', system: 'Wie im System' },
+    identityPaused: 'Mistral kann deine Anmeldung gerade nicht bestätigen. liam-e versucht es gleich automatisch noch einmal.',
   },
   audio: {
     liveStart: 'Sprachmodus starten', liveStop: 'Sprachmodus beenden', liveStarting: 'Mikrofon wird gestartet',
