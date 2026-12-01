@@ -394,8 +394,10 @@ async def test_the_repr_and_logs_carry_no_token_or_id(app, who, clock, caplog):
 PASS_HEADERS = [(CALLER_PASS_HEADER.encode(), b"P" * 43)]
 
 
-async def test_without_allow_pass_a_fresh_pass_is_ignored(app, who):
-    """The owner check's call: a pass never stands in for the request's own token."""
+async def test_without_allow_pass_a_fresh_pass_is_ignored(app, who, caplog):
+    """The owner check's call: a pass never stands in for the request's own token, and it logs no
+    pass outcome."""
+    caplog.set_level(logging.INFO)
     _token("user-first-test-only")
     assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
     _token("user-second-test-only")
@@ -404,6 +406,7 @@ async def test_without_allow_pass_a_fresh_pass_is_ignored(app, who):
     _token("user-third-test-only")
     assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
     assert who.call_count == 2
+    assert caplog.text.count("caller_pass_outcome=") == 2
 
 
 async def test_a_shared_re_check_carries_over_only_a_user_verdict(app, who, clock):

@@ -41,7 +41,17 @@ request bearing it:
   token never applies to this one;
 - with ``allow_stale=True`` a failed re-check falls back to the pass's user verdict within the
   user grace (:data:`STALE_SECONDS`), after the token's own last answer, which wins;
-- the store is per app instance, bounded, keyed by a hash, and forgotten on restart.
+- the store is per app instance, bounded, keyed by a hash, and forgotten on restart;
+- every call with ``allow_pass`` that reaches a token logs ``caller_pass_outcome=<class>``:
+  ``absent`` (no header), ``malformed`` (ignored), ``accepted`` (the store held the pass and the
+  request ended as a user), ``rejected`` (the request ended as a key or a refusal) or ``unknown``
+  (anything else, such as a tab's first request). Counting the classes shows whether the header
+  crosses the gateway and how often the pass saves a lookup.
+
+The pass is a request header, not a cookie. In the recorded probes no cookie header reached the
+app from a signed-in browser session, although the gateway keeps that sign-in in a cookie, while
+headers the client sets, such as ``mcp-*`` and ``sec-ch-ua*``, did. No app cookie has been seen
+crossing the gateway in either direction.
 
 An owner check never passes ``allow_pass``: it always asks about the request's own token.
 
@@ -442,9 +452,39 @@ async def caller_identity(
 
     server_url, token = credentials.server_url, credentials.token
     cache = _cache_for(request)
-    key = _key(server_url, token)
-    pass_key = _pass_key(server_url, request.headers.get(CALLER_PASS_HEADER)) if allow_pass else None
+    raw_pass = request.headers.get(CALLER_PASS_HEADER) if allow_pass else None
+    pass_key = _pass_key(server_url, raw_pass)
     held = cache.pass_get(pass_key) if pass_key is not None else None
+    identity = await _decide(request, cache, server_url, token, pass_key, held, allow_stale=allow_stale)
+    if allow_pass:
+        _LOG.info("caller_pass_outcome=%s", _pass_outcome(raw_pass, pass_key, held, identity))
+    return identity
+
+
+def _pass_outcome(raw: str | None, pass_key: str | None, held: _Entry | None, identity: CallerIdentity) -> str:
+    """The class of the pass on one gate request, for counting in the logs; never its value."""
+    if raw is None:
+        return "absent"
+    if pass_key is None:
+        return "malformed"
+    if identity.kind in (CallerKind.API_KEY, CallerKind.REJECTED):
+        return "rejected"
+    if identity.kind is CallerKind.USER and held is not None:
+        return "accepted"
+    return "unknown"
+
+
+async def _decide(
+    request: HTTPConnection,
+    cache: _Cache,
+    server_url: str,
+    token: str,
+    pass_key: str | None,
+    held: _Entry | None,
+    *,
+    allow_stale: bool,
+) -> CallerIdentity:
+    key = _key(server_url, token)
     entry = cache.get(key)
     now = _now()
     # The token's own fresh answer comes first: a known key or refusal is never lifted by a pass.

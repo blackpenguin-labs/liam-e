@@ -261,6 +261,7 @@ def test_an_open_tab_keeps_working_through_a_429_within_the_user_grace(client, w
     # One re-check a pause: at most one call a minute while the Users API keeps answering 429.
     assert who.call_count - calls <= (STALE_SECONDS[CallerKind.USER] - USER_MINUTE) / 60 + 1
     assert "caller_identity=stale kind=user source=pass" in caplog.text
+    assert "caller_pass_outcome=accepted" in caplog.text
     clock[0] = 1000.0 + STALE_SECONDS[CallerKind.USER]
     assert client.get(READ, headers=_headers()).status_code == 503
 
@@ -363,6 +364,28 @@ def test_the_owner_check_never_accepts_a_pass(client, who, monkeypatch):
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "agent_access_owner_required"
     assert who.call_count == calls + 1
+
+
+def test_each_gate_request_logs_the_class_of_its_pass(client, who, clock, caplog):
+    """Counted on the test app, these classes show whether the header crosses the gateway and how
+    often the pass saves a lookup."""
+    caplog.set_level(logging.INFO)
+    assert client.get(READ, headers=_headers(None)).status_code == 200
+    assert client.get(READ, headers=_headers("short")).status_code == 200
+    assert client.get(READ, headers=_headers()).status_code == 200  # the tab's first request
+    assert client.get(READ, headers=_headers()).status_code == 200  # held: no lookup
+    assert client.get(READ, headers=_headers(OTHER_PASS, prefix="key")).status_code == 403
+    clock[0] += USER_MINUTE
+    assert client.get(READ, headers=_headers(prefix="refused")).status_code == 403
+    who.mock(return_value=httpx.Response(429))
+    _unavailable(client.get(READ, headers=_headers(OTHER_PASS)), "30")
+    outcomes = [
+        record.getMessage().removeprefix("caller_pass_outcome=")
+        for record in caplog.records
+        if record.getMessage().startswith("caller_pass_outcome=")
+    ]
+    assert outcomes == ["absent", "malformed", "unknown", "accepted", "rejected", "rejected", "unknown"]
+    assert who.call_count == 6
 
 
 def test_logs_carry_no_token_pass_hash_or_id(client, who, clock, caplog):

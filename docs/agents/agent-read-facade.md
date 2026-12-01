@@ -69,7 +69,13 @@ row means off.
   position that already holds more: script in the app's origin or the browser, which can use the
   owner's own sign-in directly, or the gateway-to-app leg. The pass never leaves the tab's memory
   and the app's own origin, the app echoes no request header, and the pass is never logged. The
-  owner check and `/api/mcp` never accept a pass.
+  owner check and `/api/mcp` never accept a pass. The pass is a header rather than a cookie: in
+  the recorded probes no cookie header reached the app from a signed-in browser, whose sign-in the
+  gateway keeps in a cookie, while client-set headers such as `mcp-*` and `sec-ch-ua*` did. No app
+  cookie has been seen crossing the gateway either way. Each gate request logs
+  `caller_pass_outcome=` `absent`, `malformed`, `unknown`, `accepted` or `rejected`, so counting
+  the lines on the test app shows whether the header arrives; if every line says `absent`, the
+  gateway drops it and the app is back to one lookup per request, with the pause in place.
 - **When the Users API is down.** A 429, a 5xx, a timeout or a transport error pauses every
   lookup of the app instance for the answer's `Retry-After` (30 s for a 429 without one, 10 s
   otherwise, at most 2 minutes); meanwhile the app does not call the Users API at all. The gate
