@@ -396,6 +396,10 @@ Quoted German labels and the German icon names in this section are UI text.
     scroll margin so the whole focus ring and the corners stay in view. A notice that takes
     the focus has no live role, so it is announced once. „Abbrechen“ discards any unsaved rule
     draft, in create mode too; switching „Regel aktiv“ away from its default is such a draft.
+  - Identity pause (`shell/IdentityPauseNotice.tsx`, #229): while the API cannot confirm the
+    sign-in, one `info` notice floats at the top centre over every page, never over the inbox
+    toast. It names the cause and says that liam-e tries again on its own, has no action, and
+    disappears when the pause ends; failed reads then reload. Changes are never repeated.
   - Segmented control (`le-segmented`, a named `role="group"` of ghost buttons with
     `aria-pressed`): one view out of two to four, such as the task status. The chosen segment is
     quiet in `accent-soft` with `accent` text, never filled like a primary button; segments are

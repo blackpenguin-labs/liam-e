@@ -53,15 +53,37 @@ row means off.
   one wait per token rather than one per request. The owner check (`api/owner_access.py`) uses
   the same lookup and never accepts a stale answer: without a fresh one, turning access on
   answers 503 `caller_identity_unavailable` like the gate, and the audio owner routes refuse.
-- **When the Users API is down.** The gate lets the token's last definite answer stand in, within
-  a grace period counted from that lookup: 15 minutes for a user, an hour for an API key or a
-  refusal. The stand-in keeps its kind, so a known key or refusal stays refused and never becomes
-  a user. Without such an answer the request fails closed: every method, reads included, gets 503
-  `caller_identity_unavailable` with `Retry-After: 5`, logged as
-  `agent_caller=unverified outcome=refused`. So the owner's browser keeps working through an
-  outage of up to 15 minutes, and a new token gets nothing until the lookup works again. A gateway
-  token on an app without a configured gateway counts as such a failed lookup, so a deployment
-  that lacks the gateway setting refuses every gateway request.
+- **Caller pass (#229).** The gateway forwards a new token on (almost) every request of one
+  browser session, so the token cache alone cost one Users API call per request and ran into the
+  Users API's rate limit on 1 Dec 2026. The web app therefore sends a random value per tab in
+  `x-liam-caller-pass` (32 bytes, in memory only, `apps/web/src/api/callerIdentity.ts`). The gate
+  accepts it only after a lookup for a request bearing it answered *user*, reuses that verdict
+  for 60 s, then looks up the next request bearing it again (concurrent ones share the lookup):
+  one Users API call a minute per tab. Any non-user answer for a request bearing the pass revokes
+  it; a token whose own answer is a key or a refusal is never lifted by a pass; an unknown or
+  malformed pass changes nothing. The pass is no credential on its own, since every request still
+  needs the gateway's sign-in. It is a bearer secret like a session cookie, though: a
+  workspace-key caller holding a stolen pass passes the gate as a user while the owner's tab keeps
+  it fresh. A re-check that runs on one of that caller's requests, or a known key answer for its
+  token, revokes the pass, but a caller who sends rarely can avoid both. Taking the pass needs a
+  position that already holds more: script in the app's origin or the browser, which can use the
+  owner's own sign-in directly, or the gateway-to-app leg. The pass never leaves the tab's memory
+  and the app's own origin, the app echoes no request header, and the pass is never logged. The
+  owner check and `/api/mcp` never accept a pass.
+- **When the Users API is down.** A 429, a 5xx, a timeout or a transport error pauses every
+  lookup of the app instance for the answer's `Retry-After` (30 s for a 429 without one, 10 s
+  otherwise, at most 2 minutes); meanwhile the app does not call the Users API at all. The gate
+  lets the token's last definite answer stand in, within a grace period counted from that lookup:
+  15 minutes for a user, an hour for an API key or a refusal; after that, the pass's user verdict
+  within 15 minutes of its last lookup. The stand-in keeps its kind, so a known key or refusal
+  stays refused and never becomes a user. Without such an answer the request fails closed: every
+  method, reads included, gets 503 `caller_identity_unavailable` with `Retry-After` set to the
+  rest of the pause (5 s without one), logged as `agent_caller=unverified outcome=refused`. So an
+  open tab keeps working through an outage of up to 15 minutes, and a new token without a known
+  pass gets nothing until the lookup works again. The web app does not retry that refusal, waits
+  for its `Retry-After`, shows one calm notice and then reloads the failed reads; it never repeats
+  a change on its own. A gateway token on an app without a configured gateway counts as such a
+  failed lookup, so a deployment that lacks the gateway setting refuses every gateway request.
 - **What the owner binding does here.** Nothing: the gate never reads `AUDIO_STUDIO_OWNER`. A
   missing or malformed binding only makes turning access on answer 409
   `agent_access_owner_unbound` and refuses the audio owner routes.
