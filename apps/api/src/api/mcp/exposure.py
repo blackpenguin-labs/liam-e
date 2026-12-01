@@ -15,12 +15,19 @@ part of the read-only inventory documented in AGENTS.md.
   else gets 403 ``agent_operation_refused``.
 - Turning access off (``agent_access_disable``) passes for every caller without any lookup, so the
   emergency stop never depends on the Users API.
-- When the lookup fails, the token's last definite answer stands in within its grace period
-  (:data:`api.caller_identity.STALE_SECONDS`): a user keeps working for 15 minutes, and a known
-  key or refusal stays refused for an hour. A stand-in never changes kind.
+- The gateway sends a new token on (almost) every request, so the gate also accepts the web app's
+  per-tab caller pass (:data:`api.caller_identity.CALLER_PASS_HEADER`, #229): it stands for the
+  user verdict that a lookup gave for a request bearing it, is checked again once a minute, and is
+  revoked by any non-user answer for a request bearing it. A pass never lifts a token whose own
+  answer is a key or a refusal, and an unknown pass changes nothing.
+- When the lookup fails or all lookups are paused after a 429 or 5xx, the token's last definite
+  answer stands in within its grace period (:data:`api.caller_identity.STALE_SECONDS`): a user
+  keeps working for 15 minutes, and a known key or refusal stays refused for an hour. After that,
+  a pass's user verdict stands in within the user grace. A stand-in never changes kind.
 - Without such an answer the request fails closed: 503 ``caller_identity_unavailable`` with
-  ``Retry-After``, logged with a fixed code. A new token during an outage therefore gets nothing,
-  and a key holder who could make the lookup fail gains nothing.
+  ``Retry-After`` set to the rest of the pause (5 s without one), logged with a fixed code. A new
+  token without a known pass during an outage therefore gets nothing, and a key holder who could
+  make the lookup fail gains nothing.
 
 The owner binding plays no part here: a missing binding only stops turning access on and the
 audio owner routes.
@@ -37,7 +44,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.requests import HTTPConnection
 from starlette.routing import compile_path
 
-from api.caller_identity import CallerKind, caller_identity
+from api.caller_identity import CallerKind, caller_identity, retry_after_seconds
 from api.mcp.access import ensure_agent_access
 
 _LOG = logging.getLogger(__name__)
@@ -173,7 +180,7 @@ async def agent_caller_policy(request: HTTPConnection) -> None:
         await _apply_agent_policy(request, route, index, "v1-key")
         return
 
-    kind = (await caller_identity(request, allow_stale=True)).kind
+    kind = (await caller_identity(request, allow_stale=True, allow_pass=True)).kind
     if kind in (CallerKind.USER, CallerKind.NO_GATEWAY):
         return
     if kind is CallerKind.UNAVAILABLE:
@@ -181,6 +188,6 @@ async def agent_caller_policy(request: HTTPConnection) -> None:
         raise HTTPException(
             status_code=503,
             detail="caller_identity_unavailable",
-            headers={**_NO_STORE, "Retry-After": "5"},
+            headers={**_NO_STORE, "Retry-After": str(retry_after_seconds(request))},
         )
     await _apply_agent_policy(request, route, index, _AGENT_KINDS[kind])

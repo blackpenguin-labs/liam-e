@@ -290,14 +290,16 @@ def _fail(who: respx.Route, answer) -> None:
         who.mock(return_value=answer)
 
 
-@pytest.mark.parametrize("answer", _FAILED_LOOKUPS)
-def test_a_failed_identity_lookup_fails_closed(client, store, who, answer):
+# The caller gate refuses first; its Retry-After is the rest of the pause a 5xx or a timeout
+# starts, and the 5 s default after a failure that starts none (#229).
+@pytest.mark.parametrize(("answer", "retry_after"), list(zip(_FAILED_LOOKUPS, ["10", "10", "5"], strict=True)))
+def test_a_failed_identity_lookup_fails_closed(client, store, who, answer, retry_after):
     _fail(who, answer)
     response = client.post(PATH + "/enable", headers=OWNER_POST, json={"expected_revision": 1})
     assert response.status_code == 503
     assert response.json() == {"detail": "caller_identity_unavailable"}
     assert response.headers["cache-control"] == "no-store"
-    assert response.headers["retry-after"] == "5"
+    assert response.headers["retry-after"] == retry_after
     assert store.row is None
 
 

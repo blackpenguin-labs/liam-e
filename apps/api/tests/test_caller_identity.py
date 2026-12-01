@@ -14,7 +14,14 @@ from starlette.requests import HTTPConnection
 from utils.mistral import CallerCredentials, MistralNotConfiguredError, install_caller_credentials
 
 import api.caller_identity as identity_module
-from api.caller_identity import FRESH_SECONDS, RETRY_SECONDS, STALE_SECONDS, CallerKind, caller_identity
+from api.caller_identity import (
+    CALLER_PASS_HEADER,
+    FRESH_SECONDS,
+    RETRY_SECONDS,
+    STALE_SECONDS,
+    CallerKind,
+    caller_identity,
+)
 
 PROXY = "https://gateway.example.test/mistral"
 WHO = PROXY + "/v1/users/me"
@@ -94,20 +101,21 @@ async def test_a_refused_token_is_rejected(app, who, status):
     assert (await caller_identity(_request(app))).kind is CallerKind.REJECTED
 
 
-@pytest.mark.parametrize(("answer", "reason"), [
-    (httpx.Response(500), "status_500"),
-    (httpx.Response(429), "status_429"),
-    (httpx.Response(302, headers={"location": "https://other.example.test/"}), "status_302"),
-    (httpx.Response(200, content=b"not json"), "shape"),
-    (httpx.Response(200, json=[IDENTITY]), "shape"),
-    (httpx.Response(200, json={**IDENTITY, "organization": None}), "shape"),
-    (httpx.Response(200, json={k: v for k, v in IDENTITY.items() if k != "api_key"}), "shape"),
-    (httpx.Response(200, json={**IDENTITY, "id": "not-a-uuid"}), "shape"),
-    (httpx.Response(200, content=b"x" * (16 * 1024 + 1)), "oversized"),
-    (httpx.ConnectError("down"), "transport"),
-    (httpx.ReadTimeout("slow"), "transport"),
+@pytest.mark.parametrize(("answer", "reason", "pause"), [
+    (httpx.Response(500), "status_500", 10),
+    (httpx.Response(429), "status_429", 30),
+    (httpx.Response(302, headers={"location": "https://other.example.test/"}), "status_302", None),
+    (httpx.Response(200, content=b"not json"), "shape", None),
+    (httpx.Response(200, json=[IDENTITY]), "shape", None),
+    (httpx.Response(200, json={**IDENTITY, "organization": None}), "shape", None),
+    (httpx.Response(200, json={k: v for k, v in IDENTITY.items() if k != "api_key"}), "shape", None),
+    (httpx.Response(200, json={**IDENTITY, "id": "not-a-uuid"}), "shape", None),
+    (httpx.Response(200, content=b"x" * (16 * 1024 + 1)), "oversized", None),
+    (httpx.ConnectError("down"), "transport", 10),
+    (httpx.ReadTimeout("slow"), "transport", 10),
 ])
-async def test_a_failed_lookup_is_unavailable_with_a_fixed_reason(app, who, caplog, answer, reason):
+async def test_a_failed_lookup_is_unavailable_with_a_fixed_reason(app, who, caplog, answer, reason, pause):
+    """A 429, a 5xx and a transport failure also pause every lookup (#229); the rest do not."""
     if isinstance(answer, Exception):
         who.mock(side_effect=answer)
     else:
@@ -115,7 +123,8 @@ async def test_a_failed_lookup_is_unavailable_with_a_fixed_reason(app, who, capl
     _token()
     caplog.set_level(logging.INFO, logger="api.caller_identity")
     assert (await caller_identity(_request(app))).kind is CallerKind.UNAVAILABLE
-    assert _own(caplog) == [f"caller_identity=unavailable reason={reason}"]
+    paused = [] if pause is None else [f"caller_identity=paused seconds={pause}"]
+    assert _own(caplog) == [f"caller_identity=unavailable reason={reason}", *paused]
 
 
 async def test_a_slow_lookup_gives_up(app, who, monkeypatch, caplog):
@@ -214,8 +223,8 @@ async def test_a_failed_lookup_is_retried_after_a_short_pause_and_never_kept(app
     assert who.call_count == 2
 
 
-async def test_the_pause_is_per_token(app, who):
-    who.mock(return_value=httpx.Response(500))
+async def test_a_failure_without_a_pause_holds_back_only_its_token(app, who):
+    who.mock(return_value=httpx.Response(200, content=b"not json"))
     _token()
     await caller_identity(_request(app))
     who.mock(return_value=httpx.Response(200, json=IDENTITY))
@@ -267,7 +276,7 @@ async def test_a_slow_outage_costs_one_shared_wait_then_the_pause(app, who, monk
     identities = await asyncio.gather(*(caller_identity(_request(app)) for _ in range(5)))
     assert {identity.kind for identity in identities} == {CallerKind.UNAVAILABLE}
     assert asked == [1]
-    assert _own(caplog) == ["caller_identity=unavailable reason=timeout"]
+    assert _own(caplog) == ["caller_identity=unavailable reason=timeout", "caller_identity=paused seconds=10"]
     assert (await caller_identity(_request(app))).kind is CallerKind.UNAVAILABLE
     assert asked == [1]
 
@@ -380,3 +389,63 @@ async def test_the_repr_and_logs_carry_no_token_or_id(app, who, clock, caplog):
         assert value not in caplog.text
     own = "\n".join(_own(caplog))
     assert own and PROXY not in own and "gateway.example.test" not in own
+
+
+PASS_HEADERS = [(CALLER_PASS_HEADER.encode(), b"P" * 43)]
+
+
+async def test_without_allow_pass_a_fresh_pass_is_ignored(app, who):
+    """The owner check's call: a pass never stands in for the request's own token."""
+    _token("user-first-test-only")
+    assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
+    _token("user-second-test-only")
+    assert (await caller_identity(_request(app, PASS_HEADERS))).kind is CallerKind.USER
+    assert who.call_count == 2
+    _token("user-third-test-only")
+    assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
+    assert who.call_count == 2
+
+
+async def test_a_shared_re_check_carries_over_only_a_user_verdict(app, who, clock):
+    """Two requests bearing one pass are due for a re-check at once. The first one's token belongs
+    to a key: that answer revokes the pass for the first request, and the second request, whose
+    token was not asked about, asks about its own instead of inheriting the key verdict."""
+    _token("user-first-test-only")
+    assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
+    clock[0] += FRESH_SECONDS[CallerKind.USER]
+    release = asyncio.Event()
+
+    async def answer(request):
+        if "key-" in request.headers["authorization"]:
+            await release.wait()
+            return httpx.Response(200, json=KEY_IDENTITY)
+        return httpx.Response(200, json=IDENTITY)
+
+    who.mock(side_effect=answer)
+    _token("key-test-only")
+    first = asyncio.create_task(caller_identity(_request(app, PASS_HEADERS), allow_pass=True))
+    await asyncio.sleep(0.01)  # the first request started the re-check with its key token
+    _token("user-second-test-only")
+    second = asyncio.create_task(caller_identity(_request(app, PASS_HEADERS), allow_pass=True))
+    await asyncio.sleep(0.01)  # the second joined it
+    release.set()
+    assert (await first).kind is CallerKind.API_KEY
+    assert (await second).kind is CallerKind.USER
+    assert who.call_count == 3
+
+
+async def test_a_pause_stops_every_token_and_a_pass_re_check(app, who, clock):
+    _token("user-first-test-only")
+    assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.USER
+    who.mock(return_value=httpx.Response(429, headers={"Retry-After": "120"}))
+    _token("another-caller-token-test-only")
+    assert (await caller_identity(_request(app))).kind is CallerKind.UNAVAILABLE
+    who.mock(return_value=httpx.Response(200, json=IDENTITY))
+    clock[0] += FRESH_SECONDS[CallerKind.USER]
+    for token in ("a-test-only", "b-test-only", "c-test-only"):
+        _token(token)
+        assert (await caller_identity(_request(app))).kind is CallerKind.UNAVAILABLE
+        assert (await caller_identity(_request(app, PASS_HEADERS), allow_pass=True)).kind is CallerKind.UNAVAILABLE
+        stale = await caller_identity(_request(app, PASS_HEADERS), allow_stale=True, allow_pass=True)
+        assert stale.kind is CallerKind.USER
+    assert who.call_count == 2
