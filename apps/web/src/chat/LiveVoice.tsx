@@ -14,11 +14,17 @@ type Props = {
   conversationId?: string
   disabled: boolean
   contextKey: string
-  send: (text: string, audio?: VoiceAudio, sttElapsedMs?: number, conversationId?: string, onConversationId?: (id: string) => void) => Promise<Reply | undefined>
+  /** Resolves to the saved reply, or to nothing when the turn stopped or failed; `onError` gets a failed turn's code. */
+  send: (text: string, audio?: VoiceAudio, sttElapsedMs?: number, conversationId?: string, onConversationId?: (id: string) => void, onError?: (code: string) => void) => Promise<Reply | undefined>
   stopChat: () => void
   registerStop: (stop: (() => void) | null) => void
   onStart?: () => void
   onActiveChange?: (active: boolean) => void
+}
+
+/** A voice turn whose chat ended without a reply; `code` is the chat's error code, if it sent one. */
+class ChatTurnFailed extends Error {
+  constructor(readonly code?: string) { super('chat_failed') }
 }
 
 // Transcription input is signed 16-bit little-endian mono at 24 kHz.
@@ -101,6 +107,9 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
   const { texts, locale, browserLocale } = useI18n()
   const [available, setAvailable] = useState(false)
   const [state, setState] = useState<'idle' | 'starting' | 'listening' | 'answering' | 'speaking' | 'resuming' | 'error'>('idle')
+  // Refused model access ends voice mode with a short form of the chat's reason (the chat notice
+  // says it in full); every other failure keeps the generic status.
+  const [modelAccess, setModelAccess] = useState(false)
   const active = useRef<{ stop: () => void; interrupt: () => void } | null>(null)
   const control = useRef<HTMLDivElement>(null)
   const endButton = useRef<HTMLButtonElement>(null)
@@ -110,6 +119,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     const session = active.current
     active.current = null
     session?.stop()
+    setModelAccess(false)
     setState('idle')
     current.current.onActiveChange?.(false)
   }, [])
@@ -162,13 +172,14 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
         }
       },
       send: async (text, targetConversationId, audio, sttElapsedMs) => {
-        const result = await current.current.send(text, audio, sttElapsedMs, targetConversationId, id => voice.setConversationId(id))
-        if (!result) throw new Error('chat_failed')
+        let code: string | undefined
+        const result = await current.current.send(text, audio, sttElapsedMs, targetConversationId, id => voice.setConversationId(id), failed => { code = failed })
+        if (!result) throw new ChatTurnFailed(code)
         return result
       },
       startLiveAudio: signal => liveAudio(context!, signal, () => { if (!signal.aborted) setState('speaking') }),
       speak: (reply, signal) => playReply(context!, reply, signal, browserLocale), stopChat: () => current.current.stopChat(),
-      onState: next => { if (next === 'error') { stop(); setState('error') } else setState(next) } })
+      onState: (next, cause) => { if (next === 'error') { stop(); setModelAccess(cause instanceof ChatTurnFailed && cause.code === 'model_access'); setState('error') } else setState(next) } })
     active.current = session
     try {
       context = new AudioContext(); await context.resume()
@@ -188,7 +199,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     } catch { if (active.current === session) { stop(); setState('error') } }
   }
   if (!available) return null
-  const status = state === 'starting' ? texts.audio.liveStarting : state === 'resuming' ? texts.audio.liveResuming : state === 'listening' ? texts.audio.liveListening : state === 'answering' ? texts.audio.liveAnswering : state === 'speaking' ? texts.audio.liveSpeaking : state === 'error' ? texts.audio.liveError : ''
+  const status = state === 'starting' ? texts.audio.liveStarting : state === 'resuming' ? texts.audio.liveResuming : state === 'listening' ? texts.audio.liveListening : state === 'answering' ? texts.audio.liveAnswering : state === 'speaking' ? texts.audio.liveSpeaking : state === 'error' ? (modelAccess ? texts.audio.liveModelAccess : texts.audio.liveError) : ''
   const finish = () => { stop() }
   return <div className="le-audio-controls" ref={control}>{!shown && <><span className="le-audio-status le-voice-status" role="status">{status}</span><IconButton size="lg" icon="audio-lines" label={texts.audio.liveStart} disabled={disabled} onClick={() => void start()} /></>}
     {shown && createPortal(<div className="le-voice-overlay"><div ref={trap} tabIndex={-1} className="le-voice-panel" role="dialog" aria-modal="true" aria-label={texts.audio.liveTitle}>

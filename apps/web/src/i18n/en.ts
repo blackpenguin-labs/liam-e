@@ -566,7 +566,7 @@ export const en = {
   audio: {
     liveStart: 'Start voice mode', liveStop: 'End voice mode', liveStarting: 'Starting microphone',
     liveTitle: 'Voice mode', liveListening: 'Listening', liveAnswering: 'Thinking', liveSpeaking: 'Speaking', liveResuming: 'Resuming listening',
-    liveHint: 'Wait until liam-e is listening before speaking.', liveInterrupt: 'Interrupt reply', liveError: 'Voice mode unavailable',
+    liveHint: 'Wait until liam-e is listening before speaking.', liveInterrupt: 'Interrupt reply', liveError: 'Voice mode unavailable', liveModelAccess: 'Mistral access or credit is missing.',
     speech: 'Read reply aloud', speechStop: 'Stop reading', speechPlay: 'Start playback',
     speechLoading: 'Generating audio …', speechPlaying: 'Reading the reply aloud.',
     speechReady: 'Audio is ready. Start playback.', speechFinished: 'Playback finished.',

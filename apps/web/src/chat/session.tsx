@@ -15,7 +15,8 @@ type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'e
 export type TaskScope = { source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'
 export type SelectedSkillEntry = { skill: ActiveSkillSelection; persistence: SkillPersistence }
-type SendOptions = { preserveDraft?: boolean; voiceAudio?: VoiceAudio; onConversationCreated?: (id: string) => void }
+/** `onError` receives the code a failed turn ends with; a stopped turn reports none. */
+type SendOptions = { preserveDraft?: boolean; voiceAudio?: VoiceAudio; onConversationCreated?: (id: string) => void; onError?: (code: ErrorCode) => void }
 type Session = { taskScopes: Record<string, TaskScope>; setTaskScope: (id: string, scope: TaskScope) => void; composerTexts: Record<string, string>; setComposerText: (id: string, text: string | ((previous: string) => string)) => void; selectedSkills: Record<string, SelectedSkillEntry | null>; setSelectedSkill: (id: string, skill: ActiveSkillSelection | null, persistence?: SkillPersistence) => void; setSkillPersistence: (id: string, persistence: SkillPersistence) => void; audioDraftLocked: boolean; setAudioDraftLocked: (locked: boolean) => void; state: State; send: (request: ChatStreamRequest, options?: SendOptions) => Promise<{ conversationId: string; messageId: string } | undefined>; stop: () => void; retry: () => Promise<void>; retryWithoutPreferences: () => Promise<void> }
 const initial = (): State => ({ phase: 'idle', text: '', mails: [], proposal: null, suggestions: [] })
 const Context = createContext<Session | null>(null)
@@ -158,6 +159,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
               void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
             }
             setState(s => ({ ...s, phase: 'error', status: undefined, errorCode: event.code }))
+            options?.onError?.(event.code)
             invalidate(turn.conversationId); return
         }
       }
@@ -172,7 +174,9 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
         setSelectedSkills(previous => ({ ...previous, [composerKey]: null }))
         void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
       }
-      setState(s => ({ ...s, phase: 'error', status: undefined, errorCode: error instanceof ChatStreamError ? error.code : 'aborted' }))
+      const code = error instanceof ChatStreamError ? error.code : 'aborted'
+      setState(s => ({ ...s, phase: 'error', status: undefined, errorCode: code }))
+      options?.onError?.(code)
       invalidate(turn.conversationId)
     }
   }, [client, invalidate, taskScopes, browserLocale])

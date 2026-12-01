@@ -113,3 +113,14 @@ test('a recoverable streaming speech failure returns to listening after saving t
   expect(voice.acceptsAudio()).toBe(true)
   voice.stop()
 })
+
+test('a failed turn ends in error and passes the send rejection as its cause', async () => {
+  let flush!: () => void
+  const failure = new Error('chat_failed'), states: [string, unknown][] = []
+  const voice = createLiveVoice({ schedule: fn => { flush = fn; return () => {} }, scheduleTail: () => () => {}, suspendInput: () => {}, resumeInput: async () => {},
+    send: () => Promise.reject(failure), speak: async () => {}, stopChat: () => {}, onState: (state, cause) => { states.push([state, cause]) } })
+  voice.start(); voice.event({ type: 'turn.start' }); voice.event({ type: 'transcription.text.delta', text: 'Hallo' }); voice.event({ type: 'turn.end' }); flush()
+  await Promise.resolve(); await Promise.resolve()
+  expect(states.at(-1)).toEqual(['error', failure])
+  voice.stop()
+})

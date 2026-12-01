@@ -13,7 +13,8 @@ type Options = {
   startLiveAudio?: (signal: AbortSignal) => VoiceAudio
   speak: (reply: { conversationId: string; messageId: string }, signal: AbortSignal) => Promise<void>
   stopChat: () => void
-  onState: (state: State) => void
+  /** A failed turn passes the `send` rejection as `cause`, so the caller can say why voice mode ended. */
+  onState: (state: State, cause?: unknown) => void
 }
 
 export function createLiveVoice(options: Options) {
@@ -62,8 +63,8 @@ export function createLiveVoice(options: Options) {
         try { await options.speak(result, playback.signal) } catch { /* The saved reply remains available as text. */ }
       }
       if (enabled && epoch === generation) { playback = undefined; resume(generation) }
-    }).catch(() => {
-      if (enabled && epoch === generation) { working = false; options.onState('error') }
+    }).catch(error => {
+      if (enabled && epoch === generation) { working = false; options.onState('error', error) }
     })
   }
   return {

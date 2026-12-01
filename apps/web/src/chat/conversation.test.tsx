@@ -393,6 +393,70 @@ test.each([
   } finally { globalThis.WebSocket = originalSocket }
 })
 
+test.each([
+  ['de', 'model_access'],
+  ['en', 'model_access'],
+  ['de', 'model_unavailable'],
+  ['en', 'model_unavailable'],
+] as const)('live voice in %s that ends in %s says why in its own status, without a retry', async (locale, code) => {
+  const texts = locale === 'de' ? de : en
+  const original = { WebSocket: globalThis.WebSocket, AudioContext: globalThis.AudioContext, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
+  const sockets: FakeSocket[] = []
+  let refuse = false
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onmessage?: (event: { data: string }) => void; onclose?: () => void; onerror?: () => void
+    constructor(readonly url: URL | string) { sockets.push(this); queueMicrotask(() => refuse ? this.onerror?.() : this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+    emit(value: object) { this.onmessage?.({ data: JSON.stringify(value) }) }
+  }
+  class FakeContext {
+    sampleRate = 24000; currentTime = 0; destination = {}
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+  }
+  const socket = (path: string) => sockets.find(candidate => String(candidate.url).includes(path))
+  spyOn(sdk, 'audioLiveStatus').mockResolvedValue({ data: { available: true } } as never)
+  Object.assign(globalThis, { WebSocket: FakeSocket, AudioContext: FakeContext, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } })
+  try {
+    setup('/chat/c', false, null, false, locale)
+    const start = await screen.findByRole('button', { name: texts.audio.liveStart })
+    await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(start)
+    await screen.findByText(texts.audio.liveListening)
+    const input = socket('/audio/live/transcription')!
+    await act(async () => {
+      input.emit({ type: 'turn.start' }); input.emit({ type: 'transcription.text.delta', text: 'Meine Frage' }); input.emit({ type: 'turn.end' })
+      await new Promise(resolve => setTimeout(resolve, 510))
+    })
+    await waitFor(() => expect(socket('/audio/live/turn')).toBeDefined())
+    await act(async () => {
+      socket('/audio/live/turn')!.emit({ event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm' })
+      socket('/audio/live/turn')!.emit({ event: 'error', code })
+    })
+    const status = await waitFor(() => {
+      const element = document.querySelector('.le-voice-status')
+      expect(element?.textContent).toBe(code === 'model_access' ? texts.audio.liveModelAccess : texts.audio.liveError)
+      return element!
+    })
+    // The chat notice gives the full reason; only a failure a retry can fix offers one.
+    expect(screen.getByText(texts.errors[code]).closest('[role="alert"]')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: texts.chat.retry }) !== null).toBe(code !== 'model_access')
+    // Voice mode's own controls stay its usual entry point and add no retry.
+    expect(within(status.closest('.le-audio-controls') as HTMLElement).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual([texts.audio.liveStart])
+    // Any other failure afterwards, here the microphone connection, keeps the generic status.
+    refuse = true
+    fireEvent.click(screen.getByRole('button', { name: texts.audio.liveStart }))
+    await waitFor(() => expect(document.querySelector('.le-voice-status')?.textContent).toBe(texts.audio.liveError))
+  } finally {
+    Object.assign(globalThis, { WebSocket: original.WebSocket, AudioContext: original.AudioContext, isSecureContext: original.secure })
+    Object.defineProperty(navigator, 'mediaDevices', { value: original.media, configurable: true })
+  }
+})
+
 test('account change in a conversation offers a new conversation instead of a retry', async () => {
   const { router } = setup('/chat/c', false, 'a')
   globalThis.fetch = (() => Promise.resolve(new Response(JSON.stringify({ detail: { code: 'conversation_scope_change_requires_new' } }), { status: 409 }))) as unknown as typeof fetch

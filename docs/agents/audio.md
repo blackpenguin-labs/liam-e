@@ -40,7 +40,11 @@ audio; the speech voice and pace are fixed for each turn. Content-free timings c
 identifiers; only recognized public model IDs enter timing logs. Scope and the live window are rechecked
 during synthesis and while playback is outstanding. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
-reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225). A stopped assistant fragment is not fed back into
+reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
+Voice mode then ends in the browser. After refused model access its status says so in short
+(`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
+reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
+(`audio.liveError`). The chat session reports the turn's code through `send`'s `onError` option (#225). A stopped assistant fragment is not fed back into
 the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
 `ui_settings.voice_model` is revision guarded and defaults to `chat`. A separately selected model
 must be available and support chat tools; if it later becomes unavailable or cannot be verified,
