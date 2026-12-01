@@ -88,6 +88,9 @@ apply to the next request.
   stored result without deleting it (`model_changed`, `limits_changed`); a switch that is on then
   stops working until the check passes again, and the settings page says so. Future `checked_at`
   values, unknown fields and limits outside the app's bounds never count.
+- **Recording formats:** dictation offers only the formats a passed STT probe verified. The probe
+  sends a WebM/Opus sample, so it lists only `audio/webm;codecs=opus`; a browser that can only
+  record `audio/mp4` gets no dictation until a probe verifies that format.
 - **Upload limit:** `audio_device_test_record` records a passed check when a recording body of at
   least `max_upload_bytes` reached the app in full (the browser check sends exactly that size), with
   the limits it was checked against. A failed write is logged without content and leaves the answer

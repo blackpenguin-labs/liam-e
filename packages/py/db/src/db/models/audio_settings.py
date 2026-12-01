@@ -13,7 +13,7 @@ records the last change of a switch.
 probe for speech recognition and speech synthesis and of its upload-limit check: models, time,
 outcome, a fixed failure code, formats and limits. They never hold audio, transcript text or
 request data, and writing them leaves ``revision`` unchanged. The API validates them on every read
-(``api.audio.settings``), so a malformed value counts as a check that has not run.
+(``api.audio.capabilities``), so a malformed value counts as a check that has not run.
 """
 
 from datetime import datetime
