@@ -149,12 +149,46 @@ async def test_turning_voice_mode_off_ends_a_running_transcription(monkeypatch):
     assert not transcription._slot.locked()
 
 
-def _handshake_case(monkeypatch, *, recheck_seconds):
-    """Socket, provider log and switch for a provider whose handshake waits on ``handshake``."""
+_STAGES = ('connect', 'session.created', 'session.updated')
+
+
+def _handshake_case(monkeypatch, *, held, recheck_seconds):
+    """Run the real provider session over a fake provider socket whose ``held`` stage waits on a gate.
+
+    The stages are the connection itself, ``session.created`` and ``session.updated``; every other
+    stage completes at once. Returns the route module, the browser socket, the provider log, the
+    gate and the switch.
+    """
+    from api.audio import live_provider
     from api.routers.api.v1.audio.live import transcription
 
-    log = {'appended': [], 'exited': False}
-    handshake = asyncio.Event()
+    gates = {stage: asyncio.Event() for stage in _STAGES}
+    for stage in _STAGES:
+        if stage != held:
+            gates[stage].set()
+    log = {'sent': [], 'closed': False}
+    replies = iter([
+        ('session.created', {'type': 'session.created'}),
+        ('session.updated', {'type': 'session.updated', 'session': {
+            'audio_format': {'encoding': 'pcm_s16le', 'sample_rate': 24000}, 'turn_detection': {}}}),
+    ])
+
+    class ProviderSocket:
+        async def recv(self):
+            stage, event = next(replies, (None, None))
+            if stage is None:
+                await asyncio.Future()  # no transcript events in these tests
+            await gates[stage].wait()
+            return json.dumps(event)
+        async def send(self, value): log['sent'].append(json.loads(value)['type'])
+
+    @asynccontextmanager
+    async def fake_connect(url, **kwargs):
+        try:
+            await gates['connect'].wait()
+            yield ProviderSocket()
+        finally:
+            log['closed'] = True
 
     class Socket:
         def __init__(self): self.closed = None; self.accepted = False
@@ -165,57 +199,62 @@ def _handshake_case(monkeypatch, *, recheck_seconds):
             return b'\x00\x01'  # frames the browser queued meanwhile
         async def send_json(self, value): pass
 
-    class Provider:
-        async def receive(self): await asyncio.Future()
-        async def append(self, value): log['appended'].append(value)
-
-    @asynccontextmanager
-    async def fake_live(kind, **kwargs):
-        try:
-            await handshake.wait()  # connecting, then waiting for session.created/session.updated
-            yield Provider()
-        finally:
-            log['exited'] = True
-
     switch = {'on': True}
     async def allowed(_): return switch['on']
-    monkeypatch.setattr(transcription, 'mistral_live', fake_live)
+    monkeypatch.setattr(live_provider, 'connect', fake_connect)
+    monkeypatch.setattr(live_provider, 'mistral_app_token', lambda: 'test-only')
     monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
     monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
     monkeypatch.setattr(transcription, 'resolve_locale', AsyncMock(return_value='de'))
     monkeypatch.setattr(transcription, 'live_voice_allowed', allowed)
     monkeypatch.setattr(transcription, '_SWITCH_RECHECK_SECONDS', recheck_seconds)
-    return transcription, Socket(), log, handshake, switch
+    return transcription, Socket(), log, gates[held], switch
 
 
 @pytest.mark.anyio
-async def test_turning_voice_mode_off_during_the_provider_handshake_closes_the_socket(monkeypatch):
-    """The switch is watched from the accept on, not only once the provider session is ready."""
-    transcription, socket, log, _, switch = _handshake_case(monkeypatch, recheck_seconds=0.01)
+async def test_the_relay_forwards_frames_once_the_handshake_completed(monkeypatch):
+    """Control case for the tests below: with voice mode on, the same setup forwards frames."""
+    transcription, socket, log, gate, _ = _handshake_case(monkeypatch, held='session.updated', recheck_seconds=60)
+    task = asyncio.create_task(transcription.transcribe(socket))
+    await asyncio.sleep(0.02)
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert 'input_audio.append' in log['sent'] and not task.done()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert log['closed'] and not transcription._slot.locked()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('held', _STAGES)
+async def test_turning_voice_mode_off_during_connection_setup_closes_the_socket(monkeypatch, held):
+    """The switch is watched from the accept on, while the provider connects and during its handshake."""
+    transcription, socket, log, _, switch = _handshake_case(monkeypatch, held=held, recheck_seconds=0.01)
     task = asyncio.create_task(transcription.transcribe(socket))
     await asyncio.sleep(0.05)
     assert socket.accepted and socket.closed is None and not task.done()
-    switch['on'] = False  # the handshake never completes
+    switch['on'] = False  # the held stage never completes
     await asyncio.wait_for(task, timeout=1)
     assert socket.closed == 1008
-    assert log['exited']  # the provider connection is torn down, not left to the session timeout
-    assert log['appended'] == []
+    assert log['closed']  # the provider connection is torn down, not left to the session timeout
+    assert 'input_audio.append' not in log['sent']
     assert not transcription._slot.locked()
 
 
 @pytest.mark.anyio
-async def test_a_handshake_that_completes_after_voice_mode_was_turned_off_forwards_no_frame(monkeypatch):
-    """The relay checks the switch before it forwards the first queued frame."""
-    transcription, socket, log, handshake, switch = _handshake_case(monkeypatch, recheck_seconds=60)
+@pytest.mark.parametrize('held', _STAGES)
+async def test_setup_that_completes_after_voice_mode_was_turned_off_forwards_no_frame(monkeypatch, held):
+    """The relay checks the switch right before it forwards the first queued frame."""
+    transcription, socket, log, gate, switch = _handshake_case(monkeypatch, held=held, recheck_seconds=60)
     task = asyncio.create_task(transcription.transcribe(socket))
     await asyncio.sleep(0.05)
     assert socket.accepted and not task.done()
     switch['on'] = False
-    handshake.set()  # before the next periodic recheck
+    gate.set()  # completes before the next periodic recheck
     await asyncio.wait_for(task, timeout=1)
     assert socket.closed == 1008
-    assert log['appended'] == []
-    assert log['exited']
+    assert 'input_audio.append' not in log['sent']
+    assert log['closed']
     assert not transcription._slot.locked()
 
 
