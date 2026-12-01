@@ -92,8 +92,7 @@ independent of connector grants. STT returns text to the composer for editing. S
 explicitly starts a regular chat turn with its existing scopes. TTS reads an eligible reply from
 app history, strips Markdown and sends its speech text to Mistral.
 
-To verify inference from production while the release gates are closed, use an expiring,
-owner-only smoke with a fixed bundled recording and a fixed sample text. Exercise the real
+To verify inference from production while the features are still off, use an owner-only smoke with a fixed bundled recording and a fixed sample text. Exercise the real
 production validator, app credential and provider adapter with those fixtures. Keep the
 regular chat routes gated until the applicable checks and data-handling decision are recorded.
 The device check's [model check](#synthetic-model-check) is that smoke, and its
@@ -103,9 +102,10 @@ described below with the order of the remaining owner steps.
 ## Runtime contract
 
 `GET /api/v1/audio/capabilities` is browser-only and `Cache-Control: no-store`. It verifies the
-caller and then reads release attestations locally. Inference runs only on the audio POSTs.
-Verified callers receive independent `stt` and `tts` objects. Both are `unknown` until their
-own current model and evidence match.
+caller and then reads the owner's switches and the device check's stored results locally
+(`audio_settings`, #228). Inference runs only on the audio POSTs. Verified callers receive
+independent `stt` and `tts` objects. Each is `unavailable` with `switched_off` while its switch
+(dictation, read-aloud) is off, and `unknown` until a stored check for its current model passed.
 
 Set `AUDIO_STUDIO_OWNER` on the API module for the intended deployment. The JSON object contains
 `user_id`, `organization_id`, `workspace_id` and the exact HTTPS browser `origin` without a
@@ -115,22 +115,19 @@ field in the authenticated identity response. Workspace API keys, missing or amb
 and audio POSTs from another origin return 401. Values belong in the deployment configuration.
 [Mistral Users API](https://docs.mistral.ai/api/endpoint/beta/users).
 
-`AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` default to the candidates above. The corresponding
-`AUDIO_STT_VERIFICATION` and `AUDIO_TTS_VERIFICATION` are optional JSON objects with a matching
-`model`, timezone-aware `checked_at`, `outcome` and optional `resolved_model`. A `failed` outcome
-reports `unavailable`. Availability requires `outcome: "verified"`, explicit
-`scope: "studio_release"`, one or more checked `formats` and `app_limits`. The release scope
-records the owner's review of the deployed Studio path for that capability, including the trusted
-owner check, runtime credential, gateway bounds, target devices and effective workspace data
-handling. A successful local provider check can use `scope: "provider"` and leaves the
-capability `unknown`. Missing or mismatched evidence also leaves it `unknown`.
-
-The STT attestation must explicitly match the app's limits of `max_upload_bytes: 10485760`,
-`max_duration_seconds: 120` and `max_concurrent_requests: 1`. Each listed input format needs
-proof that the deployed path enforces size, container and duration. TTS requires positive
-`max_input_characters`, `max_response_bytes` and `timeout_seconds` that the deployed path enforces.
-Both attestations remain unset. When a deployment, credential, model, format, limit or
-data-handling term changes, clear the affected attestation until its release checks have run again.
+`AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` default to the candidates above. The device check's
+[model check](#synthetic-model-check) stores one result per capability with the probed `model`,
+the reported `resolved_model`, a timezone-aware `checked_at`, `outcome`, a fixed `code`, the
+checked `formats` and `app_limits`; the [upload limit check](#upload-limit-at-the-gateway) stores
+when a full-size recording reached the app. A `failed` outcome reports `unavailable`. Dictation
+is available only while its switch is on, the STT result passed for the configured model and the
+upload check matches the app's limits of `max_upload_bytes: 10485760`, `max_duration_seconds: 120`
+and `max_concurrent_requests: 1`. Read-aloud needs its switch and a passed TTS result for the
+configured model, with positive limits within 500 characters, 1,000,000 bytes and 20 seconds. A
+changed model or changed app limits invalidate the stored result until the check has run again;
+a result dated in the future or with unknown fields never counts. The previous
+`AUDIO_STT_VERIFICATION`, `AUDIO_TTS_VERIFICATION`, `AUDIO_DEVICE_TEST_UNTIL` and
+`AUDIO_LIVE_TEST_*` variables are ignored.
 
 ## Production runtime follow-up
 
@@ -204,20 +201,18 @@ composer alongside existing text. A separate manual send reached the synthetic c
 Reading that fixture's saved assistant reply used Mistral's live MP3, which Chromium played
 through the `ended` event. Playwright restricted the browser to the loopback app and API.
 
-## Temporary owner device check
+## Owner device check
 
-Open `/audio-device-test` in an existing Studio session. The API module setting
-`AUDIO_DEVICE_TEST_UNTIL` takes an ISO 8601 timestamp with a timezone and enables the check
-through that time for at most three days ahead. Each request requires the Studio owner binding.
-The sample, upload and availability endpoints return 404 to the owner after expiry. Clear the
-setting to close the check earlier.
+Open `/audio-device-test` in an existing Studio session, or follow „Geräteprobe öffnen“ under
+„Einstellungen → Audio“. The check is open whenever the bound owner calls it (#228); each request
+requires the Studio owner binding, and nothing expires.
 
 The page uses the chat recorder's actual WebM/Opus output and the same multipart upload limits
 and FFmpeg checks as transcription. The API releases the temporary file and returns a fixed
 editable test draft. Playback uses a bundled German MP3 generated offline with eSpeak NG
 and FFmpeg. Recording and playback use no audio model, chat turn or connector. The whole
-check, including the two sections below, leaves the independent STT and TTS release
-attestations in effect.
+check stores only the results described in the two sections below; the switches stay as the
+owner set them.
 
 ### Upload limit at the gateway
 
@@ -230,27 +225,28 @@ app code, for example a busy transcription slot, makes the result unclear. An an
 app code, or a dropped connection, means the gateway or the connection stopped the upload. The
 page then tries 8, 4, 2 and 1 MiB and reports the largest size that arrived in full. If the
 proven bound is below the app limit, lower `MAX_BYTES` in `apps/api/src/api/audio/containers.py`
-to it before attesting, because the attestation must match `TRANSCRIPTION_APP_LIMITS` exactly.
+to it, because a stored check counts only for the current `TRANSCRIPTION_APP_LIMITS`. When the
+at-limit file arrives in full, the app stores a passed check with those limits for the settings.
 The normal case uploads about 20 MB.
 
 ### Synthetic model check
 
 “Run the model check” calls `POST /api/v1/audio/device-test/inference`
 (`audio_device_test_inference`). Like every audio POST it requires the Studio owner and the
-configured browser origin. It closes with the device check and holds the transcription lock, so
-a second run waits (429). The route validates the bundled synthetic recording
+configured browser origin. It holds the transcription lock, so a second run waits (429). The route validates the bundled synthetic recording
 `apps/api/src/api/audio/device-sample.webm` with the production validator. It sends that file
 to `/v1/audio/transcriptions` with `AUDIO_STT_MODEL` and the language `de`, and the fixed sample
 sentence to `/v1/audio/speech` with `AUDIO_TTS_MODEL` and the default German voice. Speech uses
-the largest limits an attestation may carry: 500 characters, 1,000,000 bytes and 20 seconds.
+the largest limits a stored speech result may carry: 500 characters, 1,000,000 bytes and 20 seconds.
 Both calls use the deployed API module's own inference credential, one after the other, and a
 failure of one does not stop the other.
 
 For each capability the response names the outcome, a fixed code on failure, the configured
 model and the duration of the provider call. STT adds the reported model and whether the
 normalized transcript equals the sample sentence; TTS adds the MP3 size. The response contains
-no transcript text and no audio, nothing is stored, and the attestations stay unchanged. Each
-run is a paid provider call. The tests replace the provider, so CI never calls Mistral.
+no transcript text and no audio. The app stores only each capability's result (model, resolved
+model, time, outcome, code, formats and limits) and reports `stored`; an STT run counts as passed
+only when the transcript matched the sample. Each run is a paid provider call. The tests replace the provider, so CI never calls Mistral.
 
 The WebM fixture is the bundled MP3's eSpeak NG utterance, transcoded once:
 
@@ -263,21 +259,21 @@ ffmpeg -v error -nostdin -i apps/api/src/api/audio/device-sample.mp3 -map 0:a:0 
 With FFmpeg n9.1, two runs produced the same 9,449-byte file. The production validator accepted
 it with 2.064 seconds of decoded audio.
 
-### Remaining owner steps before attesting
+### Remaining owner steps before using audio
 
-1. Set `AUDIO_DEVICE_TEST_UNTIL` on the deployed API module, at most three days ahead.
-2. Open `/audio-device-test` in the Studio session on the desktop and on the iPhone (Safari 18.4
+1. Open `/audio-device-test` in the Studio session on the desktop and on the iPhone (Safari 18.4
    or later). Record and upload, check the microphone prompt inside the Studio frame, and play
    the sample.
-3. Run “Check the upload limit” once and record the verdict and each line.
-4. Run “Run the model check” once and record both results with `checked_at`.
-5. Open the app in a fresh Studio session and record whether an app consent appears.
-6. Write `AUDIO_STT_VERIFICATION` and `AUDIO_TTS_VERIFICATION` with `scope: studio_release`, the
-   checked format `audio/webm;codecs=opus`, the configured model and, for STT, the reported model
-   as `resolved_model`. STT carries the exact app limits; TTS carries the model check's speech
-   limits or lower ones. Clear `AUDIO_DEVICE_TEST_UNTIL`.
-7. Confirm that `GET /api/v1/audio/capabilities` reports both as `available`, then run one
+2. Run “Check the upload limit” once and record the verdict and each line.
+3. Run “Run the model check” once and record both results with `checked_at`.
+4. Open the app in a fresh Studio session and record whether an app consent appears.
+5. Under „Einstellungen → Audio“ confirm that both checks passed for the configured models and
+   the upload limit is checked, then turn on dictation, read-aloud and voice mode as needed.
+6. Confirm that `GET /api/v1/audio/capabilities` reports both as `available`, then run one
    regular transcription and one reply read aloud with synthetic speech.
+7. Delete the ignored variables `AUDIO_DEVICE_TEST_UNTIL`, `AUDIO_LIVE_TEST_ENABLED`,
+   `AUDIO_LIVE_TEST_ORIGIN`, `AUDIO_LIVE_TEST_UNTIL`, `AUDIO_STT_VERIFICATION` and
+   `AUDIO_TTS_VERIFICATION` from the API module in Studio.
 
 ## Repeat the Chromium recording offline
 

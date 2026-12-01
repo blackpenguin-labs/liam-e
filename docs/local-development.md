@@ -172,8 +172,8 @@ NODE_PATH="$playwright_dir/node_modules" node tests/audio_e2e.cjs
 ```
 
 Set `AUDIO_E2E_CHROMIUM` to run against an installed Chromium executable. The runner removes the
-container and stops both processes on exit. The test-only identity and attestation live in the
-test server. The Studio audio probe tracks the remaining release evidence.
+container and stops both processes on exit. The test-only identity, switches and stored check
+results live in the test server. The Studio audio probe tracks the remaining release evidence.
 
 ## Local PWA check
 

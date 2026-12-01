@@ -462,7 +462,7 @@ async def test_live_voice_turn_names_a_failed_model_call_and_ends_with_it(store,
     @asynccontextmanager
     async def speech(kind, **kwargs): yield NS()
     monkeypatch.setattr(voice_turn, 'mistral_live', speech)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[error]))
     metrics = VoiceMetrics()
     events = agent.run_turn_events(conversation_id=None, text='Hallo', voice_response=True, live_voice_turn=True, voice_metrics=metrics)

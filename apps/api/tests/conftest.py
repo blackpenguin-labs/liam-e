@@ -111,6 +111,17 @@ def default_agent_access_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def audio_store(monkeypatch):
+    """API unit tests start with every audio switch off and no device check, without a database.
+
+    Request the fixture by name to arrange switches and stored results (``support.audio_store``).
+    """
+    from support.audio_store import AudioStore
+
+    return AudioStore(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
 def no_leftover_caller_credentials():
     """The caller credential slot is process-wide: a provider left behind would make later
     ``/api/v1`` requests look up a caller identity (``api.caller_identity``)."""

@@ -31,7 +31,7 @@ async def test_speaks_each_current_visible_sentence_before_chat_done(monkeypatch
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield StartEvent(conversation_id='c', user_message_id='u', model='test')
@@ -71,7 +71,7 @@ async def test_revocation_cancels_speech_and_discards_later_content(monkeypatch)
         try: yield Provider()
         finally: closed.set()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     async def is_live(_): return live
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', is_live)
     async def events():
@@ -81,6 +81,38 @@ async def test_revocation_cancels_speech_and_discards_later_content(monkeypatch)
     task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
     await asyncio.wait_for(started.wait(), 1)
     live = False
+    await asyncio.wait_for(task, 1)
+    assert closed.is_set()
+    output = []
+    while not socket.output.empty(): output.append(await socket.output.get())
+    assert any(event.get('code') == 'context_revoked' for event in output)
+    assert not any(event['event'] == 'voice_audio' for event in output)
+
+
+async def test_turning_voice_mode_off_cancels_speech_like_a_revocation(monkeypatch):
+    """The voice-mode switch is rechecked during the turn, as the old time window was (#228)."""
+    switch = {'on': True}
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    class Provider:
+        async def append(self, text): started.set()
+        async def finish(self): pass
+        async def receive(self): await asyncio.Future()
+    @asynccontextmanager
+    async def provider(kind, **kwargs):
+        try: yield Provider()
+        finally: closed.set()
+    async def allowed(_): return switch['on']
+    monkeypatch.setattr(voice_turn, 'mistral_live', provider)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', allowed)
+    monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
+    async def events():
+        yield DeltaEvent(text='Hallo. ')
+        await asyncio.Future()
+    socket = Socket()
+    task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
+    await asyncio.wait_for(started.wait(), 1)
+    switch['on'] = False
     await asyncio.wait_for(task, 1)
     assert closed.is_set()
     output = []
@@ -104,7 +136,7 @@ async def test_disconnect_cancels_provider_and_chat(monkeypatch):
             await self.input.get()
             raise ConnectionError('synthetic disconnect')
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         try:
@@ -125,7 +157,7 @@ async def test_transient_speech_error_keeps_the_saved_chat_reply(monkeypatch):
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo. ')
@@ -155,7 +187,7 @@ async def test_revocation_after_audio_is_sent_prevents_done_until_playback(monke
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     async def is_live(_): return live
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', is_live)
     async def events():
@@ -181,7 +213,7 @@ async def test_the_chats_own_last_event_ends_the_turn_without_a_revocation(monke
     @asynccontextmanager
     async def provider(kind, **kwargs): yield object()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield StartEvent(conversation_id='c', user_message_id='u', model='test')
@@ -200,7 +232,7 @@ async def test_provider_401_marks_speech_failure_terminal_without_losing_text(mo
         raise InvalidStatus(SimpleNamespace(status_code=401))
         yield
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo. ')
@@ -229,7 +261,7 @@ async def test_proposal_cards_are_forwarded_but_never_sent_to_speech(monkeypatch
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield StatusEvent(code='preparing_proposal')
@@ -263,7 +295,7 @@ async def test_sentence_boundaries_do_not_depend_on_delta_chunks(monkeypatch, ch
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         for chunk in chunks: yield DeltaEvent(text=chunk)
@@ -285,7 +317,7 @@ async def test_pace_tags_are_only_sent_to_provider(monkeypatch, pace, expected):
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo.')
@@ -313,7 +345,7 @@ async def test_voice_metrics_are_content_free(monkeypatch, caplog):
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Synthetic private sentence.')
@@ -337,7 +369,7 @@ async def test_streamed_sentence_rejects_tag_over_provider_limit(monkeypatch):
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='x' * 8000)
@@ -361,7 +393,7 @@ async def test_provider_is_prewarmed_before_any_chat_text_and_closes_for_empty_r
         try: yield object()
         finally: closed.set()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         await release.wait()
@@ -388,7 +420,7 @@ async def test_first_segment_preserves_numbers_and_abbreviations(monkeypatch, ch
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         for chunk in chunks: yield DeltaEvent(text=chunk)
@@ -410,7 +442,7 @@ async def test_prewarmed_provider_is_closed_before_any_text(monkeypatch, ending)
         try: yield object()
         finally: closed.set()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     async def is_live(_): return live
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', is_live)
     async def events():
@@ -442,7 +474,7 @@ async def test_first_segment_can_start_after_long_unpunctuated_text(monkeypatch)
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     text = 'Worte ' * 25
     async def events():
@@ -470,7 +502,7 @@ async def test_metrics_survive_cancellation_during_provider_cleanup(monkeypatch,
             await release_cleanup.wait()
             closed.set()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         await asyncio.Future()
@@ -498,7 +530,7 @@ async def test_metrics_written_once_on_each_turn_end(monkeypatch, caplog, ending
         connected.set()
         yield object()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     async def is_live(_): return live
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', is_live)
     async def events():
@@ -556,7 +588,7 @@ async def test_prewarmed_provider_reopens_once_before_audio(monkeypatch, failure
         try: yield Provider(attempt)
         finally: closed.append(attempt)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo.')
@@ -591,7 +623,7 @@ async def test_provider_retry_is_bounded_and_never_repeats_played_audio(monkeypa
         try: yield Provider()
         finally: closed.append(1)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo.')
@@ -620,7 +652,7 @@ async def test_retry_checks_revocation_before_reopening(monkeypatch):
         try: yield Provider()
         finally: closed.append(1)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     async def is_live(_): return live
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', is_live)
     async def events():
@@ -649,7 +681,7 @@ async def test_interrupt_cancels_reopening_and_cleans_sessions(monkeypatch):
             yield Provider()
         finally: closed.append(attempt)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Hallo. ')
@@ -677,7 +709,7 @@ async def test_speech_filter_keeps_names_times_and_written_reply(monkeypatch, te
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text=text)
@@ -707,7 +739,7 @@ async def test_one_filler_precedes_reply_without_entering_chat(monkeypatch, trig
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'FILLER_DELAY_SECONDS', .04)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     metrics = VoiceMetrics()
     async def events():
@@ -746,7 +778,7 @@ async def test_no_filler_after_reply_segment_is_ready(monkeypatch):
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'FILLER_DELAY_SECONDS', .04)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Antwort. ')
@@ -774,7 +806,7 @@ async def test_interrupt_during_filler_closes_provider_and_chat(monkeypatch):
         finally: closed.set()
     monkeypatch.setattr(voice_turn, 'FILLER_DELAY_SECONDS', .01)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         try:
@@ -794,7 +826,7 @@ async def test_address_only_reply_sends_no_pace_tag_or_audio(monkeypatch):
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='person@example.org')
@@ -817,7 +849,7 @@ async def test_timer_filler_is_suppressed_after_first_reply_token(monkeypatch):
     async def provider(kind, **kwargs): yield Provider()
     monkeypatch.setattr(voice_turn, 'FILLER_DELAY_SECONDS', .04)
     monkeypatch.setattr(voice_turn, 'mistral_live', provider)
-    monkeypatch.setattr(voice_turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
     async def events():
         yield DeltaEvent(text='Die Antwort')

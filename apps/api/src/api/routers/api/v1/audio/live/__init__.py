@@ -1,1 +1,1 @@
-"""Test-only live audio routes inherit the audio owner dependency."""
+"""Live voice routes inherit the audio owner dependency and need the voice-mode switch."""

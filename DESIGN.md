@@ -893,8 +893,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
-  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Vorlagen, Skills,
-  Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
+  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Audio, Vorlagen,
+  Skills, Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
   „Darstellung“ menu in the shell; there is no separate settings area for them.
@@ -915,7 +915,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
   fixed above the safe area with both buttons side by side, and the page keeps room below its
   content; from 640 px it sticks to the bottom of the pane. Changes that apply at once (skills, the
-  switch „Zugriff von außen“) never show it. Existing endpoint revision and
+  switch „Zugriff von außen“, the audio switches) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
 - „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
@@ -933,6 +933,16 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   boxes for the save bar, one notice on what a client reads, and a closed disclosure „Werkzeuge und
   Zugriff beenden“. `/settings/mcp` redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
   holds only the chat accounts, also as `.le-check` boxes.
+- „Audio“ (`/settings/audio`, #228) holds three switches on `surface-soft` cards: „Sprachmodus“,
+  „Diktieren“ and „Antworten vorlesen“, each with what it does as its description. Below it the hint
+  says where the device check stands for the configured model („Modellprobe der Spracherkennung
+  bestanden (Modell) · Stand 08:57“, „noch nicht gelaufen“, „nicht bestanden“, „Das Modell wurde
+  geändert …“, the upload limit for dictation). A switch reads „an“ only once the API answers;
+  turning on needs no dialog and is disabled until the checks have passed or without a bound owner,
+  with the reason as hint; turning off always acts at once. A switch that is on although its check
+  no longer counts stays on and says „Ist an, wirkt aber erst, wenn …“. While the state cannot load,
+  the cards give way to the error with „Audio ausschalten“ as a button. „Geräteprobe öffnen“ leads
+  to `/audio-device-test`, which links back with „Zu den Audio-Einstellungen“.
 - The library shows name, short preview, version and, if known, modification date. Create and edit
   open separate views (`/settings/prompts/new`, `/settings/prompts/$promptId`), including on desktop.
   These dedicated create/edit views (and `/settings/preferences/new`,

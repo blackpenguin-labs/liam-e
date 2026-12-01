@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.live_access import live_remaining
+from api.audio.live_access import live_voice_allowed
 from api.audio.live_provider import LiveAudioError, mistral_live
 from api.audio.pace import paced_text
 from api.locales import resolve_locale
@@ -22,15 +22,14 @@ MAX_SPEECH_BYTES = 24_000_000  # float32 PCM: same duration budget as 12 MB of 1
 
 @router.post(
     '', operation_id='audio_live_speech', response_class=StreamingResponse,
-    summary='Stream PCM speech for a saved assistant reply during the test window',
+    summary='Stream PCM speech for a saved assistant reply while voice mode is on',
     openapi_extra={'requestBody': {'required': True, 'content': {
         'application/json': {'schema': SpeechReference.model_json_schema()},
     }}},
     responses={200: {'content': {'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}}}}},
 )
 async def synthesize(request: Request) -> StreamingResponse:
-    remaining = live_remaining(request)
-    if not remaining:
+    if not await live_voice_allowed(request):
         raise audio_error('audio_unavailable')
     reference = await _speech_reference(request)
     try:
@@ -50,7 +49,7 @@ async def synthesize(request: Request) -> StreamingResponse:
     async def frames() -> AsyncIterator[bytes]:
         total = 0
         try:
-            async with asyncio.timeout(min(60, remaining)), mistral_live('speech', locale=locale) as session:
+            async with asyncio.timeout(60), mistral_live('speech', locale=locale) as session:
                 await session.append(text)
                 await session.finish()
                 # StreamingResponse owns disconnect detection and cancels this iterator.

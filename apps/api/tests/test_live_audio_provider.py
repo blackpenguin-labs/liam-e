@@ -77,7 +77,7 @@ async def test_speech_failure_logs_only_safe_classification(monkeypatch, caplog)
     @asynccontextmanager
     async def fake_live(kind, **kwargs):
         yield Provider()
-    monkeypatch.setattr(speech, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(speech, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(speech, '_speech_reference', AsyncMock(return_value=speech.SpeechReference(conversation_id='c', message_id='m')))
     monkeypatch.setattr(speech, '_visible_reply', AsyncMock(return_value='Synthetic response'))
     monkeypatch.setattr(speech, 'mistral_live', fake_live)

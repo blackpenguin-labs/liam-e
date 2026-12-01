@@ -1,0 +1,282 @@
+// i18n-exempt: synthetic API fixtures, model IDs and test labels.
+import { afterEach, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { client as api } from '../api/generated/client.gen'
+import type { AudioSettingsOut, ProbeOut } from '../api/generated/types.gen'
+import { de } from '../i18n/de'
+import { en } from '../i18n/en'
+import { formatStamp } from '../i18n/format'
+import { I18nProvider } from '../i18n/I18n'
+import { AudioSettings } from './AudioSettings'
+import { audioSettingsQuery } from './audioSettingsApi'
+import { settingsGroups } from './sections'
+import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
+
+const original = globalThis.fetch
+const config = api.getConfig()
+const STT = 'voxtral-mini-transcribe-3'
+const TTS = 'voxtral-mini-tts-3-0'
+const CHECKED = '2026-01-01T10:00:00Z'
+type Feature = 'voice_mode' | 'dictation' | 'read_aloud'
+
+const probe = (model: string, over: Partial<ProbeOut> = {}): ProbeOut => ({
+  status: 'not_run', model, probed_model: null, resolved_model: null, checked_at: null, code: null, ...over,
+})
+
+const off = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => ({
+  revision: 1,
+  changed_at: null,
+  owner_bound: true,
+  voice_mode: { enabled: false, ready: true },
+  dictation: { enabled: false, ready: false },
+  read_aloud: { enabled: false, ready: false },
+  stt: probe(STT),
+  tts: probe(TTS),
+  upload_limit: { status: 'not_run', max_upload_bytes: 10_485_760, checked_at: null },
+  ...over,
+})
+
+const checked = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => off({
+  dictation: { enabled: false, ready: true },
+  read_aloud: { enabled: false, ready: true },
+  stt: probe(STT, { status: 'passed', probed_model: STT, checked_at: CHECKED }),
+  tts: probe(TTS, { status: 'passed', probed_model: TTS, checked_at: CHECKED }),
+  upload_limit: { status: 'passed', max_upload_bytes: 10_485_760, checked_at: CHECKED },
+  ...over,
+})
+
+type RecordedRequest = { method: string; path: string; body: unknown }
+let requests: RecordedRequest[]
+
+function setup({ initial = off(), respond, locale = 'de' }: {
+  initial?: AudioSettingsOut
+  respond?: (request: RecordedRequest) => Response | Promise<Response | undefined> | undefined
+  locale?: 'de' | 'en'
+} = {}) {
+  requests = []
+  let current = structuredClone(initial)
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(req.url)
+    const raw = req.method === 'POST' ? await req.clone().text() : ''
+    const request: RecordedRequest = { method: req.method, path: url.pathname, body: raw ? JSON.parse(raw) as unknown : undefined }
+    requests.push(request)
+    const custom = await respond?.(request)
+    if (custom) return custom
+    const body = request.body as { feature: Feature; expected_revision?: number } | undefined
+    if (req.method === 'POST' && url.pathname.endsWith('/disable') && body) {
+      // Like the server: every turn-off advances the revision, so a pending turn-on goes stale.
+      current = { ...current, [body.feature]: { ...current[body.feature], enabled: false }, revision: current.revision + 1 }
+      return Response.json(current)
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/enable') && body) {
+      if (body.expected_revision !== current.revision) return refused(409, 'audio_settings_conflict')
+      if (!current[body.feature].ready) return refused(409, 'audio_check_required')
+      current = { ...current, [body.feature]: { ...current[body.feature], enabled: true }, revision: current.revision + 1, changed_at: CHECKED }
+      return Response.json(current)
+    }
+    return Response.json(current)
+  }) as typeof fetch
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['audio', 'capabilities'], { stt: null, tts: null })
+  render(
+    <I18nProvider locale={locale}>
+      <QueryClientProvider client={client}>
+        <SettingsSaveProvider>
+          <AudioSettings />
+          <SettingsSaveBar />
+        </SettingsSaveProvider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  )
+  return { client, setState: (next: AudioSettingsOut) => { current = structuredClone(next) } }
+}
+
+const refused = (status: number, code: string) => Response.json({ detail: { code, message: 'test-only' } }, { status })
+const labels = (texts: typeof de | typeof en = de) => ({
+  voice_mode: texts.audioSettings.voiceMode.label, dictation: texts.audioSettings.dictation.label, read_aloud: texts.audioSettings.readAloud.label,
+})
+const toggle = (feature: Feature, texts: typeof de | typeof en = de) => screen.findByRole('switch', { name: labels(texts)[feature] })
+const isOn = (element: HTMLElement) => element.getAttribute('aria-checked') === 'true'
+const isDisabled = (element: HTMLElement) => (element as HTMLButtonElement).disabled
+const description = (element: HTMLElement) => (element.getAttribute('aria-describedby') ?? '').split(' ')
+  .map(id => document.getElementById(id)?.textContent ?? '').join(' ')
+const stamp = (value: string, locale: 'de' | 'en' = 'de') => formatStamp(new Date(value), new Date(), undefined, locale)
+const posts = () => requests.filter(request => request.method === 'POST')
+
+afterEach(() => {
+  cleanup()
+  globalThis.fetch = original
+  api.setConfig(config)
+})
+
+test('settings navigation lists Audio under Assistent, after Modelle und Stimme, in both languages', () => {
+  for (const texts of [de, en]) {
+    const assistant = settingsGroups(texts).find(group => group.id === 'assistant')
+    const ids = assistant?.items.map(item => item.id) ?? []
+    expect(ids.slice(0, 2)).toEqual(['models', 'audio'])
+    expect(assistant?.items[1]).toEqual(expect.objectContaining({ to: '/settings/audio', label: texts.settingsNav.items.audio.label }))
+  }
+})
+
+test('by default everything is off: voice mode can turn on, dictation and read-aloud wait for their checks', async () => {
+  setup()
+  const voice = await toggle('voice_mode')
+  const dictation = await toggle('dictation')
+  const readAloud = await toggle('read_aloud')
+  expect([voice, dictation, readAloud].map(isOn)).toEqual([false, false, false])
+  expect(isDisabled(voice)).toBe(false)
+  // Negative cases: neither switch can turn on before its check has passed for the configured model.
+  expect(isDisabled(dictation)).toBe(true)
+  expect(isDisabled(readAloud)).toBe(true)
+  expect(description(dictation)).toContain(de.audioSettings.sttNotRun)
+  expect(description(dictation)).toContain(de.audioSettings.uploadNotRun)
+  expect(description(readAloud)).toContain(de.audioSettings.ttsNotRun)
+  expect(description(voice)).not.toContain(de.audioSettings.sttNotRun)
+  expect(screen.getByRole('link', { name: de.audioSettings.openDeviceTest }).getAttribute('href')).toBe('/audio-device-test')
+  expect(screen.queryByText(de.settingsUi.unsaved)).toBeNull()
+  expect(posts()).toEqual([])
+})
+
+test('turning voice mode on sends the shown revision, reads „an“ only after the answer and refreshes the composer', async () => {
+  let release: () => void = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  const { client } = setup({ respond: async request => { if (request.path.endsWith('/enable')) await held; return undefined } })
+  const voice = await toggle('voice_mode')
+  fireEvent.click(voice)
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  expect(posts()[0]).toEqual({ method: 'POST', path: '/api/v1/settings/audio/enable', body: { feature: 'voice_mode', expected_revision: 1 } })
+  expect(isOn(voice)).toBe(false)
+  expect(voice.getAttribute('aria-busy')).toBe('true')
+  release()
+  await waitFor(() => expect(isOn(voice)).toBe(true))
+  expect(await screen.findByText(de.audioSettings.turnedOn(de.audioSettings.voiceMode.label))).toBeTruthy()
+  expect(client.getQueryState(['audio', 'capabilities'])?.isInvalidated).toBe(true)
+  expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(2)
+})
+
+test('turning a switch off needs no revision and no confirmation', async () => {
+  setup({ initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }) })
+  const dictation = await toggle('dictation')
+  expect(isOn(dictation)).toBe(true)
+  fireEvent.click(dictation)
+  await waitFor(() => expect(isOn(dictation)).toBe(false))
+  expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/audio/disable', body: { feature: 'dictation' } }])
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+})
+
+test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
+  setup({ initial: checked() })
+  const dictation = await toggle('dictation')
+  expect(description(dictation)).toContain(de.audioSettings.sttPassed(STT, stamp(CHECKED)))
+  expect(description(dictation)).toContain(de.audioSettings.uploadPassed(stamp(CHECKED)))
+  expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.ttsPassed(TTS, stamp(CHECKED)))
+  fireEvent.click(dictation)
+  await waitFor(() => expect(isOn(dictation)).toBe(true))
+  expect(posts()[0]?.body).toEqual({ feature: 'dictation', expected_revision: 1 })
+})
+
+test('a changed model names both models, blocks turning on and marks a switch that is on as not working', async () => {
+  setup({ initial: checked({
+    read_aloud: { enabled: true, ready: false },
+    dictation: { enabled: false, ready: false },
+    tts: probe('voxtral-mini-tts-4', { status: 'model_changed', probed_model: TTS, checked_at: CHECKED }),
+    stt: probe('voxtral-mini-transcribe-4', { status: 'model_changed', probed_model: STT, checked_at: CHECKED }),
+  }) })
+  const readAloud = await toggle('read_aloud')
+  const dictation = await toggle('dictation')
+  expect(description(readAloud)).toContain(de.audioSettings.modelChanged(TTS, 'voxtral-mini-tts-4'))
+  expect(description(readAloud)).toContain(de.audioSettings.blocked)
+  expect(description(dictation)).toContain(de.audioSettings.modelChanged(STT, 'voxtral-mini-transcribe-4'))
+  expect(description(dictation)).not.toContain(de.audioSettings.blocked)
+  expect(isDisabled(dictation)).toBe(true)
+  // A switch that is on stays offered so it can be turned off.
+  expect(isDisabled(readAloud)).toBe(false)
+  fireEvent.click(readAloud)
+  await waitFor(() => expect(isOn(readAloud)).toBe(false))
+  expect(posts().map(request => request.path)).toEqual(['/api/v1/settings/audio/disable'])
+})
+
+test('failed checks, invalid models and a changed upload limit are named honestly', async () => {
+  setup({ initial: off({
+    stt: probe(STT, { status: 'failed', probed_model: STT, checked_at: CHECKED, code: 'transcript_mismatch' }),
+    tts: probe(null as unknown as string, { status: 'invalid_model_configuration', model: null }),
+    upload_limit: { status: 'limits_changed', max_upload_bytes: 10_485_760, checked_at: CHECKED },
+  }) })
+  const dictation = await toggle('dictation')
+  expect(description(dictation)).toContain(de.audioSettings.sttFailed(stamp(CHECKED)))
+  expect(description(dictation)).toContain(de.audioSettings.uploadChanged)
+  expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.invalidModel)
+})
+
+test('without an owner binding nothing can turn on, but a switch that is on can still turn off', async () => {
+  setup({ initial: checked({ owner_bound: false, voice_mode: { enabled: true, ready: true } }) })
+  const voice = await toggle('voice_mode')
+  const dictation = await toggle('dictation')
+  expect(isDisabled(dictation)).toBe(true)
+  expect(description(dictation)).toContain(de.audioSettings.errorUnbound)
+  expect(isDisabled(voice)).toBe(false)
+  expect(description(voice)).not.toContain(de.audioSettings.errorUnbound)
+})
+
+test.each([
+  ['the owner check', () => refused(403, 'audio_settings_owner_required'), de.audioSettings.errorOwner],
+  ['the caller gate', () => Response.json({ detail: 'agent_access_disabled' }, { status: 403 }), de.audioSettings.errorOwner],
+  ['an unconfirmed sign-in', () => Response.json({ detail: 'caller_identity_unavailable' }, { status: 503 }), de.errors.caller_identity_unavailable],
+  ['a missing binding', () => refused(409, 'audio_settings_owner_unbound'), de.audioSettings.errorUnbound],
+  ['the storage', () => refused(503, 'audio_settings_unavailable'), de.audioSettings.errorUnavailable],
+])('a turn-on refused by %s says why and stays off', async (_: string, answer: () => Response, text: string) => {
+  setup({ respond: request => request.path.endsWith('/enable') ? answer() : undefined })
+  const voice = await toggle('voice_mode')
+  fireEvent.click(voice)
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(isOn(voice)).toBe(false)
+  expect(isDisabled(voice)).toBe(false)
+})
+
+test('a stale page gets a conflict with „Neu laden“, which shows the current state', async () => {
+  const { setState } = setup()
+  const voice = await toggle('voice_mode')
+  setState(off({ revision: 3, voice_mode: { enabled: false, ready: true } }))
+  fireEvent.click(voice)
+  const notice = (await screen.findByText(de.audioSettings.errorConflict)).closest('.le-notice') as HTMLElement
+  expect(isOn(voice)).toBe(false)
+  fireEvent.click(within(notice).getByRole('button', { name: de.settingsUi.reload }))
+  await waitFor(() => expect(screen.queryByText(de.audioSettings.errorConflict)).toBeNull())
+  fireEvent.click(await toggle('voice_mode'))
+  await waitFor(() => expect(posts().at(-1)?.body).toEqual({ feature: 'voice_mode', expected_revision: 3 }))
+})
+
+test('a check that went stale under the page is refused and the page reloads where the checks stand', async () => {
+  const { setState } = setup({ initial: checked() })
+  const dictation = await toggle('dictation')
+  // Meanwhile the model changed on the server; the page still shows the passed check.
+  setState(checked({ dictation: { enabled: false, ready: false }, stt: probe('voxtral-mini-transcribe-4', { status: 'model_changed', probed_model: STT, checked_at: CHECKED }) }))
+  const reads = requests.filter(request => request.method === 'GET').length
+  fireEvent.click(dictation)
+  expect(await screen.findByText(de.audioSettings.errorCheckRequired)).toBeTruthy()
+  await waitFor(() => expect(requests.filter(request => request.method === 'GET').length).toBeGreaterThan(reads))
+  expect(description(await toggle('dictation'))).toContain(de.audioSettings.modelChanged(STT, 'voxtral-mini-transcribe-4'))
+  expect(isOn(await toggle('dictation'))).toBe(false)
+})
+
+test('while the state cannot load, „Audio ausschalten“ still turns every switch off', async () => {
+  setup({ respond: request => request.method === 'GET' ? refused(503, 'audio_settings_unavailable') : undefined })
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))
+  expect(await screen.findByText(de.audioSettings.turnedOffAll)).toBeTruthy()
+  expect(posts()).toEqual(['voice_mode', 'dictation', 'read_aloud'].map(feature => ({ method: 'POST', path: '/api/v1/settings/audio/disable', body: { feature } })))
+})
+
+test('the section reads in English', async () => {
+  setup({ locale: 'en', initial: checked() })
+  expect(await screen.findByRole('heading', { name: en.audioSettings.title })).toBeTruthy()
+  expect(description(await toggle('dictation', en))).toContain(en.audioSettings.sttPassed(STT, stamp(CHECKED, 'en')))
+  expect(await toggle('read_aloud', en)).toBeTruthy()
+  expect(screen.getByRole('link', { name: en.audioSettings.openDeviceTest })).toBeTruthy()
+})

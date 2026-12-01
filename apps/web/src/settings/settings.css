@@ -73,6 +73,13 @@
 .le-access-placeholder { height: var(--control-height-lg); background: var(--surface-soft); border-radius: var(--radius-sm); }
 @media (pointer: coarse) { .le-access-actions .le-btn { min-height: var(--control-height-lg); } }
 
+/* „Audio“ (#228): one card per switch with its check lines, then the way to the device check. */
+.le-audio-switches { display: grid; gap: var(--space-3); }
+.le-audio-line { display: block; }
+.le-audio-device { display: grid; gap: var(--space-2); justify-items: start; min-width: 0; }
+.le-audio-device-title { margin: 0; font-size: var(--font-size-body); font-weight: 600; }
+@media (pointer: coarse) { .le-audio-device .le-btn { min-height: var(--control-height-lg); } }
+
 /* „Mailkonten für MCP“ (#219): one notice with two paragraphs and a closed disclosure for the tools and the steps to end access. */
 .le-mcp-notice { display: grid; gap: var(--space-2); }
 .le-mcp-details { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); min-width: 0; }

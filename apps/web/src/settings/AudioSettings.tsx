@@ -1,0 +1,181 @@
+// i18n-exempt: API error codes, feature keys, query keys and CSS classes.
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRef, useState } from 'react'
+import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
+import { apiErrorMessage, errorCode } from '../api/unwrap'
+import { Button, Notice, Switch, Tooltip } from '../ds'
+import { formatStamp } from '../i18n/format'
+import { useI18n } from '../i18n/I18n'
+import { useHydrated } from '../shell/useHydrated'
+import {
+  AUDIO_FEATURES,
+  AudioSettingsError,
+  audioSettingsQuery,
+  disableAudioFeature,
+  enableAudioFeature,
+  type AudioFeature,
+  type AudioSettingsOut,
+} from './audioSettingsApi'
+import './settings.css'
+
+type Texts = ReturnType<typeof useI18n>['texts']
+type Locale = ReturnType<typeof useI18n>['locale']
+type Outcome = { tone: 'success' | 'danger'; text: string; reload?: boolean }
+
+const COPY = { voice_mode: 'voiceMode', dictation: 'dictation', read_aloud: 'readAloud' } as const
+
+function stamp(value: string | null | undefined, locale: Locale): string {
+  const date = value ? new Date(value) : undefined
+  return date && !Number.isNaN(date.getTime()) ? formatStamp(date, new Date(), undefined, locale) : ''
+}
+
+function probeLine(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: Locale): string {
+  const t = texts.audioSettings
+  const when = stamp(probe.checked_at, locale)
+  switch (probe.status) {
+    case 'passed': return (kind === 'stt' ? t.sttPassed : t.ttsPassed)(probe.model ?? '', when)
+    case 'failed': return (kind === 'stt' ? t.sttFailed : t.ttsFailed)(when)
+    case 'model_changed': return t.modelChanged(probe.probed_model ?? '', probe.model ?? '')
+    case 'invalid_model_configuration': return t.invalidModel
+    case 'not_run': return kind === 'stt' ? t.sttNotRun : t.ttsNotRun
+  }
+}
+
+function uploadLine(upload: UploadLimitOut, texts: Texts, locale: Locale): string {
+  const t = texts.audioSettings
+  switch (upload.status) {
+    case 'passed': return t.uploadPassed(stamp(upload.checked_at, locale))
+    case 'limits_changed': return t.uploadChanged
+    case 'not_run': return t.uploadNotRun
+  }
+}
+
+/** What a switch needs before it can turn on: voice mode needs no stored check. */
+function checkLines(feature: AudioFeature, state: AudioSettingsOut, texts: Texts, locale: Locale): string[] {
+  if (feature === 'dictation') return [probeLine('stt', state.stt, texts, locale), uploadLine(state.upload_limit, texts, locale)]
+  if (feature === 'read_aloud') return [probeLine('tts', state.tts, texts, locale)]
+  return []
+}
+
+/** The caller gate's and the turn-on's refusal while Mistral can't confirm the sign-in (#200). */
+function identityUnconfirmed(cause: unknown): boolean {
+  const body: unknown = cause instanceof AudioSettingsError ? cause.cause : undefined
+  return typeof body === 'object' && body !== null && (body as { detail?: unknown }).detail === 'caller_identity_unavailable'
+}
+
+function mapError(cause: unknown, texts: Texts): Outcome {
+  const t = texts.audioSettings
+  const status = cause instanceof AudioSettingsError ? cause.status : undefined
+  const code = errorCode(cause)
+  if (code === 'audio_settings_owner_unbound') return { tone: 'danger', text: t.errorUnbound }
+  if (code === 'audio_settings_conflict') return { tone: 'danger', text: t.errorConflict, reload: true }
+  if (code === 'audio_check_required') return { tone: 'danger', text: t.errorCheckRequired }
+  if (identityUnconfirmed(cause)) return { tone: 'danger', text: texts.errors.caller_identity_unavailable }
+  if (code === 'audio_settings_unavailable' || status === 503) return { tone: 'danger', text: t.errorUnavailable }
+  if (status === 409) return { tone: 'danger', text: t.errorConflict, reload: true }
+  if (status === 403 || status === 401 || code === 'audio_settings_owner_required') return { tone: 'danger', text: t.errorOwner }
+  return { tone: 'danger', text: apiErrorMessage(cause, texts, t.errorUnavailable) }
+}
+
+/**
+ * „Audio“ (#228): the owner's switches for voice mode, dictation and read-aloud. They apply at once
+ * without the shared save bar and read „an“ only once the API confirms. Turning off is always
+ * offered, even while the state cannot load; turning on sends the revision the page shows and, for
+ * dictation and read-aloud, needs the device check's stored results for the configured model.
+ */
+export function AudioSettings() {
+  const { texts, locale } = useI18n()
+  const t = texts.audioSettings
+  const client = useQueryClient()
+  const query = useQuery(audioSettingsQuery())
+  // The server never has this query; render its loading state until hydration is done (#223).
+  const hydrated = useHydrated()
+  const [busy, setBusy] = useState<AudioFeature | 'all' | null>(null)
+  const [outcome, setOutcome] = useState<Outcome>()
+  const lock = useRef(false)
+
+  const settle = async (next: AudioSettingsOut) => {
+    const { queryKey } = audioSettingsQuery()
+    await client.cancelQueries({ queryKey, exact: true })
+    client.setQueryData<AudioSettingsOut>(queryKey, cached => cached && cached.revision > next.revision ? cached : next)
+  }
+
+  const run = async (target: AudioFeature | 'all', action: () => Promise<string>) => {
+    if (lock.current) return
+    lock.current = true; setBusy(target); setOutcome(undefined)
+    try {
+      setOutcome({ tone: 'success', text: await action() })
+    } catch (cause) {
+      setOutcome(mapError(cause, texts))
+      // The checks changed under the page: show where they stand now.
+      if (errorCode(cause) === 'audio_check_required') void query.refetch()
+    } finally {
+      lock.current = false; setBusy(null)
+      // The composer reads what is available from the capabilities, not from this page.
+      void client.invalidateQueries({ queryKey: ['audio', 'capabilities'] })
+    }
+  }
+
+  const label = (feature: AudioFeature) => t[COPY[feature]].label
+  const disable = (feature: AudioFeature) => run(feature, async () => {
+    await settle(await disableAudioFeature(feature))
+    return t.turnedOff(label(feature))
+  })
+  const disableAll = () => run('all', async () => {
+    for (const feature of AUDIO_FEATURES) await settle(await disableAudioFeature(feature))
+    return t.turnedOffAll
+  })
+  const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {
+    await settle(await enableAudioFeature(feature, revision))
+    return t.turnedOn(label(feature))
+  })
+
+  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
+  const header = <>
+    <h2 id="le-audio-title" className="heading">{t.title}</h2>
+    <p className="le-access-description">{t.description}</p>
+  </>
+
+  if (!hydrated || !query.data) {
+    return <section className="le-access" aria-labelledby="le-audio-title">
+      {header}
+      {!hydrated || query.isPending
+        ? <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
+        : <>
+            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{identityUnconfirmed(query.error) ? texts.errors.caller_identity_unavailable : t.errorUnavailable}</Notice>
+            <div className="le-access-actions">
+              <Tooltip content={t.turnOffAllTip}><Button variant="secondary" disabled={busy !== null} onClick={() => { void disableAll() }}>{t.turnOffAll}</Button></Tooltip>
+            </div>
+            {outcomeNotice}
+          </>}
+    </section>
+  }
+
+  const state = query.data
+  return <section className="le-access" aria-labelledby="le-audio-title">
+    {header}
+    <div className="le-audio-switches">
+      {AUDIO_FEATURES.map(feature => {
+        const current = state[feature]
+        const unbound = !current.enabled && !state.owner_bound
+        const lines = [
+          ...(unbound ? [t.errorUnbound] : []),
+          ...(current.enabled && !current.ready ? [t.blocked] : []),
+          ...checkLines(feature, state, texts, locale),
+        ]
+        return <Switch key={feature} className="le-access-card" checked={current.enabled} label={label(feature)}
+          description={t[COPY[feature]].description}
+          hint={lines.length ? lines.map(line => <span key={line} className="le-audio-line">{line}</span>) : undefined}
+          disabled={busy !== null || (!current.enabled && (unbound || !current.ready))} busy={busy === feature}
+          onChange={next => { if (next) void enable(feature, state.revision); else void disable(feature) }} />
+      })}
+    </div>
+    {outcomeNotice}
+    <div className="le-audio-device">
+      <h3 className="le-audio-device-title">{t.deviceTest}</h3>
+      <p className="le-access-description">{t.deviceTestIntro}</p>
+      {/* The device check is a page of its own outside the app shell, so it loads as a document. */}
+      <a className="le-btn le-btn--secondary" href="/audio-device-test">{t.openDeviceTest}</a>
+    </div>
+  </section>
+}

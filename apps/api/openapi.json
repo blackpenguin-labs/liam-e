@@ -530,6 +530,124 @@
         "title": "AudioCapabilitiesOut",
         "type": "object"
       },
+      "AudioSettingsOut": {
+        "properties": {
+          "changed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Changed At"
+          },
+          "dictation": {
+            "$ref": "#/components/schemas/AudioSwitchOut"
+          },
+          "owner_bound": {
+            "title": "Owner Bound",
+            "type": "boolean"
+          },
+          "read_aloud": {
+            "$ref": "#/components/schemas/AudioSwitchOut"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "stt": {
+            "$ref": "#/components/schemas/ProbeOut"
+          },
+          "tts": {
+            "$ref": "#/components/schemas/ProbeOut"
+          },
+          "upload_limit": {
+            "$ref": "#/components/schemas/UploadLimitOut"
+          },
+          "voice_mode": {
+            "$ref": "#/components/schemas/AudioSwitchOut"
+          }
+        },
+        "required": [
+          "revision",
+          "changed_at",
+          "owner_bound",
+          "voice_mode",
+          "dictation",
+          "read_aloud",
+          "stt",
+          "tts",
+          "upload_limit"
+        ],
+        "title": "AudioSettingsOut",
+        "type": "object"
+      },
+      "AudioSwitchDisable": {
+        "additionalProperties": false,
+        "properties": {
+          "feature": {
+            "enum": [
+              "voice_mode",
+              "dictation",
+              "read_aloud"
+            ],
+            "title": "Feature",
+            "type": "string"
+          }
+        },
+        "required": [
+          "feature"
+        ],
+        "title": "AudioSwitchDisable",
+        "type": "object"
+      },
+      "AudioSwitchEnable": {
+        "additionalProperties": false,
+        "description": "Turning one switch on; the owner scope and identity are not part of the contract.",
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "feature": {
+            "enum": [
+              "voice_mode",
+              "dictation",
+              "read_aloud"
+            ],
+            "title": "Feature",
+            "type": "string"
+          }
+        },
+        "required": [
+          "feature",
+          "expected_revision"
+        ],
+        "title": "AudioSwitchEnable",
+        "type": "object"
+      },
+      "AudioSwitchOut": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "ready": {
+            "title": "Ready",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "ready"
+        ],
+        "title": "AudioSwitchOut",
+        "type": "object"
+      },
       "AuthorizeOut": {
         "properties": {
           "url": {
@@ -2625,6 +2743,10 @@
             "title": "Checked At",
             "type": "string"
           },
+          "stored": {
+            "title": "Stored",
+            "type": "boolean"
+          },
           "stt": {
             "$ref": "#/components/schemas/TranscriptionCheckOut"
           },
@@ -2635,7 +2757,8 @@
         "required": [
           "checked_at",
           "stt",
-          "tts"
+          "tts",
+          "stored"
         ],
         "title": "DeviceInferenceOut",
         "type": "object"
@@ -2664,11 +2787,6 @@
           "app_limits": {
             "$ref": "#/components/schemas/TranscriptionLimitsOut"
           },
-          "expires_at": {
-            "format": "date-time",
-            "title": "Expires At",
-            "type": "string"
-          },
           "format": {
             "const": "audio/webm;codecs=opus",
             "title": "Format",
@@ -2680,7 +2798,6 @@
           }
         },
         "required": [
-          "expires_at",
           "sample_text",
           "format",
           "app_limits"
@@ -5274,6 +5391,84 @@
           "complete"
         ],
         "title": "PreviewOut",
+        "type": "object"
+      },
+      "ProbeOut": {
+        "description": "The stored model probe as it counts for the model configured now.",
+        "properties": {
+          "checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "probed_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probed Model"
+          },
+          "resolved_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Model"
+          },
+          "status": {
+            "enum": [
+              "not_run",
+              "passed",
+              "failed",
+              "model_changed",
+              "invalid_model_configuration"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "model"
+        ],
+        "title": "ProbeOut",
         "type": "object"
       },
       "PromptCreate": {
@@ -8008,8 +8203,11 @@
               {
                 "enum": [
                   "invalid_model_configuration",
-                  "verification_missing_or_invalid",
-                  "verification_failed"
+                  "switched_off",
+                  "probe_not_run",
+                  "probe_failed",
+                  "model_changed",
+                  "upload_limit_not_checked"
                 ],
                 "type": "string"
               },
@@ -9159,8 +9357,11 @@
               {
                 "enum": [
                   "invalid_model_configuration",
-                  "verification_missing_or_invalid",
-                  "verification_failed"
+                  "switched_off",
+                  "probe_not_run",
+                  "probe_failed",
+                  "model_changed",
+                  "upload_limit_not_checked"
                 ],
                 "type": "string"
               },
@@ -9613,6 +9814,41 @@
           "failed"
         ],
         "title": "UndoOut",
+        "type": "object"
+      },
+      "UploadLimitOut": {
+        "properties": {
+          "checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "max_upload_bytes": {
+            "title": "Max Upload Bytes",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "not_run",
+              "passed",
+              "limits_changed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "max_upload_bytes"
+        ],
+        "title": "UploadLimitOut",
         "type": "object"
       },
       "ValidationError": {
@@ -10393,7 +10629,7 @@
     },
     "/api/v1/audio/capabilities": {
       "get": {
-        "description": "Return the audio settings and verified capabilities without contacting the provider.",
+        "description": "Return the effective audio capabilities without contacting the provider.",
         "operationId": "audio_capabilities_get",
         "responses": {
           "200": {
@@ -10448,9 +10684,6 @@
           "401": {
             "description": "Owner access or browser origin could not be verified"
           },
-          "404": {
-            "description": "The device check is closed"
-          },
           "429": {
             "description": "Another audio request holds the transcription slot"
           },
@@ -10458,7 +10691,7 @@
             "description": "The transcription slot is unavailable"
           }
         },
-        "summary": "Run the synthetic speech recognition and speech synthesis smoke once"
+        "summary": "Run the synthetic speech recognition and speech synthesis probe once and store its results"
       }
     },
     "/api/v1/audio/device-test/recording": {
@@ -10590,7 +10823,7 @@
             "description": "Successful Response"
           }
         },
-        "summary": "Stream PCM speech for a saved assistant reply during the test window"
+        "summary": "Stream PCM speech for a saved assistant reply while voice mode is on"
       }
     },
     "/api/v1/audio/live/status": {
@@ -14583,6 +14816,104 @@
           }
         },
         "summary": "Enable Agent Access"
+      }
+    },
+    "/api/v1/settings/audio": {
+      "get": {
+        "description": "The switches and the stored device-check results; everything off when never switched.",
+        "operationId": "audio_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "503": {
+            "description": "The switches cannot be read or changed; audio stays off"
+          }
+        },
+        "summary": "Get Audio Settings"
+      }
+    },
+    "/api/v1/settings/audio/disable": {
+      "post": {
+        "description": "Turn one switch off at once. No revision or identity check; always advances the revision.",
+        "operationId": "audio_settings_disable",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AudioSwitchDisable"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Unknown feature; the rejected payload is not echoed"
+          },
+          "503": {
+            "description": "The switches cannot be read or changed; audio stays off"
+          }
+        },
+        "summary": "Disable Audio Switch"
+      }
+    },
+    "/api/v1/settings/audio/enable": {
+      "post": {
+        "description": "Turn one switch on, for the verified owner holding the current revision.",
+        "operationId": "audio_settings_enable",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AudioSwitchEnable"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "Not the bound owner's own browser session"
+          },
+          "409": {
+            "description": "No owner binding, a stale expected revision, or the device check has not passed"
+          },
+          "422": {
+            "description": "Invalid body; the rejected payload is not echoed"
+          },
+          "503": {
+            "description": "The switches cannot be read or changed; audio stays off"
+          }
+        },
+        "summary": "Enable Audio Switch"
       }
     },
     "/api/v1/settings/calendar": {

@@ -5,9 +5,9 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 `audio_capabilities_get` and the paid `audio_transcribe` and `audio_speech` operations stay browser-only. The audio subtree verifies the Studio gateway's
 caller with the Mistral Users API against the API module's `AUDIO_STUDIO_OWNER` binding.
 Workspace keys and missing identity are denied. Audio POSTs also require the configured
-browser origin. STT and TTS are gated independently
-by matching release attestations. STT validates the container, codec and duration before
-contacting Mistral. A transient PostgreSQL lock limits transcription to one active request
+browser origin. Dictation (STT) and read-aloud (TTS) are gated independently by the owner's
+switches and the device check's stored results ([Audio switches](#audio-switches-228)). STT
+validates the container, codec and duration before contacting Mistral. A transient PostgreSQL lock limits transcription to one active request
 per app database. The browser appends a successful transcript to the current draft.
 Speech takes a conversation and message reference, reads a visible and complete assistant
 reply from local history. The effective language selects the saved preset, or `voice_481` for
@@ -16,17 +16,17 @@ tag, never stored in history.
 Voice settings are revision guarded per language, with `null` selecting the existing default. The
 owner-only preset catalogue is cached for ten minutes (failures for one minute), excludes custom voices, and falls back
 to the default when the selected preset cannot be verified. A paid owner-and-origin-bound preview
-speaks only a fixed localized sample, using the existing TTS attestation, bounds and one-at-a-time
-database lock. Both operations are browser-only. Live turns select the preset of the resolved
+speaks only a fixed localized sample, using the stored passed speech probe for the configured model
+(not the read-aloud switch), its bounds and the one-at-a-time database lock. Both operations are browser-only. Live turns select the preset of the resolved
 language; its fixed progress phrase and reply use the same voice.
-Speech attestations can set lower limits within 500 characters, 1,000,000 MP3 bytes and
-20 seconds. All audio responses use `Cache-Control: no-store`.
+Stored speech results count only within 500 characters, 1,000,000 MP3 bytes and 20 seconds. All audio responses use `Cache-Control: no-store`.
 The owner-only `audio_device_test_get`, `audio_device_test_record`, `audio_device_test_inference`
-and `audio_device_test_sample` operations expire independently and remain browser-only.
-Live voice is a separate test-only, owner-and-origin-bound path. Its status and speech POSTs
+and `audio_device_test_sample` operations are open whenever the bound owner calls them and remain
+browser-only; nothing expires.
+Live voice is a separate owner-and-origin-bound path that works only while the voice-mode switch
+is on; the origin must equal `AUDIO_STUDIO_OWNER`'s `origin`. Its status and speech POSTs
 remain browser-only, and the transcription WebSocket is not part of OpenAPI or the agent
-facade. `AUDIO_LIVE_TEST_ENABLED`, `AUDIO_LIVE_TEST_ORIGIN`, and `AUDIO_LIVE_TEST_UNTIL`
-must be set explicitly; the last is an offset-aware future time at most 72 hours away.
+facade.
 Manual speech accepts only a saved, authorized assistant-message reference. Live voice turns use
 an owner- and origin-bound WebSocket running the same chat agent and resolved conversation context.
 Its speech provider receives fixed localized progress phrases and visible assistant deltas generated
@@ -37,8 +37,11 @@ reply text without changing history; bare hostnames can be sender names and rema
 opens alongside the model stream and closes on completion, failure, interruption or revocation;
 browser-supplied speech text is never accepted. STT receives the effective locale before
 audio; the speech voice and pace are fixed for each turn. Content-free timings contain no text or
-identifiers; only recognized public model IDs enter timing logs. Scope and the live window are rechecked
-during synthesis and while playback is outstanding. The socket stays open until playback finishes
+identifiers; only recognized public model IDs enter timing logs. Scope and the voice-mode switch are rechecked
+during synthesis and while playback is outstanding; turning voice mode off ends a turn like a revocation
+(`context_revoked`), and the transcription WebSocket checks the switch every five seconds from the accept on, also
+while the provider connection is still being set up, and once more after the provider handshake before it forwards the
+first queued frame; turning voice mode off closes it with 1008 and ends the provider connection. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
 Voice mode then ends in the browser. After refused model access its status says so in short
@@ -56,5 +59,45 @@ bundled sample without calling an inference service. Only the explicit, paid
 `audio_device_test_inference` smoke calls Mistral: one at a time under the transcription lock, it
 sends the bundled synthetic WebM/Opus recording and the fixed sample sentence with the app's
 inference credential. It returns outcome codes, models, durations and sizes, never text or audio,
-and never sets release attestations.
+and stores the outcome per capability in `audio_settings` (`stored: false` when that write failed).
 See the [audio probe](../superpowers/probes/2026-11-19-audio-capabilities.md).
+
+## Audio switches (#228)
+
+The owner turns voice mode, dictation and read-aloud on and off in the app under
+„Einstellungen → Audio“ (`/settings/audio`); no Studio variable and no module restart is involved.
+`audio_settings` is a single-owner row (`owner_scope = installation`; no row means everything off)
+with the three switches, one shared `revision` and the device check's stored results. Every
+request recomputes what works, so a switch that is off, a changed model or changed app limits
+apply to the next request.
+
+- **Who switches** (same as the agent access switch): `audio_settings_enable` needs the bound
+  owner's browser session (`AUDIO_STUDIO_OWNER`, Users API identity, configured origin on the
+  POST) and `expected_revision`; workspace keys, API-key identities, missing identity and a wrong
+  origin are refused before anything changes, an unconfirmed sign-in answers 503. Without a valid
+  binding turning on answers 409 `audio_settings_owner_unbound`. `audio_settings_disable` needs no
+  identity, no revision and no binding, passes the `/api/v1` caller gate for every caller
+  (`ALWAYS_ALLOWED_OPERATIONS`) and always advances the revision, so a pending turn-on from another
+  tab goes stale. `audio_settings_get` is browser-only. All three are in `MUTATING_OPERATIONS` or
+  the browser-only list and never in the Studio read list.
+- **When a stored result counts:** dictation turns on only with a passed STT probe for the
+  configured `AUDIO_STT_MODEL` and a passed upload-limit check for the current
+  `TRANSCRIPTION_APP_LIMITS`; read-aloud only with a passed TTS probe for `AUDIO_TTS_MODEL`
+  (409 `audio_check_required` otherwise, checked on the locked row). The STT probe counts as passed
+  only when the transcript matched the sample. A changed model or changed limits invalidate the
+  stored result without deleting it (`model_changed`, `limits_changed`); a switch that is on then
+  stops working until the check passes again, and the settings page says so. Future `checked_at`
+  values, unknown fields and limits outside the app's bounds never count.
+- **Recording formats:** dictation offers only the formats a passed STT probe verified. The probe
+  sends a WebM/Opus sample, so it lists only `audio/webm;codecs=opus`; a browser that can only
+  record `audio/mp4` gets no dictation until a probe verifies that format.
+- **Upload limit:** `audio_device_test_record` records a passed check when a recording body of at
+  least `max_upload_bytes` reached the app in full (the browser check sends exactly that size), with
+  the limits it was checked against. A failed write is logged without content and leaves the answer
+  unchanged.
+- **Stored data:** model, resolved model, time, outcome, refusal code, formats and limits; never
+  audio, transcripts or identities. Writing results keeps the switches and the revision.
+- **Removed variables:** `AUDIO_DEVICE_TEST_UNTIL`, `AUDIO_LIVE_TEST_ENABLED`,
+  `AUDIO_LIVE_TEST_ORIGIN`, `AUDIO_LIVE_TEST_UNTIL`, `AUDIO_STT_VERIFICATION` and
+  `AUDIO_TTS_VERIFICATION` are ignored if still set in Studio and can be deleted there.
+  `AUDIO_STUDIO_OWNER`, `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` stay.

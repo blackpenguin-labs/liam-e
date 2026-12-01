@@ -8,7 +8,7 @@ const MIB = 1024 * 1024
 /** Tried from the largest down when the gateway stops an upload at the app's own limit. */
 export const FALLBACK_SIZES = [8 * MIB, 4 * MIB, 2 * MIB, MIB]
 // The app's own refusals that are not structured `{ code }` details.
-const APP_DETAILS = new Set(['audio_device_test_closed', 'unauthorized'])
+const APP_DETAILS = new Set(['unauthorized'])
 
 /** One upload's answer: `code` is set only when liam-e itself answered; status 0 means no HTTP answer. */
 export type UploadAnswer = { bytes: number; status: number; code: string | null }

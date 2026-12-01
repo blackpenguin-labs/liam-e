@@ -50,7 +50,7 @@ from api.mcp.access import ensure_agent_access
 _LOG = logging.getLogger(__name__)
 _POLICY_INDEX_ATTR = "v1_agent_policy_index"
 # Turning access off only ever reduces access, so anyone may do it, with no lookup at all.
-ALWAYS_ALLOWED_OPERATIONS: frozenset[str] = frozenset({"agent_access_disable"})
+ALWAYS_ALLOWED_OPERATIONS: frozenset[str] = frozenset({"agent_access_disable", "audio_settings_disable"})
 _AGENT_KINDS: dict[CallerKind, str] = {
     CallerKind.API_KEY: "v1-api-key",
     CallerKind.NO_TOKEN: "v1-no-token",
@@ -77,6 +77,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "mail_rules_list",
         "mail_rule_runs_list",
         "audio_capabilities_get",  # Owner-only application capability.
+        "audio_settings_get",  # Owner audio switches and device-check results are browser-only.
         "audio_device_test_get",
         "audio_device_test_sample",
         # Provider calls expose private calendar names; never an agent discovery tool.

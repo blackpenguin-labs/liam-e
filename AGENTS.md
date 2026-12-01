@@ -105,6 +105,10 @@ its note; the rules in this file apply everywhere.
   `settings_ui_get` creates the default assignment in `ui_settings` once on the very first read; it never changes an existing assignment.
   The calendar write routes (`calendar_event_create`, `calendar_event_update`, `calendar_event_delete`, `calendar_write_check`), `chat_proposal_check`, `calendar_occurrence_live` and `calendar_write_get` are deliberately not in this list: they write to Google, resolve a write or read private live event data.
   `audio_capabilities_get` and the paid `audio_transcribe` and `audio_speech` operations stay browser-only.
+  Voice mode, dictation and read-aloud are switched in the app under „Einstellungen → Audio“, never by
+  Studio variables (#228): `audio_settings_enable` needs the bound owner's browser session and, for dictation and
+  read-aloud, a passed device check stored for the configured model; `audio_settings_disable` always works
+  (`ALWAYS_ALLOWED_OPERATIONS`); `audio_settings_get` is browser-only. None of them is in the read list.
   The audio, device-check and live-voice boundaries are in
   [docs/agents/audio.md](docs/agents/audio.md).
   Every OpenAPI import turns every operation into an MCP tool; otherwise a Studio agent could confirm proposals, perform actions or connect accounts without the owner seeing it — individual tools can be disabled in Studio after import.

@@ -39,8 +39,6 @@ def studio_client(monkeypatch) -> Iterator[TestClient]:
 
     binding = {"user_id": OWNER, "organization_id": ORGANIZATION, "workspace_id": WORKSPACE, "origin": ORIGIN}
     monkeypatch.setattr(env, "audio_studio_owner", json.dumps(binding))
-    monkeypatch.setattr(env, "audio_stt_verification", None)
-    monkeypatch.setattr(env, "audio_tts_verification", None)
     monkeypatch.setattr(gateway_credentials.env, "apps_proxy_url", PROXY)
     app = create_app()
     try:
@@ -54,7 +52,7 @@ def test_verified_gateway_owner_can_read_the_independent_capabilities(studio_cli
         who = outbound.get(PROXY + "/v1/users/me").mock(return_value=httpx.Response(200, json=IDENTITY))
         response = studio_client.get(CAPABILITIES, headers=HEADERS)
     assert response.status_code == 200
-    assert response.json()["stt"]["status"] == response.json()["tts"]["status"] == "unknown"
+    assert response.json()["stt"]["status"] == response.json()["tts"]["status"] == "unavailable"
     assert response.headers["cache-control"] == "no-store"
     assert who.call_count == 1
     assert who.calls.last.request.headers["authorization"] == "Bearer " + HEADERS["x-apps-token"]
@@ -139,9 +137,6 @@ def test_audio_posts_require_the_configured_browser_origin(studio_client: TestCl
 def test_paid_device_inference_smoke_requires_owner_and_origin(
     studio_client: TestClient, monkeypatch, headers: dict, expected_status: int, expected_detail: str, lookups: int
 ) -> None:
-    from datetime import datetime, timedelta, timezone
-
-    monkeypatch.setattr(env, "audio_device_test_until", (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
     with respx.mock(assert_all_called=False) as outbound:
         who = outbound.get(PROXY + "/v1/users/me").mock(return_value=httpx.Response(200, json=IDENTITY))
         response = studio_client.post("/api/v1/audio/device-test/inference", headers=headers)
@@ -158,10 +153,9 @@ def test_same_origin_owner_reaches_the_transcription_release_check(studio_client
     assert response.json()["detail"]["code"] == "audio_unavailable"
 
 
-def test_live_websocket_enforces_gateway_identity_and_origin(studio_client: TestClient, monkeypatch) -> None:
+def test_live_websocket_enforces_gateway_identity_and_origin(studio_client: TestClient, monkeypatch, audio_store) -> None:
     from contextlib import asynccontextmanager
     import asyncio
-    from datetime import datetime, timedelta, timezone
     from api.routers.api.v1.audio.live import transcription
 
     class Provider:
@@ -172,9 +166,7 @@ def test_live_websocket_enforces_gateway_identity_and_origin(studio_client: Test
     @asynccontextmanager
     async def fake_live(_, **kwargs): yield Provider()
     monkeypatch.setattr(transcription, 'mistral_live', fake_live)
-    monkeypatch.setattr(env, 'audio_live_test_enabled', True)
-    monkeypatch.setattr(env, 'audio_live_test_origin', ORIGIN)
-    monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+    audio_store.put(voice_mode=True)
     with respx.mock(assert_all_called=False) as outbound:
         who = outbound.get(PROXY + '/v1/users/me').mock(return_value=httpx.Response(200, json=IDENTITY))
         with pytest.raises(WebSocketDisconnect):
