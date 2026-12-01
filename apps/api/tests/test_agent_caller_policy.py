@@ -174,11 +174,13 @@ def test_anyone_may_turn_access_off_without_a_lookup(client, switch, users_api, 
     assert not users_api.calls
 
 
-def _unavailable(response) -> None:
+def _unavailable(response, retry_after: str = "10") -> None:
+    """Refused for want of an identity; ``Retry-After`` is the rest of the pause a 5xx or a
+    timeout starts (#229)."""
     assert response.status_code == 503
     assert response.json() == {"detail": "caller_identity_unavailable"}
     assert response.headers["cache-control"] == "no-store"
-    assert response.headers["retry-after"] == "5"
+    assert response.headers["retry-after"] == retry_after
 
 
 @pytest.mark.parametrize("failure", [httpx.Response(500), httpx.ConnectTimeout("down")])
@@ -262,8 +264,9 @@ def test_without_a_gateway_requests_pass_unchanged(monkeypatch, switch, users_ap
 
 def test_a_gateway_token_without_a_configured_gateway_fails_closed(monkeypatch, switch, users_api):
     client = TestClient(_app(monkeypatch, proxy=None))
-    _unavailable(client.get(READ_ONLY, headers=HEADERS))
-    _unavailable(client.post(MUTATION, headers=HEADERS, json={}))
+    # No lookup ran, so no pause: the default wait.
+    _unavailable(client.get(READ_ONLY, headers=HEADERS), "5")
+    _unavailable(client.post(MUTATION, headers=HEADERS, json={}), "5")
     assert not users_api.calls
 
 

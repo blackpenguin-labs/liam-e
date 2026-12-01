@@ -256,6 +256,8 @@
 .le-inbox-toast { display: grid; gap: var(--space-1); position: absolute; z-index: 10; left: var(--space-4); right: var(--space-4); bottom: var(--space-4); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast .le-inbox-toast-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-inbox-toast .le-inbox-toast-text--wrap { white-space: normal; overflow: visible; text-overflow: clip; }
+/* The app-wide identity pause (#229): one calm overlay notice above the page, never over the inbox toast. */
+.le-identity-pause { position: fixed; z-index: 20; top: var(--space-3); left: 50%; transform: translateX(-50%); width: max-content; max-width: min(36rem, calc(100vw - 2 * var(--space-4))); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast--inline { position: static; flex: 0 0 auto; margin: 0 var(--space-3) var(--space-2); }
 @media (pointer: coarse) { .le-inbox-filters .le-chip, .le-inbox-control, .le-inbox-toast .le-link { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } .le-inbox-toast .le-link { display: inline-flex; align-items: center; justify-content: center; } }
 .le-mailrow--placeholder { min-height: var(--space-7); align-items: center; }

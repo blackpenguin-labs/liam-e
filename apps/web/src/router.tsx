@@ -1,5 +1,9 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
+
+import { installCallerIdentity } from "./api/callerIdentity";
+import { client } from "./api/generated/client.gen";
+import { createQueryClient } from "./api/queryClient";
 
 import { AppLocale } from "./i18n/AppLocale";
 import { resolveInitialLocales } from "./i18n/initial-locale";
@@ -16,9 +20,9 @@ import { scrollRestorationOptions } from "./scroll-root";
 
 // Called once per request on the server and once in the browser, so each gets its own cache.
 export const getRouter = () => {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { staleTime: 60_000 } },
-  });
+  // The tab's caller pass and the identity pause (#229).
+  installCallerIdentity(client);
+  const queryClient = createQueryClient();
 
   let initialLocales = resolveInitialLocales();
   const context: RouterContext = {

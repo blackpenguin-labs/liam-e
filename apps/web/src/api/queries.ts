@@ -4,6 +4,7 @@ import { REFERENCE_LOCALE, type Locale } from '../i18n/locales'
 import type { SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
 import { calendarIndexCache, readCalendarIndex, refreshChangedIndexes, sourceScope } from '../calendar/cache'
 import { dataOr404, unwrap } from './unwrap'
+import { identityPauseRemaining, retryUnlessIdentityRefused } from './callerIdentity'
 
 export class MessageNotFoundError extends Error {}
 
@@ -16,10 +17,11 @@ export const skillQuery = (id: string) => queryOptions({ queryKey: ['skills', id
 
 // Poll fast while an account syncs. While idle, keep a slow poll so syncs the worker schedules on
 // its own (every few minutes) still refresh unread counts, the inbox and the sync time. Polling
-// pauses while the tab is hidden; a refetch on window focus covers the return.
+// pauses while the tab is hidden; a refetch on window focus covers the return. While the API cannot
+// confirm the sign-in (#229), the next poll waits for the end of that pause.
 export const SUMMARY_SYNCING_POLL_MS = 3_000
 export const SUMMARY_IDLE_POLL_MS = 60_000
-export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chatScope ? ['summary', 'chat'] : ['summary'], queryFn: ({ signal }) => unwrap(mailSummary({ query: chatScope ? { chat_scope: true } : undefined, signal, throwOnError: true })), refetchInterval: query => !query.state.data ? false : query.state.data.accounts.some(a => a.state === 'syncing') ? SUMMARY_SYNCING_POLL_MS : SUMMARY_IDLE_POLL_MS })
+export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chatScope ? ['summary', 'chat'] : ['summary'], queryFn: ({ signal }) => unwrap(mailSummary({ query: chatScope ? { chat_scope: true } : undefined, signal, throwOnError: true })), refetchInterval: query => !query.state.data ? false : identityPauseRemaining() || (query.state.data.accounts.some(a => a.state === 'syncing') ? SUMMARY_SYNCING_POLL_MS : SUMMARY_IDLE_POLL_MS) })
 export const chatSettingsQuery = () => queryOptions({ queryKey: ['chat-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatSettingsGet({ signal, throwOnError: true })) })
 export const mcpSettingsQuery = () => queryOptions({ queryKey: ['mcp-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(mcpSettingsGet({ signal, throwOnError: true })) })
 export const chatModelSettingsQuery = () => queryOptions({ queryKey: ['chat-model-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatModelSettingsGet({ signal, throwOnError: true })) })
@@ -32,7 +34,7 @@ export const messageQuery = (id: string) => queryOptions({ queryKey: ['message',
 export const chatMailReferenceQuery = (id: string, version?: number | null, contextId?: string) => queryOptions({
   queryKey: ['chat-mail-reference', id, version, contextId ?? null],
   enabled: Boolean(id) && version != null,
-  retry: (count: number, error: Error) => !(error instanceof MessageNotFoundError) && count < 2,
+  retry: retryUnlessIdentityRefused(2, error => !(error instanceof MessageNotFoundError)),
   queryFn: async ({ signal }) => dataOr404(await chatMailReferenceGet({
     path: { message_id: id }, query: { expected_version: version!, context_id: contextId }, signal,
   }), () => new MessageNotFoundError()),
