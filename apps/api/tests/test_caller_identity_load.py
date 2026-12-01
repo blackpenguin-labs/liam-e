@@ -350,13 +350,14 @@ def test_a_token_known_past_its_fresh_period_is_never_lifted_by_a_fresh_pass(cli
     assert who.call_count == calls + 2
 
 
-def test_a_key_known_past_its_fresh_period_stays_refused_behind_a_fresh_pass_during_an_outage(client, who, clock):
-    key_headers = {"x-apps-token": "key-known-test-only"}
-    assert client.get(READ, headers=key_headers).status_code == 403
-    clock[0] += FRESH_SECONDS[CallerKind.API_KEY] + 1
+@pytest.mark.parametrize("token, kind", [("key-known-test-only", CallerKind.API_KEY), ("refused-known-test-only", CallerKind.REJECTED)])
+def test_a_token_known_past_its_fresh_period_stays_refused_behind_a_fresh_pass_during_an_outage(client, who, clock, token, kind):
+    known = {"x-apps-token": token}
+    assert client.get(READ, headers=known).status_code == 403
+    clock[0] += FRESH_SECONDS[kind] + 1
     assert client.get(READ, headers=_headers()).status_code == 200  # the tab's pass is fresh
     who.mock(return_value=httpx.Response(429, headers={"Retry-After": "60"}))
-    assert client.get(READ, headers={**key_headers, CALLER_PASS_HEADER: PASS}).status_code == 403
+    assert client.get(READ, headers={**known, CALLER_PASS_HEADER: PASS}).status_code == 403
     # Revoked: the tab's next request with a new token has nothing to stand in for it.
     _unavailable(client.get(READ, headers=_headers()), "60")
 
