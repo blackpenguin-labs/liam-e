@@ -60,7 +60,9 @@ row means off.
   accepts it only after a lookup for a request bearing it answered *user*, reuses that verdict
   for 60 s, then looks up the next request bearing it again (concurrent ones share the lookup):
   one Users API call a minute per tab. Any non-user answer for a request bearing the pass revokes
-  it; a token whose own answer is a key or a refusal is never lifted by a pass; an unknown or
+  it; a token whose own answer is a key or a refusal is never lifted by a pass while that answer
+  is within its grace of an hour, also after its fresh period, and it never shares a re-check
+  through the pass; an unknown or
   malformed pass changes nothing. The pass is no credential on its own, since every request still
   needs the gateway's sign-in. It is a bearer secret like a session cookie, though: a
   workspace-key caller holding a stolen pass passes the gate as a user while the owner's tab keeps

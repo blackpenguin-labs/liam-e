@@ -334,6 +334,59 @@ def test_a_known_key_behind_a_pass_revokes_it_during_an_outage(client, who, cloc
     _unavailable(client.get(READ, headers=_headers()), "60")
 
 
+@pytest.mark.parametrize("token, kind", [("key-known-test-only", CallerKind.API_KEY), ("refused-known-test-only", CallerKind.REJECTED)])
+def test_a_token_known_past_its_fresh_period_is_never_lifted_by_a_fresh_pass(client, who, clock, token, kind):
+    """Review on #230: a key or refusal older than its fresh period but within its grace still
+    wins over a pass the owner's tab refreshed a moment ago. The token is asked about again on its
+    own, and the pass it came with is revoked."""
+    known = {"x-apps-token": token}
+    assert client.get(READ, headers=known).status_code == 403
+    clock[0] += FRESH_SECONDS[kind] + 1
+    assert client.get(READ, headers=_headers()).status_code == 200  # the tab's pass is fresh
+    calls = who.call_count
+    assert client.get(READ, headers={**known, CALLER_PASS_HEADER: PASS}).status_code == 403
+    assert who.call_count == calls + 1
+    assert client.get(READ, headers=_headers()).status_code == 200
+    assert who.call_count == calls + 2
+
+
+def test_a_key_known_past_its_fresh_period_stays_refused_behind_a_fresh_pass_during_an_outage(client, who, clock):
+    key_headers = {"x-apps-token": "key-known-test-only"}
+    assert client.get(READ, headers=key_headers).status_code == 403
+    clock[0] += FRESH_SECONDS[CallerKind.API_KEY] + 1
+    assert client.get(READ, headers=_headers()).status_code == 200  # the tab's pass is fresh
+    who.mock(return_value=httpx.Response(429, headers={"Retry-After": "60"}))
+    assert client.get(READ, headers={**key_headers, CALLER_PASS_HEADER: PASS}).status_code == 403
+    # Revoked: the tab's next request with a new token has nothing to stand in for it.
+    _unavailable(client.get(READ, headers=_headers()), "60")
+
+
+async def test_a_known_key_never_joins_a_shared_pass_re_check(app, who, clock):
+    """The owner's re-check of the pass is in flight when a token known as a key arrives with the
+    same pass: it asks about its own token instead of sharing the owner's user verdict."""
+    key_headers = {"x-apps-token": "key-known-test-only", CALLER_PASS_HEADER: PASS}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_for_users(request):
+        if request.headers["authorization"].removeprefix("Bearer ").startswith("user-"):
+            started.set()
+            await release.wait()
+        return _answer(request)
+
+    async with _async_client(app) as client:
+        assert (await client.get(READ, headers=_headers())).status_code == 200
+        assert (await client.get(READ, headers={"x-apps-token": key_headers["x-apps-token"]})).status_code == 403
+        clock[0] += FRESH_SECONDS[CallerKind.API_KEY] + 1  # the key past fresh, the pass due
+        who.mock(side_effect=slow_for_users)
+        owner = asyncio.create_task(client.get(READ, headers=_headers()))
+        await started.wait()
+        key = asyncio.create_task(client.get(READ, headers=key_headers))
+        await asyncio.sleep(0.05)
+        release.set()
+        assert (await owner).status_code == 200
+        assert (await key).status_code == 403
+
+
 def test_the_owner_check_never_accepts_a_pass(client, who, monkeypatch):
     """Turning outside access on looks up the request's own token even when the gate let the
     request in on a fresh pass: a key token behind the owner's pass is no owner."""

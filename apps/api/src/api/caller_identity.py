@@ -39,6 +39,9 @@ request bearing it:
 - a definite non-user answer for a request bearing the pass, from the cache or a lookup, revokes
   the pass, and that request is treated by its own answer; a non-user answer for another request's
   token never applies to this one;
+- a token known as a key or a refusal is never lifted by a pass while its answer is within its
+  grace (:data:`STALE_SECONDS`), also after its fresh period: it revokes the pass and is asked
+  about on its own, never through a re-check shared via the pass;
 - with ``allow_stale=True`` a failed re-check falls back to the pass's user verdict within the
   user grace (:data:`STALE_SECONDS`), after the token's own last answer, which wins;
 - the store is per app instance, bounded, keyed by a hash, and forgotten on restart;
@@ -487,10 +490,16 @@ async def _decide(
     key = _key(server_url, token)
     entry = cache.get(key)
     now = _now()
-    # The token's own fresh answer comes first: a known key or refusal is never lifted by a pass.
+    # The token's own fresh answer comes first.
     if entry is not None and now - entry.fetched_at < FRESH_SECONDS[entry.identity.kind]:
         cache.pass_record(pass_key, _Answer(key, entry.identity, entry.fetched_at))
         return entry.identity
+    # A known key or refusal is never lifted by a pass, not even past its fresh period: while its
+    # grace lasts it revokes the pass, and the request goes on by its own token alone, without
+    # sharing a re-check through the pass.
+    if entry is not None and entry.identity.kind is not CallerKind.USER and now - entry.fetched_at < STALE_SECONDS[entry.identity.kind]:
+        cache.pass_record(pass_key, _Answer(key, entry.identity, entry.fetched_at))
+        pass_key = held = None
     if held is not None and now - held.fetched_at < FRESH_SECONDS[CallerKind.USER]:
         return held.identity
 
@@ -507,8 +516,6 @@ async def _decide(
     if allow_stale:
         if entry is not None and now - entry.fetched_at < STALE_SECONDS[entry.identity.kind]:
             _LOG.info("caller_identity=stale kind=%s", entry.identity.kind.value)
-            if entry.identity.kind is not CallerKind.USER:
-                cache.pass_record(pass_key, _Answer(key, entry.identity, entry.fetched_at))
             return entry.identity
         if held is not None and now - held.fetched_at < STALE_SECONDS[CallerKind.USER]:
             _LOG.info("caller_identity=stale kind=user source=pass")
