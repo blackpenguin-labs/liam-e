@@ -149,6 +149,76 @@ async def test_turning_voice_mode_off_ends_a_running_transcription(monkeypatch):
     assert not transcription._slot.locked()
 
 
+def _handshake_case(monkeypatch, *, recheck_seconds):
+    """Socket, provider log and switch for a provider whose handshake waits on ``handshake``."""
+    from api.routers.api.v1.audio.live import transcription
+
+    log = {'appended': [], 'exited': False}
+    handshake = asyncio.Event()
+
+    class Socket:
+        def __init__(self): self.closed = None; self.accepted = False
+        async def close(self, code): self.closed = code
+        async def accept(self): self.accepted = True
+        async def receive_bytes(self):
+            await asyncio.sleep(0.001)
+            return b'\x00\x01'  # frames the browser queued meanwhile
+        async def send_json(self, value): pass
+
+    class Provider:
+        async def receive(self): await asyncio.Future()
+        async def append(self, value): log['appended'].append(value)
+
+    @asynccontextmanager
+    async def fake_live(kind, **kwargs):
+        try:
+            await handshake.wait()  # connecting, then waiting for session.created/session.updated
+            yield Provider()
+        finally:
+            log['exited'] = True
+
+    switch = {'on': True}
+    async def allowed(_): return switch['on']
+    monkeypatch.setattr(transcription, 'mistral_live', fake_live)
+    monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
+    monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
+    monkeypatch.setattr(transcription, 'resolve_locale', AsyncMock(return_value='de'))
+    monkeypatch.setattr(transcription, 'live_voice_allowed', allowed)
+    monkeypatch.setattr(transcription, '_SWITCH_RECHECK_SECONDS', recheck_seconds)
+    return transcription, Socket(), log, handshake, switch
+
+
+@pytest.mark.anyio
+async def test_turning_voice_mode_off_during_the_provider_handshake_closes_the_socket(monkeypatch):
+    """The switch is watched from the accept on, not only once the provider session is ready."""
+    transcription, socket, log, _, switch = _handshake_case(monkeypatch, recheck_seconds=0.01)
+    task = asyncio.create_task(transcription.transcribe(socket))
+    await asyncio.sleep(0.05)
+    assert socket.accepted and socket.closed is None and not task.done()
+    switch['on'] = False  # the handshake never completes
+    await asyncio.wait_for(task, timeout=1)
+    assert socket.closed == 1008
+    assert log['exited']  # the provider connection is torn down, not left to the session timeout
+    assert log['appended'] == []
+    assert not transcription._slot.locked()
+
+
+@pytest.mark.anyio
+async def test_a_handshake_that_completes_after_voice_mode_was_turned_off_forwards_no_frame(monkeypatch):
+    """The relay checks the switch before it forwards the first queued frame."""
+    transcription, socket, log, handshake, switch = _handshake_case(monkeypatch, recheck_seconds=60)
+    task = asyncio.create_task(transcription.transcribe(socket))
+    await asyncio.sleep(0.05)
+    assert socket.accepted and not task.done()
+    switch['on'] = False
+    handshake.set()  # before the next periodic recheck
+    await asyncio.wait_for(task, timeout=1)
+    assert socket.closed == 1008
+    assert log['appended'] == []
+    assert log['exited']
+    assert not transcription._slot.locked()
+
+
 @pytest.mark.parametrize(('locale', 'chosen'), [('de', 'voice_123'), ('en', 'voice_456')])
 def test_voice_turn_requires_owner_origin_and_speaks_server_deltas(monkeypatch, capsys, audio_store, locale, chosen):
     from types import SimpleNamespace

@@ -39,7 +39,9 @@ browser-supplied speech text is never accepted. STT receives the effective local
 audio; the speech voice and pace are fixed for each turn. Content-free timings contain no text or
 identifiers; only recognized public model IDs enter timing logs. Scope and the voice-mode switch are rechecked
 during synthesis and while playback is outstanding; turning voice mode off ends a turn like a revocation
-(`context_revoked`), and the transcription WebSocket checks the switch every five seconds and closes with 1008. The socket stays open until playback finishes
+(`context_revoked`), and the transcription WebSocket checks the switch every five seconds from the accept on, also
+while the provider connection is still being set up, and once more after the provider handshake before it forwards the
+first queued frame; turning voice mode off closes it with 1008 and ends the provider connection. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
 Voice mode then ends in the browser. After refused model access its status says so in short
