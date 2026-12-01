@@ -1,4 +1,4 @@
-"""Owner-only preset inventory and fixed-text, attested speech preview."""
+"""Owner-only preset inventory and a fixed-text speech preview after a passed speech probe."""
 import asyncio
 from typing import Annotated, Literal
 
@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 
-from api.audio.capabilities import audio_capabilities
+from api.audio.capabilities import current_settings, speech_probe
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import MistralAudio, get_audio_provider
 from api.audio.recording import Slot, get_transcription_slot
@@ -49,8 +49,10 @@ async def _preview_request(request: Request) -> PreviewRequest:
              responses={200: {'content': {'audio/mpeg': {'schema': {'type': 'string', 'format': 'binary'}}}}})
 async def preview(body: Annotated[PreviewRequest, Depends(_preview_request)], provider: Annotated[MistralAudio, Depends(get_audio_provider)],
                   slot: Annotated[Slot, Depends(get_transcription_slot)]) -> Response:
-    capability = audio_capabilities().tts
-    if capability.status != 'available' or capability.model is None or capability.app_limits is None:
+    # The preview needs the current model's passed speech probe, not the read-aloud switch: it serves
+    # voice selection, which voice mode uses too.
+    _, probe = speech_probe(await current_settings())
+    if probe is None:
         raise audio_error('audio_unavailable')
     catalogue = await list_voices()
     if not catalogue.verified:
@@ -62,6 +64,6 @@ async def preview(body: Annotated[PreviewRequest, Depends(_preview_request)], pr
         if not acquired:
             raise audio_error('audio_rate_limited')
         pace = (await ui_settings.get_or_create()).speech_pace
-        audio = await provider.synthesize(sample, model=capability.model, limits=capability.app_limits,
+        audio = await provider.synthesize(sample, model=probe.model, limits=probe.app_limits,
                                           locale=body.locale, pace=pace, voice=body.voice)
     return Response(audio, media_type='audio/mpeg', headers=NO_STORE)

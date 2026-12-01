@@ -41,7 +41,7 @@ async def transcribe(
     provider: Annotated[MistralAudio, Depends(get_audio_provider)],
     slot: Annotated[Slot, Depends(get_transcription_slot)],
 ) -> TranscriptionOut:
-    capability = audio_capabilities().stt
+    capability = (await audio_capabilities()).stt
     if capability.status != "available" or capability.model is None:
         raise audio_error("audio_unavailable")
     try:

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from conftest import build_app
+from support.audio_store import TTS_LIMITS, tts_probe
 from db.accessors import chat_context, chat_conversation, chat_message
 from db.models.chat_context import ChatContext
 from db.models.chat_conversation import ChatConversation
@@ -26,7 +27,7 @@ MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00synthetic-media-fixture"
 
 
 @pytest.fixture
-def speech_client(monkeypatch) -> TestClient:
+def speech_client(monkeypatch, audio_store) -> TestClient:
     from api.audio.access import get_audio_owner_verifier
     from env.audio import env
     from env.mistral import env as mistral
@@ -34,13 +35,8 @@ def speech_client(monkeypatch) -> TestClient:
     async def owner(request):
         return True
 
-    monkeypatch.setattr(env, "audio_stt_verification", None)
     monkeypatch.setattr(env, "audio_tts_model", MODEL)
-    monkeypatch.setattr(env, "audio_tts_verification", json.dumps({
-        "model": MODEL, "checked_at": "2026-01-01T10:00:00Z", "scope": "studio_release",
-        "outcome": "verified", "formats": ["audio/mpeg"],
-        "app_limits": {"max_input_characters": 500, "max_response_bytes": 1_000_000, "timeout_seconds": 20},
-    }))
+    audio_store.passed(on=("read_aloud",))
     monkeypatch.setattr(mistral, "mistral_api_key", "test-only")
     monkeypatch.setattr(chat_conversation, "get_conversation", AsyncMock(return_value=ChatConversation(id=CONVERSATION)))
     monkeypatch.setattr(chat_message, "get_message", AsyncMock(return_value=ChatMessage(
@@ -62,7 +58,7 @@ def test_speech_rejects_unverified_owner(client: TestClient):
     assert response.headers["cache-control"] == "no-store"
 
 
-def test_live_speech_requires_test_opt_in_and_still_uses_saved_reply(speech_client, monkeypatch):
+def test_live_speech_requires_voice_mode_and_the_owner_origin_and_still_uses_saved_reply(speech_client, monkeypatch, audio_store):
     from contextlib import asynccontextmanager
     from env.audio import env
     from api.routers.api.v1.audio.live import speech
@@ -82,18 +78,18 @@ def test_live_speech_requires_test_opt_in_and_still_uses_saved_reply(speech_clie
 
     monkeypatch.setattr(speech, "mistral_live", fake_live)
     monkeypatch.setattr(env, 'audio_studio_owner', json.dumps({'user_id': '00000000-0000-0000-0000-000000000001', 'organization_id': '00000000-0000-0000-0000-000000000002', 'workspace_id': '00000000-0000-0000-0000-000000000003', 'origin': 'https://test.example'}))
-    monkeypatch.setattr(env, 'audio_live_test_origin', 'https://test.example')
-    from datetime import datetime, timedelta, timezone
-    monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
     headers = {'origin': 'https://test.example'}
+    # Read-aloud being on does not open voice mode.
     assert speech_client.post('/api/v1/audio/live/speech', json=REFERENCE, headers=headers).status_code == 503
-    monkeypatch.setattr(env, "audio_live_test_enabled", True)
+    audio_store.put(voice_mode=True)
     assert speech_client.post('/api/v1/audio/live/speech', json=REFERENCE, headers={'origin': 'https://other.example'}).status_code == 503
     response = speech_client.post('/api/v1/audio/live/speech', json=REFERENCE, headers=headers)
     assert response.status_code == 200
     assert response.content == b"\x00\x01"
     assert calls == ["Nachricht Das ist synthetisch. Ansehen"]
     assert response.headers["cache-control"] == "no-store"
+    audio_store.put(voice_mode=False)
+    assert speech_client.post('/api/v1/audio/live/speech', json=REFERENCE, headers=headers).status_code == 503
 
 
 @pytest.mark.anyio
@@ -115,7 +111,7 @@ async def test_live_speech_float_pcm_byte_limit(monkeypatch, over_limit):
         assert kind == 'speech'
         yield FakeSpeech()
 
-    monkeypatch.setattr(speech, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(speech, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(speech, '_speech_reference', AsyncMock(return_value=speech.SpeechReference(**REFERENCE)))
     monkeypatch.setattr(speech, '_visible_reply', AsyncMock(return_value='Synthetic reply'))
     monkeypatch.setattr(speech, 'mistral_live', fake_live)
@@ -131,10 +127,14 @@ async def test_live_speech_float_pcm_byte_limit(monkeypatch, over_limit):
     assert sizes == [12_000_000, 12_000_000]
 
 
-def test_speech_release_gate_is_independent_and_fails_closed(speech_client, monkeypatch):
-    from env.audio import env
-
-    monkeypatch.setattr(env, "audio_tts_verification", None)
+@pytest.mark.parametrize("arrange", [
+    pytest.param(lambda store: store.put(read_aloud=False), id="read-aloud-off"),
+    pytest.param(lambda store: store.put(tts_probe=None), id="probe-not-run"),
+    pytest.param(lambda store: store.put(tts_probe=tts_probe(outcome="failed")), id="probe-failed"),
+    pytest.param(lambda store: store.put(tts_probe=tts_probe("voxtral-mini-tts-2603")), id="probe-for-another-model"),
+])
+def test_speech_gate_is_independent_and_fails_closed(speech_client, audio_store, arrange):
+    arrange(audio_store)
     response = speech_client.post(PATH, content=b"synthetic invalid body")
 
     assert response.status_code == 503
@@ -226,12 +226,8 @@ def test_speech_redacts_provider_failures(speech_client, upstream, status, code)
     assert provider.call_count == 1
 
 
-def test_speech_rejects_a_response_larger_than_the_attested_limit(speech_client, monkeypatch):
-    from env.audio import env
-
-    attestation = json.loads(env.audio_tts_verification)
-    attestation["app_limits"]["max_response_bytes"] = len(MP3) - 1
-    monkeypatch.setattr(env, "audio_tts_verification", json.dumps(attestation))
+def test_speech_rejects_a_response_larger_than_the_stored_limit(speech_client, audio_store):
+    audio_store.put(tts_probe=tts_probe(app_limits={**TTS_LIMITS, "max_response_bytes": len(MP3) - 1}))
     with respx.mock(assert_all_mocked=True) as outbound:
         outbound.post("https://api.mistral.ai/v1/audio/speech").mock(return_value=Response(
             200, json={"audio_data": base64.b64encode(MP3).decode()},
@@ -258,7 +254,7 @@ async def test_rest_speech_rejects_tag_over_attested_limit(monkeypatch):
 async def test_live_speech_rejects_tag_over_provider_limit(monkeypatch, ui_locale_in_browser_mode):
     from api.routers.api.v1.audio.live import speech
     ui_locale_in_browser_mode.return_value.speech_pace = 'slow'
-    monkeypatch.setattr(speech, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(speech, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(speech, '_speech_reference', AsyncMock(return_value=speech.SpeechReference(**REFERENCE)))
     monkeypatch.setattr(speech, '_visible_reply', AsyncMock(return_value='x' * 8000))
     with pytest.raises(HTTPException) as error:
@@ -279,7 +275,8 @@ def test_voice_preview_rejects_unverified_owner(client):
     assert response.headers['cache-control'] == 'no-store'
 
 
-def test_voice_preview_only_speaks_fixed_text_for_known_preset(speech_client, monkeypatch):
+@pytest.mark.parametrize("read_aloud", [True, False])
+def test_voice_preview_only_speaks_fixed_text_for_known_preset(speech_client, monkeypatch, audio_store, read_aloud):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from api.audio.provider import get_audio_provider
@@ -287,6 +284,9 @@ def test_voice_preview_only_speaks_fixed_text_for_known_preset(speech_client, mo
     from api.audio.voices import Voice, VoiceCatalogue
     from api.routers.api.v1.audio import voices
 
+    # The preview serves voice selection, which voice mode uses too: it needs the passed speech probe,
+    # not the read-aloud switch.
+    audio_store.put(read_aloud=read_aloud)
     catalogue = VoiceCatalogue(verified=True, voices=[Voice(id='voice_123', name='Example', languages=['en'])])
     monkeypatch.setattr(voices, 'list_voices', AsyncMock(return_value=catalogue))
     monkeypatch.setattr(voices.ui_settings, 'get_or_create', AsyncMock(return_value=SimpleNamespace(speech_pace='normal')))
@@ -304,9 +304,9 @@ def test_voice_preview_only_speaks_fixed_text_for_known_preset(speech_client, mo
     assert kwargs['voice'] == 'voice_123' and kwargs['locale'] == 'de'
 
 
-def test_voice_preview_requires_tts_attestation(speech_client, monkeypatch):
-    from env.audio import env
-    monkeypatch.setattr(env, 'audio_tts_verification', None)
+@pytest.mark.parametrize("probe", [None, tts_probe(outcome="failed"), tts_probe("voxtral-mini-tts-2603")])
+def test_voice_preview_requires_a_passed_speech_probe_for_the_current_model(speech_client, audio_store, probe):
+    audio_store.put(tts_probe=probe)
     response = speech_client.post('/api/v1/audio/voices/preview', json={'locale': 'en', 'voice': 'voice_478'})
     assert response.status_code == 503
     assert response.headers['cache-control'] == 'no-store'

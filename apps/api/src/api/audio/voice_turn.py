@@ -11,7 +11,7 @@ from db.accessors import chat_context
 from fastapi import WebSocket
 from websockets.exceptions import InvalidStatus
 
-from api.audio.live_access import live_remaining
+from api.audio.live_access import live_voice_allowed
 from api.audio.live_provider import LiveAudioError, mistral_live
 from api.audio.pace import paced_text
 from api.audio.metrics import VoiceMetrics
@@ -58,7 +58,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
     """Only deltas produced by this turn can enter the speech provider.
 
     Keep the socket open until the browser acknowledges playback completion, so revocation
-    and window checks also cover audio already queued in the browser.
+    and voice-mode switch checks also cover audio already queued in the browser.
     """
     started_at = started_at if started_at is not None else time.monotonic()
     metrics = metrics or VoiceMetrics()
@@ -81,7 +81,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             await socket.send_json(event)
 
     async def check() -> None:
-        if not live_remaining(socket) or not await chat_context.is_live(context_id):
+        if not await live_voice_allowed(socket) or not await chat_context.is_live(context_id):
             raise VoiceRevoked()
 
     async def chat() -> None:

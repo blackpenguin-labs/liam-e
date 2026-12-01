@@ -1,7 +1,8 @@
-"""A temporary device check uses the owner boundary; only its explicit smoke runs inference."""
+"""The device check uses the owner boundary, has no expiry, and stores only codes, models and limits;
+only its explicit model probe runs inference."""
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import logging
 
 import pytest
@@ -15,6 +16,7 @@ from api.routers.api.v1.audio.device_test import route as device_route
 from api.routers.api.v1.audio.transcriptions import get_transcription_slot
 from conftest import build_app
 from env.audio import env
+from support.audio_store import STT_LIMITS, TTS_LIMITS
 from test_audio_transcriptions import REQUEST_ID, recording
 
 PATH = "/api/v1/audio/device-test"
@@ -32,10 +34,8 @@ def owner(monkeypatch) -> TestClient:
     def forbidden_provider():
         pytest.fail("The device test must not use the live audio provider")
 
-    monkeypatch.setattr(env, "audio_device_test_until",
-                        (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
-    monkeypatch.setattr(env, "audio_stt_verification", None)
-    monkeypatch.setattr(env, "audio_tts_verification", None)
+    monkeypatch.setattr(env, "audio_stt_model", "voxtral-mini-transcribe-3")
+    monkeypatch.setattr(env, "audio_tts_model", "voxtral-mini-tts-3-0")
     app = build_app()
     app.dependency_overrides[get_audio_owner_verifier] = lambda: verified_owner
     app.dependency_overrides[get_transcription_slot] = lambda: available
@@ -43,25 +43,26 @@ def owner(monkeypatch) -> TestClient:
     return TestClient(app)
 
 
-def test_active_device_check_does_not_release_regular_audio(owner) -> None:
+def test_the_device_check_is_open_and_does_not_release_regular_audio(owner) -> None:
     response = owner.get(PATH)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert response.json()["format"] == "audio/webm;codecs=opus"
-    assert response.json()["sample_text"] == "Eine gelbe Ente schwimmt im Teich."
+    assert response.json() == {
+        "sample_text": "Eine gelbe Ente schwimmt im Teich.", "format": "audio/webm;codecs=opus", "app_limits": STT_LIMITS,
+    }
     capabilities = owner.get("/api/v1/audio/capabilities").json()
-    assert capabilities["stt"]["status"] == capabilities["tts"]["status"] == "unknown"
+    assert capabilities["stt"]["status"] == capabilities["tts"]["status"] == "unavailable"
 
 
-@pytest.mark.parametrize("until", [None, "invalid", "2026-01-01T00:00:00Z", "2099-01-01T00:00:00"])
-def test_all_device_routes_close_when_disabled_or_expired(owner, monkeypatch, until) -> None:
-    monkeypatch.setattr(env, "audio_device_test_until", until)
-    for path in (PATH, PATH + "/sample"):
-        response = owner.get(path)
-        assert response.status_code == 404
-        assert response.headers["cache-control"] == "no-store"
-    assert owner.post(PATH + "/recording", content=b"ignored").status_code == 404
-    assert owner.post(PATH + "/inference").status_code == 404
+@pytest.mark.parametrize("until", ["2026-01-01T00:00:00Z", "invalid", ""])
+def test_a_leftover_expiry_variable_is_ignored(owner, monkeypatch, until) -> None:
+    """The removed `AUDIO_DEVICE_TEST_UNTIL` neither closes nor opens anything (#228)."""
+    from env.audio import Env
+
+    monkeypatch.setenv("AUDIO_DEVICE_TEST_UNTIL", until)
+    assert not hasattr(Env(), "audio_device_test_until")
+    assert owner.get(PATH).status_code == 200
+    assert owner.get(PATH + "/sample").status_code == 200
 
 
 def test_device_check_routes_reject_unverified_callers(client) -> None:
@@ -151,7 +152,7 @@ def run_smoke(owner):
     return response
 
 
-def test_inference_smoke_sends_only_the_bundled_fixtures_and_returns_no_content(owner, smoke, caplog) -> None:
+def test_inference_smoke_sends_only_the_bundled_fixtures_and_returns_no_content(owner, smoke, caplog, audio_store) -> None:
     audio = smoke(FakeAudio())
     caplog.set_level(logging.DEBUG)
     response = run_smoke(owner)
@@ -183,17 +184,37 @@ def test_inference_smoke_sends_only_the_bundled_fixtures_and_returns_no_content(
         "text": SAMPLE, "model": "voxtral-mini-tts-3-0", "locale": "de", "pace": "normal", "voice": None,
         "limits": {"max_input_characters": 500, "max_response_bytes": 1_000_000, "timeout_seconds": 20},
     }]
-    # The smoke never releases the regular routes.
+    assert body["stored"] is True
+    # The stored results carry models, time, outcome, formats and limits, never text or audio.
+    stored = audio_store.row
+    assert stored.stt_probe == {
+        "model": "voxtral-mini-transcribe-3", "resolved_model": "voxtral-mini-transcribe-3-0",
+        "checked_at": stored.stt_probe["checked_at"], "outcome": "passed", "code": None,
+        "formats": ["audio/webm;codecs=opus"], "app_limits": STT_LIMITS,
+    }
+    assert stored.tts_probe == {
+        "model": "voxtral-mini-tts-3-0", "resolved_model": None, "checked_at": stored.tts_probe["checked_at"],
+        "outcome": "passed", "code": None, "formats": ["audio/mpeg"], "app_limits": TTS_LIMITS,
+    }
+    assert datetime.fromisoformat(stored.stt_probe["checked_at"]) == datetime.fromisoformat(body["checked_at"])
+    for text in (TRANSCRIPT, SAMPLE, "gelbe"):
+        assert text not in repr(stored.model_dump())
+    # A passed probe never switches anything on.
+    assert (stored.voice_mode, stored.dictation, stored.read_aloud, stored.revision) == (False, False, False, 1)
     capabilities = owner.get("/api/v1/audio/capabilities").json()
-    assert capabilities["stt"]["status"] == capabilities["tts"]["status"] == "unknown"
+    assert capabilities["stt"]["reason"] == capabilities["tts"]["reason"] == "switched_off"
 
 
-def test_a_different_transcript_is_reported_without_its_text(owner, smoke) -> None:
+def test_a_different_transcript_is_reported_without_its_text(owner, smoke, audio_store) -> None:
     smoke(FakeAudio(transcript="Ein grüner Frosch quakt synthetisch."))
     response = run_smoke(owner)
     assert response.json()["stt"]["outcome"] == "passed"
     assert response.json()["stt"]["matches_sample"] is False
     assert "Frosch" not in response.text
+    # A transcript that does not match the sample is not a passed probe.
+    stored = audio_store.row.stt_probe
+    assert (stored["outcome"], stored["code"], stored["formats"]) == ("failed", "transcript_mismatch", [])
+    assert "Frosch" not in repr(audio_store.row.model_dump())
 
 
 @pytest.mark.parametrize(("stt_error", "tts_error"), [
@@ -201,7 +222,7 @@ def test_a_different_transcript_is_reported_without_its_text(owner, smoke) -> No
     (None, "audio_unavailable"),
     ("audio_rate_limited", "audio_timeout"),
 ])
-def test_each_capability_fails_independently(owner, smoke, stt_error, tts_error) -> None:
+def test_each_capability_fails_independently(owner, smoke, audio_store, stt_error, tts_error) -> None:
     audio = smoke(FakeAudio(stt_error=stt_error, tts_error=tts_error))
     response = run_smoke(owner)
     assert response.status_code == 200
@@ -213,9 +234,12 @@ def test_each_capability_fails_independently(owner, smoke, stt_error, tts_error)
     if tts_error:
         assert tts["audio_bytes"] is None
     assert len(audio.transcriptions) == len(audio.syntheses) == 1
+    stored = audio_store.row
+    assert (stored.stt_probe["outcome"], stored.stt_probe["code"]) == (stt["outcome"], stt["code"])
+    assert (stored.tts_probe["outcome"], stored.tts_probe["code"]) == (tts["outcome"], tts["code"])
 
 
-def test_invalid_model_configuration_skips_only_that_provider_call(owner, smoke, monkeypatch) -> None:
+def test_invalid_model_configuration_skips_only_that_provider_call(owner, smoke, monkeypatch, audio_store) -> None:
     audio = smoke(FakeAudio())
     monkeypatch.setattr(env, "audio_stt_model", "not-a-voxtral-model")
     body = run_smoke(owner).json()
@@ -225,6 +249,8 @@ def test_invalid_model_configuration_skips_only_that_provider_call(owner, smoke,
     }
     assert body["tts"]["outcome"] == "passed"
     assert not audio.transcriptions and len(audio.syntheses) == 1
+    # Without a valid model there is nothing to store for speech recognition.
+    assert audio_store.row.stt_probe is None and audio_store.row.tts_probe["outcome"] == "passed"
 
 
 def test_a_rejected_fixture_is_never_sent(owner, smoke) -> None:
@@ -235,7 +261,7 @@ def test_a_rejected_fixture_is_never_sent(owner, smoke) -> None:
     assert not audio.transcriptions
 
 
-def test_a_busy_or_unavailable_slot_stops_before_any_provider_call(owner, smoke) -> None:
+def test_a_busy_or_unavailable_slot_stops_before_any_provider_call(owner, smoke, audio_store) -> None:
     audio = smoke(FakeAudio())
 
     @asynccontextmanager
@@ -257,6 +283,57 @@ def test_a_busy_or_unavailable_slot_stops_before_any_provider_call(owner, smoke)
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "audio_unavailable"
     assert not audio.transcriptions and not audio.syntheses
+    assert audio_store.row is None
+
+
+def test_results_that_cannot_be_stored_are_still_returned(owner, smoke, audio_store, caplog) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    smoke(FakeAudio())
+    audio_store.failure = OperationalError("INSERT", {}, Exception("test-only"))
+    response = run_smoke(owner)
+    assert response.status_code == 200
+    assert (response.json()["stored"], response.json()["stt"]["outcome"]) == (False, "passed")
+    assert "probe=not_stored" in caplog.text
+
+
+def _upload(owner, size: int):
+    return owner.post(
+        PATH + "/recording", files={"file": ("limit.webm", bytes(size), "audio/webm;codecs=opus")},
+        data={"request_id": REQUEST_ID},
+    )
+
+
+def test_a_full_size_upload_stores_a_passed_upload_limit_check(owner, audio_store) -> None:
+    from api.audio.containers import MAX_BYTES
+
+    for size, status, code in ((MAX_BYTES, 415, "audio_format_unsupported"), (MAX_BYTES + 1, 413, "audio_too_large")):
+        audio_store.row = None
+        response = _upload(owner, size)
+        assert (response.status_code, response.json()["detail"]["code"]) == (status, code)
+        stored = audio_store.row.upload_limit
+        assert stored == {"checked_at": stored["checked_at"], "app_limits": STT_LIMITS}
+        assert audio_store.row.revision == 1 and not audio_store.row.dictation
+
+
+def test_a_smaller_upload_stores_no_upload_limit_check(owner, audio_store) -> None:
+    from api.audio.containers import MAX_BYTES
+
+    response = _upload(owner, MAX_BYTES - 1)
+    assert response.status_code == 415
+    assert audio_store.row is None
+    assert owner.get("/api/v1/settings/audio").json()["upload_limit"]["status"] == "not_run"
+
+
+def test_an_upload_limit_check_that_cannot_be_stored_keeps_the_app_answer(owner, audio_store, caplog) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from api.audio.containers import MAX_BYTES
+
+    audio_store.failure = OperationalError("INSERT", {}, Exception("test-only"))
+    response = _upload(owner, MAX_BYTES)
+    assert (response.status_code, response.json()["detail"]["code"]) == (415, "audio_format_unsupported")
+    assert "upload_limit=not_stored" in caplog.text
 
 
 def test_bundled_recording_passes_the_production_validator(recording) -> None:

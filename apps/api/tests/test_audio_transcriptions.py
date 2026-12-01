@@ -1,6 +1,5 @@
-"""The browser upload is owner-only and requires its own release evidence."""
+"""The browser upload is owner-only and needs dictation on, backed by a passed device check."""
 
-import json
 import shutil
 import subprocess
 from contextlib import asynccontextmanager
@@ -11,6 +10,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from conftest import build_app
+from support.audio_store import stt_probe
 
 PATH = "/api/v1/audio/transcriptions"
 
@@ -22,14 +22,22 @@ def test_transcription_rejects_unverified_owner_before_parsing_upload(client: Te
     assert response.headers["cache-control"] == "no-store"
 
 
-def test_transcription_is_closed_without_release_evidence(monkeypatch) -> None:
+@pytest.mark.parametrize("arrange", [
+    pytest.param(lambda store: None, id="nothing-stored"),
+    pytest.param(lambda store: store.passed(on=("voice_mode", "read_aloud")), id="dictation-off"),
+    pytest.param(lambda store: store.passed(stt_probe=stt_probe("voxtral-mini-transcribe-2")), id="probe-for-another-model"),
+    pytest.param(lambda store: store.passed(stt_probe=stt_probe(outcome="failed")), id="probe-failed"),
+    pytest.param(lambda store: store.passed(upload_limit=None), id="upload-limit-not-checked"),
+])
+def test_transcription_is_closed_unless_dictation_is_on_and_checked(monkeypatch, audio_store, arrange) -> None:
     from api.audio.access import get_audio_owner_verifier
     from env.audio import env
 
     async def verified_owner(request):
         return True
 
-    monkeypatch.setattr(env, "audio_stt_verification", None)
+    monkeypatch.setattr(env, "audio_stt_model", "voxtral-mini-transcribe-3")
+    arrange(audio_store)
     app = build_app()
     app.dependency_overrides[get_audio_owner_verifier] = lambda: verified_owner
 
@@ -44,7 +52,7 @@ REQUEST_ID = "01574e25-1d4a-4af4-adad-662f9bb47317"
 
 
 @pytest.fixture
-def released_stt(monkeypatch) -> TestClient:
+def released_stt(monkeypatch, audio_store) -> TestClient:
     from api.audio.access import get_audio_owner_verifier
     from api.routers.api.v1.audio.transcriptions import get_transcription_slot
     from env.audio import env
@@ -58,11 +66,7 @@ def released_stt(monkeypatch) -> TestClient:
         yield True
 
     monkeypatch.setattr(env, "audio_stt_model", "voxtral-mini-transcribe-3")
-    monkeypatch.setattr(env, "audio_stt_verification", json.dumps({
-        "model": env.audio_stt_model, "checked_at": "2026-01-01T10:00:00Z",
-        "outcome": "verified", "scope": "studio_release", "formats": ["audio/webm;codecs=opus"],
-        "app_limits": {"max_upload_bytes": 10_485_760, "max_duration_seconds": 120, "max_concurrent_requests": 1},
-    }))
+    audio_store.passed(on=("dictation",))
     monkeypatch.setattr(mistral, "mistral_api_key", "test-only")
     app = build_app()
     app.dependency_overrides[get_audio_owner_verifier] = lambda: owner

@@ -25,6 +25,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
     ] },
     { id: 'assistant', label: n.groups.assistant, items: [
       item('models', '/settings/models', 'sliders-horizontal'),
+      item('audio', '/settings/audio', 'audio-lines'),
       item('prompts', '/settings/prompts', 'file-text'),
       item('skills', '/settings/skills', 'puzzle'),
       item('preferences', '/settings/preferences', 'user-round-cog'),

@@ -1,11 +1,9 @@
 """Serve the real API with local identity and provider fixtures for the audio browser test."""
 
 import asyncio
-import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 # The browser runner provisions a fresh local database with this exact name.
@@ -16,7 +14,7 @@ if database.hostname != "127.0.0.1" or database.path != "/liam_e_audio_e2e" or d
 os.environ.update(TELEMETRY_ENABLED="false", MISTRAL_SECRETS_ENABLED="false", MAIL_WORKER_ENABLED="false")
 
 import uvicorn
-from db.accessors import chat_message
+from db.accessors import audio_settings, chat_message
 from db.accessors.audio import transcription_slot
 from mistralai_capabilities.fastapi.hooks import FastAPIHooks
 
@@ -79,18 +77,27 @@ async def serve(port: int) -> None:
         assert again
 
     audio.audio_stt_model = "voxtral-mini-transcribe-3"
-    audio.audio_device_test_until = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    audio.audio_stt_verification = json.dumps({
-        "model": audio.audio_stt_model, "checked_at": "2026-01-01T10:00:00Z",
-        "outcome": "verified", "scope": "studio_release", "formats": ["audio/webm;codecs=opus"],
+    audio.audio_tts_model = "voxtral-mini-tts-3-0"
+    # Stored device-check results and switches, as after a passed device check in Settings.
+    await audio_settings.record_probes(
+        stt={
+            "model": audio.audio_stt_model, "checked_at": "2026-01-01T10:00:00Z", "outcome": "passed",
+            "formats": ["audio/webm;codecs=opus"],
+            "app_limits": {"max_upload_bytes": 10_485_760, "max_duration_seconds": 120, "max_concurrent_requests": 1},
+        },
+        tts={
+            "model": audio.audio_tts_model, "checked_at": "2026-01-01T10:00:00Z", "outcome": "passed",
+            "formats": ["audio/mpeg"],
+            "app_limits": {"max_input_characters": 500, "max_response_bytes": 1_000_000, "timeout_seconds": 20},
+        },
+    )
+    await audio_settings.record_upload_limit({
+        "checked_at": "2026-01-01T10:00:00Z",
         "app_limits": {"max_upload_bytes": 10_485_760, "max_duration_seconds": 120, "max_concurrent_requests": 1},
     })
-    audio.audio_tts_model = "voxtral-mini-tts-3-0"
-    audio.audio_tts_verification = json.dumps({
-        "model": audio.audio_tts_model, "checked_at": "2026-01-01T10:00:00Z",
-        "outcome": "verified", "scope": "studio_release", "formats": ["audio/mpeg"],
-        "app_limits": {"max_input_characters": 500, "max_response_bytes": 1_000_000, "timeout_seconds": 20},
-    })
+    current = await audio_settings.state()
+    current = await audio_settings.enable("dictation", current.revision, lambda _row: True)
+    await audio_settings.enable("read_aloud", current.revision, lambda _row: True)
     models.list_chat_models = fixture_models
     stream.run_turn_events = fixture_chat_turn
     app = create_app(hooks=FastAPIHooks.empty())

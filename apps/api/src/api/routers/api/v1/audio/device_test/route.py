@@ -1,57 +1,60 @@
-"""The temporary owner device check validates recordings, serves a bundled speech sample and
-runs an explicit synthetic inference smoke.
+"""The owner's device check validates recordings, serves a bundled speech sample, checks the
+upload limit and runs an explicit synthetic model probe.
 
-Recording and playback never call an audio model. Only the inference smoke does: it sends the
-bundled synthetic recording to speech recognition and the fixed sample sentence to speech
-synthesis with the app's own inference credential, exactly as the regular routes would. It
-returns fixed outcome codes, models, durations and sizes, never transcript text or audio, and it
-never changes the release attestations or any chat history.
+It is open whenever the bound owner's own browser session calls it (the parent audio guard); there
+is no expiry. Recording and playback never call an audio model. Only the model probe does: it sends
+the bundled synthetic recording to speech recognition and the fixed sample sentence to speech
+synthesis with the app's own inference credential, exactly as the regular routes would.
+
+The results are stored in ``audio_settings`` and decide whether dictation and read-aloud can be
+turned on (:mod:`api.audio.capabilities`). The probe stores per capability the configured model,
+the reported model, the time, the outcome, a fixed failure code, the checked format and the limits;
+a recording upload whose file reached the app with the full upload limit stores a passed
+upload-limit check. Nothing stored contains transcript text or audio, and the check never changes
+chat history or a switch.
 """
 
+import logging
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
+from db.accessors import audio_settings
 from env.audio import env
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from api.audio import recording
-from api.audio.capabilities import MODEL_PATTERN, TRANSCRIPTION_APP_LIMITS, SpeechLimitsOut, TranscriptionLimitsOut
-from api.audio.containers import check_recording
+from api.audio.capabilities import (
+    MODEL_PATTERN,
+    SPEECH_PROBE_LIMITS,
+    TRANSCRIPTION_APP_LIMITS,
+    SpeechProbe,
+    TranscriptionLimitsOut,
+    TranscriptionProbe,
+    UploadLimitCheck,
+)
+from api.audio.containers import MAX_BYTES, check_recording
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import MistralAudio, get_audio_provider
 
+_LOG = logging.getLogger(__name__)
 _WEBM: Literal["audio/webm;codecs=opus"] = "audio/webm;codecs=opus"
+_MP3: Literal["audio/mpeg"] = "audio/mpeg"
 _SAMPLE_TEXT = "Eine gelbe Ente schwimmt im Teich."
 _SAMPLE_FILE = Path(recording.__file__).with_name("device-sample.mp3")
 # The same eSpeak NG utterance as the MP3, transcoded once to WebM/Opus with bit-exact FFmpeg flags.
 _SAMPLE_RECORDING = _SAMPLE_FILE.with_suffix(".webm")
-# The largest speech limits a release attestation may carry (see capabilities._SpeechVerification).
-_SMOKE_SPEECH_LIMITS = SpeechLimitsOut(max_input_characters=500, max_response_bytes=1_000_000, timeout_seconds=20)
 
-
-def active_device_test() -> datetime:
-    try:
-        expires = datetime.fromisoformat(env.audio_device_test_until or "")
-        now = datetime.now(timezone.utc)
-        if expires.utcoffset() is not None and now < expires <= now + timedelta(days=3):
-            return expires
-    except ValueError:
-        pass
-    raise HTTPException(404, detail="audio_device_test_closed", headers=NO_STORE)
-
-
-router = APIRouter(dependencies=[Depends(active_device_test)])
+router = APIRouter()
 
 
 class DeviceTestOut(BaseModel):
-    expires_at: datetime
     sample_text: str
     format: Literal["audio/webm;codecs=opus"]
     app_limits: TranscriptionLimitsOut
@@ -86,6 +89,8 @@ class DeviceInferenceOut(BaseModel):
     checked_at: datetime
     stt: TranscriptionCheckOut
     tts: SpeechCheckOut
+    # Whether both results were stored; false when the database could not take them.
+    stored: bool
 
 
 def _normalized(text: str) -> str:
@@ -136,16 +141,67 @@ async def _check_speech(provider: MistralAudio) -> SpeechCheckOut:
         return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
     started = time.monotonic()
     try:
-        audio = await provider.synthesize(_SAMPLE_TEXT, model=model, limits=_SMOKE_SPEECH_LIMITS, locale="de")
+        audio = await provider.synthesize(_SAMPLE_TEXT, model=model, limits=SPEECH_PROBE_LIMITS, locale="de")
     except HTTPException as exc:
         return SpeechCheckOut(outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started))
     return SpeechCheckOut(outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), audio_bytes=len(audio))
 
 
+def _transcription_probe(check: TranscriptionCheckOut, checked_at: datetime) -> TranscriptionProbe | None:
+    """The stored form of one recognition check: passed only when the transcript matched the sample."""
+    if check.model is None:
+        return None
+    passed = check.outcome == "passed" and check.matches_sample is True
+    reported = check.reported_model
+    return TranscriptionProbe(
+        model=check.model,
+        resolved_model=reported if reported and re.fullmatch(MODEL_PATTERN, reported) else None,
+        checked_at=checked_at,
+        outcome="passed" if passed else "failed",
+        code=None if passed else check.code or "transcript_mismatch",
+        formats=(_WEBM,) if passed else (),
+        app_limits=TRANSCRIPTION_APP_LIMITS,
+    )
+
+
+def _speech_probe(check: SpeechCheckOut, checked_at: datetime) -> SpeechProbe | None:
+    if check.model is None:
+        return None
+    passed = check.outcome == "passed"
+    return SpeechProbe(
+        model=check.model, checked_at=checked_at, outcome="passed" if passed else "failed",
+        code=None if passed else check.code, formats=(_MP3,) if passed else (), app_limits=SPEECH_PROBE_LIMITS,
+    )
+
+
+async def _store_probes(stt: TranscriptionCheckOut, tts: SpeechCheckOut, checked_at: datetime) -> bool:
+    try:
+        stt_probe, tts_probe = _transcription_probe(stt, checked_at), _speech_probe(tts, checked_at)
+        await audio_settings.record_probes(
+            stt=stt_probe.model_dump(mode="json") if stt_probe else None,
+            tts=tts_probe.model_dump(mode="json") if tts_probe else None,
+        )
+    except (SQLAlchemyError, OSError, ValidationError):
+        _LOG.warning("audio_device_test probe=not_stored")
+        return False
+    return True
+
+
+async def _upload_received(size: int) -> None:
+    """Store a passed upload-limit check once a file of the full limit got through to the app."""
+    if size < MAX_BYTES:
+        return
+    check = UploadLimitCheck(checked_at=datetime.now(timezone.utc), app_limits=TRANSCRIPTION_APP_LIMITS)
+    try:
+        await audio_settings.record_upload_limit(check.model_dump(mode="json"))
+    except (SQLAlchemyError, OSError):
+        _LOG.warning("audio_device_test upload_limit=not_stored")
+
+
 @router.get("", operation_id="audio_device_test_get")
-async def status(response: Response, expires_at: Annotated[datetime, Depends(active_device_test)]) -> DeviceTestOut:
+async def status(response: Response) -> DeviceTestOut:
     response.headers.update(NO_STORE)
-    return DeviceTestOut(expires_at=expires_at, sample_text=_SAMPLE_TEXT, format=_WEBM, app_limits=TRANSCRIPTION_APP_LIMITS)
+    return DeviceTestOut(sample_text=_SAMPLE_TEXT, format=_WEBM, app_limits=TRANSCRIPTION_APP_LIMITS)
 
 
 @router.post(
@@ -160,8 +216,7 @@ async def validate(
         async with slot() as acquired:
             if not acquired:
                 raise audio_error("audio_rate_limited")
-            async with recording.validated_recording(request, (_WEBM,)) as (_, _, request_id, _):
-                active_device_test()
+            async with recording.validated_recording(request, (_WEBM,), received=_upload_received) as (_, _, request_id, _):
                 response.headers.update(NO_STORE)
                 return DeviceRecordingOut(request_id=request_id, text=_SAMPLE_TEXT)
     except (SQLAlchemyError, OSError):
@@ -170,10 +225,9 @@ async def validate(
 
 @router.post(
     "/inference", operation_id="audio_device_test_inference",
-    summary="Run the synthetic speech recognition and speech synthesis smoke once",
+    summary="Run the synthetic speech recognition and speech synthesis probe once and store its results",
     responses={
         401: {"description": "Owner access or browser origin could not be verified"},
-        404: {"description": "The device check is closed"},
         429: {"description": "Another audio request holds the transcription slot"},
         503: {"description": "The transcription slot is unavailable"},
     },
@@ -193,8 +247,11 @@ async def inference(
             tts = await _check_speech(provider)
     except (SQLAlchemyError, OSError):
         raise audio_error("audio_unavailable") from None
+    checked_at = datetime.now(timezone.utc)
+    # Stored after the transcription slot is released; the provider calls have already happened.
+    stored = await _store_probes(stt, tts, checked_at)
     response.headers.update(NO_STORE)
-    return DeviceInferenceOut(checked_at=datetime.now(timezone.utc), stt=stt, tts=tts)
+    return DeviceInferenceOut(checked_at=checked_at, stt=stt, tts=tts, stored=stored)
 
 
 @router.get(

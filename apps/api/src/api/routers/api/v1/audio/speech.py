@@ -89,7 +89,7 @@ async def _visible_reply(reference: SpeechReference) -> str:
 async def synthesize(
     request: Request, provider: Annotated[MistralAudio, Depends(get_audio_provider)],
 ) -> Response:
-    capability = audio_capabilities().tts
+    capability = (await audio_capabilities()).tts
     limits = capability.app_limits
     if capability.status != "available" or capability.model is None or limits is None:
         raise audio_error("audio_unavailable")

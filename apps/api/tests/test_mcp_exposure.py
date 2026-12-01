@@ -85,6 +85,8 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "mcp_settings_update",
         "agent_access_disable",  # The owner's switch for outside agent access (#197).
         "agent_access_enable",
+        "audio_settings_disable",  # The owner's audio switches (#228).
+        "audio_settings_enable",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",

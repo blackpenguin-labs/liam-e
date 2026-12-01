@@ -74,14 +74,18 @@ async def fixture_turn(*, text, resolved_context, **unused):
         yield ProposalEvent(message=card_out)
     yield DoneEvent(conversation_id=conversation.id, message_id=reply.id, stopped=False)
 
+async def voice_mode_on(_connection):
+    return True
+
+
 async def main(port):
     await seed()
     await chat_conversation.create_conversation(title='Synthetic voice test', model='mistral-medium-latest')
     models.list_chat_models = fixture_models
     stream.run_turn_events = fixture_turn
     transcription.mistral_live = speech.mistral_live = fixture_live
-    transcription.live_remaining = speech.live_remaining = lambda _: 600
-    status.live_allowed = lambda _: True
+    # The loopback browser origin is plain HTTP, which an owner binding never accepts.
+    transcription.live_voice_allowed = speech.live_voice_allowed = status.live_voice_allowed = voice_mode_on
     app = create_app(hooks=FastAPIHooks.empty())
     app.dependency_overrides[get_audio_owner_verifier] = lambda: loopback_owner
     await uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, access_log=False, proxy_headers=False)).serve()

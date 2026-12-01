@@ -1,6 +1,5 @@
-"""The owner-only capability contract is independent from provider calls."""
+"""The owner-only capability contract: switches plus stored device-check results, no provider calls."""
 
-import json
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -8,11 +7,9 @@ import pytest
 import respx
 
 from conftest import build_app
+from support.audio_store import CHECKED_AT, STT_LIMITS, TTS_LIMITS, stt_probe, tts_probe, upload_check
 
 PATH = "/api/v1/audio/capabilities"
-CHECKED_AT = "2026-01-01T10:00:00Z"
-STT_LIMITS = {"max_upload_bytes": 10_485_760, "max_duration_seconds": 120, "max_concurrent_requests": 1}
-TTS_LIMITS = {"max_input_characters": 500, "max_response_bytes": 1_000_000, "timeout_seconds": 20}
 
 
 @pytest.mark.parametrize(
@@ -45,22 +42,16 @@ def owner_client() -> TestClient:
 
 
 @pytest.fixture
-def audio_settings(monkeypatch):
+def models(monkeypatch):
     from env.audio import env
 
     monkeypatch.setattr(env, "audio_stt_model", "voxtral-mini-transcribe-3")
     monkeypatch.setattr(env, "audio_tts_model", "voxtral-mini-tts-3-0")
-    monkeypatch.setattr(env, "audio_stt_verification", None)
-    monkeypatch.setattr(env, "audio_tts_verification", None)
     return env
 
 
-def verification(model: str, **values: Any) -> str:
-    return json.dumps({"model": model, "checked_at": CHECKED_AT, **values})
-
-
-def test_audio_capabilities_default_to_unknown_without_provider_traffic(
-    owner_client: TestClient, audio_settings, monkeypatch
+def test_audio_capabilities_default_to_switched_off_without_provider_traffic(
+    owner_client: TestClient, models, monkeypatch
 ) -> None:
     from env.mistral import env as mistral_settings
 
@@ -73,21 +64,17 @@ def test_audio_capabilities_default_to_unknown_without_provider_traffic(
     assert not outbound.calls
     assert response.json() == {
         "stt": {
-            "status": "unknown",
-            "reason": "verification_missing_or_invalid",
+            "status": "unavailable",
+            "reason": "switched_off",
             "model": "voxtral-mini-transcribe-3",
             "resolved_model": None,
             "formats": [],
-            "app_limits": {
-                "max_upload_bytes": 10_485_760,
-                "max_duration_seconds": 120,
-                "max_concurrent_requests": 1,
-            },
+            "app_limits": STT_LIMITS,
             "checked_at": None,
         },
         "tts": {
-            "status": "unknown",
-            "reason": "verification_missing_or_invalid",
+            "status": "unavailable",
+            "reason": "switched_off",
             "model": "voxtral-mini-tts-3-0",
             "resolved_model": None,
             "formats": [],
@@ -97,39 +84,75 @@ def test_audio_capabilities_default_to_unknown_without_provider_traffic(
     }
 
 
-def test_a_failed_tts_verification_does_not_disable_verified_stt(owner_client: TestClient, audio_settings) -> None:
-    audio_settings.audio_stt_verification = verification(
-        "voxtral-mini-transcribe-3", outcome="verified", scope="studio_release",
-        resolved_model="voxtral-mini-transcribe-3-test", formats=["audio/webm;codecs=opus"], app_limits=STT_LIMITS,
-    )
-    audio_settings.audio_tts_verification = verification("voxtral-mini-tts-3-0", outcome="failed")
+def test_switched_on_with_passed_checks_is_available(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(stt_probe=stt_probe(resolved_model="voxtral-mini-transcribe-3-test"))
+
+    body = owner_client.get(PATH).json()
+
+    assert body["stt"] | {"app_limits": None} == {
+        "status": "available", "reason": None, "model": "voxtral-mini-transcribe-3",
+        "resolved_model": "voxtral-mini-transcribe-3-test", "checked_at": CHECKED_AT,
+        "formats": ["audio/webm;codecs=opus"], "app_limits": None,
+    }
+    assert body["tts"] == {
+        "status": "available", "reason": None, "model": "voxtral-mini-tts-3-0", "resolved_model": None,
+        "checked_at": CHECKED_AT, "formats": ["audio/mpeg"], "app_limits": TTS_LIMITS,
+    }
+
+
+def test_passed_checks_alone_do_not_switch_anything_on(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(on=())
+
+    body = owner_client.get(PATH).json()
+
+    assert [(body[name]["status"], body[name]["reason"]) for name in ("stt", "tts")] == [("unavailable", "switched_off")] * 2
+    assert body["stt"]["formats"] == [] and body["tts"]["app_limits"] is None
+
+
+def test_a_failed_tts_probe_does_not_disable_passed_stt(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(tts_probe=tts_probe(outcome="failed"))
 
     body = owner_client.get(PATH).json()
 
     assert body["stt"]["status"] == "available"
-    assert body["stt"]["reason"] is None
-    assert body["stt"]["formats"] == ["audio/webm;codecs=opus"]
-    assert body["stt"]["resolved_model"] == "voxtral-mini-transcribe-3-test"
-    assert body["stt"]["checked_at"] == CHECKED_AT
-    assert body["tts"]["status"] == "unavailable"
-    assert body["tts"]["reason"] == "verification_failed"
-    assert body["tts"]["formats"] == []
+    assert (body["tts"]["status"], body["tts"]["reason"], body["tts"]["formats"]) == ("unavailable", "probe_failed", [])
     assert body["tts"]["checked_at"] == CHECKED_AT
 
 
-def test_a_failed_stt_verification_does_not_disable_verified_tts(owner_client: TestClient, audio_settings) -> None:
-    audio_settings.audio_stt_verification = verification("voxtral-mini-transcribe-3", outcome="failed")
-    audio_settings.audio_tts_verification = verification(
-        "voxtral-mini-tts-3-0", outcome="verified", scope="studio_release",
-        formats=["audio/mpeg"], app_limits=TTS_LIMITS,
-    )
+def test_a_failed_stt_probe_does_not_disable_passed_tts(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(stt_probe=stt_probe(outcome="failed"))
 
     body = owner_client.get(PATH).json()
 
-    assert body["stt"]["status"] == "unavailable"
+    assert (body["stt"]["status"], body["stt"]["reason"]) == ("unavailable", "probe_failed")
     assert body["tts"]["status"] == "available"
-    assert body["tts"]["formats"] == ["audio/mpeg"]
     assert body["tts"]["app_limits"] == TTS_LIMITS
+
+
+def test_a_changed_model_invalidates_its_stored_probe(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed()
+    models.audio_stt_model = "voxtral-mini-transcribe-4"
+
+    body = owner_client.get(PATH).json()
+
+    assert (body["stt"]["status"], body["stt"]["reason"], body["stt"]["model"]) == ("unknown", "model_changed", "voxtral-mini-transcribe-4")
+    assert body["stt"]["formats"] == []
+    assert body["tts"]["status"] == "available"
+
+
+def test_dictation_also_needs_the_upload_limit_check(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(upload_limit=None)
+
+    body = owner_client.get(PATH).json()
+
+    assert (body["stt"]["status"], body["stt"]["reason"]) == ("unknown", "upload_limit_not_checked")
+    assert body["tts"]["status"] == "available"
+
+
+def test_an_upload_check_for_other_limits_does_not_count(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed(upload_limit=upload_check(app_limits={**STT_LIMITS, "max_upload_bytes": 1_000_000}))
+
+    assert owner_client.get(PATH).json()["stt"]["reason"] == "upload_limit_not_checked"
 
 
 @pytest.mark.parametrize(
@@ -139,71 +162,50 @@ def test_a_failed_stt_verification_does_not_disable_verified_tts(owner_client: T
         {"formats": []},
         {"formats": ["audio/anything"]},
         {"reason": "private-probe-notes-test-only"},
+        {"code": "Private Probe Notes test-only"},
         {"checked_at": "2999-01-01T00:00:00Z"},
-        {"scope": None},
-        {"scope": "provider"},
+        {"checked_at": "2026-01-01T10:00:00"},
+        {"outcome": "verified"},
         {"app_limits": None},
         {"app_limits": {}},
-        {"app_limits": {**STT_LIMITS, "max_upload_bytes": 1_000_000}},
-        {"app_limits": {**STT_LIMITS, "max_duration_seconds": 60}},
-        {"app_limits": {**STT_LIMITS, "max_concurrent_requests": 2}},
+        {"resolved_model": "not a model"},
     ],
 )
-def test_unbound_or_incomplete_evidence_does_not_enable_stt(
-    owner_client: TestClient, audio_settings, overrides: dict[str, Any]
+def test_unbound_or_malformed_results_do_not_enable_stt(
+    owner_client: TestClient, models, audio_store, overrides: dict[str, Any]
 ) -> None:
-    release = {
-        "model": "voxtral-mini-transcribe-3", "checked_at": CHECKED_AT,
-        "outcome": "verified", "scope": "studio_release", "formats": ["audio/webm;codecs=opus"],
-        "app_limits": STT_LIMITS,
-    }
-    audio_settings.audio_stt_verification = json.dumps(release | overrides)
+    audio_store.passed(stt_probe=stt_probe() | overrides)
 
     response = owner_client.get(PATH)
 
     assert response.status_code == 200
-    assert "private-probe-notes-test-only" not in response.text
+    assert "private-probe-notes-test-only" not in response.text.lower()
     assert response.json()["stt"]["status"] == "unknown"
     assert response.json()["stt"]["formats"] == []
 
 
-def test_provider_success_without_release_scope_keeps_both_branches_unknown(
-    owner_client: TestClient, audio_settings
-) -> None:
-    audio_settings.audio_stt_verification = verification(
-        "voxtral-mini-transcribe-3", outcome="verified", formats=["audio/webm;codecs=opus"],
-    )
-    audio_settings.audio_tts_verification = verification(
-        "voxtral-mini-tts-3-0", outcome="verified", formats=["audio/mpeg"], app_limits=TTS_LIMITS,
-    )
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {**TTS_LIMITS, "max_input_characters": 501},
+        {**TTS_LIMITS, "max_response_bytes": 1_000_001},
+        {**TTS_LIMITS, "timeout_seconds": 21},
+        {**TTS_LIMITS, "timeout_seconds": 0},
+        None,
+    ],
+)
+def test_unbounded_speech_results_cannot_enable_tts(owner_client: TestClient, models, audio_store, limits) -> None:
+    audio_store.passed(tts_probe=tts_probe(app_limits=limits))
 
     body = owner_client.get(PATH).json()
 
-    assert [body[capability]["status"] for capability in ("stt", "tts")] == ["unknown", "unknown"]
-
-
-@pytest.mark.parametrize("scope", [None, "provider"])
-def test_provider_evidence_cannot_enable_tts(owner_client: TestClient, audio_settings, scope: str | None) -> None:
-    audio_settings.audio_tts_verification = verification(
-        "voxtral-mini-tts-3-0", outcome="verified", scope=scope, formats=["audio/mpeg"], app_limits=TTS_LIMITS,
-    )
-
-    assert owner_client.get(PATH).json()["tts"]["status"] == "unknown"
-
-
-def test_unbounded_speech_verification_cannot_enable_tts(owner_client: TestClient, audio_settings) -> None:
-    audio_settings.audio_tts_verification = verification(
-        "voxtral-mini-tts-3-0", outcome="verified", scope="studio_release", formats=["audio/mpeg"],
-    )
-
-    body = owner_client.get(PATH).json()
-
-    assert body["tts"]["status"] == "unknown"
+    assert (body["tts"]["status"], body["tts"]["reason"]) == ("unknown", "probe_not_run")
     assert body["tts"]["app_limits"] is None
 
 
-def test_bad_model_configuration_is_not_reflected(owner_client: TestClient, audio_settings) -> None:
-    audio_settings.audio_tts_model = "provider-secret-test-only damaged model"
+def test_bad_model_configuration_is_not_reflected(owner_client: TestClient, models, audio_store) -> None:
+    audio_store.passed()
+    models.audio_tts_model = "provider-secret-test-only damaged model"
 
     response = owner_client.get(PATH)
 
@@ -211,3 +213,15 @@ def test_bad_model_configuration_is_not_reflected(owner_client: TestClient, audi
     assert response.json()["tts"]["model"] is None
     assert response.json()["tts"]["status"] == "unknown"
     assert response.json()["tts"]["reason"] == "invalid_model_configuration"
+
+
+def test_unreadable_switches_fail_closed(owner_client: TestClient, models, audio_store) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    audio_store.passed()
+    audio_store.failure = OperationalError("SELECT", {}, Exception("test-only"))
+
+    response = owner_client.get(PATH)
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "audio_unavailable"

@@ -26,6 +26,7 @@ import { Route as AppSettingsIndexRouteImport } from './routes/_app/settings/ind
 import { Route as AppSettingsRulesRouteRouteImport } from './routes/_app/settings/rules/route'
 import { Route as AppTasksTaskIdRouteImport } from './routes/_app/tasks/$taskId'
 import { Route as AppSettingsAccessIndexRouteImport } from './routes/_app/settings/access/index'
+import { Route as AppSettingsAudioIndexRouteImport } from './routes/_app/settings/audio/index'
 import { Route as AppSettingsCalendarIndexRouteImport } from './routes/_app/settings/calendar/index'
 import { Route as AppSettingsChatIndexRouteImport } from './routes/_app/settings/chat/index'
 import { Route as AppSettingsControlsIndexRouteImport } from './routes/_app/settings/controls/index'
@@ -127,6 +128,11 @@ const AppTasksTaskIdRoute = AppTasksTaskIdRouteImport.update({
 const AppSettingsAccessIndexRoute = AppSettingsAccessIndexRouteImport.update({
   id: '/access/',
   path: '/access/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
+const AppSettingsAudioIndexRoute = AppSettingsAudioIndexRouteImport.update({
+  id: '/audio/',
+  path: '/audio/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
 const AppSettingsCalendarIndexRoute =
@@ -250,6 +256,7 @@ export interface FileRoutesByFullPath {
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access/': typeof AppSettingsAccessIndexRoute
+  '/settings/audio/': typeof AppSettingsAudioIndexRoute
   '/settings/calendar/': typeof AppSettingsCalendarIndexRoute
   '/settings/chat/': typeof AppSettingsChatIndexRoute
   '/settings/controls/': typeof AppSettingsControlsIndexRoute
@@ -282,6 +289,7 @@ export interface FileRoutesByTo {
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access': typeof AppSettingsAccessIndexRoute
+  '/settings/audio': typeof AppSettingsAudioIndexRoute
   '/settings/calendar': typeof AppSettingsCalendarIndexRoute
   '/settings/chat': typeof AppSettingsChatIndexRoute
   '/settings/controls': typeof AppSettingsControlsIndexRoute
@@ -320,6 +328,7 @@ export interface FileRoutesById {
   '/_app/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/_app/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/_app/settings/access/': typeof AppSettingsAccessIndexRoute
+  '/_app/settings/audio/': typeof AppSettingsAudioIndexRoute
   '/_app/settings/calendar/': typeof AppSettingsCalendarIndexRoute
   '/_app/settings/chat/': typeof AppSettingsChatIndexRoute
   '/_app/settings/controls/': typeof AppSettingsControlsIndexRoute
@@ -358,6 +367,7 @@ export interface FileRouteTypes {
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access/'
+    | '/settings/audio/'
     | '/settings/calendar/'
     | '/settings/chat/'
     | '/settings/controls/'
@@ -390,6 +400,7 @@ export interface FileRouteTypes {
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access'
+    | '/settings/audio'
     | '/settings/calendar'
     | '/settings/chat'
     | '/settings/controls'
@@ -427,6 +438,7 @@ export interface FileRouteTypes {
     | '/_app/settings/rules/$ruleId'
     | '/_app/settings/rules/new'
     | '/_app/settings/access/'
+    | '/_app/settings/audio/'
     | '/_app/settings/calendar/'
     | '/_app/settings/chat/'
     | '/_app/settings/controls/'
@@ -565,6 +577,13 @@ declare module '@tanstack/react-router' {
       path: '/access'
       fullPath: '/settings/access/'
       preLoaderRoute: typeof AppSettingsAccessIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/audio/': {
+      id: '/_app/settings/audio/'
+      path: '/audio'
+      fullPath: '/settings/audio/'
+      preLoaderRoute: typeof AppSettingsAudioIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
     '/_app/settings/calendar/': {
@@ -748,6 +767,7 @@ interface AppSettingsRouteChildren {
   AppSettingsPromptsPromptIdRoute: typeof AppSettingsPromptsPromptIdRoute
   AppSettingsPromptsNewRoute: typeof AppSettingsPromptsNewRoute
   AppSettingsAccessIndexRoute: typeof AppSettingsAccessIndexRoute
+  AppSettingsAudioIndexRoute: typeof AppSettingsAudioIndexRoute
   AppSettingsCalendarIndexRoute: typeof AppSettingsCalendarIndexRoute
   AppSettingsChatIndexRoute: typeof AppSettingsChatIndexRoute
   AppSettingsControlsIndexRoute: typeof AppSettingsControlsIndexRoute
@@ -770,6 +790,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsPromptsPromptIdRoute: AppSettingsPromptsPromptIdRoute,
   AppSettingsPromptsNewRoute: AppSettingsPromptsNewRoute,
   AppSettingsAccessIndexRoute: AppSettingsAccessIndexRoute,
+  AppSettingsAudioIndexRoute: AppSettingsAudioIndexRoute,
   AppSettingsCalendarIndexRoute: AppSettingsCalendarIndexRoute,
   AppSettingsChatIndexRoute: AppSettingsChatIndexRoute,
   AppSettingsControlsIndexRoute: AppSettingsControlsIndexRoute,

@@ -1,7 +1,7 @@
 """Validate an explicit recording upload and release its temporary file on exit."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Literal
 from uuid import UUID
@@ -50,8 +50,13 @@ def get_transcription_slot() -> Slot:
 
 @asynccontextmanager
 async def validated_recording(
-    request: Request, formats: tuple[str, ...],
+    request: Request, formats: tuple[str, ...], *, received: Callable[[int], Awaitable[None]] | None = None,
 ) -> AsyncIterator[tuple[UploadFile, str, UUID, Literal["de", "en"] | None]]:
+    """Parse, bound and validate one recording upload.
+
+    ``received`` is told the file's size once the whole multipart body has arrived, before the size
+    and container checks, so the device check can see that an upload of the full limit got through.
+    """
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
         raise audio_error("audio_format_unsupported")
     try:
@@ -86,6 +91,8 @@ async def validated_recording(
             raise audio_error("audio_format_unsupported")
         if not upload.size:
             raise audio_error("audio_empty")
+        if received is not None:
+            await received(upload.size)
         if upload.size > MAX_BYTES:
             raise audio_error("audio_too_large")
 

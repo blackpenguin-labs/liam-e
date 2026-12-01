@@ -91,7 +91,7 @@ export function InferenceCheck({ disabled, onBusy }: Props) {
       ? copy.reasons[code as keyof typeof copy.reasons]
       : messageForCode(code, texts) ?? ''
   }
-  const results = ({ stt, tts, checked_at }: DeviceInferenceOut) => <>
+  const results = ({ stt, tts, checked_at, stored }: DeviceInferenceOut) => <>
     {stt.outcome === 'passed'
       ? <Notice tone={stt.matches_sample ? 'success' : 'info'}>
           {copy.sttPassed(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
@@ -102,6 +102,7 @@ export function InferenceCheck({ disabled, onBusy }: Props) {
       ? <Notice tone="success">{copy.ttsPassed(tts.model ?? '', duration(tts.elapsed_ms), size(tts.audio_bytes ?? 0))}</Notice>
       : <Notice tone="danger">{copy.ttsFailed(tts.code ?? '')} {reason(tts.code)}</Notice>}
     <p>{copy.checkedAt(new Intl.DateTimeFormat(localeTag, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(checked_at)))}</p>
+    {stored ? <p>{copy.stored}</p> : <Notice tone="danger">{copy.notStored}</Notice>}
   </>
 
   return <section className="grid gap-3" aria-labelledby="device-inference">

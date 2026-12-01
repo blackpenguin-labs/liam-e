@@ -16,10 +16,12 @@ import type { ComponentType } from 'react'
 import { hydrateRoot, type Root } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import * as sdk from '../api/generated/sdk.gen'
-import type { ChatModelSettingsOut, MailSummaryOut, UiSettingsOut } from '../api/generated/types.gen'
+import type { AudioSettingsOut, ChatModelSettingsOut, MailSummaryOut, UiSettingsOut } from '../api/generated/types.gen'
 import { chatModelSettingsQuery, conversationsQuery, summaryQuery, uiSettingsQuery } from '../api/queries'
 import { de } from '../i18n/de'
 import { I18nProvider } from '../i18n/I18n'
+import { audioSettingsQuery } from './audioSettingsApi'
+import { Route as AudioRoute } from '../routes/_app/settings/audio/index'
 import { Route as ControlsRoute } from '../routes/_app/settings/controls/index'
 import { Route as LanguageRoute } from '../routes/_app/settings/language/index'
 import { Route as ModelsRoute } from '../routes/_app/settings/models/index'
@@ -81,4 +83,40 @@ test.each(views)('%s hydrates the loading state the server rendered, then shows 
   await waitFor(() => expect(container.textContent).not.toContain(de.settingsUi.loading))
   expect(container.querySelector('.le-swipe-fields, .le-swipe button')).not.toBeNull()
   if (View === component(ModelsRoute)) expect(client.getQueryData(chatModelSettingsQuery().queryKey)).toEqual(modelSettings)
+})
+
+const audio: AudioSettingsOut = {
+  revision: 2, changed_at: '2026-01-01T00:00:00Z', owner_bound: true,
+  voice_mode: { enabled: true, ready: true }, dictation: { enabled: false, ready: false }, read_aloud: { enabled: false, ready: false },
+  stt: { status: 'not_run', model: 'voxtral-mini-transcribe-3' }, tts: { status: 'not_run', model: 'voxtral-mini-tts-3-0' },
+  upload_limit: { status: 'not_run', max_upload_bytes: 10_485_760, checked_at: null },
+}
+
+test('/settings/audio hydrates the loading state the server rendered even when its state is already cached (#228)', async () => {
+  const View = component(AudioRoute)
+  spyOn(sdk, 'audioSettingsGet').mockResolvedValue({ data: audio, response: new Response(null, { status: 200 }) } as never)
+  const tree = (client: QueryClient) => <QueryClientProvider client={client}>
+    <I18nProvider locale="de"><View /></I18nProvider>
+  </QueryClientProvider>
+  const html = renderToString(tree(new QueryClient()))
+  expect(html).toContain(de.audioSettings.loading)
+
+  const container = document.createElement('div')
+  container.innerHTML = html
+  document.body.append(container)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  // A visit to another settings page could have cached the shell queries and this state already.
+  client.setQueryData(uiSettingsQuery().queryKey, settings)
+  client.setQueryData(summaryQuery().queryKey, summary)
+  client.setQueryData(conversationsQuery().queryKey, [])
+  client.setQueryData(audioSettingsQuery().queryKey, audio)
+  const mismatches: unknown[] = []
+  await act(async () => {
+    mounted = { container, root: hydrateRoot(container, tree(client), { onRecoverableError: error => { mismatches.push(error) } }) }
+  })
+
+  expect(mismatches).toEqual([])
+  await waitFor(() => expect(container.textContent).not.toContain(de.audioSettings.loading))
+  expect(container.querySelector('[role="switch"][aria-checked="true"]')).not.toBeNull()
+  expect(container.querySelectorAll('[role="switch"]')).toHaveLength(3)
 })

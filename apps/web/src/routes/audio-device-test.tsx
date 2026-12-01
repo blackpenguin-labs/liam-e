@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { createFileRoute } from '@tanstack/react-router'
-import { useCallback, useEffect, useState } from 'react'
+import { createFileRoute, Link } from '@tanstack/react-router'
+import { useCallback, useState } from 'react'
 import { audioDeviceTestGet, audioDeviceTestRecord, audioDeviceTestSample } from '../api/generated/sdk.gen'
 import type { AudioDeviceTestRecordData, DeviceTestOut } from '../api/generated/types.gen'
 import { unwrap } from '../api/unwrap'
@@ -17,7 +17,7 @@ const sample = (_: string, signal: AbortSignal) =>
   unwrap(audioDeviceTestSample({ signal, parseAs: 'blob', throwOnError: true }))
 
 function Check({ config }: { config: DeviceTestOut }) {
-  const { texts, localeTag } = useI18n()
+  const { texts } = useI18n()
   const copy = texts.audio.deviceTest
   const [draft, setDraft] = useState('')
   const [recording, setRecording] = useState(false)
@@ -29,12 +29,9 @@ function Check({ config }: { config: DeviceTestOut }) {
     if (active) speech.stop()
     setRecording(active)
   }, [speech.stop])
-  const until = new Intl.DateTimeFormat(localeTag, { dateStyle: 'medium', timeStyle: 'short' })
-    .format(new Date(config.expires_at))
 
   return <>
     <p>{copy.intro}</p>
-    <Notice tone="info">{copy.until(until)}</Notice>
     <section className="grid gap-3" aria-labelledby="device-capture">
       <h2 className="text-lg font-semibold" id="device-capture">{copy.capture}</h2>
       {format
@@ -63,18 +60,12 @@ function DeviceTest() {
     enabled: typeof window !== 'undefined',
     retry: false,
   })
-  const expiresAt = config?.expires_at
-  const [closedAt, setClosedAt] = useState<string>()
-  useEffect(() => {
-    if (!expiresAt) return
-    const timer = setTimeout(() => setClosedAt(expiresAt), Math.max(0, Date.parse(expiresAt) - Date.now()))
-    return () => clearTimeout(timer)
-  }, [expiresAt])
-  const active = config && !isError && closedAt !== expiresAt && Date.parse(config.expires_at) > Date.now()
   const copy = texts.audio.deviceTest
+  // Open whenever the owner calls it (#228); the switches and stored results live in the settings.
   return <main className="mx-auto grid max-w-xl gap-6 px-5 py-8">
     <h1 className="text-2xl font-semibold">{copy.title}</h1>
-    {active ? <Check config={config} /> : <p role="status">{isPending ? copy.loading : copy.closed}</p>}
+    {config && !isError ? <Check config={config} /> : <p role="status">{isPending ? copy.loading : copy.unavailable}</p>}
+    <Link className="le-btn le-btn--secondary justify-self-start" to="/settings/audio">{copy.settings}</Link>
   </main>
 }
 

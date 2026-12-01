@@ -2,7 +2,7 @@
 from contextlib import asynccontextmanager
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -11,7 +11,7 @@ import pytest
 from conftest import build_app
 
 
-def test_live_transcription_requires_owner_and_opt_in(monkeypatch, ui_locale_in_browser_mode):
+def test_live_transcription_requires_owner_voice_mode_and_origin(monkeypatch, ui_locale_in_browser_mode, audio_store):
     from unittest.mock import Mock
     from api.audio.access import get_audio_owner_verifier
     from env.audio import env
@@ -39,16 +39,15 @@ def test_live_transcription_requires_owner_and_opt_in(monkeypatch, ui_locale_in_
     monkeypatch.setattr(transcription, 'prewarm_catalog', warm)
     monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
     monkeypatch.setattr(env, 'audio_studio_owner', json.dumps({'user_id': '00000000-0000-0000-0000-000000000001', 'organization_id': '00000000-0000-0000-0000-000000000002', 'workspace_id': '00000000-0000-0000-0000-000000000003', 'origin': 'https://test.example'}))
-    monkeypatch.setattr(env, 'audio_live_test_origin', 'https://test.example')
-    monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+    # Leftover window variables from the old Studio setup open nothing (#228).
+    monkeypatch.setenv('AUDIO_LIVE_TEST_ENABLED', 'true')
+    monkeypatch.setenv('AUDIO_LIVE_TEST_ORIGIN', 'https://test.example')
+    monkeypatch.setenv('AUDIO_LIVE_TEST_UNTIL', '2099-01-01T00:00:00+00:00')
     with TestClient(app) as client:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect('/api/v1/audio/live/transcription', headers={'origin': 'https://test.example'}): pass
-        monkeypatch.setattr(env, 'audio_live_test_enabled', True)
-        monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(days=4)).isoformat())
-        with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect('/api/v1/audio/live/transcription', headers={'origin': 'https://test.example'}): pass
-        monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+        # Voice mode needs no time window: the switch alone opens it.
+        audio_store.put(voice_mode=True)
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect('/api/v1/audio/live/transcription', headers={'origin': 'https://other.example'}): pass
         warm.assert_not_called()
@@ -67,7 +66,7 @@ async def test_reconnect_waits_for_previous_provider_cleanup(monkeypatch):
     slot = asyncio.Semaphore(1)
     await slot.acquire()  # The previous session still owns the slot while its provider closes.
     monkeypatch.setattr(transcription, '_slot', slot)
-    monkeypatch.setattr(transcription, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(return_value=True))
     accepted = asyncio.Event()
     class Socket:
         async def accept(self): accepted.set()
@@ -101,20 +100,57 @@ async def test_reconnect_timeout_and_expired_window_fail_closed(monkeypatch):
     slot = asyncio.Semaphore(1)
     await slot.acquire()
     monkeypatch.setattr(transcription, '_slot', slot)
-    monkeypatch.setattr(transcription, 'live_remaining', lambda _: 0.02)
+    monkeypatch.setattr(transcription, '_SLOT_WAIT_SECONDS', 0.02)
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(return_value=True))
     waiting = Socket()
     await transcription.transcribe(waiting)
     assert waiting.closed == 1013 and not waiting.accepted
     slot.release()
-    values = iter([1, 0])
-    monkeypatch.setattr(transcription, 'live_remaining', lambda _: next(values))
-    expired = Socket()
-    await transcription.transcribe(expired)
-    assert expired.closed == 1008 and not expired.accepted and not slot.locked()
+    # Turned off between the first check and the accept.
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(side_effect=[True, False]))
+    switched_off = Socket()
+    await transcription.transcribe(switched_off)
+    assert switched_off.closed == 1008 and not switched_off.accepted and not slot.locked()
+
+
+@pytest.mark.anyio
+async def test_turning_voice_mode_off_ends_a_running_transcription(monkeypatch):
+    from api.routers.api.v1.audio.live import transcription
+
+    received = asyncio.Event()
+    class Socket:
+        def __init__(self): self.closed = None; self.accepted = False
+        async def close(self, code): self.closed = code
+        async def accept(self): self.accepted = True
+        async def receive_bytes(self):
+            await asyncio.Future()
+        async def send_json(self, value): received.set()
+    class Provider:
+        async def receive(self): await asyncio.Future()
+        async def append(self, value): pass
+    @asynccontextmanager
+    async def fake_live(kind, **kwargs):
+        yield Provider()
+    switch = {'on': True}
+    async def allowed(_): return switch['on']
+    monkeypatch.setattr(transcription, 'mistral_live', fake_live)
+    monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
+    monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
+    monkeypatch.setattr(transcription, 'resolve_locale', AsyncMock(return_value='de'))
+    monkeypatch.setattr(transcription, 'live_voice_allowed', allowed)
+    monkeypatch.setattr(transcription, '_SWITCH_RECHECK_SECONDS', 0.01)
+    socket = Socket()
+    task = asyncio.create_task(transcription.transcribe(socket))
+    await asyncio.sleep(0.05)
+    assert socket.accepted and socket.closed is None and not task.done()
+    switch['on'] = False
+    await asyncio.wait_for(task, timeout=1)
+    assert socket.closed == 1008
+    assert not transcription._slot.locked()
 
 
 @pytest.mark.parametrize(('locale', 'chosen'), [('de', 'voice_123'), ('en', 'voice_456')])
-def test_voice_turn_requires_owner_origin_and_speaks_server_deltas(monkeypatch, capsys, locale, chosen):
+def test_voice_turn_requires_owner_origin_and_speaks_server_deltas(monkeypatch, capsys, audio_store, locale, chosen):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from api.audio.access import get_audio_owner_verifier
@@ -152,9 +188,7 @@ def test_voice_turn_requires_owner_origin_and_speaks_server_deltas(monkeypatch, 
     monkeypatch.setattr(voice_bridge, 'mistral_live', fake_live)
     monkeypatch.setattr(voice_bridge.chat_context, 'is_live', AsyncMock(return_value=True))
     monkeypatch.setattr(env, 'audio_studio_owner', json.dumps({'user_id': '00000000-0000-0000-0000-000000000001', 'organization_id': '00000000-0000-0000-0000-000000000002', 'workspace_id': '00000000-0000-0000-0000-000000000003', 'origin': 'https://test.example'}))
-    monkeypatch.setattr(env, 'audio_live_test_enabled', True)
-    monkeypatch.setattr(env, 'audio_live_test_origin', 'https://test.example')
-    monkeypatch.setattr(env, 'audio_live_test_until', (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+    audio_store.put(voice_mode=True)
     app = build_app()
     async def allow(_): return True
     async def deny(_): return False
@@ -187,7 +221,7 @@ def test_voice_turn_preserves_context_refusals_and_missing_conversation(monkeypa
     from api.errors import refuse
     from api.routers.api.v1.audio.live import turn
 
-    monkeypatch.setattr(turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(turn.chat_conversation, 'get_conversation', AsyncMock(return_value=object()))
     monkeypatch.setattr(turn, 'resolve_context', AsyncMock(side_effect=refuse(409, 'chat_settings_changed', 'private detail')))
     app = build_app()
@@ -230,8 +264,8 @@ def test_voice_turn_creates_conversation_when_started_from_empty_chat(monkeypatc
         yield DeltaEvent(text='Erste Antwort.')
         yield DoneEvent(conversation_id='created-conv', message_id='m1', stopped=False)
 
-    monkeypatch.setattr(turn, 'live_remaining', lambda _: 60)
-    monkeypatch.setattr(voice_bridge, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(turn, 'live_voice_allowed', AsyncMock(return_value=True))
+    monkeypatch.setattr(voice_bridge, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(turn, 'list_chat_models', AsyncMock(return_value=[SimpleNamespace(id='mistral-small-latest', resolved_id=None, availability='available')]))
     resolve_mock = AsyncMock(return_value=(SimpleNamespace(id='created-conv'), SimpleNamespace(id='ctx-new'), None))
     monkeypatch.setattr(turn, 'resolve_context', resolve_mock)
@@ -268,7 +302,7 @@ def test_voice_client_disconnect_is_not_logged_as_provider_failure(monkeypatch):
     from api.audio.access import get_audio_owner_verifier
     from api.routers.api.v1.audio.live import turn
 
-    monkeypatch.setattr(turn, 'live_remaining', lambda _: 60)
+    monkeypatch.setattr(turn, 'live_voice_allowed', AsyncMock(return_value=True))
     monkeypatch.setattr(turn.chat_conversation, 'get_conversation', AsyncMock(return_value=object()))
     monkeypatch.setattr(turn, 'resolve_context', AsyncMock(return_value=(object(), SimpleNamespace(id='ctx'), None)))
     monkeypatch.setattr(turn, 'run_voice_turn', AsyncMock(side_effect=WebSocketDisconnect(code=1000)))

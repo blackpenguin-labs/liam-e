@@ -30,9 +30,8 @@ function gateway(passes: number, appAnswer?: (bytes: number) => string) {
 
 test('only liam-e’s own refusals count as an app answer', () => {
   expect(appCode({ detail: { code: 'audio_too_large', message: 'x' } })).toBe('audio_too_large')
-  expect(appCode({ detail: 'audio_device_test_closed' })).toBe('audio_device_test_closed')
   expect(appCode({ detail: 'unauthorized' })).toBe('unauthorized')
-  for (const body of ['<html>413 Request Entity Too Large</html>', { detail: 'session_expired' },
+  for (const body of ['<html>413 Request Entity Too Large</html>', { detail: 'session_expired' }, { detail: 'audio_device_test_closed' },
     { error: { code: 'audio_too_large' } }, { detail: { code: 'payload_too_large' } }, null, undefined, new TypeError('x')]) {
     expect(appCode(body)).toBeNull()
   }
@@ -112,6 +111,7 @@ test('the upload check lists each answer and its verdict, locking the page meanw
 
 const passed: DeviceInferenceOut = {
   checked_at: '2026-11-25T10:00:00Z',
+  stored: true,
   stt: { outcome: 'passed', code: null, model: 'voxtral-mini-transcribe-3', elapsed_ms: 812, reported_model: 'voxtral-mini-transcribe-3-0', matches_sample: true },
   tts: { outcome: 'passed', code: null, model: 'voxtral-mini-tts-3-0', elapsed_ms: 1204, audio_bytes: 19121 },
 }
@@ -123,7 +123,20 @@ test('the model check runs only on request and shows models, durations and sizes
   fireEvent.click(screen.getByRole('button', { name: copy.inferenceRun }))
   await screen.findByText(copy.ttsPassed('voxtral-mini-tts-3-0', copy.milliseconds('1,204'), copy.bytes('19,121')))
   expect(screen.getByText(new RegExp(copy.sttMatches))).toBeTruthy()
+  expect(screen.getByText(copy.stored)).toBeTruthy()
+  expect(screen.queryByText(copy.notStored)).toBeNull()
   expect(inference).toHaveBeenCalledTimes(1)
+})
+
+test('a result the server could not save says so, and a differing transcript does not count as passed', async () => {
+  spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => ({ data: {
+    ...passed, stored: false, stt: { ...passed.stt, matches_sample: false },
+  } })) as never)
+  render(<I18nProvider locale="en"><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+  fireEvent.click(screen.getByRole('button', { name: copy.inferenceRun }))
+  await screen.findByText(copy.notStored)
+  expect(screen.queryByText(copy.stored)).toBeNull()
+  expect(screen.getByText(new RegExp(copy.sttDiffers))).toBeTruthy()
 })
 
 test('failed capabilities show their code and cause in German', async () => {

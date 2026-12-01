@@ -8,7 +8,7 @@ from db.accessors import chat_conversation
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from api.audio.live_access import live_remaining
+from api.audio.live_access import live_voice_allowed
 from api.audio.voice_turn import run_voice_turn
 from api.audio.metrics import VoiceMetrics
 from api.audio.voices import effective_voice
@@ -25,14 +25,13 @@ _LOG = logging.getLogger(__name__)
 
 @router.websocket('')
 async def voice_turn(socket: WebSocket) -> None:
-    remaining = live_remaining(socket)
-    if not remaining:
+    if not await live_voice_allowed(socket):
         await socket.close(code=1008)
         return
     await socket.accept()
     metrics = VoiceMetrics()
     try:
-        async with asyncio.timeout(min(600, remaining)):
+        async with asyncio.timeout(600):
             raw = await asyncio.wait_for(socket.receive_text(), timeout=5)
             received_at = time.monotonic()
             if len(raw) > 100_000:

@@ -1,10 +1,24 @@
-"""Read independently reviewed audio release evidence without contacting Mistral."""
+"""Audio availability from the owner's switches and the device check's stored results.
+
+Nothing here contacts Mistral. Dictation (speech recognition) and read-aloud (speech synthesis)
+are available only while their switch is on and the device check's stored model probe passed for
+the model configured right now; dictation also needs a stored upload-limit check for the current
+application limits. A changed model or changed limits make the stored result count as not run.
+Every stored result is validated on read, so a malformed one also counts as not run.
+
+The switches and results live in ``audio_settings`` (:mod:`db.accessors.audio_settings`); the
+device check writes the results (:mod:`api.routers.api.v1.audio.device_test.route`) and the owner
+turns the switches on and off in the settings (:mod:`api.routers.api.v1.settings.audio.route`).
+"""
 
 from datetime import datetime, timezone
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+from db.accessors import audio_settings
+from db.models.audio_settings import AudioSettings
 from env.audio import env
+from sqlalchemy.exc import SQLAlchemyError
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -17,19 +31,16 @@ from pydantic import (
 )
 
 from api.audio.containers import MAX_BYTES, MAX_SECONDS
+from api.audio.errors import audio_error
 
 MODEL_PATTERN = r"^voxtral-[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
 AudioModelId = Annotated[str, StringConstraints(pattern=MODEL_PATTERN)]
+# A fixed refusal or outcome code, never provider text.
+ProbeCode = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]{0,63}$")]
 TranscriptionFormat = Literal["audio/webm;codecs=opus", "audio/mp4;codecs=mp4a.40.2"]
 SpeechFormat = Literal["audio/mpeg"]
-
-
-class _CapabilityState(BaseModel):
-    status: Literal["available", "unavailable", "unknown"]
-    reason: Literal["invalid_model_configuration", "verification_missing_or_invalid", "verification_failed"] | None
-    model: str | None
-    resolved_model: str | None = None
-    checked_at: AwareDatetime | None = None
+# The largest speech limits a stored speech probe may carry; the device check probes with them.
+MAX_SPEECH_CHARACTERS, MAX_SPEECH_BYTES, MAX_SPEECH_SECONDS = 500, 1_000_000, 20
 
 
 class TranscriptionLimitsOut(BaseModel):
@@ -53,6 +64,90 @@ class SpeechLimitsOut(BaseModel):
     timeout_seconds: PositiveInt
 
 
+SPEECH_PROBE_LIMITS = SpeechLimitsOut(
+    max_input_characters=MAX_SPEECH_CHARACTERS, max_response_bytes=MAX_SPEECH_BYTES, timeout_seconds=MAX_SPEECH_SECONDS,
+)
+
+
+class _StoredProbe(BaseModel):
+    """One stored model probe: models, time, outcome and a fixed code; never audio or text."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: AudioModelId
+    resolved_model: AudioModelId | None = None
+    checked_at: AwareDatetime
+    outcome: Literal["passed", "failed"]
+    code: ProbeCode | None = None
+
+
+class TranscriptionProbe(_StoredProbe):
+    formats: tuple[TranscriptionFormat, ...] = Field(default=(), max_length=2)
+    app_limits: TranscriptionLimitsOut
+
+    @model_validator(mode="after")
+    def require_formats(self):
+        if self.outcome == "passed" and not self.formats:
+            raise ValueError("a passed transcription probe names its checked formats")
+        return self
+
+
+class SpeechProbe(_StoredProbe):
+    formats: tuple[SpeechFormat, ...] = Field(default=(), max_length=1)
+    app_limits: SpeechLimitsOut
+
+    @model_validator(mode="after")
+    def require_bounded_limits(self):
+        limits = self.app_limits
+        if (
+            limits.max_input_characters > MAX_SPEECH_CHARACTERS or limits.max_response_bytes > MAX_SPEECH_BYTES
+            or limits.timeout_seconds > MAX_SPEECH_SECONDS
+        ):
+            raise ValueError("speech limits must fit the application's bounded speech path")
+        if self.outcome == "passed" and not self.formats:
+            raise ValueError("a passed speech probe names its checked formats")
+        return self
+
+
+class UploadLimitCheck(BaseModel):
+    """A full upload of the application limit reached the app; stored only when it did."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    checked_at: AwareDatetime
+    app_limits: TranscriptionLimitsOut
+
+
+class ProbeOut(BaseModel):
+    """The stored model probe as it counts for the model configured now."""
+
+    status: Literal["not_run", "passed", "failed", "model_changed", "invalid_model_configuration"]
+    # The configured model, omitted when it is not a valid Voxtral ID.
+    model: str | None
+    # The model of the stored probe, which differs from `model` after a model change.
+    probed_model: str | None = None
+    resolved_model: str | None = None
+    checked_at: AwareDatetime | None = None
+    code: str | None = None
+
+
+class UploadLimitOut(BaseModel):
+    status: Literal["not_run", "passed", "limits_changed"]
+    max_upload_bytes: int
+    checked_at: AwareDatetime | None = None
+
+
+class _CapabilityState(BaseModel):
+    status: Literal["available", "unavailable", "unknown"]
+    reason: Literal[
+        "invalid_model_configuration", "switched_off", "probe_not_run", "probe_failed", "model_changed",
+        "upload_limit_not_checked",
+    ] | None
+    model: str | None
+    resolved_model: str | None = None
+    checked_at: AwareDatetime | None = None
+
+
 class TranscriptionCapabilityOut(_CapabilityState):
     formats: tuple[TranscriptionFormat, ...]
     app_limits: TranscriptionLimitsOut
@@ -68,88 +163,105 @@ class AudioCapabilitiesOut(BaseModel):
     tts: SpeechCapabilityOut
 
 
-class _Verification(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    model: AudioModelId
-    checked_at: AwareDatetime
-    resolved_model: AudioModelId | None = None
-    outcome: Literal["verified", "failed"]
-    scope: Literal["provider", "studio_release"] | None = None
-
-    @model_validator(mode="after")
-    def require_studio_release_scope(self):
-        if self.outcome == "verified" and self.scope != "studio_release":
-            raise ValueError("availability requires a reviewed Studio release attestation")
-        return self
-
-
-class _TranscriptionVerification(_Verification):
-    formats: tuple[TranscriptionFormat, ...] = Field(default=(), max_length=2)
-    app_limits: TranscriptionLimitsOut | None = None
-
-    @model_validator(mode="after")
-    def require_format_and_limits(self):
-        if self.outcome == "verified" and (not self.formats or self.app_limits != TRANSCRIPTION_APP_LIMITS):
-            raise ValueError("verified transcription requires checked formats and the current application limits")
-        return self
-
-
-class _SpeechVerification(_Verification):
-    formats: tuple[SpeechFormat, ...] = Field(default=(), max_length=1)
-    app_limits: SpeechLimitsOut | None = None
-
-    @model_validator(mode="after")
-    def require_format_and_limits(self):
-        if self.outcome != "verified":
-            return self
-        limits = self.app_limits
-        if (
-            not self.formats or limits is None or limits.max_input_characters > 500
-            or limits.max_response_bytes > 1_000_000 or limits.timeout_seconds > 20
-        ):
-            raise ValueError("verified speech limits must fit the application's bounded speech path")
-        return self
-
-
-def _resolve_verification[T: _Verification](
-    model: str, raw: str | None, schema: type[T]
-) -> tuple[_CapabilityState, T | None]:
-    if re.fullmatch(MODEL_PATTERN, model) is None:
-        return _CapabilityState(status="unknown", reason="invalid_model_configuration", model=None), None
-    unknown = _CapabilityState(status="unknown", reason="verification_missing_or_invalid", model=model)
-    if not raw or len(raw) > 2048:
-        return unknown, None
+def _stored[T: _StoredProbe | UploadLimitCheck](raw: Any, schema: type[T]) -> T | None:
+    if not isinstance(raw, dict):
+        return None
     try:
-        evidence = schema.model_validate_json(raw)
+        stored = schema.model_validate(raw)
     except ValidationError:
-        return unknown, None
-
-    if evidence.model != model or evidence.checked_at > datetime.now(timezone.utc):
-        return unknown, None
-    if evidence.outcome == "failed":
-        return _CapabilityState(
-            status="unavailable", reason="verification_failed", model=model,
-            resolved_model=evidence.resolved_model, checked_at=evidence.checked_at,
-        ), None
-    return _CapabilityState(
-        status="available", reason=None, model=model,
-        resolved_model=evidence.resolved_model, checked_at=evidence.checked_at,
-    ), evidence
+        return None
+    return stored if stored.checked_at <= datetime.now(timezone.utc) else None
 
 
-def audio_capabilities() -> AudioCapabilitiesOut:
-    stt, stt_evidence = _resolve_verification(env.audio_stt_model, env.audio_stt_verification, _TranscriptionVerification)
-    tts, tts_evidence = _resolve_verification(env.audio_tts_model, env.audio_tts_verification, _SpeechVerification)
+def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple[ProbeOut, T | None]:
+    """The probe's state for ``configured`` and the stored probe when it passed for that model."""
+    if re.fullmatch(MODEL_PATTERN, configured) is None:
+        return ProbeOut(status="invalid_model_configuration", model=None), None
+    stored = _stored(raw, schema)
+    if stored is None:
+        return ProbeOut(status="not_run", model=configured), None
+    details = {
+        "model": configured, "probed_model": stored.model, "resolved_model": stored.resolved_model,
+        "checked_at": stored.checked_at, "code": stored.code,
+    }
+    if stored.model != configured:
+        return ProbeOut(status="model_changed", **details), None
+    if stored.outcome != "passed":
+        return ProbeOut(status="failed", **details), None
+    return ProbeOut(status="passed", **details), stored
+
+
+def transcription_probe(row: AudioSettings) -> tuple[ProbeOut, TranscriptionProbe | None]:
+    return _probe(env.audio_stt_model, row.stt_probe, TranscriptionProbe)
+
+
+def speech_probe(row: AudioSettings) -> tuple[ProbeOut, SpeechProbe | None]:
+    return _probe(env.audio_tts_model, row.tts_probe, SpeechProbe)
+
+
+def upload_limit(row: AudioSettings) -> UploadLimitOut:
+    stored = _stored(row.upload_limit, UploadLimitCheck)
+    if stored is None:
+        return UploadLimitOut(status="not_run", max_upload_bytes=MAX_BYTES)
+    status = "passed" if stored.app_limits == TRANSCRIPTION_APP_LIMITS else "limits_changed"
+    return UploadLimitOut(status=status, max_upload_bytes=MAX_BYTES, checked_at=stored.checked_at)
+
+
+def dictation_ready(row: AudioSettings) -> bool:
+    """Whether the stored checks allow dictation: the current model's probe and the upload limit passed."""
+    return transcription_probe(row)[1] is not None and upload_limit(row).status == "passed"
+
+
+def read_aloud_ready(row: AudioSettings) -> bool:
+    """Whether the stored checks allow read-aloud: the current model's speech probe passed."""
+    return speech_probe(row)[1] is not None
+
+
+_PROBE_REASONS = {
+    "not_run": "probe_not_run", "failed": "probe_failed", "model_changed": "model_changed",
+    "invalid_model_configuration": "invalid_model_configuration",
+}
+
+
+def _capability(enabled: bool, probe: ProbeOut, stored: _StoredProbe | None, *, upload: UploadLimitOut | None = None) -> dict:
+    details = {"model": probe.model, "resolved_model": probe.resolved_model, "checked_at": probe.checked_at}
+    if not enabled:
+        return {"status": "unavailable", "reason": "switched_off", **details}
+    if stored is None:
+        reason = _PROBE_REASONS[probe.status]
+        return {"status": "unavailable" if reason == "probe_failed" else "unknown", "reason": reason, **details}
+    if upload is not None and upload.status != "passed":
+        return {"status": "unknown", "reason": "upload_limit_not_checked", **details}
+    return {"status": "available", "reason": None, **details}
+
+
+def capabilities_from(row: AudioSettings) -> AudioCapabilitiesOut:
+    stt_probe, stt = transcription_probe(row)
+    tts_probe, tts = speech_probe(row)
+    stt_state = _capability(row.dictation, stt_probe, stt, upload=upload_limit(row))
+    tts_state = _capability(row.read_aloud, tts_probe, tts)
     return AudioCapabilitiesOut(
         stt=TranscriptionCapabilityOut(
-            **stt.model_dump(),
-            formats=stt_evidence.formats if stt_evidence else (),
+            **stt_state,
+            formats=stt.formats if stt and stt_state["status"] == "available" else (),
             app_limits=TRANSCRIPTION_APP_LIMITS,
         ),
         tts=SpeechCapabilityOut(
-            **tts.model_dump(),
-            formats=tts_evidence.formats if tts_evidence else (),
-            app_limits=tts_evidence.app_limits if tts_evidence else None,
+            **tts_state,
+            formats=tts.formats if tts and tts_state["status"] == "available" else (),
+            app_limits=tts.app_limits if tts and tts_state["status"] == "available" else None,
         ),
     )
+
+
+async def current_settings() -> AudioSettings:
+    """The switches and stored results; 503 ``audio_unavailable`` when they cannot be read."""
+    try:
+        return await audio_settings.state()
+    except (SQLAlchemyError, OSError):
+        raise audio_error("audio_unavailable") from None
+
+
+async def audio_capabilities() -> AudioCapabilitiesOut:
+    """The current availability; one read of the switches and stored results per call."""
+    return capabilities_from(await current_settings())

@@ -343,6 +343,70 @@ export type AudioCapabilitiesOut = {
 };
 
 /**
+ * AudioSettingsOut
+ */
+export type AudioSettingsOut = {
+    /**
+     * Changed At
+     */
+    changed_at: string | null;
+    dictation: AudioSwitchOut;
+    /**
+     * Owner Bound
+     */
+    owner_bound: boolean;
+    read_aloud: AudioSwitchOut;
+    /**
+     * Revision
+     */
+    revision: number;
+    stt: ProbeOut;
+    tts: ProbeOut;
+    upload_limit: UploadLimitOut;
+    voice_mode: AudioSwitchOut;
+};
+
+/**
+ * AudioSwitchDisable
+ */
+export type AudioSwitchDisable = {
+    /**
+     * Feature
+     */
+    feature: 'voice_mode' | 'dictation' | 'read_aloud';
+};
+
+/**
+ * AudioSwitchEnable
+ *
+ * Turning one switch on; the owner scope and identity are not part of the contract.
+ */
+export type AudioSwitchEnable = {
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+    /**
+     * Feature
+     */
+    feature: 'voice_mode' | 'dictation' | 'read_aloud';
+};
+
+/**
+ * AudioSwitchOut
+ */
+export type AudioSwitchOut = {
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Ready
+     */
+    ready: boolean;
+};
+
+/**
  * AuthorizeOut
  */
 export type AuthorizeOut = {
@@ -1438,6 +1502,10 @@ export type DeviceInferenceOut = {
      * Checked At
      */
     checked_at: string;
+    /**
+     * Stored
+     */
+    stored: boolean;
     stt: TranscriptionCheckOut;
     tts: SpeechCheckOut;
 };
@@ -1461,10 +1529,6 @@ export type DeviceRecordingOut = {
  */
 export type DeviceTestOut = {
     app_limits: TranscriptionLimitsOut;
-    /**
-     * Expires At
-     */
-    expires_at: string;
     /**
      * Format
      */
@@ -2992,6 +3056,38 @@ export type PreviewOut = {
 };
 
 /**
+ * ProbeOut
+ *
+ * The stored model probe as it counts for the model configured now.
+ */
+export type ProbeOut = {
+    /**
+     * Checked At
+     */
+    checked_at?: string | null;
+    /**
+     * Code
+     */
+    code?: string | null;
+    /**
+     * Model
+     */
+    model: string | null;
+    /**
+     * Probed Model
+     */
+    probed_model?: string | null;
+    /**
+     * Resolved Model
+     */
+    resolved_model?: string | null;
+    /**
+     * Status
+     */
+    status: 'not_run' | 'passed' | 'failed' | 'model_changed' | 'invalid_model_configuration';
+};
+
+/**
  * PromptCreate
  */
 export type PromptCreate = {
@@ -4491,7 +4587,7 @@ export type SpeechCapabilityOut = {
     /**
      * Reason
      */
-    reason: 'invalid_model_configuration' | 'verification_missing_or_invalid' | 'verification_failed' | null;
+    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'upload_limit_not_checked' | null;
     /**
      * Resolved Model
      */
@@ -5086,7 +5182,7 @@ export type TranscriptionCapabilityOut = {
     /**
      * Reason
      */
-    reason: 'invalid_model_configuration' | 'verification_missing_or_invalid' | 'verification_failed' | null;
+    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'upload_limit_not_checked' | null;
     /**
      * Resolved Model
      */
@@ -5291,6 +5387,24 @@ export type UndoOut = {
      * Unsupported
      */
     unsupported?: Array<string>;
+};
+
+/**
+ * UploadLimitOut
+ */
+export type UploadLimitOut = {
+    /**
+     * Checked At
+     */
+    checked_at?: string | null;
+    /**
+     * Max Upload Bytes
+     */
+    max_upload_bytes: number;
+    /**
+     * Status
+     */
+    status: 'not_run' | 'passed' | 'limits_changed';
 };
 
 /**
@@ -5760,10 +5874,6 @@ export type AudioDeviceTestInferenceErrors = {
      * Owner access or browser origin could not be verified
      */
     401: unknown;
-    /**
-     * The device check is closed
-     */
-    404: unknown;
     /**
      * Another audio request holds the transcription slot
      */
@@ -8619,6 +8729,91 @@ export type AgentAccessEnableResponses = {
 };
 
 export type AgentAccessEnableResponse = AgentAccessEnableResponses[keyof AgentAccessEnableResponses];
+
+export type AudioSettingsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/audio';
+};
+
+export type AudioSettingsGetErrors = {
+    /**
+     * The switches cannot be read or changed; audio stays off
+     */
+    503: unknown;
+};
+
+export type AudioSettingsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: AudioSettingsOut;
+};
+
+export type AudioSettingsGetResponse = AudioSettingsGetResponses[keyof AudioSettingsGetResponses];
+
+export type AudioSettingsDisableData = {
+    body: AudioSwitchDisable;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/audio/disable';
+};
+
+export type AudioSettingsDisableErrors = {
+    /**
+     * Unknown feature; the rejected payload is not echoed
+     */
+    422: unknown;
+    /**
+     * The switches cannot be read or changed; audio stays off
+     */
+    503: unknown;
+};
+
+export type AudioSettingsDisableResponses = {
+    /**
+     * Successful Response
+     */
+    200: AudioSettingsOut;
+};
+
+export type AudioSettingsDisableResponse = AudioSettingsDisableResponses[keyof AudioSettingsDisableResponses];
+
+export type AudioSettingsEnableData = {
+    body: AudioSwitchEnable;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/audio/enable';
+};
+
+export type AudioSettingsEnableErrors = {
+    /**
+     * Not the bound owner's own browser session
+     */
+    403: unknown;
+    /**
+     * No owner binding, a stale expected revision, or the device check has not passed
+     */
+    409: unknown;
+    /**
+     * Invalid body; the rejected payload is not echoed
+     */
+    422: unknown;
+    /**
+     * The switches cannot be read or changed; audio stays off
+     */
+    503: unknown;
+};
+
+export type AudioSettingsEnableResponses = {
+    /**
+     * Successful Response
+     */
+    200: AudioSettingsOut;
+};
+
+export type AudioSettingsEnableResponse = AudioSettingsEnableResponses[keyof AudioSettingsEnableResponses];
 
 export type CalendarSettingsGetData = {
     body?: never;
