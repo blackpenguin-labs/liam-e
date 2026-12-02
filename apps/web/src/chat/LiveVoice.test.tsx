@@ -348,7 +348,9 @@ test.each([
   ['one piece ends at once', [250, 0, 250, 250], { playback: 'cut', reason: 'ended_early' }],
   ['every piece plays to its end', [250, 250, 250, 250], { playback: 'complete' }],
   ['every end is reported late', [260, 260, 260, 260], { playback: 'complete' }],
-] as [string, number[], PlaybackReport][])('quarter-second pieces arriving at playback rate are judged together when %s (#232)', async (_case, plays, expected) => {
+  // A render callback of 10 ms renders the last frames of each piece one callback ahead of real time.
+  ['each of forty pieces ends one callback early', Array<number>(40).fill(240), { playback: 'complete' }],
+] as [string, number[], PlaybackReport][])('quarter-second pieces arriving at playback rate are judged per pending period when %s (#232)', async (_case, plays, expected) => {
   let now = 1000
   spyOn(performance, 'now').mockImplementation(() => now)
   // The server sends at most 24,000 bytes per piece, 250 ms of audio. Arriving at playback rate, no

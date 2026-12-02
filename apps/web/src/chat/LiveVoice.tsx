@@ -51,9 +51,11 @@ type PcmOutcome = 'completed' | 'trailing_bytes' | 'no_audio' | 'interrupted' | 
 // A source that reports its end this much sooner than its own scheduled end was stopped early,
 // for example by the platform (#232). The margin covers a context clock that lags behind page time.
 const EARLY_END_MS = 250
-// While a source is pending, page time cannot pass more slowly than the audio it plays, so pending
-// time short of the scheduled audio by more than this means audio was lost (#232). Unlike the
-// per-source margin, this also catches pieces that arrive at playback rate and never wait in a queue.
+// A pending period runs from scheduling a source while none is pending to the end of the last one.
+// It can come out shorter than its audio by up to one render callback, because a callback renders
+// its frames ahead of real time; a larger shortfall in one period means audio was lost (#232).
+// Unlike the per-source margin, this also catches pieces that arrive at playback rate and never wait
+// in a queue. Each period is judged on its own, so callback errors do not add up over a turn.
 const MISSING_AUDIO_MS = 100
 
 /**
@@ -70,8 +72,8 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
   const reader = stream.getReader(), sources = new Set<AudioBufferSourceNode>()
   const endings: Promise<void>[] = []
   let next = context.currentTime, remaining = new Uint8Array(0), failed = false, gotAudio = false, early = false
-  // Page time while at least one source was pending, against the length of all scheduled audio.
-  let pendingSince = 0, pendingMs = 0, audioMs = 0
+  // The current pending period: when it began and how much audio was scheduled in it.
+  let pendingSince = 0, pendingAudioMs = 0
   let interruption: 'interrupted' | 'suspended' | undefined
   const abort = () => { void reader.cancel(); sources.forEach(source => { try { source.stop() } catch { /* already stopped */ } }) }
   const watchState = () => {
@@ -100,17 +102,17 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
         next = Math.max(next, context.currentTime)
         // When this source should end in page time, if the context clock keeps running.
         const scheduledAt = performance.now(), endsAt = scheduledAt + (next + buffer.duration - context.currentTime) * 1000
-        if (!sources.size) pendingSince = scheduledAt
+        if (!sources.size) { pendingSince = scheduledAt; pendingAudioMs = 0 }
         const ended = new Promise<void>(resolve => {
           source.onended = () => {
             const now = performance.now()
             sources.delete(source)
             if (now + EARLY_END_MS < endsAt) early = true
-            if (!sources.size) pendingMs += now - pendingSince
+            if (!sources.size && pendingAudioMs - (now - pendingSince) > MISSING_AUDIO_MS) early = true
             resolve()
           }
         })
-        source.start(next); next += buffer.duration; audioMs += buffer.duration * 1000
+        source.start(next); next += buffer.duration; pendingAudioMs += buffer.duration * 1000
         sources.add(source); endings.push(ended); gotAudio = true; watchState()
       } catch {
         if (signal.aborted) break
@@ -130,7 +132,7 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
   if (failed) return 'playback_error'
   if (!gotAudio) return 'no_audio'
   if (interruption) return interruption
-  if (early || audioMs - pendingMs > MISSING_AUDIO_MS) return 'ended_early'
+  if (early) return 'ended_early'
   return remaining.length ? 'trailing_bytes' : 'completed'
 }
 
