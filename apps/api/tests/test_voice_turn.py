@@ -569,7 +569,7 @@ async def test_metrics_written_once_on_each_turn_end(monkeypatch, caplog, ending
     # One count-only end record per turn, so a cut can be told apart from a completed reply (#232).
     code = {'normal': 'acked', 'interrupt': 'cancelled', 'disconnect': 'client_disconnect', 'error': 'failed', 'revoke': 'revoked'}[ending]
     assert caplog.text.count('voice_turn_end=') == 1
-    assert f'voice_turn_end={code} playback=none reason=none audio_ms=0 first_audio_to_ack_ms=none partial_samples=0' in caplog.text
+    assert f'voice_turn_end={code} playback=none reason=none audio_ms=0 expected_end_ms=none first_audio_to_ack_ms=none partial_samples=0' in caplog.text
 
 @pytest.mark.parametrize('failure', ['append', 'finish', 'receive'])
 async def test_prewarmed_provider_reopens_once_before_audio(monkeypatch, failure, caplog):
@@ -872,12 +872,15 @@ async def test_timer_filler_is_suppressed_after_first_reply_token(monkeypatch):
     await task
 
 
-def _two_sentence_turn(monkeypatch, chunks):
-    """A provider that returns ``chunks[n]`` for the n-th spoken sentence."""
+def _two_sentence_turn(monkeypatch, chunks, pause=0.0):
+    """A provider that returns ``chunks[n]`` for the n-th spoken sentence, ``pause`` seconds late for the second."""
     calls = []
     class Provider:
         async def append(self, text): calls.append(text)
-        async def finish(self): self.pending = list(chunks[len(calls) - 1])
+        async def finish(self):
+            if len(calls) > 1 and pause:
+                await asyncio.sleep(pause)
+            self.pending = list(chunks[len(calls) - 1])
         async def receive(self): return self.pending.pop(0) if self.pending else None
     @asynccontextmanager
     async def provider(kind, **kwargs): yield Provider()
@@ -955,8 +958,27 @@ async def test_an_acknowledgement_sooner_than_the_audio_shows_a_cut_in_the_log(m
     await asyncio.wait_for(task, 1)
     end = _turn_end(caplog)
     assert end['audio_ms'] == '2000'
+    assert 2000 <= int(end['expected_end_ms']) < 2500
     assert 0 <= int(end['first_audio_to_ack_ms']) < 2000
     assert (end['playback'], end['reason']) == ('cut', 'ended_early')
+
+
+async def test_a_pause_between_sentences_does_not_hide_an_early_acknowledgement(monkeypatch, caplog):
+    """The browser cannot play a piece before it arrives, so the expected end counts the pause
+    between sentences: an acknowledgement right after the last piece is still early (#232)."""
+    piece = b'\x00' * 19_200  # 0.2 seconds of 24 kHz float32 audio
+    events, _ = _two_sentence_turn(monkeypatch, [[piece], [piece]], pause=0.5)
+    caplog.set_level('INFO', logger=voice_turn.__name__)
+    socket = Socket()
+    task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
+    while (await asyncio.wait_for(socket.output.get(), 2))['event'] != 'voice_audio_end': pass
+    await socket.input.put({'event': 'playback_finished', 'playback': 'complete'})
+    await asyncio.wait_for(task, 1)
+    end = _turn_end(caplog)
+    ack, expected = int(end['first_audio_to_ack_ms']), int(end['expected_end_ms'])
+    # Measured against the audio alone, this acknowledgement would look late enough.
+    assert end['audio_ms'] == '400' and ack >= 400
+    assert expected >= 650 and ack < expected
 
 
 @pytest.mark.parametrize('ack', [

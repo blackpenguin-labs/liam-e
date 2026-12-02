@@ -102,7 +102,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
     acknowledged = asyncio.Event()
     playback = ('none', 'none')
     partial_samples = audio_samples = 0
-    first_sent_at = acked_at = None
+    first_sent_at = acked_at = playback_end = None
 
     async def send(event: dict) -> None:
         async with send_lock:
@@ -163,7 +163,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             sentences.put_nowait((phrase(locale, category), kind))
 
     async def speech() -> None:
-        nonlocal first_audio_ms, gap_ms, audio_seconds, last_audio_end, filler_kind, filler_ms, partial_samples, audio_samples, first_sent_at
+        nonlocal first_audio_ms, gap_ms, audio_seconds, last_audio_end, filler_kind, filler_ms, partial_samples, audio_samples, first_sent_at, playback_end
         total = 0
         sent_audio = False
         failed = False
@@ -226,8 +226,13 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                                             piece = audio[offset:offset + 24_000]
                                             await send({'event': 'voice_audio', 'audio': base64.b64encode(piece).decode('ascii')})
                                             sent_audio = True
-                                            first_sent_at = first_sent_at or time.monotonic()
+                                            sent_at = time.monotonic()
+                                            first_sent_at = first_sent_at or sent_at
                                             audio_samples += len(piece) // _SAMPLE_BYTES
+                                            # The browser plays a piece no sooner than it is sent and
+                                            # after the pieces before it, so this is the earliest end
+                                            # of its playback, pauses between sentences included.
+                                            playback_end = max(sent_at, playback_end or sent_at) + len(piece) / 96000
                                             if kind != 'reply' and filler_kind == 'none':
                                                 filler_kind, filler_ms = kind, round((time.monotonic() - started_at) * 1000)
                                     break
@@ -313,12 +318,13 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                   round(audio_seconds / characters, 4) if characters else None, metrics.resolved_model, metrics.model_source, catalog_wait,
                   metrics.reasoning_effort, round(model_time), round(tool_time), metrics.tool_rounds, metrics.thinking_chunks, metrics.tts_connect_ms, metrics.tts_reopen, filler_kind, filler_ms)
         # Fixed codes and numbers only (#232): how the turn ended, what the browser reported about
-        # its playback, how long the sent audio was (24 kHz), how long after the first audio the
-        # acknowledgement came (shorter than the audio means playback ended early), and how many
-        # sentences ended on a partial sample.
-        ack_ms = round((acked_at - first_sent_at) * 1000) if acked_at is not None and first_sent_at is not None else 'none'
-        _LOG.info('voice_turn_end=%s playback=%s reason=%s audio_ms=%s first_audio_to_ack_ms=%s partial_samples=%s',
-                  end, *playback, round(audio_samples / 24), ack_ms, partial_samples)
+        # its playback, how long the sent audio was (24 kHz), the earliest end of its playback and
+        # when the acknowledgement came, both in ms after the first audio (an acknowledgement before
+        # that end means playback ended early), and how many sentences ended on a partial sample.
+        def since_first(at: float | None) -> int | str:
+            return round((at - first_sent_at) * 1000) if at is not None and first_sent_at is not None else 'none'
+        _LOG.info('voice_turn_end=%s playback=%s reason=%s audio_ms=%s expected_end_ms=%s first_audio_to_ack_ms=%s partial_samples=%s',
+                  end, *playback, round(audio_samples / 24), since_first(playback_end), since_first(acked_at), partial_samples)
         completion.cancel()
         for task in tasks:
             task.cancel()
