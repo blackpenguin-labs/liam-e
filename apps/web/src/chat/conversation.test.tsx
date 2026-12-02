@@ -40,7 +40,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
     const { send } = useChatSession()
-    return <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => {}, fail() {} } })}>Test voice turn</button>
+    return <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => 'completed' as const, fail() {} } })}>Test voice turn</button>
   }
   const root = createRootRoute({ component: () => <I18nProvider locale={locale}><QueryClientProvider client={client}><ChatSessionProvider>{voiceTrigger && <VoiceTrigger />}<Outlet /></ChatSessionProvider></QueryClientProvider></I18nProvider> })
   const start = createRoute({ getParentRoute: () => root, path: '/', validateSearch: StartRoute.options.validateSearch, component: StartRoute.options.component })

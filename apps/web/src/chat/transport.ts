@@ -52,7 +52,12 @@ export async function* streamChatTurn(body: ChatStreamRequest, signal: AbortSign
 
 type VoiceRefusal = { event: 'refusal'; code?: string }
 export type VoiceTextDone = { event: 'voice_text_done'; conversation_id: string; message_id: string }
-export type VoiceAudio = { push: (data: string) => void; end: () => Promise<void>; fail: (terminal?: boolean) => void; isTerminal?: () => boolean }
+/**
+ * How the browser's playback of a voice reply ended, sent with its acknowledgement (#232). The
+ * server logs only this fixed code; `user_stop` rarely arrives, because stopping closes the socket.
+ */
+export type PlaybackOutcome = 'completed' | 'trailing_bytes' | 'playback_error' | 'no_audio' | 'audio_failed' | 'context_suspended' | 'user_stop'
+export type VoiceAudio = { push: (data: string) => void; end: () => Promise<PlaybackOutcome>; fail: (terminal?: boolean) => void; isTerminal?: () => boolean }
 
 /** A voice socket carries only server-produced chat deltas and audio for the same turn. */
 export async function* streamVoiceChatTurn(body: ChatStreamRequest, signal: AbortSignal, audio: VoiceAudio): AsyncIterable<ChatEvent | VoiceTextDone> {
@@ -77,7 +82,7 @@ export async function* streamVoiceChatTurn(body: ChatStreamRequest, signal: Abor
       if (event.event === 'voice_audio') audio.push(event.audio)
       else if (event.event === 'voice_audio_error') audio.fail(event.terminal === true)
       else if (event.event === 'voice_audio_end') {
-        void audio.end().catch(() => {}).then(() => { if (!signal.aborted && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: 'playback_finished' })) })
+        void audio.end().catch((): PlaybackOutcome => 'playback_error').then(reason => { if (!signal.aborted && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: 'playback_finished', reason })) })
       } else { pending.push(event as ChatEvent | VoiceTextDone | VoiceRefusal); notify() }
     } catch { audio.fail(); socket.close(); closed = true; notify() }
   }

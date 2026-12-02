@@ -7,7 +7,7 @@ import { IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { createLiveVoice } from './live-voice'
-import type { VoiceAudio } from './transport'
+import type { PlaybackOutcome, VoiceAudio } from './transport'
 
 type Reply = { conversationId: string; messageId: string }
 type Props = {
@@ -42,34 +42,51 @@ export async function playReply(context: AudioContext, reply: Reply, signal: Abo
   // The generated schema describes binary output as Blob, but parseAs: stream returns response.body.
   const stream = await unwrap(audioLiveSpeech({ body: { conversation_id: reply.conversationId, message_id: reply.messageId, ...(locale ? { locale } : {}) }, parseAs: 'stream', signal, throwOnError: true })) as unknown as ReadableStream<Uint8Array> | null
   if (!stream) throw new Error('audio_unavailable')
-  return playPcm(context, stream, signal)
+  const outcome = await playPcm(context, stream, signal)
+  if (outcome === 'playback_error' || outcome === 'no_audio') throw new Error('audio_unavailable')
 }
 
-async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
-  if (signal.aborted) { await stream.cancel(); return }
+type PcmOutcome = Exclude<PlaybackOutcome, 'audio_failed' | 'user_stop'> | 'aborted'
+
+/**
+ * Plays float32 PCM pieces back to back and resolves once the scheduled audio has ended.
+ *
+ * Only an abort stops audio that is already scheduled. A piece that cannot be decoded, or a failed
+ * read, ends reading instead: what was scheduled plays to its end, and the outcome says why the
+ * reply is shorter (#232).
+ */
+async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<PcmOutcome> {
+  if (signal.aborted) { await stream.cancel(); return 'aborted' }
   const reader = stream.getReader(), sources = new Set<AudioBufferSourceNode>()
   const endings: Promise<void>[] = []
-  let next = context.currentTime, remaining = new Uint8Array(0), gotAudio = false
+  let next = context.currentTime, remaining = new Uint8Array(0), gotAudio = false, failed = false, suspended = false
   const abort = () => { void reader.cancel(); sources.forEach(source => { try { source.stop() } catch { /* already stopped */ } }) }
+  // A paused context holds its queued audio rather than ending it; this only records that it happened.
+  const watchState = () => { if (context.state && context.state !== 'running') suspended = true }
   signal.addEventListener('abort', abort, { once: true })
+  context.addEventListener?.('statechange', watchState)
   try {
     while (!signal.aborted) {
-      const { value, done } = await reader.read()
-      if (done || signal.aborted) break
-      let bytes = value
-      if (remaining.length) { bytes = new Uint8Array(value.length + remaining.length); bytes.set(remaining); bytes.set(value, remaining.length) }
-      const length = Math.floor(bytes.length / 4)
-      remaining = bytes.slice(length * 4)
-      if (!length) continue
-      gotAudio = true
-      const buffer = context.createBuffer(1, length, 24000), samples = buffer.getChannelData(0), view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      // Mistral PCM speech is float32 little-endian, unlike transcription input.
-      for (let i = 0; i < length; i++) { const sample = view.getFloat32(i * 4, true); if (!Number.isFinite(sample)) throw new Error('audio_unavailable'); samples[i] = Math.max(-1, Math.min(1, sample)) }
-      const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination); sources.add(source)
-      endings.push(new Promise<void>(resolve => { source.onended = () => { sources.delete(source); resolve() } }))
-      next = Math.max(next, context.currentTime); source.start(next); next += buffer.duration
+      try {
+        const { value, done } = await reader.read()
+        if (done || signal.aborted) break
+        let bytes = value
+        if (remaining.length) { bytes = new Uint8Array(value.length + remaining.length); bytes.set(remaining); bytes.set(value, remaining.length) }
+        const length = Math.floor(bytes.length / 4)
+        remaining = bytes.slice(length * 4)
+        if (!length) continue
+        const buffer = context.createBuffer(1, length, 24000), samples = buffer.getChannelData(0), view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        // Mistral PCM speech is float32 little-endian, unlike transcription input.
+        for (let i = 0; i < length; i++) { const sample = view.getFloat32(i * 4, true); if (!Number.isFinite(sample)) throw new Error('audio_unavailable'); samples[i] = Math.max(-1, Math.min(1, sample)) }
+        const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination)
+        const ended = new Promise<void>(resolve => { source.onended = () => { sources.delete(source); resolve() } })
+        next = Math.max(next, context.currentTime); source.start(next); next += buffer.duration
+        sources.add(source); endings.push(ended); gotAudio = true; watchState()
+      } catch {
+        if (signal.aborted) break
+        failed = true; void reader.cancel().catch(() => {}); break
+      }
     }
-    if (!signal.aborted && (!gotAudio || remaining.length)) throw new Error('audio_unavailable')
     if (!signal.aborted) {
       await new Promise<void>(resolve => {
         const finish = () => { signal.removeEventListener('abort', finish); resolve() }
@@ -78,18 +95,23 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
         else void Promise.all(endings).then(finish)
       })
     }
-  } catch (error) { abort(); throw error }
-  finally { signal.removeEventListener('abort', abort); reader.releaseLock() }
+  } finally { signal.removeEventListener('abort', abort); context.removeEventListener?.('statechange', watchState); reader.releaseLock() }
+  if (signal.aborted) return 'aborted'
+  if (failed) return 'playback_error'
+  if (!gotAudio) return 'no_audio'
+  if (suspended) return 'context_suspended'
+  return remaining.length ? 'trailing_bytes' : 'completed'
 }
 
-
-function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => void): VoiceAudio {
-  let writer!: ReadableStreamDefaultController<Uint8Array>, closed = false, terminal = false
+/** Live voice audio: pieces from the turn socket play as they arrive; `end` reports how playback ended. */
+export function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => void): VoiceAudio {
+  let writer!: ReadableStreamDefaultController<Uint8Array>, closed = false, terminal = false, failed = false
   const aborter = new AbortController()
-  const stream = new ReadableStream<Uint8Array>({ start(controller) { writer = controller } })
+  // Playback cancels the stream when it stops reading early; later pieces are then ignored.
+  const stream = new ReadableStream<Uint8Array>({ start(controller) { writer = controller }, cancel() { closed = true } })
   const stop = () => { closed = true; aborter.abort() }
   signal.addEventListener('abort', stop, { once: true })
-  const playing = playPcm(context, stream, aborter.signal).catch(() => {}).finally(() => signal.removeEventListener('abort', stop))
+  const playing = playPcm(context, stream, aborter.signal).catch((): PcmOutcome => 'playback_error').finally(() => signal.removeEventListener('abort', stop))
   return {
     push(encoded) {
       if (closed) return
@@ -97,8 +119,12 @@ function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => 
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
       onPlaying(); writer.enqueue(bytes)
     },
-    async end() { if (!closed) { closed = true; writer.close() } await playing },
-    fail: isTerminal => { terminal = isTerminal === true; stop() },
+    async end() {
+      if (!closed) { closed = true; writer.close() }
+      const outcome = await playing
+      return failed ? 'audio_failed' : outcome === 'aborted' ? 'user_stop' : outcome
+    },
+    fail: isTerminal => { failed = true; terminal = isTerminal === true; stop() },
     isTerminal: () => terminal,
   }
 }

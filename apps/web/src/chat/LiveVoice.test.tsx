@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { I18nProvider } from '../i18n/I18n'
-import { LiveVoice, playReply } from './LiveVoice'
+import { LiveVoice, liveAudio, playReply } from './LiveVoice'
+import type { PlaybackOutcome } from './transport'
 
 const original = { fetch: globalThis.fetch, AudioContext: globalThis.AudioContext, WebSocket: globalThis.WebSocket, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
 beforeEach(() => { spyOn(sdk, 'audioLiveStatus').mockResolvedValue({ data: { available: true } } as never) })
@@ -183,13 +184,86 @@ test('playback stays active until the audio source actually ends', async () => {
   expect(finished).toBe(true)
 })
 
-test('malformed final PCM stops audio that was already scheduled', async () => {
-  let stopped = 0
-  const node = { buffer: null, onended: null as (() => void) | null, connect() {}, start() {}, stop() { stopped++ } }
-  const context = { currentTime: 0, destination: {}, createBuffer: () => ({ duration: 1, getChannelData: () => new Float32Array(1) }), createBufferSource: () => node }
+// Synthetic float32 PCM in little-endian base64: 0.5, 0.5 followed by one stray byte, and a NaN.
+const HALF = 'AAAAPw==', HALF_AND_STRAY_BYTE = 'AAAAPwE=', NOT_A_NUMBER = 'AADAfw=='
+
+function fakePlayback() {
+  const nodes: { started: number; stopped: number; onended: (() => void) | null }[] = []
+  const listeners: (() => void)[] = []
+  const context = {
+    currentTime: 0, destination: {}, state: 'running',
+    addEventListener: (_type: string, listener: () => void) => { listeners.push(listener) }, removeEventListener: () => {},
+    createBuffer: (_channels: number, length: number) => ({ duration: 1, getChannelData: () => new Float32Array(length) }),
+    createBufferSource: () => {
+      const node = { started: 0, stopped: 0, onended: null as (() => void) | null, buffer: null, connect() {}, start() { node.started++ }, stop() { node.stopped++ } }
+      nodes.push(node); return node
+    },
+  }
+  const endAll = () => nodes.forEach(node => node.onended?.())
+  const setState = (state: string) => { context.state = state; listeners.forEach(listener => listener()) }
+  return { context: context as unknown as AudioContext, nodes, endAll, setState }
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+
+test('a trailing partial sample is dropped without cutting audio that is already scheduled (#232)', async () => {
+  const { context, nodes, endAll } = fakePlayback()
   spyOn(sdk, 'audioLiveSpeech').mockResolvedValue({ data: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([0, 0, 0, 63, 1])); c.close() } }) } as never)
-  await expect(playReply(context as unknown as AudioContext, { conversationId: 'c', messageId: 'm' }, new AbortController().signal)).rejects.toThrow('audio_unavailable')
-  expect(stopped).toBe(1)
+  let finished = false
+  const playing = playReply(context, { conversationId: 'c', messageId: 'm' }, new AbortController().signal).then(() => { finished = true })
+  await settle()
+  expect(nodes.map(node => [node.started, node.stopped])).toEqual([[1, 0]])
+  expect(finished).toBe(false)
+  endAll(); await playing
+  expect(nodes[0]?.stopped).toBe(0)
+})
+
+test('a decoding error keeps the audio already scheduled and fails only after it ended (#232)', async () => {
+  const { context, nodes, endAll } = fakePlayback()
+  spyOn(sdk, 'audioLiveSpeech').mockResolvedValue({ data: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([0, 0, 0, 63])); c.enqueue(new Uint8Array([0, 0, 192, 127])); c.close() } }) } as never)
+  let outcome: unknown
+  const playing = playReply(context, { conversationId: 'c', messageId: 'm' }, new AbortController().signal).then(() => { outcome = 'resolved' }, error => { outcome = (error as Error).message })
+  await settle()
+  expect(nodes.map(node => [node.started, node.stopped])).toEqual([[1, 0]])  // the bad chunk is never scheduled
+  expect(outcome).toBeUndefined()
+  endAll(); await playing
+  expect(outcome).toBe('audio_unavailable')
+  expect(nodes[0]?.stopped).toBe(0)
+})
+
+test.each([
+  ['completed', [HALF, HALF]],
+  ['trailing_bytes', [HALF, HALF_AND_STRAY_BYTE]],
+  ['playback_error', [HALF, NOT_A_NUMBER, HALF]],
+  ['no_audio', []],
+] as [PlaybackOutcome, string[]][])('live playback reports %s with its acknowledgement and never cuts scheduled audio (#232)', async (expected, chunks) => {
+  const { context, nodes, endAll } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  for (const chunk of chunks) { audio.push(chunk); await settle() }  // a chunk after a decoding error is ignored, not thrown
+  const ended = audio.end()
+  await settle()
+  endAll()
+  expect(await ended).toBe(expected)
+  expect(nodes.every(node => node.stopped === 0)).toBe(true)
+})
+
+test('live playback reports a speech failure from the server as audio_failed (#232)', async () => {
+  const { context, nodes } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); await settle()
+  audio.fail(false)
+  expect(await audio.end()).toBe('audio_failed')
+  expect(nodes[0]?.stopped).toBe(1)
+})
+
+test('live playback reports a paused audio context as context_suspended (#232)', async () => {
+  const { context, endAll, setState } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); await settle()
+  setState('suspended'); setState('running')
+  const ended = audio.end()
+  await settle(); endAll()
+  expect(await ended).toBe('context_suspended')
 })
 
 test('a transient STT reconnect failure is retried without ending voice mode', async () => {
