@@ -44,13 +44,19 @@ while the provider connection is still being set up, and once more after the pro
 first queued frame; turning voice mode off closes it with 1008 and ends the provider connection. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
+Voice mode then ends in the browser. After refused model access its status says so in short
+(`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
+reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
+(`audio.liveError`). The chat session reports the turn's code through `send`'s `onError` option (#225). A stopped assistant fragment is not fed back into
+the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
 Reply audio reaches the browser as whole float32 samples: the server carries a partial sample over to
 the next piece of the same sentence and drops one left at a sentence end, so later sentences stay
 aligned. The browser plays all pieces of a turn as one stream on the session's single audio context
 and microphone track; between turns only the transcription socket closes and reopens. A piece it
-cannot decode, or a failed read, ends reading but never stops audio that is already scheduled. While
-voice mode is on, the browser tries to resume the audio context whenever it becomes `suspended` or
-`interrupted` (WebKit's state for an iOS audio-session interruption); iOS may refuse that.
+cannot decode, or a failed read, ends reading but never stops audio that is already scheduled. A
+context that becomes `suspended` or `interrupted` (WebKit's state for an iOS audio-session
+interruption) only pauses the queued audio until it runs again; the browser reports it but does not
+resume the context itself.
 The acknowledgement `playback_finished` carries `playback` and `reason`: `complete`, optionally with
 `trailing_bytes` (a partial sample was left at the end) or `no_audio`; or `cut` with `interrupted` or
 `suspended` (the context left `running` while audio was queued), `ended_early` (the scheduled audio
@@ -65,11 +71,6 @@ means playback ended early. Each transcription socket logs `voice_transcription_
 close=<code or none> class=<error class or none>`, with `<end>` one of `client_closed` (the browser's
 close code), `switch_off`, `refused`, `busy`, `locale_invalid`, `session_limit`, `failed` or `ended`.
 Neither line holds content, close reasons or identifiers (#232).
-Voice mode then ends in the browser. After refused model access its status says so in short
-(`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
-reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
-(`audio.liveError`). The chat session reports the turn's code through `send`'s `onError` option (#225). A stopped assistant fragment is not fed back into
-the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
 `ui_settings.voice_model` is revision guarded and defaults to `chat`. A separately selected model
 must be available and support chat tools; if it later becomes unavailable or cannot be verified,
 voice turns use the conversation's model. Text turns keep the conversation model. Voice turns use
