@@ -44,6 +44,17 @@ while the provider connection is still being set up, and once more after the pro
 first queued frame; turning voice mode off closes it with 1008 and ends the provider connection. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
+Reply audio reaches the browser as whole float32 samples: the server carries a partial sample over to
+the next piece of the same sentence and drops one left at a sentence end, so later sentences stay
+aligned. The browser plays all pieces of a turn as one stream. A piece it cannot decode, or a failed
+read, ends reading but never stops audio that is already scheduled; that audio plays to its end. The
+acknowledgement `playback_finished` carries one fixed `reason`: `completed`, `trailing_bytes` (a partial
+sample was left at the end), `playback_error`, `no_audio`, `audio_failed` (the server reported a speech
+failure), `context_suspended` (the audio context paused during playback) or `user_stop`. The server
+still accepts an acknowledgement without a reason from older builds and ends the turn as invalid on any
+other value. It logs one line per turn, `voice_turn_end=<end> client=<reason or none>
+partial_samples=<count>`, with `<end>` one of `acknowledged`, `chat_ended`, `revoked`, `cancelled`,
+`invalid_ack`, `client_closed` or `failed`; the line holds no content or identifiers (#232).
 Voice mode then ends in the browser. After refused model access its status says so in short
 (`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
 reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
