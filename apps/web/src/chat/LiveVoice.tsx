@@ -7,7 +7,7 @@ import { IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { createLiveVoice } from './live-voice'
-import type { VoiceAudio } from './transport'
+import type { PlaybackReport, VoiceAudio } from './transport'
 
 type Reply = { conversationId: string; messageId: string }
 type Props = {
@@ -42,34 +42,83 @@ export async function playReply(context: AudioContext, reply: Reply, signal: Abo
   // The generated schema describes binary output as Blob, but parseAs: stream returns response.body.
   const stream = await unwrap(audioLiveSpeech({ body: { conversation_id: reply.conversationId, message_id: reply.messageId, ...(locale ? { locale } : {}) }, parseAs: 'stream', signal, throwOnError: true })) as unknown as ReadableStream<Uint8Array> | null
   if (!stream) throw new Error('audio_unavailable')
-  return playPcm(context, stream, signal)
+  const outcome = await playPcm(context, stream, signal)
+  if (outcome === 'playback_error' || outcome === 'no_audio') throw new Error('audio_unavailable')
 }
 
-async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
-  if (signal.aborted) { await stream.cancel(); return }
+type PcmOutcome = 'completed' | 'trailing_bytes' | 'no_audio' | 'interrupted' | 'suspended' | 'ended_early' | 'playback_error' | 'aborted'
+
+// A source that reports its end this much sooner than its own scheduled end was stopped early,
+// for example by the platform (#232). The margin covers a context clock that lags behind page time.
+const EARLY_END_MS = 250
+// A pending period runs from scheduling a source while none is pending to the end of the last one.
+// It can come out shorter than its audio by up to one render callback, because a callback renders
+// its frames ahead of real time; a larger shortfall in one period means audio was lost (#232).
+// Unlike the per-source margin, this also catches pieces that arrive at playback rate and never wait
+// in a queue. Each period is judged on its own, so callback errors do not add up over a turn.
+const MISSING_AUDIO_MS = 100
+
+/**
+ * Plays float32 PCM pieces back to back and resolves once the scheduled audio has ended.
+ *
+ * Only an abort stops audio that is already scheduled. A piece that cannot be decoded, or a failed
+ * read, ends reading instead: what was scheduled plays to its end. The outcome says why a reply
+ * may have been shorter: an error, audio that ended sooner than its length, or a context that was
+ * interrupted (WebKit) or suspended while audio was queued (#232). Such a context only pauses the
+ * queued audio and is not resumed here; it is reported so the server log can tell it apart.
+ */
+async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<PcmOutcome> {
+  if (signal.aborted) { await stream.cancel(); return 'aborted' }
   const reader = stream.getReader(), sources = new Set<AudioBufferSourceNode>()
   const endings: Promise<void>[] = []
-  let next = context.currentTime, remaining = new Uint8Array(0), gotAudio = false
+  let next = context.currentTime, remaining = new Uint8Array(0), failed = false, gotAudio = false, early = false
+  // The current pending period: when it began and how much audio was scheduled in it.
+  let pendingSince = 0, pendingAudioMs = 0
+  let interruption: 'interrupted' | 'suspended' | undefined
   const abort = () => { void reader.cancel(); sources.forEach(source => { try { source.stop() } catch { /* already stopped */ } }) }
+  const watchState = () => {
+    // `interrupted` is WebKit's state for an audio-session interruption.
+    const state = context.state as string
+    if (!sources.size) return
+    if (state === 'interrupted') interruption = 'interrupted'
+    else if (state === 'suspended') interruption ??= 'suspended'
+  }
   signal.addEventListener('abort', abort, { once: true })
+  context.addEventListener?.('statechange', watchState)
   try {
     while (!signal.aborted) {
-      const { value, done } = await reader.read()
-      if (done || signal.aborted) break
-      let bytes = value
-      if (remaining.length) { bytes = new Uint8Array(value.length + remaining.length); bytes.set(remaining); bytes.set(value, remaining.length) }
-      const length = Math.floor(bytes.length / 4)
-      remaining = bytes.slice(length * 4)
-      if (!length) continue
-      gotAudio = true
-      const buffer = context.createBuffer(1, length, 24000), samples = buffer.getChannelData(0), view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      // Mistral PCM speech is float32 little-endian, unlike transcription input.
-      for (let i = 0; i < length; i++) { const sample = view.getFloat32(i * 4, true); if (!Number.isFinite(sample)) throw new Error('audio_unavailable'); samples[i] = Math.max(-1, Math.min(1, sample)) }
-      const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination); sources.add(source)
-      endings.push(new Promise<void>(resolve => { source.onended = () => { sources.delete(source); resolve() } }))
-      next = Math.max(next, context.currentTime); source.start(next); next += buffer.duration
+      try {
+        const { value, done } = await reader.read()
+        if (done || signal.aborted) break
+        let bytes = value
+        if (remaining.length) { bytes = new Uint8Array(value.length + remaining.length); bytes.set(remaining); bytes.set(value, remaining.length) }
+        const length = Math.floor(bytes.length / 4)
+        remaining = bytes.slice(length * 4)
+        if (!length) continue
+        const buffer = context.createBuffer(1, length, 24000), samples = buffer.getChannelData(0), view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        // Mistral PCM speech is float32 little-endian, unlike transcription input.
+        for (let i = 0; i < length; i++) { const sample = view.getFloat32(i * 4, true); if (!Number.isFinite(sample)) throw new Error('audio_unavailable'); samples[i] = Math.max(-1, Math.min(1, sample)) }
+        const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination)
+        next = Math.max(next, context.currentTime)
+        // When this source should end in page time, if the context clock keeps running.
+        const scheduledAt = performance.now(), endsAt = scheduledAt + (next + buffer.duration - context.currentTime) * 1000
+        if (!sources.size) { pendingSince = scheduledAt; pendingAudioMs = 0 }
+        const ended = new Promise<void>(resolve => {
+          source.onended = () => {
+            const now = performance.now()
+            sources.delete(source)
+            if (now + EARLY_END_MS < endsAt) early = true
+            if (!sources.size && pendingAudioMs - (now - pendingSince) > MISSING_AUDIO_MS) early = true
+            resolve()
+          }
+        })
+        source.start(next); next += buffer.duration; pendingAudioMs += buffer.duration * 1000
+        sources.add(source); endings.push(ended); gotAudio = true; watchState()
+      } catch {
+        if (signal.aborted) break
+        failed = true; void reader.cancel().catch(() => {}); break
+      }
     }
-    if (!signal.aborted && (!gotAudio || remaining.length)) throw new Error('audio_unavailable')
     if (!signal.aborted) {
       await new Promise<void>(resolve => {
         const finish = () => { signal.removeEventListener('abort', finish); resolve() }
@@ -78,18 +127,33 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
         else void Promise.all(endings).then(finish)
       })
     }
-  } catch (error) { abort(); throw error }
-  finally { signal.removeEventListener('abort', abort); reader.releaseLock() }
+  } finally { signal.removeEventListener('abort', abort); context.removeEventListener?.('statechange', watchState); reader.releaseLock() }
+  if (signal.aborted) return 'aborted'
+  if (failed) return 'playback_error'
+  if (!gotAudio) return 'no_audio'
+  if (interruption) return interruption
+  if (early) return 'ended_early'
+  return remaining.length ? 'trailing_bytes' : 'completed'
 }
 
+function playbackReport(outcome: PcmOutcome): PlaybackReport {
+  switch (outcome) {
+    case 'completed': return { playback: 'complete' }
+    case 'trailing_bytes': case 'no_audio': return { playback: 'complete', reason: outcome }
+    case 'aborted': return { playback: 'cut', reason: 'user_stop' }
+    default: return { playback: 'cut', reason: outcome }
+  }
+}
 
-function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => void): VoiceAudio {
-  let writer!: ReadableStreamDefaultController<Uint8Array>, closed = false, terminal = false
+/** Live voice audio: pieces from the turn socket play as they arrive; `end` reports how playback ended. */
+export function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => void): VoiceAudio {
+  let writer!: ReadableStreamDefaultController<Uint8Array>, closed = false, terminal = false, failed = false
   const aborter = new AbortController()
-  const stream = new ReadableStream<Uint8Array>({ start(controller) { writer = controller } })
+  // Playback cancels the stream when it stops reading early; later pieces are then ignored.
+  const stream = new ReadableStream<Uint8Array>({ start(controller) { writer = controller }, cancel() { closed = true } })
   const stop = () => { closed = true; aborter.abort() }
   signal.addEventListener('abort', stop, { once: true })
-  const playing = playPcm(context, stream, aborter.signal).catch(() => {}).finally(() => signal.removeEventListener('abort', stop))
+  const playing = playPcm(context, stream, aborter.signal).catch((): PcmOutcome => 'playback_error').finally(() => signal.removeEventListener('abort', stop))
   return {
     push(encoded) {
       if (closed) return
@@ -97,8 +161,12 @@ function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying: () => 
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
       onPlaying(); writer.enqueue(bytes)
     },
-    async end() { if (!closed) { closed = true; writer.close() } await playing },
-    fail: isTerminal => { terminal = isTerminal === true; stop() },
+    async end() {
+      if (!closed) { closed = true; writer.close() }
+      const outcome = await playing
+      return failed ? { playback: 'cut', reason: 'audio_failed' } : playbackReport(outcome)
+    },
+    fail: isTerminal => { failed = true; terminal = isTerminal === true; stop() },
     isTerminal: () => terminal,
   }
 }
@@ -182,6 +250,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       onState: (next, cause) => { if (next === 'error') { stop(); setModelAccess(cause instanceof ChatTurnFailed && cause.code === 'model_access'); setState('error') } else setState(next) } })
     active.current = session
     try {
+      // One context and one microphone track serve the whole session; between turns only the
+      // transcription socket closes and reopens.
       context = new AudioContext(); await context.resume()
       if (active.current !== session) return
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })

@@ -149,6 +149,79 @@ async def test_turning_voice_mode_off_ends_a_running_transcription(monkeypatch):
     assert not transcription._slot.locked()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(('ending', 'line'), [
+    ('client', 'voice_transcription_end=client_closed close=1005 class=none'),
+    ('switch', 'voice_transcription_end=switch_off close=1008 class=none'),
+    ('error', 'voice_transcription_end=failed close=1011 class=RuntimeError'),
+    ('limit', 'voice_transcription_end=session_limit close=1011 class=TimeoutError'),
+])
+async def test_each_transcription_session_logs_how_it_ended(monkeypatch, caplog, ending, line):
+    """One line per session with fixed codes only, so a voice turn's audio can be told apart from
+    the microphone socket closing around it (#232)."""
+    from fastapi import WebSocketDisconnect
+    from api.routers.api.v1.audio.live import transcription
+
+    class Socket:
+        def __init__(self): self.closed = None
+        async def close(self, code): self.closed = code
+        async def accept(self): pass
+        async def receive_bytes(self):
+            await asyncio.sleep(0.02)
+            if ending == 'client':
+                raise WebSocketDisconnect(code=1005, reason='Synthetic private text')
+            if ending == 'error':
+                raise RuntimeError('Synthetic private text')
+            await asyncio.Future()
+        async def send_json(self, value): pass
+    class Provider:
+        async def receive(self): await asyncio.Future()
+        async def append(self, value): pass
+    @asynccontextmanager
+    async def fake_live(kind, **kwargs):
+        yield Provider()
+    switch = {'on': True}
+    async def allowed(_): return switch['on']
+    monkeypatch.setattr(transcription, 'mistral_live', fake_live)
+    monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
+    monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
+    monkeypatch.setattr(transcription, 'resolve_locale', AsyncMock(return_value='de'))
+    monkeypatch.setattr(transcription, 'live_voice_allowed', allowed)
+    monkeypatch.setattr(transcription, '_SWITCH_RECHECK_SECONDS', 0.01)
+    if ending == 'limit':
+        monkeypatch.setattr(transcription, '_MAX_SESSION_SECONDS', 0.05)
+    caplog.set_level('INFO', logger=transcription.__name__)
+    task = asyncio.create_task(transcription.transcribe(Socket()))
+    if ending == 'switch':
+        await asyncio.sleep(0.03)
+        switch['on'] = False
+    await asyncio.wait_for(task, timeout=1)
+    ends = [record.getMessage() for record in caplog.records if record.getMessage().startswith('voice_transcription_end=')]
+    assert ends == [line]
+    assert 'Synthetic private text' not in caplog.text
+    assert not transcription._slot.locked()
+
+
+@pytest.mark.anyio
+async def test_refused_and_busy_transcription_sockets_log_their_close_code(monkeypatch, caplog):
+    from api.routers.api.v1.audio.live import transcription
+
+    class Socket:
+        async def close(self, code): pass
+        async def accept(self): pass
+    caplog.set_level('INFO', logger=transcription.__name__)
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(return_value=False))
+    await transcription.transcribe(Socket())
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()
+    monkeypatch.setattr(transcription, '_slot', slot)
+    monkeypatch.setattr(transcription, '_SLOT_WAIT_SECONDS', 0.02)
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(return_value=True))
+    await transcription.transcribe(Socket())
+    ends = [record.getMessage() for record in caplog.records if record.getMessage().startswith('voice_transcription_end=')]
+    assert ends == ['voice_transcription_end=refused close=1008 class=none', 'voice_transcription_end=busy close=1013 class=none']
+
+
 _STAGES = ('connect', 'session.created', 'session.updated')
 
 

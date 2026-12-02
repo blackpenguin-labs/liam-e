@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { ChatStreamRequest } from '../api/generated/types.gen'
-import { ChatStreamError, streamChatTurn, streamVoiceChatTurn } from './transport'
+import { ChatStreamError, streamChatTurn, streamVoiceChatTurn, type PlaybackReport } from './transport'
 
 const BODY: ChatStreamRequest = { text: 'Hallo' }
 
@@ -72,7 +72,7 @@ describe('streamChatTurn refusals', () => {
 
 
 test('voice transport plays server audio before done and acknowledges only after playback', async () => {
-  let socket!: FakeSocket, finish!: () => void
+  let socket!: FakeSocket, finish!: (report: PlaybackReport) => void
   const sent: unknown[] = [], chunks: string[] = []
   class FakeSocket {
     static OPEN = 1
@@ -95,10 +95,35 @@ test('voice transport plays server audio before done and acknowledges only after
   socket.emit({ event: 'voice_audio_end' })
   expect(chunks).toEqual(['AAAAAA=='])
   expect(sent).toEqual([{ text: 'Hallo', conversation_id: 'c', voice_response: true }])
-  finish(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
-  expect(sent[1]).toEqual({ event: 'playback_finished' })
+  finish({ playback: 'cut', reason: 'interrupted' }); await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  expect(sent[1]).toEqual({ event: 'playback_finished', playback: 'cut', reason: 'interrupted' })
   socket.emit({ event: 'done', conversation_id: 'c', message_id: 'new', stopped: false })
   expect((await result).map(event => event.event)).toEqual(['start', 'delta', 'done'])
+})
+
+test('voice transport reports a failed playback with its acknowledgement instead of hiding it (#232)', async () => {
+  let socket!: FakeSocket
+  const sent: unknown[] = []
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1
+    onopen?: () => void; onmessage?: (event: { data: string }) => void; onclose?: () => void; onerror?: () => void
+    constructor() { socket = this; queueMicrotask(() => this.onopen?.()) }
+    send(data: string) { sent.push(JSON.parse(data)) }
+    close() { this.readyState = 3; this.onclose?.() }
+    emit(event: object) { this.onmessage?.({ data: JSON.stringify(event) }) }
+  }
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
+  const result = Array.fromAsync(streamVoiceChatTurn({ text: 'Hallo', conversation_id: 'c', voice_response: true }, new AbortController().signal, {
+    push: () => {}, end: () => Promise.reject(new Error('audio_unavailable')), fail: () => {},
+  }))
+  await Promise.resolve()
+  socket.emit({ event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm' })
+  socket.emit({ event: 'voice_audio_end' })
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  expect(sent[1]).toEqual({ event: 'playback_finished', playback: 'cut', reason: 'playback_error' })
+  socket.emit({ event: 'done', conversation_id: 'c', message_id: 'new', stopped: false })
+  expect((await result).map(event => event.event)).toEqual(['start', 'done'])
 })
 
 test.each([['chat_settings_changed', 'chat_settings_changed'], ['unexpected_code', 'internal']])('voice transport maps refusal %s to %s', async (code, expected) => {
@@ -112,7 +137,7 @@ test.each([['chat_settings_changed', 'chat_settings_changed'], ['unexpected_code
     emit(event: object) { this.onmessage?.({ data: JSON.stringify(event) }) }
   }
   globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
-  const result = Array.fromAsync(streamVoiceChatTurn({ text: 'Hallo', conversation_id: 'c', voice_response: true }, new AbortController().signal, { push() {}, end: async () => {}, fail() {} }))
+  const result = Array.fromAsync(streamVoiceChatTurn({ text: 'Hallo', conversation_id: 'c', voice_response: true }, new AbortController().signal, { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} }))
   await Promise.resolve()
   socket.emit({ event: 'refusal', code })
   const error = await result.catch(value => value)

@@ -49,6 +49,37 @@ Voice mode then ends in the browser. After refused model access its status says 
 reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
 (`audio.liveError`). The chat session reports the turn's code through `send`'s `onError` option (#225). A stopped assistant fragment is not fed back into
 the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
+Reply audio reaches the browser as whole float32 samples: the server carries a partial sample over to
+the next piece of the same sentence and drops one left at a sentence end, so later sentences stay
+aligned. The browser plays all pieces of a turn as one stream on the session's single audio context
+and microphone track; between turns only the transcription socket closes and reopens. A piece it
+cannot decode, or a failed read, ends reading but never stops audio that is already scheduled. A
+context that becomes `suspended` or `interrupted` (WebKit's state for an iOS audio-session
+interruption) only pauses the queued audio until it runs again; the browser reports it but does not
+resume the context itself.
+The acknowledgement `playback_finished` carries `playback` and `reason`: `complete`, optionally with
+`trailing_bytes` (a partial sample was left at the end) or `no_audio`; or `cut` with `interrupted` or
+`suspended` (the context left `running` while audio was queued), `ended_early`, `playback_error`,
+`audio_failed` (the server reported a speech failure) or `user_stop`. `ended_early` means that a source
+reported its end more than 250 ms before its own scheduled end, or that one pending period (from
+scheduling a source while none is pending to the end of the last pending one) lasted more than 100 ms
+less than the audio scheduled in it. Each period is judged on its own: a render callback renders its
+frames ahead of real time, so a fully played period can come out up to one callback short, and summed
+over a turn those errors would look like a cut. The second check also catches pieces that arrive at
+playback rate (at most 250 ms each) and never wait in a queue, but not a lost stretch of 100 ms or
+less; pauses between sources count in neither. The server still accepts an acknowledgement with only `event` from
+older builds and ends the turn as `invalid_ack` on anything else. It logs one line per turn:
+`voice_turn_end=<end> playback=<flag or none> reason=<code or none> audio_ms=<n>
+expected_end_ms=<n or none> first_audio_to_ack_ms=<n or none> partial_samples=<n>`, with `<end>` one
+of `acked`, `chat_ended`, `revoked`, `cancelled`, `invalid_ack`, `client_disconnect` or `failed`.
+`audio_ms` counts all audio sent (filler and reply). `expected_end_ms` is the earliest end of its
+playback, counted from the send times so that pauses between sentences are included; an
+acknowledgement that comes before it means playback ended early. A later one does not prove that all
+audio was heard: when pieces arrive at playback rate, the server sees at most the last piece's shortfall,
+so the browser's flag is the primary signal. Each transcription socket logs `voice_transcription_end=<end>
+close=<code or none> class=<error class or none>`, with `<end>` one of `client_closed` (the browser's
+close code), `switch_off`, `refused`, `busy`, `locale_invalid`, `session_limit`, `failed` or `ended`.
+Neither line holds content, close reasons or identifiers (#232).
 `ui_settings.voice_model` is revision guarded and defaults to `chat`. A separately selected model
 must be available and support chat tools; if it later becomes unavailable or cannot be verified,
 voice turns use the conversation's model. Text turns keep the conversation model. Voice turns use

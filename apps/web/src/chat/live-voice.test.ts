@@ -93,7 +93,7 @@ test('a transient speech failure resumes listening after the tail', async () => 
 test('provider authorization failure ends the voice mode after the saved reply', async () => {
   let flush!: () => void
   const states: string[] = []
-  const audio = { push() {}, end: async () => {}, fail() {}, isTerminal: () => true }
+  const audio = { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {}, isTerminal: () => true }
   const voice = createLiveVoice({ schedule: fn => { flush = fn; return () => {} }, scheduleTail: () => () => {}, suspendInput: () => {}, resumeInput: async () => {}, startLiveAudio: () => audio, send: async () => ({ conversationId: 'c', messageId: 'saved' }), speak: async () => {}, stopChat: () => {}, onState: s => states.push(s) })
   voice.start(); voice.event({ type: 'turn.start' }); voice.event({ type: 'transcription.text.delta', text: 'Hallo' }); voice.event({ type: 'turn.end' }); flush()
   await Promise.resolve(); await Promise.resolve()
@@ -104,7 +104,7 @@ test('provider authorization failure ends the voice mode after the saved reply',
 test('a recoverable streaming speech failure returns to listening after saving text', async () => {
   let flush!: () => void, tail!: () => void
   const states: string[] = []
-  const audio = { push() {}, end: async () => {}, fail() {}, isTerminal: () => false }
+  const audio = { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {}, isTerminal: () => false }
   const voice = createLiveVoice({ schedule: fn => { flush = fn; return () => {} }, scheduleTail: fn => { tail = fn; return () => {} }, suspendInput: () => {}, resumeInput: async () => {}, startLiveAudio: () => audio, send: async () => ({ conversationId: 'c', messageId: 'saved' }), speak: async () => {}, stopChat: () => {}, onState: s => states.push(s) })
   voice.start(); voice.event({ type: 'turn.start' }); voice.event({ type: 'transcription.text.delta', text: 'Hallo' }); voice.event({ type: 'turn.end' }); flush()
   await Promise.resolve(); await Promise.resolve()

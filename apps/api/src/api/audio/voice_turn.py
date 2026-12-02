@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, suppress
 
 from db.accessors import chat_context
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import InvalidStatus
 
 from api.audio.live_access import live_voice_allowed
@@ -21,6 +21,11 @@ from api.mail.chat_events import ChatEvent
 
 _LOG = logging.getLogger(__name__)
 _MAX_AUDIO = 24_000_000
+_SAMPLE_BYTES = 4  # float32 PCM
+# The browser's fixed playback report, sent with its acknowledgement (#232): `complete` may name a
+# harmless detail, `cut` always names why the reply did not play to its end.
+_COMPLETE_REASONS = frozenset({'trailing_bytes', 'no_audio'})
+_CUT_REASONS = frozenset({'interrupted', 'suspended', 'ended_early', 'playback_error', 'audio_failed', 'user_stop'})
 _ABBREVIATION = re.compile(r'(?:\bz\.\s*B\.|\b[A-Za-z]\.)$', re.IGNORECASE)
 
 
@@ -43,6 +48,26 @@ def _boundary(buffer: str, first: bool) -> int | None:
 
 class VoiceRevoked(Exception):
     pass
+
+
+def _playback_report(message: object) -> tuple[str, str] | None:
+    """Return the fixed playback flag and reason of a valid acknowledgement, else ``None``.
+
+    An acknowledgement with only its ``event`` comes from a browser that still runs an older build
+    and reports nothing about its playback.
+    """
+    if not isinstance(message, dict) or message.get('event') != 'playback_finished' or not set(message) <= {'event', 'playback', 'reason'}:
+        return None
+    if len(message) == 1:
+        return 'none', 'none'
+    playback, reason = message.get('playback'), message.get('reason')
+    if reason is not None and not isinstance(reason, str):
+        return None
+    if playback == 'complete' and ('reason' not in message or reason in _COMPLETE_REASONS):
+        return 'complete', reason or 'none'
+    if playback == 'cut' and reason in _CUT_REASONS:
+        return 'cut', reason
+    return None
 
 
 class VoiceChatEnded(VoiceRevoked):
@@ -75,6 +100,9 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
     chat_finished = False
     audio_ended = asyncio.Event()
     acknowledged = asyncio.Event()
+    playback = ('none', 'none')
+    partial_samples = audio_samples = 0
+    first_sent_at = acked_at = playback_end = None
 
     async def send(event: dict) -> None:
         async with send_lock:
@@ -135,7 +163,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             sentences.put_nowait((phrase(locale, category), kind))
 
     async def speech() -> None:
-        nonlocal first_audio_ms, gap_ms, audio_seconds, last_audio_end, filler_kind, filler_ms
+        nonlocal first_audio_ms, gap_ms, audio_seconds, last_audio_end, filler_kind, filler_ms, partial_samples, audio_samples, first_sent_at, playback_end
         total = 0
         sent_audio = False
         failed = False
@@ -169,9 +197,16 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                                     await provider_call(session.append, text)
                                     await provider_call(session.finish)
                                     first_of_sentence = True
+                                    # The provider may split a sample between its events. The
+                                    # browser plays every sentence of the turn as one stream, so
+                                    # only whole samples are sent and a partial sample left at a
+                                    # sentence's end is dropped rather than shifting the next one.
+                                    carry = b''
                                     while True:
                                         audio = await provider_call(session.receive)
                                         if audio is None:
+                                            if carry:
+                                                partial_samples += 1
                                             break
                                         now = time.monotonic()
                                         if kind == 'reply' and first_audio_ms is None: first_audio_ms = (now - started_at) * 1000
@@ -183,10 +218,21 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                                         total += len(audio)
                                         if total > _MAX_AUDIO:
                                             raise RuntimeError('voice_audio_limit')
-                                        for offset in range(0, len(audio), 24_000):
+                                        audio = carry + audio
+                                        whole = len(audio) - len(audio) % _SAMPLE_BYTES
+                                        audio, carry = audio[:whole], audio[whole:]
+                                        for offset in range(0, len(audio), 24_000):  # 24,000 is a whole number of samples
                                             await check()
-                                            await send({'event': 'voice_audio', 'audio': base64.b64encode(audio[offset:offset + 24_000]).decode('ascii')})
+                                            piece = audio[offset:offset + 24_000]
+                                            await send({'event': 'voice_audio', 'audio': base64.b64encode(piece).decode('ascii')})
                                             sent_audio = True
+                                            sent_at = time.monotonic()
+                                            first_sent_at = first_sent_at or sent_at
+                                            audio_samples += len(piece) // _SAMPLE_BYTES
+                                            # The browser plays a piece no sooner than it is sent and
+                                            # after the pieces before it, so this is the earliest end
+                                            # of its playback, pauses between sentences included.
+                                            playback_end = max(sent_at, playback_end or sent_at) + len(piece) / 96000
                                             if kind != 'reply' and filler_kind == 'none':
                                                 filler_kind, filler_ms = kind, round((time.monotonic() - started_at) * 1000)
                                     break
@@ -219,10 +265,12 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             await asyncio.sleep(.25)
 
     async def receive() -> None:
+        nonlocal playback, acked_at
         while True:
-            message = await socket.receive_json()
-            if message != {'event': 'playback_finished'} or not audio_ended.is_set() or acknowledged.is_set():
+            report = _playback_report(await socket.receive_json())
+            if report is None or not audio_ended.is_set() or acknowledged.is_set():
                 raise RuntimeError('voice_invalid_ack')
+            playback, acked_at = report, time.monotonic()
             acknowledged.set()
 
     tasks = [asyncio.create_task(chat()), asyncio.create_task(speech()), asyncio.create_task(guard()), asyncio.create_task(receive()), asyncio.create_task(filler())]
@@ -234,15 +282,27 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
             raise RuntimeError('voice_chat_incomplete')
         await send(done.model_dump(mode='json'))
     completion = asyncio.create_task(finish())
+    end = 'failed'
     try:
         finished, _ = await asyncio.wait({completion, tasks[2], tasks[3]}, return_when=asyncio.FIRST_COMPLETED)
         for task in finished:
             task.result()
+        end = 'acked'
     except VoiceChatEnded:
-        pass
+        end = 'chat_ended'
     except VoiceRevoked:
+        end = 'revoked'
         with suppress(Exception):
             await send({'event': 'error', 'code': 'context_revoked'})
+    except asyncio.CancelledError:
+        end = 'cancelled'
+        raise
+    except Exception as error:
+        if isinstance(error, RuntimeError) and str(error) == 'voice_invalid_ack':
+            end = 'invalid_ack'
+        elif isinstance(error, (WebSocketDisconnect, ConnectionError)):
+            end = 'client_disconnect'
+        raise
     finally:
         # Emit before asynchronous cleanup: a second cancellation during provider
         # shutdown must not lose this turn's only metrics record.
@@ -257,6 +317,14 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                   round(first_audio_ms) if first_audio_ms is not None else None, round(gap_ms),
                   round(audio_seconds / characters, 4) if characters else None, metrics.resolved_model, metrics.model_source, catalog_wait,
                   metrics.reasoning_effort, round(model_time), round(tool_time), metrics.tool_rounds, metrics.thinking_chunks, metrics.tts_connect_ms, metrics.tts_reopen, filler_kind, filler_ms)
+        # Fixed codes and numbers only (#232): how the turn ended, what the browser reported about
+        # its playback, how long the sent audio was (24 kHz), the earliest end of its playback and
+        # when the acknowledgement came, both in ms after the first audio (an acknowledgement before
+        # that end means playback ended early), and how many sentences ended on a partial sample.
+        def since_first(at: float | None) -> int | str:
+            return round((at - first_sent_at) * 1000) if at is not None and first_sent_at is not None else 'none'
+        _LOG.info('voice_turn_end=%s playback=%s reason=%s audio_ms=%s expected_end_ms=%s first_audio_to_ack_ms=%s partial_samples=%s',
+                  end, *playback, round(audio_samples / 24), since_first(playback_end), since_first(acked_at), partial_samples)
         completion.cancel()
         for task in tasks:
             task.cancel()

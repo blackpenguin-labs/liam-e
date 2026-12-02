@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { I18nProvider } from '../i18n/I18n'
-import { LiveVoice, playReply } from './LiveVoice'
+import { LiveVoice, liveAudio, playReply } from './LiveVoice'
+import type { PlaybackReport } from './transport'
 
 const original = { fetch: globalThis.fetch, AudioContext: globalThis.AudioContext, WebSocket: globalThis.WebSocket, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
 beforeEach(() => { spyOn(sdk, 'audioLiveStatus').mockResolvedValue({ data: { available: true } } as never) })
@@ -183,13 +184,245 @@ test('playback stays active until the audio source actually ends', async () => {
   expect(finished).toBe(true)
 })
 
-test('malformed final PCM stops audio that was already scheduled', async () => {
-  let stopped = 0
-  const node = { buffer: null, onended: null as (() => void) | null, connect() {}, start() {}, stop() { stopped++ } }
-  const context = { currentTime: 0, destination: {}, createBuffer: () => ({ duration: 1, getChannelData: () => new Float32Array(1) }), createBufferSource: () => node }
+// Synthetic float32 PCM in little-endian base64: 0.5, 0.5 followed by one stray byte, and a NaN.
+const HALF = 'AAAAPw==', HALF_AND_STRAY_BYTE = 'AAAAPwE=', NOT_A_NUMBER = 'AADAfw=='
+
+/**
+ * A fake audio context whose sources end only when the test says so. Its clock follows
+ * `performance.now()`; `seconds` overrides each buffer's length, per buffer when it is a list.
+ */
+function fakePlayback(seconds?: number | number[]) {
+  const nodes: { started: number; stopped: number; onended: (() => void) | null }[] = []
+  let listeners: (() => void)[] = []
+  let resumes = 0
+  const context = {
+    get currentTime() { return performance.now() / 1000 }, destination: {}, state: 'running',
+    addEventListener: (_type: string, listener: () => void) => { listeners.push(listener) },
+    removeEventListener: (_type: string, listener: () => void) => { listeners = listeners.filter(other => other !== listener) },
+    resume: async () => { resumes++ },
+    createBuffer: (_channels: number, length: number) => ({ duration: (Array.isArray(seconds) ? seconds[nodes.length] : seconds) ?? length / 24000, getChannelData: () => new Float32Array(length) }),
+    createBufferSource: () => {
+      const node = { started: 0, stopped: 0, onended: null as (() => void) | null, buffer: null, connect() {}, start() { node.started++ }, stop() { node.stopped++ } }
+      nodes.push(node); return node
+    },
+  }
+  const endAll = () => nodes.forEach(node => node.onended?.())
+  const setState = (state: string) => { context.state = state; [...listeners].forEach(listener => listener()) }
+  return { context: context as unknown as AudioContext, nodes, endAll, setState, resumes: () => resumes, listeners: () => listeners.length }
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+const bytes = (encoded: string) => Uint8Array.from(atob(encoded), char => char.charCodeAt(0))
+
+test('a trailing partial sample is dropped without cutting audio that is already scheduled (#232)', async () => {
+  const { context, nodes, endAll } = fakePlayback()
   spyOn(sdk, 'audioLiveSpeech').mockResolvedValue({ data: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([0, 0, 0, 63, 1])); c.close() } }) } as never)
-  await expect(playReply(context as unknown as AudioContext, { conversationId: 'c', messageId: 'm' }, new AbortController().signal)).rejects.toThrow('audio_unavailable')
-  expect(stopped).toBe(1)
+  let finished = false
+  const playing = playReply(context, { conversationId: 'c', messageId: 'm' }, new AbortController().signal).then(() => { finished = true })
+  await settle()
+  expect(nodes.map(node => [node.started, node.stopped])).toEqual([[1, 0]])
+  expect(finished).toBe(false)
+  endAll(); await playing
+  expect(nodes[0]?.stopped).toBe(0)
+})
+
+test('a decoding error keeps the audio already scheduled and fails only after it ended (#232)', async () => {
+  const { context, nodes, endAll } = fakePlayback()
+  spyOn(sdk, 'audioLiveSpeech').mockResolvedValue({ data: new ReadableStream({ start(c) { c.enqueue(new Uint8Array([0, 0, 0, 63])); c.enqueue(new Uint8Array([0, 0, 192, 127])); c.close() } }) } as never)
+  let outcome: unknown
+  const playing = playReply(context, { conversationId: 'c', messageId: 'm' }, new AbortController().signal).then(() => { outcome = 'resolved' }, error => { outcome = (error as Error).message })
+  await settle()
+  expect(nodes.map(node => [node.started, node.stopped])).toEqual([[1, 0]])  // the bad chunk is never scheduled
+  expect(outcome).toBeUndefined()
+  endAll(); await playing
+  expect(outcome).toBe('audio_unavailable')
+  expect(nodes[0]?.stopped).toBe(0)
+})
+
+test('a queue that drains between the filler and the answer does not end playback early (#232)', async () => {
+  const { context, nodes, endAll } = fakePlayback()
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  spyOn(sdk, 'audioLiveSpeech').mockResolvedValue({ data: new ReadableStream({ start(c) { stream = c } }) } as never)
+  let finished = false
+  const playing = playReply(context, { conversationId: 'c', messageId: 'm' }, new AbortController().signal).then(() => { finished = true })
+  await settle()
+  stream.enqueue(bytes(HALF)); await settle()
+  nodes[0]?.onended?.(); await settle()  // the filler has played out, the answer is still on its way
+  expect(finished).toBe(false)
+  stream.enqueue(bytes(HALF)); stream.close(); await settle()
+  expect(nodes.map(node => node.started)).toEqual([1, 1])
+  expect(finished).toBe(false)
+  endAll(); await playing
+  expect(finished).toBe(true)
+})
+
+test.each([
+  [{ playback: 'complete' }, [HALF, HALF]],
+  [{ playback: 'complete', reason: 'trailing_bytes' }, [HALF, HALF_AND_STRAY_BYTE]],
+  [{ playback: 'cut', reason: 'playback_error' }, [HALF, NOT_A_NUMBER, HALF]],
+  [{ playback: 'complete', reason: 'no_audio' }, []],
+] as [PlaybackReport, string[]][])('live playback reports %o with its acknowledgement and never cuts scheduled audio (#232)', async (expected, chunks) => {
+  const { context, nodes, endAll } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  for (const chunk of chunks) { audio.push(chunk); await settle() }  // a chunk after a decoding error is ignored, not thrown
+  const ended = audio.end()
+  await settle()
+  endAll()
+  expect(await ended).toEqual(expected)
+  expect(nodes.every(node => node.stopped === 0)).toBe(true)
+})
+
+test('live playback reports a speech failure from the server as audio_failed (#232)', async () => {
+  const { context, nodes } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); await settle()
+  audio.fail(false)
+  expect(await audio.end()).toEqual({ playback: 'cut', reason: 'audio_failed' })
+  expect(nodes[0]?.stopped).toBe(1)
+})
+
+test.each(['interrupted', 'suspended'])('an iOS audio context that becomes %s while audio is queued reports a cut (#232)', async state => {
+  const { context, endAll, setState } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  setState(state); setState('running')  // before any audio is queued: nothing was cut
+  audio.push(HALF); await settle()
+  setState(state); setState('running')
+  const ended = audio.end()
+  await settle(); endAll()
+  expect(await ended).toEqual({ playback: 'cut', reason: state })
+})
+
+test('an interruption with no audio queued is not reported as a cut (#232)', async () => {
+  const { context, endAll, setState } = fakePlayback()
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  setState('interrupted'); setState('running')
+  audio.push(HALF); await settle()
+  const ended = audio.end()
+  await settle(); endAll()
+  expect(await ended).toEqual({ playback: 'complete' })
+})
+
+test('scheduled audio that ends sooner than its length reports ended_early (#232)', async () => {
+  // Two seconds of audio whose sources all report their end at once, as when a platform stops them silently.
+  const { context, nodes, endAll } = fakePlayback(1)
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); audio.push(HALF); await settle()
+  const ended = audio.end()
+  await settle(); endAll()
+  expect(await ended).toEqual({ playback: 'cut', reason: 'ended_early' })
+  expect(nodes.every(node => node.stopped === 0)).toBe(true)
+})
+
+test.each([
+  ['cut at once', 0, { playback: 'cut', reason: 'ended_early' }],
+  ['played to its end', 2000, { playback: 'complete' }],
+] as [string, number, PlaybackReport][])('a reply after a pause behind the filler that is %s is judged against its own end (#232)', async (_case, replyPlays, expected) => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  const { context, nodes } = fakePlayback([1, 2])  // a one-second filler, then a two-second reply
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); await settle()
+  now += 1000; nodes[0]?.onended?.()  // the filler played to its end
+  now += 5000  // the model needs five seconds for the reply
+  audio.push(HALF); await settle()
+  const ended = audio.end(); await settle()
+  now += replyPlays; nodes[1]?.onended?.()
+  expect(await ended).toEqual(expected)
+})
+
+test('a queued source that ends early is reported even when the queue still plays to its end (#232)', async () => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  const { context, nodes } = fakePlayback(1)
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); audio.push(HALF); audio.push(HALF); await settle()  // three seconds queued at once
+  const ended = audio.end(); await settle()
+  now = 1500; nodes[1]?.onended?.()  // the second second is dropped before it even starts
+  now = 2000; nodes[0]?.onended?.()
+  now = 4000; nodes[2]?.onended?.()  // the last source still ends on time
+  expect(await ended).toEqual({ playback: 'cut', reason: 'ended_early' })
+})
+
+test.each([
+  ['every piece ends at once', [0, 0, 0, 0], { playback: 'cut', reason: 'ended_early' }],
+  ['one piece ends at once', [250, 0, 250, 250], { playback: 'cut', reason: 'ended_early' }],
+  ['every piece plays to its end', [250, 250, 250, 250], { playback: 'complete' }],
+  ['every end is reported late', [260, 260, 260, 260], { playback: 'complete' }],
+  // A render callback renders the last frames of each piece one callback ahead of real time: 10 ms
+  // (480 frames at 48 kHz), or about 21 ms (1,024 frames at 48 kHz) as is plausible on iOS.
+  ['each of forty pieces ends one callback early', Array<number>(40).fill(240), { playback: 'complete' }],
+  ['each of forty pieces ends one iOS-sized callback early', Array<number>(40).fill(250 - 1024 / 48), { playback: 'complete' }],
+] as [string, number[], PlaybackReport][])('quarter-second pieces arriving at playback rate are judged per pending period when %s (#232)', async (_case, plays, expected) => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  // The server sends at most 24,000 bytes per piece, 250 ms of audio. Arriving at playback rate, no
+  // piece waits behind another, so one that ends at once is no more than its own length early.
+  const { context, nodes } = fakePlayback(0.25)
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  for (const [piece, played] of plays.entries()) {
+    audio.push(HALF); await settle()
+    now += played; nodes[piece]?.onended?.()
+    now += Math.max(0, 250 - played)  // the next piece arrives a quarter second after this one
+  }
+  expect(await audio.end()).toEqual(expected)
+})
+
+test('submitting a voice turn closes only the transcription socket, and an iOS interruption is reported (#232)', async () => {
+  let ws!: FakeSocket, microphones = 0, trackStops = 0, contextCloses = 0, resumes = 0, processorStops = 0
+  const sockets: FakeSocket[] = []
+  const nodes: { onended: (() => void) | null }[] = []
+  const contexts: FakeContext[] = []
+  const reports: unknown[] = []
+  const atSubmit: unknown[] = []
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onerror?: () => void; onclose?: () => void; onmessage?: (e: { data: string }) => void
+    constructor() { ws = this; sockets.push(this); queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+    emit(value: object) { this.onmessage?.({ data: JSON.stringify(value) }) }
+  }
+  class FakeContext {
+    sampleRate = 24000; currentTime = 0; destination = {}; state = 'running'
+    listeners: (() => void)[] = []
+    constructor() { contexts.push(this) }
+    addEventListener(_type: string, listener: () => void) { this.listeners.push(listener) }
+    removeEventListener(_type: string, listener: () => void) { this.listeners = this.listeners.filter(other => other !== listener) }
+    setState(state: string) { this.state = state; [...this.listeners].forEach(listener => listener()) }
+    async resume() { resumes++ }
+    async suspend() { throw new Error('a voice turn must never suspend the context') }
+    async close() { contextCloses++ }
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() { processorStops++ }, onaudioprocess: null } }
+    createBuffer(_channels: number, length: number) { return { duration: length / 24000, getChannelData: () => new Float32Array(length) } }
+    createBufferSource() { const node = { connect() {}, start() {}, stop() {}, onended: null as (() => void) | null, buffer: null }; nodes.push(node); return node }
+  }
+  Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => { microphones++; return { getTracks: () => [{ stop: () => { trackStops++ } }] } } } })
+  render(<LiveVoice conversationId="c1" contextKey="c1" disabled={false} registerStop={() => {}} stopChat={() => {}} send={async (_text, audio) => {
+    atSubmit.push([sockets[0]!.readyState, contexts[0]!.state, trackStops, processorStops, contextCloses])
+    audio!.push(HALF); await settle()
+    // An iOS audio-session interruption pauses the queued audio; when it ends, the context runs on.
+    contexts[0]!.setState('interrupted'); contexts[0]!.setState('running')
+    const ended = audio!.end(); await settle()
+    nodes.forEach(node => node.onended?.())
+    reports.push(await ended)
+    return { conversationId: 'c1', messageId: 'm1' }
+  }} />)
+  fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+  await waitFor(() => expect(screen.getByText('Zuhören')).toBeTruthy())
+  const resumesAtStart = resumes
+  await act(async () => { ws.emit({ type: 'turn.start' }); ws.emit({ type: 'transcription.text.delta', text: 'Wie heißt die Testente?' }); ws.emit({ type: 'turn.end' }); await new Promise(resolve => setTimeout(resolve, 510)) })
+  await waitFor(() => expect(reports).toHaveLength(1))
+  // At submit the transcription socket was closed; the context, microphone and processor were untouched.
+  expect(atSubmit).toEqual([[3, 'running', 0, 0, 0]])
+  expect(reports[0]).toEqual({ playback: 'cut', reason: 'interrupted' })
+  expect(resumes).toBe(resumesAtStart)
+  await waitFor(() => expect(screen.getByText('Zuhören')).toBeTruthy())
+  expect(sockets).toHaveLength(2)
+  expect([contexts.length, microphones, trackStops, processorStops, contextCloses]).toEqual([1, 1, 0, 0, 0])
+  fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
+  expect([trackStops, contextCloses]).toEqual([1, 1])
 })
 
 test('a transient STT reconnect failure is retried without ending voice mode', async () => {
