@@ -330,6 +330,39 @@ test.each([
   expect(await ended).toEqual(expected)
 })
 
+test('a queued source that ends early is reported even when the queue still plays to its end (#232)', async () => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  const { context, nodes } = fakePlayback(1)
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); audio.push(HALF); audio.push(HALF); await settle()  // three seconds queued at once
+  const ended = audio.end(); await settle()
+  now = 1500; nodes[1]?.onended?.()  // the second second is dropped before it even starts
+  now = 2000; nodes[0]?.onended?.()
+  now = 4000; nodes[2]?.onended?.()  // the last source still ends on time
+  expect(await ended).toEqual({ playback: 'cut', reason: 'ended_early' })
+})
+
+test.each([
+  ['every piece ends at once', [0, 0, 0, 0], { playback: 'cut', reason: 'ended_early' }],
+  ['one piece ends at once', [250, 0, 250, 250], { playback: 'cut', reason: 'ended_early' }],
+  ['every piece plays to its end', [250, 250, 250, 250], { playback: 'complete' }],
+  ['every end is reported late', [260, 260, 260, 260], { playback: 'complete' }],
+] as [string, number[], PlaybackReport][])('quarter-second pieces arriving at playback rate are judged together when %s (#232)', async (_case, plays, expected) => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  // The server sends at most 24,000 bytes per piece, 250 ms of audio. Arriving at playback rate, no
+  // piece waits behind another, so one that ends at once is no more than its own length early.
+  const { context, nodes } = fakePlayback(0.25)
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  for (const [piece, played] of plays.entries()) {
+    audio.push(HALF); await settle()
+    now += played; nodes[piece]?.onended?.()
+    now += Math.max(0, 250 - played)  // the next piece arrives a quarter second after this one
+  }
+  expect(await audio.end()).toEqual(expected)
+})
+
 test('submitting a voice turn closes only the transcription socket, and an iOS interruption is reported (#232)', async () => {
   let ws!: FakeSocket, microphones = 0, trackStops = 0, contextCloses = 0, resumes = 0, processorStops = 0
   const sockets: FakeSocket[] = []
