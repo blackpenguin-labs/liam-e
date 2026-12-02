@@ -46,15 +46,25 @@ or the turn is stopped, disconnected or revoked. A chat error (such as `model_ac
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
 Reply audio reaches the browser as whole float32 samples: the server carries a partial sample over to
 the next piece of the same sentence and drops one left at a sentence end, so later sentences stay
-aligned. The browser plays all pieces of a turn as one stream. A piece it cannot decode, or a failed
-read, ends reading but never stops audio that is already scheduled; that audio plays to its end. The
-acknowledgement `playback_finished` carries one fixed `reason`: `completed`, `trailing_bytes` (a partial
-sample was left at the end), `playback_error`, `no_audio`, `audio_failed` (the server reported a speech
-failure), `context_suspended` (the audio context paused during playback) or `user_stop`. The server
-still accepts an acknowledgement without a reason from older builds and ends the turn as invalid on any
-other value. It logs one line per turn, `voice_turn_end=<end> client=<reason or none>
-partial_samples=<count>`, with `<end>` one of `acknowledged`, `chat_ended`, `revoked`, `cancelled`,
-`invalid_ack`, `client_closed` or `failed`; the line holds no content or identifiers (#232).
+aligned. The browser plays all pieces of a turn as one stream on the session's single audio context
+and microphone track; between turns only the transcription socket closes and reopens. A piece it
+cannot decode, or a failed read, ends reading but never stops audio that is already scheduled. While
+voice mode is on, the browser tries to resume the audio context whenever it becomes `suspended` or
+`interrupted` (WebKit's state for an iOS audio-session interruption); iOS may refuse that.
+The acknowledgement `playback_finished` carries `playback` and `reason`: `complete`, optionally with
+`trailing_bytes` (a partial sample was left at the end) or `no_audio`; or `cut` with `interrupted` or
+`suspended` (the context left `running` while audio was queued), `ended_early` (the scheduled audio
+reported its end sooner than its length), `playback_error`, `audio_failed` (the server reported a
+speech failure) or `user_stop`. The server still accepts an acknowledgement with only `event` from
+older builds and ends the turn as `invalid_ack` on anything else. It logs one line per turn:
+`voice_turn_end=<end> playback=<flag or none> reason=<code or none> audio_ms=<n>
+first_audio_to_ack_ms=<n or none> partial_samples=<n>`, with `<end>` one of `acked`, `chat_ended`,
+`revoked`, `cancelled`, `invalid_ack`, `client_disconnect` or `failed`. `audio_ms` counts all audio
+sent (filler and reply); an acknowledgement that comes sooner after the first audio than `audio_ms`
+means playback ended early. Each transcription socket logs `voice_transcription_end=<end>
+close=<code or none> class=<error class or none>`, with `<end>` one of `client_closed` (the browser's
+close code), `switch_off`, `refused`, `busy`, `locale_invalid`, `session_limit`, `failed` or `ended`.
+Neither line holds content, close reasons or identifiers (#232).
 Voice mode then ends in the browser. After refused model access its status says so in short
 (`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
 reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
