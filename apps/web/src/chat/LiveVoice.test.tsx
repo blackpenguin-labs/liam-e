@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { I18nProvider } from '../i18n/I18n'
-import { keepRunning, LiveVoice, liveAudio, playReply } from './LiveVoice'
+import { LiveVoice, liveAudio, playReply } from './LiveVoice'
 import type { PlaybackReport } from './transport'
 
 const original = { fetch: globalThis.fetch, AudioContext: globalThis.AudioContext, WebSocket: globalThis.WebSocket, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
@@ -310,29 +310,19 @@ test('scheduled audio that ends sooner than its length reports ended_early (#232
   expect(nodes.every(node => node.stopped === 0)).toBe(true)
 })
 
-test('voice mode resumes an interrupted or suspended audio context until it ends (#232)', async () => {
-  const { context, setState, resumes, listeners } = fakePlayback()
-  const alive = new AbortController()
-  keepRunning(context, alive.signal)
-  setState('interrupted'); setState('suspended'); setState('running'); setState('closed')
-  expect(resumes()).toBe(2)
-  alive.abort()
-  expect(listeners()).toBe(0)
-  setState('suspended')
-  expect(resumes()).toBe(2)
-})
-
-test('an iOS interruption during a voice turn keeps one context and microphone and reports the cut (#232)', async () => {
-  let ws!: FakeSocket, sockets = 0, microphones = 0, trackStops = 0, contextCloses = 0, resumes = 0
+test('submitting a voice turn closes only the transcription socket, and an iOS interruption is reported (#232)', async () => {
+  let ws!: FakeSocket, microphones = 0, trackStops = 0, contextCloses = 0, resumes = 0, processorStops = 0
+  const sockets: FakeSocket[] = []
   const nodes: { onended: (() => void) | null }[] = []
   const contexts: FakeContext[] = []
   const reports: unknown[] = []
+  const atSubmit: unknown[] = []
   class FakeSocket {
     static OPEN = 1
     readyState = 1; bufferedAmount = 0; binaryType = ''
     onopen?: () => void; onerror?: () => void; onclose?: () => void; onmessage?: (e: { data: string }) => void
-    constructor() { ws = this; sockets++; queueMicrotask(() => this.onopen?.()) }
-    send() {} close() { this.onclose?.() }
+    constructor() { ws = this; sockets.push(this); queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
     emit(value: object) { this.onmessage?.({ data: JSON.stringify(value) }) }
   }
   class FakeContext {
@@ -342,19 +332,21 @@ test('an iOS interruption during a voice turn keeps one context and microphone a
     addEventListener(_type: string, listener: () => void) { this.listeners.push(listener) }
     removeEventListener(_type: string, listener: () => void) { this.listeners = this.listeners.filter(other => other !== listener) }
     setState(state: string) { this.state = state; [...this.listeners].forEach(listener => listener()) }
-    // Like a browser, the state change after resume() arrives later, as its own event.
-    async resume() { resumes++; await Promise.resolve(); if (this.state !== 'running') this.setState('running') }
+    async resume() { resumes++ }
+    async suspend() { throw new Error('a voice turn must never suspend the context') }
     async close() { contextCloses++ }
     createMediaStreamSource() { return { connect() {} } }
-    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+    createScriptProcessor() { return { connect() {}, disconnect() { processorStops++ }, onaudioprocess: null } }
     createBuffer(_channels: number, length: number) { return { duration: length / 24000, getChannelData: () => new Float32Array(length) } }
     createBufferSource() { const node = { connect() {}, start() {}, stop() {}, onended: null as (() => void) | null, buffer: null }; nodes.push(node); return node }
   }
   Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
   Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => { microphones++; return { getTracks: () => [{ stop: () => { trackStops++ } }] } } } })
   render(<LiveVoice conversationId="c1" contextKey="c1" disabled={false} registerStop={() => {}} stopChat={() => {}} send={async (_text, audio) => {
+    atSubmit.push([sockets[0]!.readyState, contexts[0]!.state, trackStops, processorStops, contextCloses])
     audio!.push(HALF); await settle()
-    contexts[0]!.setState('interrupted')  // for example an audio-session change in iOS Safari
+    // An iOS audio-session interruption pauses the queued audio; when it ends, the context runs on.
+    contexts[0]!.setState('interrupted'); contexts[0]!.setState('running')
     const ended = audio!.end(); await settle()
     nodes.forEach(node => node.onended?.())
     reports.push(await ended)
@@ -365,13 +357,13 @@ test('an iOS interruption during a voice turn keeps one context and microphone a
   const resumesAtStart = resumes
   await act(async () => { ws.emit({ type: 'turn.start' }); ws.emit({ type: 'transcription.text.delta', text: 'Wie heißt die Testente?' }); ws.emit({ type: 'turn.end' }); await new Promise(resolve => setTimeout(resolve, 510)) })
   await waitFor(() => expect(reports).toHaveLength(1))
+  // At submit the transcription socket was closed; the context, microphone and processor were untouched.
+  expect(atSubmit).toEqual([[3, 'running', 0, 0, 0]])
   expect(reports[0]).toEqual({ playback: 'cut', reason: 'interrupted' })
-  expect(resumes).toBe(resumesAtStart + 1)
-  expect(contexts[0]!.state).toBe('running')
+  expect(resumes).toBe(resumesAtStart)
   await waitFor(() => expect(screen.getByText('Zuhören')).toBeTruthy())
-  // Between turns only the transcription socket closed and reopened.
-  expect(sockets).toBe(2)
-  expect([contexts.length, microphones, trackStops, contextCloses]).toEqual([1, 1, 0, 0])
+  expect(sockets).toHaveLength(2)
+  expect([contexts.length, microphones, trackStops, processorStops, contextCloses]).toEqual([1, 1, 0, 0, 0])
   fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
   expect([trackStops, contextCloses]).toEqual([1, 1])
 })
