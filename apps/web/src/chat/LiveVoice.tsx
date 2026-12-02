@@ -7,7 +7,7 @@ import { IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { createLiveVoice } from './live-voice'
-import type { PlaybackOutcome, VoiceAudio } from './transport'
+import type { PlaybackReport, VoiceAudio } from './transport'
 
 type Reply = { conversationId: string; messageId: string }
 type Props = {
@@ -46,23 +46,34 @@ export async function playReply(context: AudioContext, reply: Reply, signal: Abo
   if (outcome === 'playback_error' || outcome === 'no_audio') throw new Error('audio_unavailable')
 }
 
-type PcmOutcome = Exclude<PlaybackOutcome, 'audio_failed' | 'user_stop'> | 'aborted'
+type PcmOutcome = 'completed' | 'trailing_bytes' | 'no_audio' | 'interrupted' | 'suspended' | 'ended_early' | 'playback_error' | 'aborted'
+
+// Audio cannot play faster than real time: scheduled audio that ends this much sooner than its
+// length was stopped by the platform (#232).
+const EARLY_END_SECONDS = 0.5
 
 /**
  * Plays float32 PCM pieces back to back and resolves once the scheduled audio has ended.
  *
  * Only an abort stops audio that is already scheduled. A piece that cannot be decoded, or a failed
- * read, ends reading instead: what was scheduled plays to its end, and the outcome says why the
- * reply is shorter (#232).
+ * read, ends reading instead: what was scheduled plays to its end. The outcome says why a reply
+ * may have been shorter: an error, an interrupted or suspended context (iOS Safari) while audio
+ * was queued, or audio that ended sooner than its length (#232).
  */
 async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<PcmOutcome> {
   if (signal.aborted) { await stream.cancel(); return 'aborted' }
   const reader = stream.getReader(), sources = new Set<AudioBufferSourceNode>()
   const endings: Promise<void>[] = []
-  let next = context.currentTime, remaining = new Uint8Array(0), gotAudio = false, failed = false, suspended = false
+  let next = context.currentTime, remaining = new Uint8Array(0), failed = false, scheduled = 0
+  let firstStart: number | undefined, interruption: 'interrupted' | 'suspended' | undefined
   const abort = () => { void reader.cancel(); sources.forEach(source => { try { source.stop() } catch { /* already stopped */ } }) }
-  // A paused context holds its queued audio rather than ending it; this only records that it happened.
-  const watchState = () => { if (context.state && context.state !== 'running') suspended = true }
+  const watchState = () => {
+    // `interrupted` is WebKit's state for an audio-session interruption.
+    const state = context.state as string
+    if (!sources.size) return
+    if (state === 'interrupted') interruption = 'interrupted'
+    else if (state === 'suspended') interruption ??= 'suspended'
+  }
   signal.addEventListener('abort', abort, { once: true })
   context.addEventListener?.('statechange', watchState)
   try {
@@ -81,7 +92,7 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
         const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination)
         const ended = new Promise<void>(resolve => { source.onended = () => { sources.delete(source); resolve() } })
         next = Math.max(next, context.currentTime); source.start(next); next += buffer.duration
-        sources.add(source); endings.push(ended); gotAudio = true; watchState()
+        sources.add(source); endings.push(ended); firstStart ??= performance.now(); scheduled += buffer.duration; watchState()
       } catch {
         if (signal.aborted) break
         failed = true; void reader.cancel().catch(() => {}); break
@@ -98,9 +109,33 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
   } finally { signal.removeEventListener('abort', abort); context.removeEventListener?.('statechange', watchState); reader.releaseLock() }
   if (signal.aborted) return 'aborted'
   if (failed) return 'playback_error'
-  if (!gotAudio) return 'no_audio'
-  if (suspended) return 'context_suspended'
+  if (firstStart === undefined) return 'no_audio'
+  if (interruption) return interruption
+  if ((performance.now() - firstStart) / 1000 + EARLY_END_SECONDS < scheduled) return 'ended_early'
   return remaining.length ? 'trailing_bytes' : 'completed'
+}
+
+function playbackReport(outcome: PcmOutcome): PlaybackReport {
+  switch (outcome) {
+    case 'completed': return { playback: 'complete' }
+    case 'trailing_bytes': case 'no_audio': return { playback: 'complete', reason: outcome }
+    case 'aborted': return { playback: 'cut', reason: 'user_stop' }
+    default: return { playback: 'cut', reason: outcome }
+  }
+}
+
+/**
+ * iOS Safari can interrupt or suspend the audio context, for example on an audio-session or route
+ * change; queued audio and the microphone then stay silent until it runs again. While voice mode
+ * is on, try to resume it whenever that happens; the attempt may be refused (#232).
+ */
+export function keepRunning(context: AudioContext, signal: AbortSignal) {
+  const resume = () => {
+    const state = context.state as string
+    if (!signal.aborted && (state === 'suspended' || state === 'interrupted')) void context.resume().catch(() => {})
+  }
+  context.addEventListener?.('statechange', resume)
+  signal.addEventListener('abort', () => context.removeEventListener?.('statechange', resume), { once: true })
 }
 
 /** Live voice audio: pieces from the turn socket play as they arrive; `end` reports how playback ended. */
@@ -122,7 +157,7 @@ export function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying:
     async end() {
       if (!closed) { closed = true; writer.close() }
       const outcome = await playing
-      return failed ? 'audio_failed' : outcome === 'aborted' ? 'user_stop' : outcome
+      return failed ? { playback: 'cut', reason: 'audio_failed' } : playbackReport(outcome)
     },
     fail: isTerminal => { failed = true; terminal = isTerminal === true; stop() },
     isTerminal: () => terminal,
@@ -170,7 +205,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     setState('starting')
     let stream: MediaStream | undefined, socket: WebSocket | undefined, context: AudioContext | undefined, processor: ScriptProcessorNode | undefined
     let socketClosed: Promise<void> = Promise.resolve(), started = false, silentFailures = 0
-    const session = { stop: () => { voice.stop(); processor?.disconnect(); socket?.close(); stream?.getTracks().forEach(track => track.stop()); void context?.close() }, interrupt: () => voice.interrupt() }
+    const alive = new AbortController()
+    const session = { stop: () => { alive.abort(); voice.stop(); processor?.disconnect(); socket?.close(); stream?.getTracks().forEach(track => track.stop()); void context?.close() }, interrupt: () => voice.interrupt() }
     const openSocket = async () => {
       await socketClosed
       if (active.current !== session) return
@@ -208,7 +244,9 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       onState: (next, cause) => { if (next === 'error') { stop(); setModelAccess(cause instanceof ChatTurnFailed && cause.code === 'model_access'); setState('error') } else setState(next) } })
     active.current = session
     try {
-      context = new AudioContext(); await context.resume()
+      // One context and one microphone track serve the whole session; between turns only the
+      // transcription socket closes and reopens.
+      context = new AudioContext(); keepRunning(context, alive.signal); await context.resume()
       if (active.current !== session) return
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
       if (active.current !== session || document.hidden) { stream.getTracks().forEach(track => track.stop()); return }

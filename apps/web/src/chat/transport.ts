@@ -53,11 +53,14 @@ export async function* streamChatTurn(body: ChatStreamRequest, signal: AbortSign
 type VoiceRefusal = { event: 'refusal'; code?: string }
 export type VoiceTextDone = { event: 'voice_text_done'; conversation_id: string; message_id: string }
 /**
- * How the browser's playback of a voice reply ended, sent with its acknowledgement (#232). The
- * server logs only this fixed code; `user_stop` rarely arrives, because stopping closes the socket.
+ * How the browser's playback of a voice reply ended, sent with its acknowledgement (#232).
+ * `complete` may name a harmless detail; `cut` always names why the reply did not play to its end.
+ * The server logs only these fixed codes; `user_stop` rarely arrives, because stopping closes the socket.
  */
-export type PlaybackOutcome = 'completed' | 'trailing_bytes' | 'playback_error' | 'no_audio' | 'audio_failed' | 'context_suspended' | 'user_stop'
-export type VoiceAudio = { push: (data: string) => void; end: () => Promise<PlaybackOutcome>; fail: (terminal?: boolean) => void; isTerminal?: () => boolean }
+export type PlaybackReport =
+  | { playback: 'complete'; reason?: 'trailing_bytes' | 'no_audio' }
+  | { playback: 'cut'; reason: 'interrupted' | 'suspended' | 'ended_early' | 'playback_error' | 'audio_failed' | 'user_stop' }
+export type VoiceAudio = { push: (data: string) => void; end: () => Promise<PlaybackReport>; fail: (terminal?: boolean) => void; isTerminal?: () => boolean }
 
 /** A voice socket carries only server-produced chat deltas and audio for the same turn. */
 export async function* streamVoiceChatTurn(body: ChatStreamRequest, signal: AbortSignal, audio: VoiceAudio): AsyncIterable<ChatEvent | VoiceTextDone> {
@@ -82,7 +85,7 @@ export async function* streamVoiceChatTurn(body: ChatStreamRequest, signal: Abor
       if (event.event === 'voice_audio') audio.push(event.audio)
       else if (event.event === 'voice_audio_error') audio.fail(event.terminal === true)
       else if (event.event === 'voice_audio_end') {
-        void audio.end().catch((): PlaybackOutcome => 'playback_error').then(reason => { if (!signal.aborted && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: 'playback_finished', reason })) })
+        void audio.end().catch((): PlaybackReport => ({ playback: 'cut', reason: 'playback_error' })).then(report => { if (!signal.aborted && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: 'playback_finished', ...report })) })
       } else { pending.push(event as ChatEvent | VoiceTextDone | VoiceRefusal); notify() }
     } catch { audio.fail(); socket.close(); closed = true; notify() }
   }

@@ -179,7 +179,7 @@ test('interrupting playback after text completion preserves the saved reply stat
     window.matchMedia = (() => ({ matches: true })) as unknown as typeof window.matchMedia
     function Consumer() {
       const { state, send, stop } = useChatSession()
-      return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => 'completed' as const, fail() {} } })}>voice</button><button onClick={stop}>interrupt</button><div data-testid="voice-phase">{state.phase}</div><div data-testid="voice-reply">{state.text}</div><div data-testid="voice-id">{state.messageId}</div></>
+      return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>voice</button><button onClick={stop}>interrupt</button><div data-testid="voice-phase">{state.phase}</div><div data-testid="voice-reply">{state.text}</div><div data-testid="voice-id">{state.messageId}</div></>
     }
     render(<QueryClientProvider client={clientWithGrants()}><ChatSessionProvider><Consumer /></ChatSessionProvider></QueryClientProvider>)
     fireEvent.click(screen.getByText('voice'))
@@ -209,7 +209,7 @@ test('voice refusal retains the context code for conversation recovery', async (
     window.matchMedia = (() => ({ matches: true })) as unknown as typeof window.matchMedia
     function Consumer() {
       const { state, send } = useChatSession()
-      return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => 'completed' as const, fail() {} } })}>voice</button><div data-testid="voice-error">{state.errorCode}</div></>
+      return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>voice</button><div data-testid="voice-error">{state.errorCode}</div></>
     }
     render(<QueryClientProvider client={clientWithGrants()}><ChatSessionProvider><Consumer /></ChatSessionProvider></QueryClientProvider>)
     fireEvent.click(screen.getByText('voice'))
