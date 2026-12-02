@@ -48,9 +48,9 @@ export async function playReply(context: AudioContext, reply: Reply, signal: Abo
 
 type PcmOutcome = 'completed' | 'trailing_bytes' | 'no_audio' | 'interrupted' | 'suspended' | 'ended_early' | 'playback_error' | 'aborted'
 
-// Audio cannot play faster than real time: scheduled audio that ends this much sooner than its
-// length was stopped by the platform (#232).
-const EARLY_END_SECONDS = 0.5
+// A source that reports its end this much sooner than its own scheduled end was stopped early,
+// for example by the platform (#232). Pauses between sources do not count.
+const EARLY_END_MS = 250
 
 /**
  * Plays float32 PCM pieces back to back and resolves once the scheduled audio has ended.
@@ -65,8 +65,8 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
   if (signal.aborted) { await stream.cancel(); return 'aborted' }
   const reader = stream.getReader(), sources = new Set<AudioBufferSourceNode>()
   const endings: Promise<void>[] = []
-  let next = context.currentTime, remaining = new Uint8Array(0), failed = false, scheduled = 0
-  let firstStart: number | undefined, interruption: 'interrupted' | 'suspended' | undefined
+  let next = context.currentTime, remaining = new Uint8Array(0), failed = false, gotAudio = false, early = false
+  let interruption: 'interrupted' | 'suspended' | undefined
   const abort = () => { void reader.cancel(); sources.forEach(source => { try { source.stop() } catch { /* already stopped */ } }) }
   const watchState = () => {
     // `interrupted` is WebKit's state for an audio-session interruption.
@@ -91,9 +91,12 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
         // Mistral PCM speech is float32 little-endian, unlike transcription input.
         for (let i = 0; i < length; i++) { const sample = view.getFloat32(i * 4, true); if (!Number.isFinite(sample)) throw new Error('audio_unavailable'); samples[i] = Math.max(-1, Math.min(1, sample)) }
         const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination)
-        const ended = new Promise<void>(resolve => { source.onended = () => { sources.delete(source); resolve() } })
-        next = Math.max(next, context.currentTime); source.start(next); next += buffer.duration
-        sources.add(source); endings.push(ended); firstStart ??= performance.now(); scheduled += buffer.duration; watchState()
+        next = Math.max(next, context.currentTime)
+        // When this source should end in page time, if the context clock keeps running.
+        const endsAt = performance.now() + (next + buffer.duration - context.currentTime) * 1000
+        const ended = new Promise<void>(resolve => { source.onended = () => { sources.delete(source); if (performance.now() + EARLY_END_MS < endsAt) early = true; resolve() } })
+        source.start(next); next += buffer.duration
+        sources.add(source); endings.push(ended); gotAudio = true; watchState()
       } catch {
         if (signal.aborted) break
         failed = true; void reader.cancel().catch(() => {}); break
@@ -110,9 +113,9 @@ async function playPcm(context: AudioContext, stream: ReadableStream<Uint8Array>
   } finally { signal.removeEventListener('abort', abort); context.removeEventListener?.('statechange', watchState); reader.releaseLock() }
   if (signal.aborted) return 'aborted'
   if (failed) return 'playback_error'
-  if (firstStart === undefined) return 'no_audio'
+  if (!gotAudio) return 'no_audio'
   if (interruption) return interruption
-  if ((performance.now() - firstStart) / 1000 + EARLY_END_SECONDS < scheduled) return 'ended_early'
+  if (early) return 'ended_early'
   return remaining.length ? 'trailing_bytes' : 'completed'
 }
 

@@ -187,17 +187,20 @@ test('playback stays active until the audio source actually ends', async () => {
 // Synthetic float32 PCM in little-endian base64: 0.5, 0.5 followed by one stray byte, and a NaN.
 const HALF = 'AAAAPw==', HALF_AND_STRAY_BYTE = 'AAAAPwE=', NOT_A_NUMBER = 'AADAfw=='
 
-/** A fake audio context whose sources end only when the test says so; `seconds` overrides each buffer's length. */
-function fakePlayback(seconds?: number) {
+/**
+ * A fake audio context whose sources end only when the test says so. Its clock follows
+ * `performance.now()`; `seconds` overrides each buffer's length, per buffer when it is a list.
+ */
+function fakePlayback(seconds?: number | number[]) {
   const nodes: { started: number; stopped: number; onended: (() => void) | null }[] = []
   let listeners: (() => void)[] = []
   let resumes = 0
   const context = {
-    currentTime: 0, destination: {}, state: 'running',
+    get currentTime() { return performance.now() / 1000 }, destination: {}, state: 'running',
     addEventListener: (_type: string, listener: () => void) => { listeners.push(listener) },
     removeEventListener: (_type: string, listener: () => void) => { listeners = listeners.filter(other => other !== listener) },
     resume: async () => { resumes++ },
-    createBuffer: (_channels: number, length: number) => ({ duration: seconds ?? length / 24000, getChannelData: () => new Float32Array(length) }),
+    createBuffer: (_channels: number, length: number) => ({ duration: (Array.isArray(seconds) ? seconds[nodes.length] : seconds) ?? length / 24000, getChannelData: () => new Float32Array(length) }),
     createBufferSource: () => {
       const node = { started: 0, stopped: 0, onended: null as (() => void) | null, buffer: null, connect() {}, start() { node.started++ }, stop() { node.stopped++ } }
       nodes.push(node); return node
@@ -308,6 +311,23 @@ test('scheduled audio that ends sooner than its length reports ended_early (#232
   await settle(); endAll()
   expect(await ended).toEqual({ playback: 'cut', reason: 'ended_early' })
   expect(nodes.every(node => node.stopped === 0)).toBe(true)
+})
+
+test.each([
+  ['cut at once', 0, { playback: 'cut', reason: 'ended_early' }],
+  ['played to its end', 2000, { playback: 'complete' }],
+] as [string, number, PlaybackReport][])('a reply after a pause behind the filler that is %s is judged against its own end (#232)', async (_case, replyPlays, expected) => {
+  let now = 1000
+  spyOn(performance, 'now').mockImplementation(() => now)
+  const { context, nodes } = fakePlayback([1, 2])  // a one-second filler, then a two-second reply
+  const audio = liveAudio(context, new AbortController().signal, () => {})
+  audio.push(HALF); await settle()
+  now += 1000; nodes[0]?.onended?.()  // the filler played to its end
+  now += 5000  // the model needs five seconds for the reply
+  audio.push(HALF); await settle()
+  const ended = audio.end(); await settle()
+  now += replyPlays; nodes[1]?.onended?.()
+  expect(await ended).toEqual(expected)
 })
 
 test('submitting a voice turn closes only the transcription socket, and an iOS interruption is reported (#232)', async () => {
