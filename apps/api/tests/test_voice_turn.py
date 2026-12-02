@@ -566,6 +566,10 @@ async def test_metrics_written_once_on_each_turn_end(monkeypatch, caplog, ending
         await asyncio.wait_for(task, 1)
     assert caplog.text.count('voice_metrics ') == 1
     assert 'private' not in caplog.text
+    # One count-only end record per turn, so a cut can be told apart from a completed reply (#232).
+    code = {'normal': 'acknowledged', 'interrupt': 'cancelled', 'disconnect': 'client_closed', 'error': 'failed', 'revoke': 'revoked'}[ending]
+    assert caplog.text.count('voice_turn_end=') == 1
+    assert f'voice_turn_end={code} client=none partial_samples=0' in caplog.text
 
 @pytest.mark.parametrize('failure', ['append', 'finish', 'receive'])
 async def test_prewarmed_provider_reopens_once_before_audio(monkeypatch, failure, caplog):
@@ -866,3 +870,78 @@ async def test_timer_filler_is_suppressed_after_first_reply_token(monkeypatch):
     assert spoken == ['Die Antwort ist fertig.']
     await socket.input.put({'event': 'playback_finished'})
     await task
+
+
+def _two_sentence_turn(monkeypatch, chunks):
+    """A provider that returns ``chunks[n]`` for the n-th spoken sentence."""
+    calls = []
+    class Provider:
+        async def append(self, text): calls.append(text)
+        async def finish(self): self.pending = list(chunks[len(calls) - 1])
+        async def receive(self): return self.pending.pop(0) if self.pending else None
+    @asynccontextmanager
+    async def provider(kind, **kwargs): yield Provider()
+    monkeypatch.setattr(voice_turn, 'mistral_live', provider)
+    monkeypatch.setattr(voice_turn, 'live_voice_allowed', AsyncMock(return_value=True))
+    monkeypatch.setattr(voice_turn.chat_context, 'is_live', AsyncMock(return_value=True))
+    async def events():
+        yield DeltaEvent(text='Eins. Zwei.')
+        yield DoneEvent(conversation_id='c', message_id='m', stopped=False)
+    return events, calls
+
+
+async def test_voice_audio_is_sent_as_whole_samples_across_sentences(monkeypatch, caplog):
+    """The browser plays all sentences as one float32 stream; a partial sample at the end of one
+    sentence must not shift every sample of the next (#232)."""
+    import base64
+    first = [b'\x01\x02\x03', b'\x04\x05\x06\x07\x08\x09']  # two samples and one stray byte
+    second = [b'\x0a\x0b', b'\x0c\x0d\x0e\x0f\x10\x11']
+    events, calls = _two_sentence_turn(monkeypatch, [first, second])
+    caplog.set_level('INFO', logger=voice_turn.__name__)
+    socket = Socket()
+    task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
+    audio = []
+    while (event := await asyncio.wait_for(socket.output.get(), 1))['event'] != 'voice_audio_end':
+        if event['event'] == 'voice_audio':
+            audio.append(base64.b64decode(event['audio']))
+    assert [call.strip() for call in calls] == ['Eins.', 'Zwei.']
+    assert all(chunk and len(chunk) % 4 == 0 for chunk in audio)
+    assert b''.join(audio) == bytes(range(1, 9)) + bytes(range(10, 18))
+    await socket.input.put({'event': 'playback_finished', 'reason': 'completed'})
+    await asyncio.wait_for(task, 1)
+    assert 'voice_turn_end=acknowledged client=completed partial_samples=1' in caplog.text
+
+
+@pytest.mark.parametrize('reason', [None, 'completed', 'trailing_bytes', 'playback_error', 'no_audio', 'audio_failed', 'context_suspended', 'user_stop'])
+async def test_the_acknowledgement_carries_the_browsers_playback_outcome(monkeypatch, caplog, reason):
+    events, _ = _two_sentence_turn(monkeypatch, [[b'\x00' * 4], [b'\x00' * 4]])
+    caplog.set_level('INFO', logger=voice_turn.__name__)
+    socket = Socket()
+    task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
+    while (await asyncio.wait_for(socket.output.get(), 1))['event'] != 'voice_audio_end': pass
+    # An acknowledgement without a reason comes from a browser that still runs the previous build.
+    await socket.input.put({'event': 'playback_finished', **({} if reason is None else {'reason': reason})})
+    assert (await asyncio.wait_for(socket.output.get(), 1))['event'] == 'done'
+    await asyncio.wait_for(task, 1)
+    assert f'voice_turn_end=acknowledged client={reason or "none"} partial_samples=0' in caplog.text
+
+
+@pytest.mark.parametrize('ack', [
+    {'event': 'playback_finished', 'reason': 'Synthetic private text'},
+    {'event': 'playback_finished', 'reason': ['completed']},
+    {'event': 'playback_finished', 'reason': {'code': 'completed'}},
+    {'event': 'playback_finished', 'reason': 'completed', 'detail': 'Synthetic private text'},
+    {'event': 'playback_started'},
+    ['playback_finished'],
+])
+async def test_an_unknown_acknowledgement_is_refused_without_logging_it(monkeypatch, caplog, ack):
+    events, _ = _two_sentence_turn(monkeypatch, [[b'\x00' * 4], [b'\x00' * 4]])
+    caplog.set_level('INFO', logger=voice_turn.__name__)
+    socket = Socket()
+    task = asyncio.create_task(voice_turn.run_voice_turn(socket, events(), 'context'))
+    while (await asyncio.wait_for(socket.output.get(), 1))['event'] != 'voice_audio_end': pass
+    await socket.input.put(ack)
+    with pytest.raises(RuntimeError, match='voice_invalid_ack'):
+        await asyncio.wait_for(task, 1)
+    assert 'voice_turn_end=invalid_ack client=none partial_samples=0' in caplog.text
+    assert 'Synthetic private text' not in caplog.text
