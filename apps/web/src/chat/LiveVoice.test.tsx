@@ -348,8 +348,10 @@ test.each([
   ['one piece ends at once', [250, 0, 250, 250], { playback: 'cut', reason: 'ended_early' }],
   ['every piece plays to its end', [250, 250, 250, 250], { playback: 'complete' }],
   ['every end is reported late', [260, 260, 260, 260], { playback: 'complete' }],
-  // A render callback of 10 ms renders the last frames of each piece one callback ahead of real time.
+  // A render callback renders the last frames of each piece one callback ahead of real time: 10 ms
+  // (480 frames at 48 kHz), or about 21 ms (1,024 frames at 48 kHz) as is plausible on iOS.
   ['each of forty pieces ends one callback early', Array<number>(40).fill(240), { playback: 'complete' }],
+  ['each of forty pieces ends one iOS-sized callback early', Array<number>(40).fill(250 - 1024 / 48), { playback: 'complete' }],
 ] as [string, number[], PlaybackReport][])('quarter-second pieces arriving at playback rate are judged per pending period when %s (#232)', async (_case, plays, expected) => {
   let now = 1000
   spyOn(performance, 'now').mockImplementation(() => now)
