@@ -1,8 +1,8 @@
 # Before publication
 
-As of 2026-11-22. The repository is private and will be made public later. This page records
-the decision on how, what the last check found, and what is left to configure. The ongoing rules
-are in [AGENTS.md](../AGENTS.md), section “Publication and private data”.
+As of 2026-12-03. The repository is public. This page records the decision on how it was
+published, what the last check before the switch found, and the settings checklist. The ongoing
+rules are in [AGENTS.md](../AGENTS.md), section “Publication and private data”.
 
 ## Decision of 2026-11-22
 
@@ -86,6 +86,9 @@ steps and the format of the ignored `mistral.deployment.json` are in
 
 ## Checklist
 
+The repository settings ticked below were verified read-only through the GitHub API on
+3 December 2026. Unticked items were not verified for this update.
+
 **Before the switch, in the repository:**
 
 - [x] `LICENSE` and `NOTICE` (Apache-2.0); README section “License”.
@@ -103,7 +106,7 @@ steps and the format of the ignored `mistral.deployment.json` are in
 
 **Before the switch, in the GitHub settings:**
 
-- [ ] *Actions → General:*
+- [x] *Actions → General:*
   - Require approval for fork pull request workflows from all external contributors.
   - Keep “Workflow permissions” at *Read* (already set).
   - Keep “Allow GitHub Actions to create and approve pull requests” off (already off).
@@ -118,25 +121,25 @@ steps and the format of the ignored `mistral.deployment.json` are in
 
 **The switch:**
 
-- [ ] *General → Danger Zone → Change visibility → Public.* This only looks reversible: clones,
+- [x] *General → Danger Zone → Change visibility → Public.* This only looks reversible: clones,
   forks and third-party caches cannot be recalled.
 
 **Right after the switch:**
 
-- [ ] *Security → Private vulnerability reporting:* turn on. SECURITY.md and the issue form
+- [x] *Security → Private vulnerability reporting:* turn on. SECURITY.md and the issue form
   already point to it.
-- [ ] *Security → Secret scanning* and *Push protection:* turn on, then review the first alerts.
-  Secret scanning also scans the history.
-- [ ] *Security → Dependabot alerts* and *Dependabot security updates:* turn on.
+- [x] *Security → Secret scanning* and *Push protection:* turn on, then review the first alerts.
+  Secret scanning also scans the history. On 3 December 2026 there were no alerts.
+- [x] *Security → Dependabot alerts* and *Dependabot security updates:* turn on.
   `.github/dependabot.yml` already asks for weekly updates of the pinned actions.
 - [ ] Optional: *Code scanning → CodeQL default setup*.
-- [ ] *Rules → Rulesets* for `main`:
+- [x] *Rules → Rulesets* for `main` (ruleset “Protect main”):
   - changes only through pull requests, with 0 required approvals (single owner);
   - required checks as GitHub lists them after a CI run: “bun run check”, “Web tests”,
     “pytest”, “Postgres contract suite” and “Secret scan (gitleaks)” (the job IDs `check`,
     `web-test`, `pytest`, `pg-contract` and `secrets` do not appear there);
   - block force pushes and deletion;
-  - whether administrators may bypass the ruleset is the owner's choice.
+  - nobody may bypass the ruleset (no bypass actors, the owner's choice).
 - [ ] *Insights → Community standards:* check README, LICENSE, CODE_OF_CONDUCT.md,
   CONTRIBUTING.md, SECURITY.md and the templates.
 
