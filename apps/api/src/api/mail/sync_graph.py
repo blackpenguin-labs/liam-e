@@ -70,7 +70,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = True
-        if pending and not await _check_inbox(client, headers, account, changes) and changes.cursor:
+        # Check only once the round has reached its delta link: a stored mail that leaves before the
+        # round returns it may never come back as a removal.
+        if pending and (changes.initial_pending or not await _check_inbox(client, headers, account, changes)) and changes.cursor:
             changes.cursor = INBOX_CHECK_PENDING + changes.cursor
         return changes
 
