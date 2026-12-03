@@ -774,6 +774,14 @@ def test_missing_mistral_access_is_not_an_expired_login(failure, code):
     assert sync._error_code(failure) == code
 
 
+@pytest.mark.parametrize(("failure", "code"), [
+    (sync.netguard.ResolutionFailedError("test-only"), "unreachable"),
+    (sync.netguard.BlockedAddressError("test-only"), "host_not_allowed"),
+], ids=["lookup-failed", "blocked"])
+def test_a_failed_lookup_can_be_retried_but_a_blocked_host_cannot(failure, code):
+    assert sync._error_code(failure) == code
+
+
 # Bodies stored by an older text extraction are re-read in place: same row, new text, insight dropped.
 def stored(id, uid, *, version=0, body="", rfc="", thread="t1", validity=None):
     from db.models.mail_message import MailMessage

@@ -45,6 +45,9 @@ def _error_code(error: Exception) -> str:
         return "auth_expired"
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
         return "auth_expired"
+    # A lookup that failed may pass on a retry; a host outside the allowlist or a non-public answer will not.
+    if isinstance(error, netguard.ResolutionFailedError):
+        return "unreachable"
     if isinstance(error, (transport.MailHostNotAllowedError, netguard.BlockedAddressError)):
         return "host_not_allowed"
     if isinstance(error, (OSError, TimeoutError, imaplib.IMAP4.abort, httpx.TimeoutException, httpx.ConnectError)):

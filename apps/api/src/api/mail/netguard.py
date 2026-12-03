@@ -26,6 +26,10 @@ class BlockedAddressError(ValueError):
     """The destination cannot safely be used for an outbound request."""
 
 
+class ResolutionFailedError(BlockedAddressError):
+    """The name lookup failed; unlike a non-public answer, a later lookup may succeed."""
+
+
 def is_public_ip(address: str) -> bool:
     """Accept only globally routable unicast addresses, including mapped IPv4."""
     if "%" in address:
@@ -63,7 +67,9 @@ async def resolve_public(host: str) -> list[str]:
         answers = await asyncio.get_running_loop().getaddrinfo(
             host, None, type=socket.SOCK_STREAM,
         )
-    except (OSError, UnicodeError, ValueError) as exc:
+    except OSError as exc:
+        raise ResolutionFailedError("Destination resolution failed") from exc
+    except (UnicodeError, ValueError) as exc:
         raise BlockedAddressError("Destination resolution failed") from exc
     return _public_addresses(answers)
 
@@ -72,7 +78,9 @@ def resolve_public_blocking(host: str) -> list[str]:
     """Blocking sibling of :func:`resolve_public` for worker threads; the same rules apply."""
     try:
         answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError, ValueError) as exc:
+    except OSError as exc:
+        raise ResolutionFailedError("Destination resolution failed") from exc
+    except (UnicodeError, ValueError) as exc:
         raise BlockedAddressError("Destination resolution failed") from exc
     return _public_addresses(answers)
 
