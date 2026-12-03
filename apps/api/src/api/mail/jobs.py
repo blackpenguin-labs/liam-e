@@ -33,6 +33,26 @@ class JobDeferred(Exception):
         self.payload = payload
 
 
+class JobFailed(Exception):
+    """A handler ran but did not do its work; ``code`` is recorded on the job.
+
+    ``retry`` says whether another run can help (a passing provider or network failure) or not
+    (the owner has to reconnect the account or fix the configuration).
+    """
+
+    def __init__(self, code: str, *, retry: bool):
+        super().__init__(code)
+        self.code = code
+        self.retry = retry
+
+
+# Sync errors another run cannot fix: the owner has to sign in again or change the configuration.
+_SYNC_FINAL_ERRORS = frozenset({
+    "auth_expired", "secret_not_found", "secret_access_denied", "mistral_not_configured", "host_not_allowed",
+})
+_MAX_ATTEMPTS = 3
+
+
 def register_handler(kind: str, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
     _handlers[kind] = handler
 
@@ -51,7 +71,10 @@ async def enqueue_insights(account_id: str) -> bool:
 
 async def _sync(payload: dict[str, Any]) -> None:
     result = await sync.sync_account(payload["account_id"])
-    if result.status == "ok" and (result.new_message_ids or result.refresh_insights):
+    if result.status != "ok":
+        code = result.error_code or "provider_error"
+        raise JobFailed(code, retry=code not in _SYNC_FINAL_ERRORS)
+    if result.new_message_ids or result.refresh_insights:
         await enqueue_insights(payload["account_id"])
 
 
@@ -145,8 +168,11 @@ async def run_once(now: datetime | None = None) -> bool:
             await _handlers[job.kind](payload)
     except JobDeferred as deferred:
         applied = await mail_job.defer(job.id, attempt, run_after=max(deferred.until, now), payload=deferred.payload)
+    except JobFailed as failed:
+        retry_at = now + timedelta(seconds=30 * attempt) if failed.retry and attempt < _MAX_ATTEMPTS else None
+        applied = await mail_job.fail(job.id, attempt, failed.code, retry_at=retry_at)
     except Exception as error:
-        retry_at = None if isinstance(error, LookupError) or attempt >= 3 else now + timedelta(seconds=30 * attempt)
+        retry_at = None if isinstance(error, LookupError) or attempt >= _MAX_ATTEMPTS else now + timedelta(seconds=30 * attempt)
         applied = await mail_job.fail(job.id, attempt, type(error).__name__, retry_at=retry_at)
     else:
         applied = await mail_job.finish(job.id, attempt)

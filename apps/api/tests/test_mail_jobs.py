@@ -6,6 +6,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
 
 from api.mail import jobs
+from api.mail.sync_types import SyncResult
 from api.lifespan.startup import mail_worker
 
 
@@ -82,6 +83,62 @@ async def test_job_for_deleted_account_fails_without_retry(fake_store):
     await jobs.enqueue_sync("missing")
     assert await jobs.run_once(datetime.now(timezone.utc) + timedelta(seconds=1))
     assert next(iter(fake_store.jobs.values())).status == "failed"
+
+
+def sync_returns(monkeypatch, *results):
+    """Make each sync run return the next result; record the accounts it ran for."""
+    calls = []
+    async def sync_account(account_id):
+        calls.append(account_id)
+        return results[min(len(calls), len(results)) - 1]
+    monkeypatch.setattr(jobs.sync, "sync_account", sync_account)
+    return calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code", ["unreachable", "provider_error"])
+async def test_failed_sync_poll_retries_then_fails_for_good(fake_store, monkeypatch, code):
+    row = account(fake_store, "retry")
+    calls = sync_returns(monkeypatch, SyncResult("error", 0, "", code))
+    await jobs.enqueue_sync(row.id)
+    job = next(iter(fake_store.jobs.values()))
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    for attempt in range(1, 4):
+        assert await jobs.run_once(now)
+        assert job.last_error == code
+        if attempt < 3:
+            assert job.status == "queued"
+            assert job.run_after == now + timedelta(seconds=30 * attempt)
+            now = job.run_after
+    assert job.status == "failed"
+    assert calls == [row.id] * 3
+
+
+@pytest.mark.anyio
+async def test_failed_sync_poll_succeeds_on_retry(fake_store, monkeypatch):
+    row = account(fake_store, "flaky")
+    sync_returns(monkeypatch, SyncResult("error", 0, "", "unreachable"), SyncResult("ok", 1, "", "", ["m1"]))
+    await jobs.enqueue_sync(row.id)
+    job = next(iter(fake_store.jobs.values()))
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert await jobs.run_once(now)
+    assert job.status == "queued"
+    assert await jobs.run_once(job.run_after)
+    assert job.status == "done"
+    assert [j.kind for j in fake_store.jobs.values()] == ["sync", "insights"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code", ["auth_expired", "secret_not_found", "secret_access_denied", "mistral_not_configured", "host_not_allowed"])
+async def test_failed_sync_poll_that_needs_the_owner_is_not_retried(fake_store, monkeypatch, code):
+    row = account(fake_store, "owner")
+    calls = sync_returns(monkeypatch, SyncResult("error", 0, "", code))
+    await jobs.enqueue_sync(row.id)
+    job = next(iter(fake_store.jobs.values()))
+    assert await jobs.run_once(datetime.now(timezone.utc) + timedelta(seconds=1))
+    assert (job.status, job.last_error) == ("failed", code)
+    assert calls == [row.id]
+    assert [j.kind for j in fake_store.jobs.values()] == ["sync"]
 
 
 @pytest.mark.anyio

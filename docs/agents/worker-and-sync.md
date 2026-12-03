@@ -9,7 +9,10 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 active accounts; recently synced accounts and accounts whose last error was `auth_expired` are
 skipped. Manual sync and the OAuth callback after reconnection enqueue these accounts too; the
 worker must be running to execute them. `MAIL_SYNC_STALE_MINUTES` (default `10`) determines
-when a locked job is stale. After a successful sync with new mails, an insight job is enqueued
+when a locked job is stale. A sync that ends with an error fails its job instead of finishing it: connection and
+provider errors run again after 30 and then 60 seconds (three attempts in all), while `auth_expired`,
+a missing or unreadable workspace secret, missing Mistral access and a mail host outside the
+allowlist fail at once, because only the owner can fix them. The job records the sync error code. After a successful sync with new mails, an insight job is enqueued
 to fill in missing summaries. The worker uses the saved language, or the last confirmed browser hint in browser mode;
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its

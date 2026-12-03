@@ -213,11 +213,14 @@ async def test_sync_job_enqueues_insights_after_new_mail(monkeypatch):
     monkeypatch.setattr(jobs, "enqueue_insights", enqueue)
     await jobs._sync({"account_id": "a1"})
     enqueue.assert_awaited_once_with("a1")
-    for result in [SyncResult("error", 0, "", "error", ["m1"]), SyncResult("ok", 0, "", "")]:
-        sync.return_value = result
-        enqueue.reset_mock()
+    sync.return_value = SyncResult("error", 0, "", "provider_error", ["m1"])
+    enqueue.reset_mock()
+    with pytest.raises(jobs.JobFailed):
         await jobs._sync({"account_id": "a1"})
-        enqueue.assert_not_awaited()
+    enqueue.assert_not_awaited()
+    sync.return_value = SyncResult("ok", 0, "", "")
+    await jobs._sync({"account_id": "a1"})
+    enqueue.assert_not_awaited()
 
 
 @pytest.fixture
