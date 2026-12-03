@@ -59,10 +59,12 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         except _ResetRequired:
             if not cursor:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
-        # Start over without dropping stored mail; only a complete listing proves which are gone.
-        present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
+        # Start over without dropping stored mail. The fresh delta starts first: a mail that leaves after
+        # its baseline comes back later as a removal, and a complete listing taken after it proves which
+        # stored mail had already left.
         changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
         changes.full_rebuild = False
+        present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
         if present is not None:
             seen = present | {row["provider_uid"] for row in changes.upserts}
             known = await message_access.known_uids(account.id, "INBOX")

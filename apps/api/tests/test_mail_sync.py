@@ -304,6 +304,43 @@ async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
 
 
 @pytest.mark.anyio
+async def test_graph_reset_reports_a_mail_that_leaves_the_inbox_while_it_restarts(monkeypatch):
+    """The mail leaves right after the restart's first request; one of the two sources must see it."""
+    await token_setup(monkeypatch, sync_graph)
+    inbox = ["a", "moving"]
+    clock = {"tick": 0.0, "baseline": None, "removed": None}
+    order = []
+    def graph(request):
+        clock["tick"] += 1
+        url, path = str(request.url), request.url.path
+        if url == STORED_LINK:
+            return GONE
+        if path.endswith("/inbox/messages/delta"):
+            clock["baseline"] = clock["tick"]
+            order.append("delta")
+            answer = {"value": [{"id": uid, "subject": uid} for uid in inbox], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/fresh-delta"}
+        elif path.endswith("/inbox/messages"):
+            order.append("listing")
+            answer = {"value": [{"id": uid} for uid in inbox]}
+        else:
+            # Later rounds report what changed after the baseline.
+            gone = clock["removed"] is not None and clock["removed"] > clock["baseline"]
+            answer = {"value": [{"id": "moving", "@removed": {}}] if gone else [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/next-delta"}
+        if clock["removed"] is None:
+            inbox.remove("moving")
+            clock["removed"] = clock["tick"] + 0.5
+        return httpx.Response(200, json=answer)
+    mock_client(monkeypatch, sync_graph, graph)
+    monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={"a": "local-a", "moving": "local-moving"}))
+    owner = account("microsoft", "oauth2")
+    first = await sync_graph.fetch_changes(owner, cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
+    second = await sync_graph.fetch_changes(owner, cursor=first.cursor, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert order == ["delta", "listing"]
+    assert "moving" in set(first.moved_out) | set(second.moved_out)
+    assert "a" not in set(first.moved_out) | set(second.moved_out)
+
+
+@pytest.mark.anyio
 async def test_graph_reset_keeps_every_row_when_the_listing_does_not_finish(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 2)
