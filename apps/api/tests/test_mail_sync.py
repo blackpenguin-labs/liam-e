@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -243,26 +244,31 @@ FRESH_LINK = "https://graph.microsoft.com/v1.0/fresh-delta"
 NEXT_LINK = "https://graph.microsoft.com/v1.0/next-delta"
 
 
-def graph_reset(monkeypatch, reset, listing_pages, *, known=("a", "b", "gone")):
-    """Graph answers the stored link with ``reset``; the inbox listing has ``listing_pages`` of ids.
+def checked_id(request):
+    """The id of a single-message inbox check, or None for any other Graph request."""
+    head, _, uid = request.url.path.rpartition("/")
+    return uid if head.endswith("/mailFolders/inbox/messages") and uid != "delta" else None
 
-    Later rounds on the new delta link report no changes.
+
+def graph_reset(monkeypatch, reset, inbox, *, known=("a", "b", "gone"), answers=None):
+    """Graph answers the stored link with ``reset``; ``inbox`` holds the ids Graph keeps in the inbox.
+
+    The restarted round returns "a" and "new"; later rounds on the new delta link report no changes.
+    ``answers`` overrides the reply to single-message checks by id.
     """
     requests = []
     def graph(request):
         requests.append(request)
-        path = request.url.path
         if str(request.url) == STORED_LINK:
             return reset
         if str(request.url) in (FRESH_LINK, NEXT_LINK):
             return httpx.Response(200, json={"value": [], "@odata.deltaLink": NEXT_LINK})
-        if path.endswith("/inbox/messages"):
-            page = int(request.url.params.get("page", "0"))
-            body = {"value": [{"id": uid} for uid in listing_pages[page]]}
-            if page + 1 < len(listing_pages):
-                body["@odata.nextLink"] = f"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?page={page + 1}"
-            return httpx.Response(200, json=body)
-        assert path.endswith("/inbox/messages/delta") and "$select" in request.url.params
+        uid = checked_id(request)
+        if uid is not None:
+            if answers and uid in answers:
+                return answers[uid]
+            return httpx.Response(200, json={"id": uid}) if uid in inbox else httpx.Response(404)
+        assert request.url.path.endswith("/inbox/messages/delta") and "$select" in request.url.params
         return httpx.Response(200, json={"value": [{"id": "a", "subject": "A"}, {"id": "new", "subject": "N"}],
                                          "@odata.deltaLink": FRESH_LINK})
     mock_client(monkeypatch, sync_graph, graph)
@@ -271,20 +277,29 @@ def graph_reset(monkeypatch, reset, listing_pages, *, known=("a", "b", "gone")):
     return requests
 
 
+def checks(requests):
+    return [uid for uid in map(checked_id, requests) if uid is not None]
+
+
 GONE = httpx.Response(410, headers={"Location": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken="})
 EXPIRED = httpx.Response(400, json={"error": {"code": "syncStateNotFound", "message": "test-only"}})
 
 
+async def poll(cursor, *, limit=10):
+    return await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=cursor, folders=["INBOX"], limit=limit, max_body_chars=100)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("reset", [GONE, EXPIRED], ids=["gone", "expired"])
-async def test_graph_reset_restarts_the_delta_and_archives_only_proven_absent_mail(monkeypatch, reset):
+async def test_graph_reset_restarts_the_delta_and_moves_out_only_mail_graph_no_longer_has(monkeypatch, reset):
     await token_setup(monkeypatch, sync_graph)
-    graph_reset(monkeypatch, reset, [["a"], ["b"]])
-    changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
+    requests = graph_reset(monkeypatch, reset, {"a", "b", "new"})
+    changes = await poll(STORED_LINK)
     assert not changes.full_rebuild
     assert changes.cursor == FRESH_LINK
     assert [row["provider_uid"] for row in changes.upserts] == ["a", "new"]
     assert changes.moved_out == ["gone"]
+    assert sorted(checks(requests)) == ["b", "gone"]
 
 
 async def graph_owner_after_reset(fake_store, monkeypatch):
@@ -315,7 +330,7 @@ def folders(store):
 @pytest.mark.anyio
 async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
     owner = await graph_owner_after_reset(fake_store, monkeypatch)
-    graph_reset(monkeypatch, GONE, [["a", "b"]], known=None)
+    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, known=None)
     result = await sync.sync_account(owner.id)
     assert (result.status, result.error_code) == ("ok", "")
     assert fake_store.states[owner.id].cursor == FRESH_LINK
@@ -323,23 +338,21 @@ async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
 
 
 @pytest.mark.anyio
-async def test_graph_sync_finishes_the_inbox_check_on_a_later_poll(monkeypatch, fake_store):
+async def test_graph_sync_finishes_the_inbox_check_over_later_polls(monkeypatch, fake_store):
     owner = await graph_owner_after_reset(fake_store, monkeypatch)
-    monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 1)
-    pages = [["a"], ["b"]]
-    graph_reset(monkeypatch, GONE, pages, known=None)
-    assert (await sync.sync_account(owner.id)).status == "ok"
-    assert fake_store.states[owner.id].cursor == sync_graph.INBOX_CHECK_PENDING + FRESH_LINK
-    assert folders(fake_store)["gone"] == "INBOX"
-    pages[:] = [["a", "b", "new"]]
-    assert (await sync.sync_account(owner.id)).status == "ok"
-    assert fake_store.states[owner.id].cursor == NEXT_LINK
+    monkeypatch.setattr(sync_graph, "INBOX_CHECKS_PER_POLL", 1)
+    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, known=None)
+    cursors = []
+    for _ in range(3):
+        assert (await sync.sync_account(owner.id)).status == "ok"
+        cursors.append(fake_store.states[owner.id].cursor)
+    assert cursors == [f"{sync_graph.INBOX_CHECK}b|{FRESH_LINK}", f"{sync_graph.INBOX_CHECK}gone|{NEXT_LINK}", NEXT_LINK]
     assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}
 
 
 @pytest.mark.anyio
 async def test_graph_reset_reports_a_mail_that_leaves_the_inbox_while_it_restarts(monkeypatch):
-    """The mail leaves right after the restart's first request; one of the two sources must see it."""
+    """The mail leaves right after the restart's first request; the round or a later check must see it."""
     await token_setup(monkeypatch, sync_graph)
     inbox = ["a", "moving"]
     clock = {"tick": 0.0, "baseline": None, "removed": None}
@@ -349,82 +362,96 @@ async def test_graph_reset_reports_a_mail_that_leaves_the_inbox_while_it_restart
         url, path = str(request.url), request.url.path
         if url == STORED_LINK:
             return GONE
+        uid = checked_id(request)
+        if uid is not None:
+            order.append("check")
+            return httpx.Response(200, json={"id": uid}) if uid in inbox else httpx.Response(404)
         if path.endswith("/inbox/messages/delta"):
             clock["baseline"] = clock["tick"]
             order.append("delta")
-            answer = {"value": [{"id": uid, "subject": uid} for uid in inbox], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/fresh-delta"}
-        elif path.endswith("/inbox/messages"):
-            order.append("listing")
-            answer = {"value": [{"id": uid} for uid in inbox]}
+            answer = {"value": [{"id": uid, "subject": uid} for uid in inbox], "@odata.deltaLink": FRESH_LINK}
         else:
             # Later rounds report what changed after the baseline.
             gone = clock["removed"] is not None and clock["removed"] > clock["baseline"]
-            answer = {"value": [{"id": "moving", "@removed": {}}] if gone else [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/next-delta"}
+            answer = {"value": [{"id": "moving", "@removed": {}}] if gone else [], "@odata.deltaLink": NEXT_LINK}
         if clock["removed"] is None:
             inbox.remove("moving")
             clock["removed"] = clock["tick"] + 0.5
         return httpx.Response(200, json=answer)
     mock_client(monkeypatch, sync_graph, graph)
     monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={"a": "local-a", "moving": "local-moving"}))
-    owner = account("microsoft", "oauth2")
-    first = await sync_graph.fetch_changes(owner, cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
-    second = await sync_graph.fetch_changes(owner, cursor=first.cursor, folders=["INBOX"], limit=10, max_body_chars=100)
-    assert order == ["delta", "listing"]
+    first = await poll(STORED_LINK)
+    second = await poll(first.cursor)
+    assert order[0] == "delta"
     assert "moving" in set(first.moved_out) | set(second.moved_out)
     assert "a" not in set(first.moved_out) | set(second.moved_out)
 
 
 @pytest.mark.anyio
-async def test_graph_reset_keeps_the_inbox_check_pending_until_a_listing_finishes(monkeypatch):
+async def test_graph_reset_checks_stored_mail_in_bounded_steps_until_done(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
-    monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 2)
-    pages = [["a"], ["b"], ["c"]]
-    requests = graph_reset(monkeypatch, GONE, pages)
-    owner = account("microsoft", "oauth2")
-    listings = lambda: sum(r.url.path.endswith("/inbox/messages") for r in requests)
-    polls = []
-    cursor = STORED_LINK
-    for _ in range(2):
-        polls.append(await sync_graph.fetch_changes(owner, cursor=cursor, folders=["INBOX"], limit=10, max_body_chars=100))
-        cursor = polls[-1].cursor
-    assert [(poll.moved_out, poll.full_rebuild) for poll in polls] == [([], False), ([], False)]
-    assert cursor == sync_graph.INBOX_CHECK_PENDING + NEXT_LINK
-    assert listings() == 4
-    del pages[2]
-    done = await sync_graph.fetch_changes(owner, cursor=cursor, folders=["INBOX"], limit=10, max_body_chars=100)
-    assert (done.moved_out, done.cursor) == (["gone"], NEXT_LINK)
-    assert listings() == 6
-    later = await sync_graph.fetch_changes(owner, cursor=done.cursor, folders=["INBOX"], limit=10, max_body_chars=100)
-    assert (later.moved_out, later.cursor) == ([], NEXT_LINK)
-    assert listings() == 6
+    monkeypatch.setattr(sync_graph, "INBOX_CHECKS_PER_POLL", 2)
+    requests = graph_reset(monkeypatch, GONE, {"a", "b", "c", "d", "new"}, known=("a", "b", "c", "d", "gone"))
+    cursor, results, per_poll = STORED_LINK, [], []
+    for _ in range(3):
+        before = len(checks(requests))
+        changes = await poll(cursor)
+        cursor = changes.cursor
+        results.append((changes.moved_out, cursor))
+        per_poll.append(len(checks(requests)) - before)
+    assert results == [([], f"{sync_graph.INBOX_CHECK}c|{FRESH_LINK}"), (["gone"], NEXT_LINK), ([], NEXT_LINK)]
+    assert per_poll == [2, 2, 0]
+    assert checks(requests) == ["b", "c", "d", "gone"]
 
 
 @pytest.mark.anyio
 async def test_graph_reset_checks_the_inbox_after_the_round_reaches_its_delta_link(monkeypatch):
     """A stored mail leaves while the restarted round still pages; the round never returns it."""
     await token_setup(monkeypatch, sync_graph)
-    inbox = ["a", "b", "late"]
+    inbox = {"a", "b", "late"}
     page_two = "https://graph.microsoft.com/v1.0/delta-page-2"
-    listings = []
+    checked = []
     def graph(request):
         url, path = str(request.url), request.url.path
         if url == STORED_LINK:
             return GONE
+        uid = checked_id(request)
+        if uid is not None:
+            checked.append(uid)
+            return httpx.Response(200, json={"id": uid}) if uid in inbox else httpx.Response(404)
         if path.endswith("/inbox/messages/delta"):
             return httpx.Response(200, json={"value": [{"id": "a", "subject": "A"}], "@odata.nextLink": page_two})
-        if url == page_two:
-            return httpx.Response(200, json={"value": [{"id": "b", "subject": "B"}], "@odata.deltaLink": NEXT_LINK})
-        assert path.endswith("/inbox/messages")
-        listings.append(list(inbox))
-        return httpx.Response(200, json={"value": [{"id": uid} for uid in inbox]})
+        assert url == page_two
+        return httpx.Response(200, json={"value": [{"id": "b", "subject": "B"}], "@odata.deltaLink": NEXT_LINK})
     mock_client(monkeypatch, sync_graph, graph)
     monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={uid: f"local-{uid}" for uid in ("a", "b", "late")}))
-    owner = account("microsoft", "oauth2")
-    first = await sync_graph.fetch_changes(owner, cursor=STORED_LINK, folders=["INBOX"], limit=1, max_body_chars=100)
-    assert (first.moved_out, first.cursor, listings) == ([], sync_graph.INBOX_CHECK_PENDING + page_two, [])
+    first = await poll(STORED_LINK, limit=1)
+    assert (first.moved_out, first.cursor, checked) == ([], f"{sync_graph.INBOX_CHECK}|{page_two}", [])
     inbox.remove("late")
-    second = await sync_graph.fetch_changes(owner, cursor=first.cursor, folders=["INBOX"], limit=1, max_body_chars=100)
-    assert (second.moved_out, second.cursor, listings) == (["late"], NEXT_LINK, [["a", "b"]])
+    second = await poll(first.cursor, limit=1)
+    assert (second.moved_out, second.cursor, sorted(checked)) == (["late"], NEXT_LINK, ["a", "late"])
+
+
+@pytest.mark.anyio
+async def test_graph_inbox_check_keeps_mail_that_graph_cannot_look_up(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    graph_reset(monkeypatch, GONE, {"a", "new"}, answers={"b": httpx.Response(400, json={"error": {"code": "ErrorInvalidIdMalformed"}})})
+    changes = await poll(STORED_LINK)
+    assert (changes.moved_out, changes.cursor) == (["gone"], FRESH_LINK)
+
+
+@pytest.mark.anyio
+async def test_graph_inbox_check_fails_the_poll_when_graph_does_not_answer(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers={"gone": httpx.Response(503)})
+    with pytest.raises(httpx.HTTPStatusError):
+        await poll(STORED_LINK)
+
+
+def test_graph_inbox_check_cursor_keeps_ids_with_separators():
+    cursor = f"{sync_graph.INBOX_CHECK}{quote('x|y/z=', safe='')}|{NEXT_LINK}"
+    assert sync_graph._split_cursor(cursor) == ("x|y/z=", NEXT_LINK)
+    assert sync_graph._split_cursor(NEXT_LINK) == (None, NEXT_LINK)
 
 
 @pytest.mark.anyio
@@ -435,7 +462,7 @@ async def test_graph_reset_checks_the_inbox_after_the_round_reaches_its_delta_li
 ], ids=["other-code", "no-json", "server"])
 async def test_graph_other_errors_on_the_stored_link_are_not_a_reset(monkeypatch, answer):
     await token_setup(monkeypatch, sync_graph)
-    requests = graph_reset(monkeypatch, answer, [["a"]])
+    requests = graph_reset(monkeypatch, answer, {"a"})
     with pytest.raises(httpx.HTTPStatusError):
         await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
     assert len(requests) == 1

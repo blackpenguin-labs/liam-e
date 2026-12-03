@@ -36,21 +36,21 @@ discarded if the text changes or remains empty. If the provider no longer knows 
 returns it under a different message ID, the old text remains and only the version increases.
 IMAP rereads (text and HTML) read only rows of the live mailbox generation (UIDVALIDITY); a row of
 another or an unknown generation keeps its stored text and is asked for again later.
-
-When Microsoft Graph rejects the stored delta or next link (`410 Gone`, or an error code such as
-`syncStateNotFound`), the sync starts a fresh delta enumeration and keeps the stored mail. It moves
-a stored INBOX mail to the archive only when a complete listing of the inbox's ids shows that the
-mail is gone. Until then the stored cursor carries the prefix `inbox-check|`. The listing runs only
-in a poll whose delta round has reached its delta link, after that round, so a mail that leaves
-later comes back as a removal in the next round. A listing stops after 40 pages of 1000 ids and
-then moves nothing; the prefix stays, and every later poll repeats the listing after its delta
-round until one completes. An inbox with more than 40,000 mails therefore repeats it on every poll.
 A mail that cannot currently be read (server error, rate limit, connection loss) is retried
 later; the others still count. Its wait doubles per failure, from one hour to one day (remembered
 in the API process, forgotten on restart), so a few unreadable mails do not hold up the others.
 A summary is stored only while the mail still has the text read by the model; new text and
 discarding the old summary occur in one transaction. A reread error leaves the sync itself
 successful.
+
+When Microsoft Graph rejects the stored delta or next link (`410 Gone`, or an error code such as
+`syncStateNotFound`), the sync starts a fresh delta enumeration and keeps the stored mail. Once that
+round has reached its delta link, the sync checks the stored INBOX mails one by one against Graph's
+inbox, at most 200 per poll and four at a time, and moves to the archive those Graph answers with
+`404`. Mail the same poll has just returned needs no check, and an id Graph rejects as unreadable
+(`400`) keeps its row. Until every stored mail has been checked, the stored cursor starts with
+`inbox-check:<last checked id>|`, so each poll continues where the last one stopped. A mail that
+leaves after its check comes back as a removal in a later delta round.
 
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for

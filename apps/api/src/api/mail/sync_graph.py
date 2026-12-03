@@ -1,9 +1,10 @@
 """Parse Microsoft Graph messages."""
 
+import asyncio
 import json
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from db.accessors import mail_message as message_access
@@ -27,13 +28,12 @@ _DELTA_START = "/me/mailFolders/inbox/messages/delta"
 _DELTA_SELECT = "id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,body,hasAttachments,isRead,internetMessageId,internetMessageHeaders,flag"
 # Error codes with which Graph rejects a delta or next link it no longer knows.
 _RESET_CODES = frozenset({"syncStateNotFound", "resyncRequired"})
-# After a reset, a listing of the inbox's ids proves which stored mails are gone; it stops after
-# this many pages and then proves nothing.
-RESET_LISTING_PAGES = 40
-_RESET_LISTING_TOP = 1000
-# A stored cursor with this prefix still owes that inbox check; each poll retries it until a listing
-# completes, because later delta rounds never report what left before the reset.
-INBOX_CHECK_PENDING = "inbox-check|"
+# After a reset, later delta rounds never report a stored mail that left before the new round.
+# The sync therefore checks the stored INBOX mails one by one, this many per poll; a cursor
+# "inbox-check:<last checked id>|<Graph link>" says where the next poll continues.
+INBOX_CHECK = "inbox-check:"
+INBOX_CHECKS_PER_POLL = 200
+_INBOX_CHECK_CONCURRENCY = 4
 
 
 class _ResetRequired(Exception):
@@ -56,36 +56,62 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
-    pending = cursor.startswith(INBOX_CHECK_PENDING)
-    link = cursor.removeprefix(INBOX_CHECK_PENDING)
+    checked_up_to, link = _split_cursor(cursor)
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
         except _ResetRequired:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
-            # Start over without dropping stored mail. The fresh delta starts first: a mail that leaves
-            # after its baseline comes back later as a removal, and a complete listing taken after it
-            # proves which stored mail had already left.
+            # Start over without dropping stored mail; the inbox check below finds what already left.
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
-            pending = True
+            checked_up_to = ""
         # Check only once the round has reached its delta link: a stored mail that leaves before the
-        # round returns it may never come back as a removal.
-        if pending and (changes.initial_pending or not await _check_inbox(client, headers, account, changes)) and changes.cursor:
-            changes.cursor = INBOX_CHECK_PENDING + changes.cursor
+        # round returns it may never come back as a removal, and one that leaves after a check does.
+        if checked_up_to is not None and not changes.initial_pending:
+            checked_up_to = await _check_inbox(client, headers, account, changes, after=checked_up_to)
+        if checked_up_to is not None and changes.cursor:
+            changes.cursor = f"{INBOX_CHECK}{quote(checked_up_to, safe='')}|{changes.cursor}"
         return changes
 
 
-async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges) -> bool:
-    """Move out stored INBOX mail that a complete listing no longer shows; False if it did not finish."""
-    present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
-    if present is None:
-        return False
-    seen = present | {row["provider_uid"] for row in changes.upserts}
-    known = await message_access.known_uids(account.id, "INBOX")
-    changes.moved_out = sorted(set(changes.moved_out) | (set(known) - seen))
-    return True
+def _split_cursor(cursor: str) -> tuple[str | None, str]:
+    """Return where an owed inbox check continues (None when nothing is owed) and the Graph link."""
+    if not cursor.startswith(INBOX_CHECK):
+        return None, cursor
+    checked_up_to, _, link = cursor.removeprefix(INBOX_CHECK).partition("|")
+    return unquote(checked_up_to), link
+
+
+async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges, *, after: str) -> str | None:
+    """Check the next stored INBOX mails after ``after`` and move out those Graph no longer has there.
+
+    Returns the last checked id while stored mails remain, or None once every one has been checked.
+    """
+    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
+    waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > after and uid not in settled)
+    batch = waiting[:INBOX_CHECKS_PER_POLL]
+    gate = asyncio.Semaphore(_INBOX_CHECK_CONCURRENCY)
+
+    async def still_there(uid: str) -> bool:
+        async with gate:
+            response = await client.get(f"/me/mailFolders/inbox/messages/{quote(uid, safe='')}", params={"$select": "id"},
+                                        headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
+        if response.status_code == 404:
+            return False
+        if response.status_code == 400:
+            return True  # An id Graph cannot read proves nothing; keep the stored mail.
+        response.raise_for_status()
+        return response.json().get("id") == uid
+
+    answers = await asyncio.gather(*(still_there(uid) for uid in batch), return_exceptions=True)
+    for answer in answers:
+        if isinstance(answer, BaseException):
+            raise answer
+    gone = {uid for uid, there in zip(batch, answers) if not there}
+    changes.moved_out = sorted(set(changes.moved_out) | gone)
+    return batch[-1] if len(waiting) > len(batch) else None
 
 
 async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:
@@ -123,24 +149,6 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
     changes.upserts = [item for item in latest.values() if item is not None]
     changes.moved_out = [uid for uid, item in latest.items() if item is None]
     return changes
-
-
-async def _inbox_ids(client: httpx.AsyncClient, headers: dict[str, str]) -> set[str] | None:
-    """Every message id in the inbox, or None when the listing does not finish within its bound."""
-    ids: set[str] = set()
-    url = "/me/mailFolders/inbox/messages"
-    params: dict[str, str] | None = {"$select": "id", "$top": str(_RESET_LISTING_TOP)}
-    for _ in range(RESET_LISTING_PAGES):
-        response = await client.get(url, params=params, headers=headers, follow_redirects=False)
-        response.raise_for_status()
-        page = response.json()
-        ids.update(item["id"] for item in page.get("value", []) if item.get("id"))
-        url, params = page.get("@odata.nextLink", ""), None
-        if not url:
-            return ids
-        if not _safe_delta_url(url):
-            raise ValueError("Invalid Graph next link")
-    return None
 
 
 async def confirm_inbox(account: MailAccount, uids) -> set[str]:
