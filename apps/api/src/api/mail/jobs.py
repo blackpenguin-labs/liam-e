@@ -154,6 +154,11 @@ register_handler(mail_job.VERIFIED_INSIGHTS, _insights)
 register_handler("insights", _insights)
 
 
+def _retry_at(claimed_at: datetime, attempt: int) -> datetime:
+    """Wait 30 s per attempt, counted from the failure so a slow run does not use up the delay."""
+    return max(claimed_at, datetime.now(timezone.utc)) + timedelta(seconds=30 * attempt)
+
+
 async def run_once(now: datetime | None = None) -> bool:
     now = now or datetime.now(timezone.utc)
     job = await mail_job.claim_next(now, stale_after=timedelta(minutes=mail_env.mail_sync_stale_minutes))
@@ -169,10 +174,10 @@ async def run_once(now: datetime | None = None) -> bool:
     except JobDeferred as deferred:
         applied = await mail_job.defer(job.id, attempt, run_after=max(deferred.until, now), payload=deferred.payload)
     except JobFailed as failed:
-        retry_at = now + timedelta(seconds=30 * attempt) if failed.retry and attempt < _MAX_ATTEMPTS else None
+        retry_at = _retry_at(now, attempt) if failed.retry and attempt < _MAX_ATTEMPTS else None
         applied = await mail_job.fail(job.id, attempt, failed.code, retry_at=retry_at)
     except Exception as error:
-        retry_at = None if isinstance(error, LookupError) or attempt >= _MAX_ATTEMPTS else now + timedelta(seconds=30 * attempt)
+        retry_at = None if isinstance(error, LookupError) or attempt >= _MAX_ATTEMPTS else _retry_at(now, attempt)
         applied = await mail_job.fail(job.id, attempt, type(error).__name__, retry_at=retry_at)
     else:
         applied = await mail_job.finish(job.id, attempt)

@@ -79,6 +79,22 @@ async def test_run_once_retries_then_fails_for_good(fake_store):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("failure", [jobs.JobFailed("unreachable", retry=True), ValueError("test-only")], ids=["sync", "error"])
+async def test_retry_waits_from_the_failure_not_the_claim(fake_store, failure):
+    failed_at = []
+    async def handler(payload):
+        failed_at.append(datetime.now(timezone.utc))
+        raise failure
+    jobs.register_handler("slow", handler)
+    job = await fake_store.enqueue("slow", {}, dedupe_key="slow")
+    claimed = datetime.now(timezone.utc) - timedelta(minutes=2)
+    job.run_after = claimed
+    assert await jobs.run_once(claimed)
+    assert job.status == "queued"
+    assert job.run_after >= failed_at[0] + timedelta(seconds=30)
+
+
+@pytest.mark.anyio
 async def test_job_for_deleted_account_fails_without_retry(fake_store):
     await jobs.enqueue_sync("missing")
     assert await jobs.run_once(datetime.now(timezone.utc) + timedelta(seconds=1))
