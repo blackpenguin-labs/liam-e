@@ -49,8 +49,10 @@ round has reached its delta link, the sync checks the stored INBOX mails one by 
 inbox, at most 200 per poll and four at a time, and moves to the archive those Graph answers with
 `404`. Mail the same poll has just returned needs no check, and an id Graph rejects as unreadable
 (`400`) keeps its row. Until every stored mail has been checked, the stored cursor starts with
-`inbox-check:<last checked id>|`, so each poll continues where the last one stopped. A mail that
-leaves after its check comes back as a removal in a later delta round.
+`inbox-check:<last checked id>|`, so each poll continues where the last one stopped. A Graph error
+or timeout during the check pauses it until the next poll, at the first mail without an answer; the
+poll's delta changes still count. A mail that leaves after its check comes back as a removal in a
+later delta round.
 
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for

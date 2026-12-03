@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -14,6 +15,8 @@ from db.models.mail_message import MailMessage
 from api.mail import service
 from api.mail.providers import GRAPH_API
 from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_delta_url(url: str) -> bool:
@@ -87,7 +90,8 @@ def _split_cursor(cursor: str) -> tuple[str | None, str]:
 async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges, *, after: str) -> str | None:
     """Check the next stored INBOX mails after ``after`` and move out those Graph no longer has there.
 
-    Returns the last checked id while stored mails remain, or None once every one has been checked.
+    Returns the id to continue after while stored mails remain, or None once every one has been
+    checked. A Graph error pauses the check instead of failing the poll, so its delta still counts.
     """
     settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > after and uid not in settled)
@@ -106,11 +110,15 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
         return response.json().get("id") == uid
 
     answers = await asyncio.gather(*(still_there(uid) for uid in batch), return_exceptions=True)
-    for answer in answers:
-        if isinstance(answer, BaseException):
-            raise answer
-    gone = {uid for uid, there in zip(batch, answers) if not there}
+    failed = [index for index, answer in enumerate(answers) if isinstance(answer, BaseException)]
+    for index in failed:
+        if not isinstance(answers[index], httpx.HTTPError):
+            raise answers[index]
+    gone = {uid for uid, there in zip(batch, answers) if there is False}
     changes.moved_out = sorted(set(changes.moved_out) | gone)
+    if failed:
+        logger.warning("Graph inbox check paused: %s", type(answers[failed[0]]).__name__)
+        return batch[failed[0] - 1] if failed[0] else after
     return batch[-1] if len(waiting) > len(batch) else None
 
 

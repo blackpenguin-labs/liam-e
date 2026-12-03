@@ -254,7 +254,7 @@ def graph_reset(monkeypatch, reset, inbox, *, known=("a", "b", "gone"), answers=
     """Graph answers the stored link with ``reset``; ``inbox`` holds the ids Graph keeps in the inbox.
 
     The restarted round returns "a" and "new"; later rounds on the new delta link report no changes.
-    ``answers`` overrides the reply to single-message checks by id.
+    ``answers`` overrides the reply to single-message checks by id; an exception there is raised.
     """
     requests = []
     def graph(request):
@@ -266,6 +266,8 @@ def graph_reset(monkeypatch, reset, inbox, *, known=("a", "b", "gone"), answers=
         uid = checked_id(request)
         if uid is not None:
             if answers and uid in answers:
+                if isinstance(answers[uid], Exception):
+                    raise answers[uid]
                 return answers[uid]
             return httpx.Response(200, json={"id": uid}) if uid in inbox else httpx.Response(404)
         assert request.url.path.endswith("/inbox/messages/delta") and "$select" in request.url.params
@@ -441,11 +443,20 @@ async def test_graph_inbox_check_keeps_mail_that_graph_cannot_look_up(monkeypatc
 
 
 @pytest.mark.anyio
-async def test_graph_inbox_check_fails_the_poll_when_graph_does_not_answer(monkeypatch):
+@pytest.mark.parametrize("failure", [httpx.Response(503), httpx.Response(429), httpx.ReadTimeout("test-only")], ids=["server", "throttled", "timeout"])
+@pytest.mark.parametrize(("failing", "resume_after"), [("b", ""), ("gone", "b")], ids=["first", "later"])
+async def test_graph_inbox_check_pauses_on_a_graph_error_and_keeps_the_delta(monkeypatch, caplog, failure, failing, resume_after):
     await token_setup(monkeypatch, sync_graph)
-    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers={"gone": httpx.Response(503)})
-    with pytest.raises(httpx.HTTPStatusError):
-        await poll(STORED_LINK)
+    answers = {failing: failure}
+    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers=answers)
+    first = await poll(STORED_LINK)
+    assert [row["provider_uid"] for row in first.upserts] == ["a", "new"]
+    assert first.cursor == f"{sync_graph.INBOX_CHECK}{resume_after}|{FRESH_LINK}"
+    assert first.moved_out == ([] if failing == "gone" else ["gone"])
+    assert "Graph inbox check paused" in caplog.text
+    answers.clear()
+    second = await poll(first.cursor)
+    assert (second.moved_out, second.cursor) == (["gone"], NEXT_LINK)
 
 
 def test_graph_inbox_check_cursor_keeps_ids_with_separators():
