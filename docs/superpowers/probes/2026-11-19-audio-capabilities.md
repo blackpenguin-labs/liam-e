@@ -120,8 +120,11 @@ not set them. The [owner device check](#owner-device-check) is open to the bound
 they call it. Its [upload-limit check](#upload-limit-at-the-gateway) and
 [model check](#synthetic-model-check) store their results in `audio_settings`, and the owner turns
 dictation, read-aloud and voice mode on under „Einstellungen → Assistent → Audio“
-(`/settings/audio`). A switch works only while the stored result for the configured model and the
-current app limits counts. Read the issue's steps as mapped here:
+(`/settings/audio`). The stored checks gate only dictation and read-aloud: each works only while
+its switch is on and its stored result for the configured model counts, for dictation also the
+upload check for the current app limits. Voice mode has no device-check prerequisite. It needs its
+switch, the configured browser origin and the owner binding, so an expired or failed check does
+not stop it; only its switch does. Read the issue's steps as mapped here:
 
 | #26 step | Current form |
 | --- | --- |
@@ -133,8 +136,9 @@ current app limits counts. Read the issue's steps as mapped here:
 | 6. Set `AUDIO_STT_VERIFICATION` and `AUDIO_TTS_VERIFICATION`, confirm `available`, run one transcription and one read-aloud | Replaced by the switches. `GET /api/v1/audio/capabilities` reports `available` from a switch that is on and a stored result that counts. One dictation and one read-aloud follow as before. |
 | 7. Follow-up PR with the evidence | This record. |
 
-Voice mode is not in #26's list. It is switched in the same settings, uses the same owner binding
-([Audio and live voice](../../agents/audio.md)) and was part of the owner's checklist.
+Voice mode is not in #26's list. It is switched in the same settings and uses the same owner
+binding, but needs no device check ([Audio and live voice](../../agents/audio.md)). It was part of
+the owner's checklist.
 
 #### Session
 
