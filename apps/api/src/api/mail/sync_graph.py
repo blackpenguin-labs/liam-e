@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -39,6 +40,26 @@ INBOX_CHECKS_PER_POLL = 200
 _INBOX_CHECK_CONCURRENCY = 4
 # Wall-clock budget for one poll's checks, so they never hold up the delta commit or other jobs for long.
 INBOX_CHECK_SECONDS = 30
+# A mail Graph refuses on this many polls in a row keeps its row, like an id Graph cannot read, so one
+# mail cannot hold up the check for good. Answers that say Graph is busy or slow never count.
+INBOX_CHECK_FAILED_POLLS = 3
+_BUSY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+@dataclass
+class _InboxCheck:
+    """An owed inbox check: it continues after ``after``; Graph refused ``stuck`` on ``failed_polls`` polls in a row."""
+
+    after: str = ""
+    stuck: str = ""
+    failed_polls: int = 0
+
+    def cursor(self, link: str) -> str:
+        # Quoting keeps ";" and "|" out of the ids, so everything up to the first "|" is this record.
+        head = quote(self.after, safe="")
+        if self.failed_polls:
+            head += f";{quote(self.stuck, safe='')};{self.failed_polls}"
+        return f"{INBOX_CHECK}{head}|{link}"
 
 
 class _ResetRequired(Exception):
@@ -61,7 +82,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
-    checked_up_to, link = _split_cursor(cursor)
+    pending, link = _split_cursor(cursor)
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
@@ -71,38 +92,47 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             # Start over without dropping stored mail; the inbox check below finds what already left.
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
-            checked_up_to = ""
+            pending = _InboxCheck()
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
-        if checked_up_to is not None and not changes.initial_pending:
-            checked_up_to = await _check_inbox(client, headers, account, changes, after=checked_up_to)
-        if checked_up_to is not None and changes.cursor:
-            changes.cursor = f"{INBOX_CHECK}{quote(checked_up_to, safe='')}|{changes.cursor}"
+        if pending is not None and not changes.initial_pending:
+            pending = await _check_inbox(client, headers, account, changes, pending)
+        if pending is not None and changes.cursor:
+            changes.cursor = pending.cursor(changes.cursor)
         return changes
 
 
-def _split_cursor(cursor: str) -> tuple[str | None, str]:
-    """Return where an owed inbox check continues (None when nothing is owed) and the Graph link."""
+def _split_cursor(cursor: str) -> tuple[_InboxCheck | None, str]:
+    """Return the owed inbox check (None when nothing is owed) and the Graph link."""
     if not cursor.startswith(INBOX_CHECK):
         return None, cursor
-    checked_up_to, _, link = cursor.removeprefix(INBOX_CHECK).partition("|")
-    return unquote(checked_up_to), link
+    head, _, link = cursor.removeprefix(INBOX_CHECK).partition("|")
+    after, _, refusal = head.partition(";")
+    stuck, _, polls = refusal.partition(";")
+    return _InboxCheck(unquote(after), unquote(stuck), int(polls) if polls.isdecimal() else 0), link
 
 
-async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges, *, after: str) -> str | None:
-    """Check the next stored INBOX mails after ``after`` and move out those Graph no longer has there.
+def _refused(error: Exception | None) -> bool:
+    """Whether Graph refused this one mail; busy answers and timeouts say nothing about the mail."""
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in _BUSY_STATUSES
 
-    Returns the id to continue after while stored mails remain, or None once every one has been
+
+async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges,
+                       pending: _InboxCheck) -> _InboxCheck | None:
+    """Check the next stored INBOX mails after ``pending.after`` and move out those Graph no longer has there.
+
+    Returns where the check continues while stored mails remain, or None once every one has been
     checked. A Graph error, a timeout or the end of the time budget pauses the check instead of
     failing the poll, so its delta still counts: no further check starts, and the next poll continues
-    at the first unanswered mail.
+    at the first unanswered mail. A mail Graph refuses on ``INBOX_CHECK_FAILED_POLLS`` polls in a row
+    keeps its row, and the check goes on after it.
     """
     settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
-    waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > after and uid not in settled)
+    waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > pending.after and uid not in settled)
     batch = waiting[:INBOX_CHECKS_PER_POLL]
     queue = iter(batch)
     answers: dict[str, bool] = {}
-    errors: list[Exception] = []
+    errors: dict[str, Exception] = {}
 
     async def still_there(uid: str) -> bool:
         response = await client.get(f"/me/mailFolders/inbox/messages/{quote(uid, safe='')}", params={"$select": "id"},
@@ -120,22 +150,30 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
             try:
                 answers[uid] = await still_there(uid)
             except Exception as error:
-                errors.append(error)
+                errors[uid] = error
 
     try:
         async with asyncio.timeout(INBOX_CHECK_SECONDS):
             await asyncio.gather(*(check_next() for _ in range(_INBOX_CHECK_CONCURRENCY)))
     except TimeoutError:
         pass  # The checks still open are cancelled; their mails come first on the next poll.
-    for error in errors:
+    for error in errors.values():
         if not isinstance(error, httpx.HTTPError):
             raise error
     changes.moved_out = sorted(set(changes.moved_out) | {uid for uid, there in answers.items() if not there})
-    unanswered = next((index for index, uid in enumerate(batch) if uid not in answers), None)
-    if unanswered is not None:
-        logger.warning("Graph inbox check paused: %s", type(errors[0]).__name__ if errors else "time budget")
-        return batch[unanswered - 1] if unanswered else after
-    return batch[-1] if len(waiting) > len(batch) else None
+    done = _InboxCheck(batch[-1]) if len(waiting) > len(batch) else None
+    first = next((index for index, uid in enumerate(batch) if uid not in answers), None)
+    if first is None:
+        return done
+    # The first unanswered mail failed, or its check was still open when the budget ran out.
+    stuck, error = batch[first], errors.get(batch[first])
+    refused = _refused(error)
+    polls = (pending.failed_polls if stuck == pending.stuck else 0) + (1 if refused else 0)
+    if not refused or polls < INBOX_CHECK_FAILED_POLLS:
+        logger.warning("Graph inbox check paused: %s", type(error).__name__ if error else "time budget")
+        return _InboxCheck(batch[first - 1] if first else pending.after, stuck if polls else "", polls)
+    logger.warning("Graph inbox check skipped a mail Graph refused on %d polls: %s", polls, type(error).__name__)
+    return _InboxCheck(stuck) if any(uid not in answers for uid in batch[first + 1:]) else done
 
 
 async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:

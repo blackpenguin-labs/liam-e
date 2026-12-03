@@ -516,9 +516,79 @@ async def test_graph_inbox_check_stops_at_its_time_budget_and_keeps_the_delta(mo
     assert "Graph inbox check paused" in caplog.text
 
 
+def inbox_check(after, stuck="", failed_polls=0, link=NEXT_LINK):
+    return sync_graph._InboxCheck(after, stuck, failed_polls).cursor(link)
+
+
+async def polls(count, cursor=STORED_LINK, *, before_each=None):
+    results = []
+    for index in range(count):
+        if before_each:
+            before_each(index)
+        changes = await poll(cursor)
+        cursor = changes.cursor
+        results.append((changes.moved_out, cursor))
+    return results
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("refusal", [httpx.Response(403), httpx.Response(500)], ids=["forbidden", "server"])
+async def test_graph_inbox_check_keeps_a_mail_graph_refuses_poll_after_poll(monkeypatch, caplog, refusal):
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
+    graph_reset(monkeypatch, GONE, {"a", "new"}, answers={"b": refusal})
+    limit = sync_graph.INBOX_CHECK_FAILED_POLLS
+    # After the first poll the delta no longer returns "a", so the check answers it and stops at "b".
+    stalled = [([], inbox_check("", "b", 1, FRESH_LINK))] + [([], inbox_check("a", "b", count)) for count in range(2, limit)]
+    assert await polls(limit + 1) == [*stalled, ([], inbox_check("b")), (["gone"], NEXT_LINK)]
+    assert "Graph inbox check skipped" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("busy", [httpx.Response(429), httpx.Response(503), httpx.ReadTimeout("test-only")], ids=["throttled", "unavailable", "timeout"])
+async def test_graph_inbox_check_never_skips_a_mail_while_graph_is_busy(monkeypatch, caplog, busy):
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
+    graph_reset(monkeypatch, GONE, {"a", "new"}, answers={"b": busy})
+    results = await polls(sync_graph.INBOX_CHECK_FAILED_POLLS + 2)
+    assert results == [([], inbox_check("", link=FRESH_LINK))] + [([], inbox_check("a"))] * (sync_graph.INBOX_CHECK_FAILED_POLLS + 1)
+    assert "Graph inbox check skipped" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_graph_inbox_check_busy_answers_neither_count_nor_reset_a_refusal(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
+    monkeypatch.setattr(sync_graph, "INBOX_CHECK_FAILED_POLLS", 3)
+    answers = {}
+    graph_reset(monkeypatch, GONE, {"a", "new"}, answers=answers)
+    sequence = [httpx.Response(500), httpx.Response(429), httpx.Response(500), httpx.Response(500), httpx.Response(500)]
+    results = await polls(5, before_each=lambda index: answers.update(b=sequence[index]))
+    assert results == [([], inbox_check("", "b", 1, FRESH_LINK)), ([], inbox_check("a", "b", 1)), ([], inbox_check("a", "b", 2)),
+                       ([], inbox_check("b")), (["gone"], NEXT_LINK)]
+
+
+@pytest.mark.anyio
+async def test_graph_inbox_check_asks_again_until_a_mail_failed_on_enough_polls(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
+    answers = {"b": httpx.Response(500)}
+    graph_reset(monkeypatch, GONE, {"a", "new"}, answers=answers)
+    cursor = STORED_LINK
+    for _ in range(sync_graph.INBOX_CHECK_FAILED_POLLS - 1):
+        cursor = (await poll(cursor)).cursor
+    answers.clear()
+    changes = await poll(cursor)
+    assert (changes.moved_out, changes.cursor) == (["b", "gone"], NEXT_LINK)
+
+
 def test_graph_inbox_check_cursor_keeps_ids_with_separators():
-    cursor = f"{sync_graph.INBOX_CHECK}{quote('x|y/z=', safe='')}|{NEXT_LINK}"
-    assert sync_graph._split_cursor(cursor) == ("x|y/z=", NEXT_LINK)
+    pending = sync_graph._InboxCheck("x|y/z=;", stuck="s;t|", failed_polls=2)
+    cursor = pending.cursor(NEXT_LINK)
+    assert sync_graph._split_cursor(cursor) == (pending, NEXT_LINK)
+    assert cursor[cursor.index("|") + 1:] == NEXT_LINK  # What the rollback note strips relies on this.
+    plain = f"{sync_graph.INBOX_CHECK}{quote('x|y/z=', safe='')}|{NEXT_LINK}"
+    assert sync_graph._split_cursor(plain) == (sync_graph._InboxCheck("x|y/z="), NEXT_LINK)
     assert sync_graph._split_cursor(NEXT_LINK) == (None, NEXT_LINK)
 
 
