@@ -152,6 +152,14 @@ In the Studio probe on 13.11.2026 the same process was still running at the end 
    [Migrations at startup](../packages/py/cli/src/cli/commands/migrations.py),
    [Health](../apps/api/src/api/routers/api/internal/health.py).
 
+**Rolling back past the Graph inbox check.** While a Microsoft account works through the inbox
+check that follows a Graph delta reset, its sync cursor starts with `inbox-check:`. Releases
+without that check refuse such a cursor as an invalid delta link, so every sync of the account
+fails. Before deploying such a release, strip the prefix in the app's database:
+`UPDATE mail_sync_state SET cursor = substr(cursor, strpos(cursor, '|') + 1) WHERE cursor LIKE 'inbox-check:%';`
+The account then continues from its Graph delta link without the check.
+[Graph sync](../apps/api/src/api/mail/sync_graph.py), [Worker and sync](agents/worker-and-sync.md).
+
 Studio provides the app and its API. Releasing operations as MCP tools is a separate step.
 The full OpenAPI also includes operations that perform actions. For HTTP connectors follow
 the read-only allowlist in the [agent rules](../AGENTS.md#security) and the
