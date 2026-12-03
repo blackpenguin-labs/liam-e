@@ -2,16 +2,13 @@
 
 OAuth2 covers Gmail (``google``) and Outlook (``microsoft``); every other provider connects via
 IMAP/SMTP with an app password (``imap``, settings guessed from the mail domain unless given).
-OAuth ``state`` parameters are HMAC-signed with the credential-encryption key, so the flow needs
-no server-side state store.
+A sign-in's ``state`` and PKCE verifier are kept server-side as a one-time intent
+(``api.mail.oauth_intents``); the authorization URL carries the S256 challenge and the code
+exchange the verifier.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
-import json
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -131,7 +128,7 @@ def _client_secret(provider: str) -> str:
     return value
 
 
-def authorization_url(provider: str, *, redirect_uri: str, state: str) -> str:
+def authorization_url(provider: str, *, redirect_uri: str, state: str, code_challenge: str) -> str:
     cfg = _OAUTH[provider]
     params = {
         "client_id": _client_id(provider),
@@ -139,50 +136,14 @@ def authorization_url(provider: str, *, redirect_uri: str, state: str) -> str:
         "response_type": "code",
         "scope": cfg["scopes"],
         "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
         "access_type": "offline",
         "prompt": "consent",
     }
     if provider == MICROSOFT:
         params["response_mode"] = "query"
     return f"{cfg['authorize_url']}?{urlencode(params)}"
-
-
-def _state_key() -> bytes:
-    key = mail_env.mail_token_encryption_key
-    if not key:
-        raise RuntimeError(
-            "MAIL_TOKEN_ENCRYPTION_KEY is not set; OAuth state signing needs it"
-        )
-    return key.encode()
-
-
-def sign_state(payload: dict[str, Any], *, ttl_seconds: int = 600) -> str:
-    """HMAC-signed, expiring state parameter: ``base64url(json).hex(hmac)``."""
-    body = {**payload, "exp": int(time.time()) + ttl_seconds}
-    raw = (
-        base64.urlsafe_b64encode(json.dumps(body, separators=(",", ":")).encode())
-        .decode()
-        .rstrip("=")
-    )
-    sig = hmac.new(_state_key(), raw.encode(), hashlib.sha256).hexdigest()
-    return f"{raw}.{sig}"
-
-
-def verify_state(state: str) -> dict[str, Any]:
-    """Verify and decode a state parameter; raises ValueError when invalid or expired."""
-    try:
-        raw, sig = state.split(".", 1)
-        expected = hmac.new(_state_key(), raw.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            raise ValueError("bad signature")
-        body: dict[str, Any] = json.loads(
-            base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
-        )
-    except Exception as error:
-        raise ValueError("invalid state") from error
-    if int(body.get("exp", 0)) < time.time():
-        raise ValueError("state expired")
-    return body
 
 
 def _client() -> httpx.AsyncClient:
@@ -206,7 +167,7 @@ async def _post_token(provider: str, data: dict[str, str]) -> dict[str, Any]:
 
 
 async def exchange_code(
-    provider: str, *, code: str, redirect_uri: str
+    provider: str, *, code: str, redirect_uri: str, code_verifier: str
 ) -> dict[str, Any]:
     """Trade an authorization code for tokens; ``expires_at`` (epoch seconds) is added."""
     tokens = await _post_token(
@@ -215,6 +176,7 @@ async def exchange_code(
             "code": code,
             "redirect_uri": redirect_uri,
             "grant_type": "authorization_code",
+            "code_verifier": code_verifier,
         },
     )
     tokens["expires_at"] = int(time.time()) + int(tokens.get("expires_in", 3600))

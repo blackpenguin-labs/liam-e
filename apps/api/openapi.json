@@ -12582,7 +12582,7 @@
     },
     "/api/v1/mail/accounts/oauth/{provider}/authorize": {
       "get": {
-        "description": "Start the OAuth2 flow for ``google`` or ``microsoft`` and return the URL to open in a browser.\n\nThe response carries the ``authorization_url`` plus the signed ``state`` that the provider\nechoes back to the callback; nothing is redirected here. Answers 503 when that provider's\nOAuth client is not configured.",
+        "description": "Start the OAuth2 flow for ``google`` or ``microsoft`` and return the URL to open in a browser.\n\nThe response carries the ``authorization_url`` plus its one-time ``state``, which the provider\nechoes back to the callback within ten minutes; nothing is redirected here. Answers 503 when\nthat provider's OAuth client or the credential encryption key is not configured.",
         "operationId": "mail_account_oauth_authorize",
         "parameters": [
           {

@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_capabilities, connectors, crypto, providers, secrets, transport
+from api.mail import action_capabilities, connectors, crypto, oauth_intents, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
@@ -282,9 +282,9 @@ async def oauth_authorize(
 ) -> OAuthAuthorizeOut:
     """Start the OAuth2 flow for ``google`` or ``microsoft`` and return the URL to open in a browser.
 
-    The response carries the ``authorization_url`` plus the signed ``state`` that the provider
-    echoes back to the callback; nothing is redirected here. Answers 503 when that provider's
-    OAuth client is not configured.
+    The response carries the ``authorization_url`` plus its one-time ``state``, which the provider
+    echoes back to the callback within ten minutes; nothing is redirected here. Answers 503 when
+    that provider's OAuth client or the credential encryption key is not configured.
     """
     if account_id is not None:
         account = await account_access.get_account(account_id)
@@ -297,16 +297,14 @@ async def oauth_authorize(
     redirect_uri = (
         f"{_redirect_base(request)}/api/v1/mail/accounts/oauth/{provider}/callback"
     )
-    payload = {"provider": provider, "redirect_uri": redirect_uri}
-    if account_id is not None:
-        payload["account_id"] = account_id
-    state = providers.sign_state(payload)
-    return OAuthAuthorizeOut(
-        authorization_url=providers.authorization_url(
-            provider, redirect_uri=redirect_uri, state=state
-        ),
-        state=state,
-    )
+    try:
+        url, state = await oauth_intents.start(provider, redirect_uri=redirect_uri, account_id=account_id)
+    except (crypto.TokenEncryptionNotConfiguredError, ValueError) as error:
+        raise refuse(
+            503, "encryption_not_configured",
+            "liam-e kann das Konto nicht verschlüsselt speichern, weil der Schlüssel fehlt. Leg in Mistral Studio das Secret „mail_token_encryption_key“ an, falls es fehlt, starte die App neu und verbinde das Konto dann noch einmal.",
+        ) from error
+    return OAuthAuthorizeOut(authorization_url=url, state=state)
 
 
 @router.get(
@@ -323,18 +321,18 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
     def redirect(key: str, value: str) -> RedirectResponse:
         return RedirectResponse("/accounts?" + urlencode({key: value}), status_code=303)
 
+    # The intent is used up before anything else, also when the provider reports an error.
+    try:
+        intent = await oauth_intents.consume(provider, state)
+    except oauth_intents.IntentRejected:
+        return redirect("error", "oauth_denied" if error is not None else "oauth_state_invalid")
     if error is not None:
         return redirect("error", "oauth_denied")
     try:
-        payload = providers.verify_state(state or "")
-        if payload.get("provider") != provider:
-            raise ValueError("provider mismatch")
-    except (ValueError, TypeError):
-        return redirect("error", "oauth_state_invalid")
-    try:
         if not code:
             raise ValueError("missing code")
-        tokens = await providers.exchange_code(provider, code=code, redirect_uri=payload["redirect_uri"])
+        tokens = await providers.exchange_code(provider, code=code, redirect_uri=intent.redirect_uri,
+                                               code_verifier=intent.code_verifier)
         email_address = await providers.fetch_account_email(provider, access_token=tokens["access_token"])
         if not email_address:
             raise ValueError("missing address")
@@ -347,7 +345,7 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
         encrypted_tokens = crypto.encrypt_payload(tokens)
     except (crypto.TokenEncryptionNotConfiguredError, ValueError):
         return redirect("error", "encryption_not_configured")
-    account_id = payload.get("account_id")
+    account_id = intent.account_id
     if account_id is not None:
         account = await account_access.get_account(account_id)
         if account is None or account.provider != provider or account.auth_type != "oauth2":

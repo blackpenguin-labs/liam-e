@@ -41,7 +41,7 @@ def recorded(monkeypatch):
 @pytest.mark.parametrize("provider", providers.OAUTH_PROVIDERS)
 async def test_oauth_clients_ignore_environment_proxies(recorded, provider):
     built, requests = recorded
-    await providers.exchange_code(provider, code="test-only", redirect_uri="https://app.example.test/callback")
+    await providers.exchange_code(provider, code="test-only", redirect_uri="https://app.example.test/callback", code_verifier="test-only")
     await providers.refresh_access_token(provider, refresh_token="test-only")
     assert await providers.fetch_account_email(provider, access_token="test-only") == "me@example.org"
     assert len(built) == len(requests) == 3

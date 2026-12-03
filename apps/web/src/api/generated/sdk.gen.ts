@@ -525,9 +525,9 @@ export const mailAccountConnectImap = <ThrowOnError extends boolean = false>(opt
  *
  * Start the OAuth2 flow for ``google`` or ``microsoft`` and return the URL to open in a browser.
  *
- * The response carries the ``authorization_url`` plus the signed ``state`` that the provider
- * echoes back to the callback; nothing is redirected here. Answers 503 when that provider's
- * OAuth client is not configured.
+ * The response carries the ``authorization_url`` plus its one-time ``state``, which the provider
+ * echoes back to the callback within ten minutes; nothing is redirected here. Answers 503 when
+ * that provider's OAuth client or the credential encryption key is not configured.
  */
 export const mailAccountOauthAuthorize = <ThrowOnError extends boolean = false>(options: Options<MailAccountOauthAuthorizeData, ThrowOnError>): RequestResult<MailAccountOauthAuthorizeResponses, MailAccountOauthAuthorizeErrors, ThrowOnError> => (options.client ?? client).get<MailAccountOauthAuthorizeResponses, MailAccountOauthAuthorizeErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/oauth/{provider}/authorize', ...options });
 
