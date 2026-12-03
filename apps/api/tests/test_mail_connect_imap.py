@@ -124,3 +124,34 @@ def test_connect_without_encryption_key_creates_no_account(setup, fake_store, mo
     assert response.json()["detail"]["code"] == "encryption_not_configured"
     assert not fake_store.accounts
     assert not fake_store.credentials
+
+
+@pytest.mark.parametrize("body", [
+    {"email_address": "me@yahoo.com", "password": "test-only-app-password", "password_secret": "test-only-app-password"},
+    {"email_address": "me@yahoo.com"},
+    {"email_address": "me@yahoo.com", "password": "test-only-app-password", "imap_port": "test-only-port"},
+    {"password": "test-only-app-password"},
+], ids=["both", "neither", "field", "missing-address"])
+def test_connect_imap_invalid_request_repeats_no_input(setup, caplog, body):
+    client, login, resolve = setup
+    with caplog.at_level("DEBUG"):
+        response = client.post("/accounts/imap", json=body)
+    assert response.status_code == 422
+    assert response.json() == {"detail": {
+        "code": "account_request_invalid",
+        "message": "Prüfe die Angaben zum Konto: Adresse, Server und entweder ein App-Passwort oder den Namen des Secrets, nicht beides.",
+    }}
+    assert "test-only" not in response.text
+    assert "test-only" not in caplog.text
+    login.assert_not_called()
+    resolve.assert_not_called()
+
+
+def test_connect_imap_host_refusal_does_not_repeat_the_host(setup):
+    client, login, _ = setup
+    response = client.post("/accounts/imap", json={
+        "email_address": "me@yahoo.com", "password_secret": "yahoo-app-password", "imap_host": "test-only.example.test"})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "host_not_allowed"
+    assert "test-only" not in response.text
+    login.assert_not_called()

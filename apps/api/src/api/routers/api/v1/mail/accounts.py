@@ -25,7 +25,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
-from api.errors import refuse
+from api.errors import quiet_validation_route, refuse
 from api.mail import action_capabilities, connectors, crypto, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
@@ -35,6 +35,11 @@ from api.mail.service import AccountConflictError, check_imap_login, upsert_acco
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+# The connect body carries an app password; its 422 names the problem without repeating any input.
+_QuietConnectRoute = quiet_validation_route(
+    "account_request_invalid",
+    "Prüfe die Angaben zum Konto: Adresse, Server und entweder ein App-Passwort oder den Namen des Secrets, nicht beides.",
+)
 
 
 class AccountOut(AccountSummaryOut):
@@ -152,12 +157,6 @@ async def list_accounts() -> list[AccountOut]:
     return [await account_out(a, accounts, unread) for a in accounts]
 
 
-@router.post(
-    "/imap",
-    operation_id="mail_account_connect_imap",
-    status_code=201,
-    summary="Connect an IMAP/SMTP account",
-)
 async def connect_imap(body: ImapConnectRequest) -> AccountOut:
     """Connect an IMAP/SMTP account with an app password and store its credentials encrypted.
 
@@ -181,7 +180,7 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
         except transport.MailHostNotAllowedError as error:
             raise refuse(
                 422, "host_not_allowed",
-                f"Den Server {host} kennt liam-e nicht. Trag ihn in Mistral Studio unter MAIL_IMAP_ALLOWED_HOSTS ein und verbinde das Konto dann noch einmal.",
+                "Diesen Mailserver kennt liam-e nicht. Trag ihn in Mistral Studio unter MAIL_IMAP_ALLOWED_HOSTS ein und verbinde das Konto dann noch einmal.",
             ) from error
         except BlockedAddressError as error:
             raise refuse(
@@ -265,6 +264,12 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
         encrypted_payload=encrypted_payload,
     )
     return await current_account_out(account)
+
+
+router.add_api_route(
+    "/imap", connect_imap, methods=["POST"], operation_id="mail_account_connect_imap", status_code=201,
+    summary="Connect an IMAP/SMTP account", route_class_override=_QuietConnectRoute,
+)
 
 
 @router.get(

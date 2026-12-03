@@ -800,6 +800,7 @@ export const en = {
     secret_not_allowed: 'Use a name ending in “-app-password” with lowercase letters, digits, and hyphens only, such as “yahoo-app-password”. Create the secret in Mistral Studio with that name.',
     secret_not_found: 'The secret was missing or couldn’t be read. Check its name and permissions in Mistral Studio.',
     login_failed: 'The mail server didn’t accept the sign-in. Check its address and the app password.',
+    account_request_invalid: 'Check the account details: the address, its servers, and either an app password or the name of its secret, not both.',
     mistral_not_configured: 'liam-e can’t access Mistral Studio. Set the app’s MISTRAL_API_KEY with a key from this workspace, restart the app, and try again.',
     secret_access_denied: 'Mistral Studio didn’t allow liam-e to read secrets. Check that the app’s MISTRAL_API_KEY belongs to this workspace and still works.',
     secret_unavailable: 'Mistral Studio isn’t responding, so the secret couldn’t be read. Try again in a moment.',
