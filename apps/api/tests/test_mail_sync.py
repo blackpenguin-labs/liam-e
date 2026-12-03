@@ -1,5 +1,6 @@
 """Incremental inbox sync contracts; all providers are faked."""
 
+import asyncio
 import imaplib
 import json
 from datetime import UTC, datetime, timedelta
@@ -447,16 +448,47 @@ async def test_graph_inbox_check_keeps_mail_that_graph_cannot_look_up(monkeypatc
 @pytest.mark.parametrize(("failing", "resume_after"), [("b", ""), ("gone", "b")], ids=["first", "later"])
 async def test_graph_inbox_check_pauses_on_a_graph_error_and_keeps_the_delta(monkeypatch, caplog, failure, failing, resume_after):
     await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
     answers = {failing: failure}
-    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers=answers)
+    requests = graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers=answers)
     first = await poll(STORED_LINK)
     assert [row["provider_uid"] for row in first.upserts] == ["a", "new"]
     assert first.cursor == f"{sync_graph.INBOX_CHECK}{resume_after}|{FRESH_LINK}"
-    assert first.moved_out == ([] if failing == "gone" else ["gone"])
+    assert first.moved_out == []
+    assert checks(requests) == ["b", "gone"][:["b", "gone"].index(failing) + 1]
     assert "Graph inbox check paused" in caplog.text
     answers.clear()
     second = await poll(first.cursor)
     assert (second.moved_out, second.cursor) == (["gone"], NEXT_LINK)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [httpx.Response(429), httpx.Response(503), httpx.ReadTimeout("test-only")], ids=["throttled", "server", "timeout"])
+async def test_graph_inbox_check_starts_no_more_checks_after_a_graph_error(monkeypatch, caplog, failure):
+    """Checks run side by side; once one fails, only the checks already sent may still finish."""
+    await token_setup(monkeypatch, sync_graph)
+    stored = [f"m{index:02}" for index in range(20)]
+    checked = []
+    async def graph(request):
+        if str(request.url) == STORED_LINK:
+            return GONE
+        uid = checked_id(request)
+        if uid is None:
+            return httpx.Response(200, json={"value": [{"id": "new", "subject": "N"}], "@odata.deltaLink": FRESH_LINK})
+        checked.append(uid)
+        await asyncio.sleep(0)  # Let the other checks start before this one answers.
+        if uid == "m02":
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        return httpx.Response(200, json={"id": uid})
+    mock_client(monkeypatch, sync_graph, graph)
+    monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={uid: f"local-{uid}" for uid in stored}))
+    changes = await poll(STORED_LINK)
+    assert [row["provider_uid"] for row in changes.upserts] == ["new"]
+    assert (changes.moved_out, changes.cursor) == ([], f"{sync_graph.INBOX_CHECK}m01|{FRESH_LINK}")
+    assert len(checked) <= stored.index("m02") + sync_graph._INBOX_CHECK_CONCURRENCY
+    assert "Graph inbox check paused" in caplog.text
 
 
 def test_graph_inbox_check_cursor_keeps_ids_with_separators():

@@ -91,17 +91,19 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     """Check the next stored INBOX mails after ``after`` and move out those Graph no longer has there.
 
     Returns the id to continue after while stored mails remain, or None once every one has been
-    checked. A Graph error pauses the check instead of failing the poll, so its delta still counts.
+    checked. A Graph error or timeout pauses the check instead of failing the poll, so its delta
+    still counts: no further check starts, and the next poll continues at the first unanswered mail.
     """
     settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > after and uid not in settled)
     batch = waiting[:INBOX_CHECKS_PER_POLL]
-    gate = asyncio.Semaphore(_INBOX_CHECK_CONCURRENCY)
+    queue = iter(batch)
+    answers: dict[str, bool] = {}
+    errors: list[Exception] = []
 
     async def still_there(uid: str) -> bool:
-        async with gate:
-            response = await client.get(f"/me/mailFolders/inbox/messages/{quote(uid, safe='')}", params={"$select": "id"},
-                                        headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
+        response = await client.get(f"/me/mailFolders/inbox/messages/{quote(uid, safe='')}", params={"$select": "id"},
+                                    headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
         if response.status_code == 404:
             return False
         if response.status_code == 400:
@@ -109,16 +111,23 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
         response.raise_for_status()
         return response.json().get("id") == uid
 
-    answers = await asyncio.gather(*(still_there(uid) for uid in batch), return_exceptions=True)
-    failed = [index for index, answer in enumerate(answers) if isinstance(answer, BaseException)]
-    for index in failed:
-        if not isinstance(answers[index], httpx.HTTPError):
-            raise answers[index]
-    gone = {uid for uid, there in zip(batch, answers) if there is False}
-    changes.moved_out = sorted(set(changes.moved_out) | gone)
-    if failed:
-        logger.warning("Graph inbox check paused: %s", type(answers[failed[0]]).__name__)
-        return batch[failed[0] - 1] if failed[0] else after
+    async def check_next() -> None:
+        # Take the next id until the batch ends or any check fails; checks already sent may finish.
+        while not errors and (uid := next(queue, None)) is not None:
+            try:
+                answers[uid] = await still_there(uid)
+            except Exception as error:
+                errors.append(error)
+
+    await asyncio.gather(*(check_next() for _ in range(_INBOX_CHECK_CONCURRENCY)))
+    for error in errors:
+        if not isinstance(error, httpx.HTTPError):
+            raise error
+    changes.moved_out = sorted(set(changes.moved_out) | {uid for uid, there in answers.items() if not there})
+    unanswered = next((index for index, uid in enumerate(batch) if uid not in answers), None)
+    if unanswered is not None:
+        logger.warning("Graph inbox check paused: %s", type(errors[0]).__name__)
+        return batch[unanswered - 1] if unanswered else after
     return batch[-1] if len(waiting) > len(batch) else None
 
 
