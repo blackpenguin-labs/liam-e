@@ -1,5 +1,6 @@
 """Transport policy tests; no sockets are opened."""
 
+import socket
 import ssl
 from unittest.mock import AsyncMock, Mock
 
@@ -59,7 +60,7 @@ async def test_sync_stores_missing_workspace_secret(monkeypatch, fake_store):
 def test_starttls_failure_closes_connection(monkeypatch):
     server = Mock()
     server.starttls.side_effect = ssl.SSLError("test")
-    monkeypatch.setattr(transport.smtplib, "SMTP", Mock(return_value=server))
+    monkeypatch.setattr(transport, "_PinnedSMTP", Mock(return_value=server))
     with pytest.raises(ssl.SSLError):
         transport.open_smtp("smtp.gmail.com", 587, starttls=True)
     server.close.assert_called_once()
@@ -74,7 +75,7 @@ def test_tls_context_verifies():
 
 def test_open_imap_uses_verified_context(monkeypatch):
     constructor = Mock()
-    monkeypatch.setattr(transport.imaplib, "IMAP4_SSL", constructor)
+    monkeypatch.setattr(transport, "_PinnedIMAP4_SSL", constructor)
     transport.open_imap("imap.gmail.com", 993)
     assert constructor.call_args.kwargs["ssl_context"].verify_mode == ssl.CERT_REQUIRED
     assert constructor.call_args.kwargs["timeout"] == 30
@@ -83,7 +84,7 @@ def test_open_imap_uses_verified_context(monkeypatch):
 @pytest.mark.parametrize("starttls", [True, False])
 def test_open_smtp_starttls_uses_verified_context(monkeypatch, starttls):
     constructor = Mock()
-    monkeypatch.setattr(transport.smtplib, "SMTP" if starttls else "SMTP_SSL", constructor)
+    monkeypatch.setattr(transport, "_PinnedSMTP" if starttls else "_PinnedSMTP_SSL", constructor)
     transport.open_smtp("smtp.gmail.com", 587 if starttls else 465, starttls=starttls)
     call = constructor.return_value.starttls.call_args if starttls else constructor.call_args
     assert call.kwargs["context"].verify_mode == ssl.CERT_REQUIRED
@@ -113,3 +114,91 @@ async def test_check_mail_host_rejects_allowlisted_host_resolving_private(monkey
     monkeypatch.setattr(transport, "resolve_public", AsyncMock(side_effect=netguard.BlockedAddressError()))
     with pytest.raises(netguard.BlockedAddressError):
         await transport.check_mail_host("imap.gmail.com")
+
+
+class _Stop(Exception):
+    """Ends a connection attempt once the destination is known; no socket is opened."""
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """Fake DNS and sockets: record what would be resolved, dialled and named in TLS."""
+    answers = {"imap.gmail.com": ["8.8.8.8", "1.1.1.1"], "smtp.gmail.com": ["8.8.4.4"]}
+    seen = {"resolved": [], "dialled": [], "sni": []}
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        seen["resolved"].append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in answers[host]]
+
+    def create_connection(address, timeout=None, source_address=None):
+        seen["dialled"].append(address)
+        if seen.get("refuse") and address[0] in seen["refuse"]:
+            raise ConnectionRefusedError()
+        if seen.get("stop_on_dial"):
+            raise _Stop()
+        return Mock(name="socket")
+
+    class Context:
+        def wrap_socket(self, sock, server_hostname=None):
+            seen["sni"].append(server_hostname)
+            raise _Stop()
+
+    monkeypatch.setattr(netguard.socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(transport.socket, "create_connection", create_connection)
+    monkeypatch.setattr(transport, "tls_context", Context)
+    return answers, seen
+
+
+def test_open_imap_dials_a_checked_address_and_names_the_host_for_tls(network):
+    _, seen = network
+    with pytest.raises(_Stop):
+        transport.open_imap("imap.gmail.com", 993)
+    assert seen["resolved"] == ["imap.gmail.com"]
+    assert seen["dialled"] == [("8.8.8.8", 993)]
+    assert seen["sni"] == ["imap.gmail.com"]
+
+
+def test_open_smtp_ssl_dials_a_checked_address_and_names_the_host_for_tls(network):
+    _, seen = network
+    with pytest.raises(_Stop):
+        transport.open_smtp("smtp.gmail.com", 465, starttls=False)
+    assert seen["dialled"] == [("8.8.4.4", 465)]
+    assert seen["sni"] == ["smtp.gmail.com"]
+
+
+def test_open_smtp_starttls_dials_a_checked_address(network):
+    _, seen = network
+    seen["stop_on_dial"] = True
+    with pytest.raises(_Stop):
+        transport.open_smtp("smtp.gmail.com", 587, starttls=True)
+    assert seen["dialled"] == [("8.8.4.4", 587)]
+
+
+def test_a_refused_address_falls_back_to_the_next_checked_one(network):
+    _, seen = network
+    seen["refuse"] = {"8.8.8.8"}
+    with pytest.raises(_Stop):
+        transport.open_imap("imap.gmail.com", 993)
+    assert seen["dialled"] == [("8.8.8.8", 993), ("1.1.1.1", 993)]
+
+
+@pytest.mark.parametrize("addresses", [["10.0.0.7"], ["8.8.8.8", "127.0.0.1"], ["::1"], ["169.254.0.9"]])
+@pytest.mark.parametrize("opener", ["imap", "smtp"])
+def test_non_public_answers_are_never_dialled(network, addresses, opener):
+    answers, seen = network
+    answers["imap.gmail.com"] = answers["smtp.gmail.com"] = addresses
+    with pytest.raises(netguard.BlockedAddressError):
+        if opener == "imap":
+            transport.open_imap("imap.gmail.com", 993)
+        else:
+            transport.open_smtp("smtp.gmail.com", 465, starttls=False)
+    assert seen["dialled"] == [] and seen["sni"] == []
+
+
+def test_hosts_outside_the_allowlist_are_neither_resolved_nor_dialled(network):
+    _, seen = network
+    with pytest.raises(transport.MailHostNotAllowedError):
+        transport.open_imap("mail.example.test", 993)
+    with pytest.raises(transport.MailHostNotAllowedError):
+        transport.open_smtp("mail.example.test", 587, starttls=True)
+    assert seen["resolved"] == [] and seen["dialled"] == []
