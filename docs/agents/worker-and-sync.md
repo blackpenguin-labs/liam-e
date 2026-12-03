@@ -39,10 +39,12 @@ another or an unknown generation keeps its stored text and is asked for again la
 
 When Microsoft Graph rejects the stored delta or next link (`410 Gone`, or an error code such as
 `syncStateNotFound`), the sync starts a fresh delta enumeration and keeps the stored mail. It moves
-a stored INBOX mail to the archive only when a complete listing of the inbox's ids (at most 40
-pages of 500) shows that the mail is gone; a listing that does not finish moves nothing. The
-listing runs after the fresh delta has started, so a mail that leaves in between comes back as a
-removal in a later delta round.
+a stored INBOX mail to the archive only when a complete listing of the inbox's ids shows that the
+mail is gone. The listing runs after the fresh delta has started, so a mail that leaves in between
+comes back as a removal in a later delta round. A listing stops after 40 pages of 1000 ids and then
+moves nothing; the stored cursor keeps the prefix `inbox-check|`, and every later poll repeats the
+listing after its delta round until one completes. An inbox with more than 40,000 mails therefore
+repeats it on every poll.
 A mail that cannot currently be read (server error, rate limit, connection loss) is retried
 later; the others still count. Its wait doubles per failure, from one hour to one day (remembered
 in the API process, forgotten on restart), so a few unreadable mails do not hold up the others.

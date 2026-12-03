@@ -239,14 +239,23 @@ async def test_graph_follows_next_link_until_delta(monkeypatch):
 STORED_LINK = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=test-only"
 
 
+FRESH_LINK = "https://graph.microsoft.com/v1.0/fresh-delta"
+NEXT_LINK = "https://graph.microsoft.com/v1.0/next-delta"
+
+
 def graph_reset(monkeypatch, reset, listing_pages, *, known=("a", "b", "gone")):
-    """Graph answers the stored link with ``reset``; the inbox listing has ``listing_pages`` of ids."""
+    """Graph answers the stored link with ``reset``; the inbox listing has ``listing_pages`` of ids.
+
+    Later rounds on the new delta link report no changes.
+    """
     requests = []
     def graph(request):
         requests.append(request)
         path = request.url.path
         if str(request.url) == STORED_LINK:
             return reset
+        if str(request.url) in (FRESH_LINK, NEXT_LINK):
+            return httpx.Response(200, json={"value": [], "@odata.deltaLink": NEXT_LINK})
         if path.endswith("/inbox/messages"):
             page = int(request.url.params.get("page", "0"))
             body = {"value": [{"id": uid} for uid in listing_pages[page]]}
@@ -255,7 +264,7 @@ def graph_reset(monkeypatch, reset, listing_pages, *, known=("a", "b", "gone")):
             return httpx.Response(200, json=body)
         assert path.endswith("/inbox/messages/delta") and "$select" in request.url.params
         return httpx.Response(200, json={"value": [{"id": "a", "subject": "A"}, {"id": "new", "subject": "N"}],
-                                         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/fresh-delta"})
+                                         "@odata.deltaLink": FRESH_LINK})
     mock_client(monkeypatch, sync_graph, graph)
     if known is not None:
         monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={uid: f"local-{uid}" for uid in known}))
@@ -273,13 +282,13 @@ async def test_graph_reset_restarts_the_delta_and_archives_only_proven_absent_ma
     graph_reset(monkeypatch, reset, [["a"], ["b"]])
     changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
     assert not changes.full_rebuild
-    assert changes.cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
+    assert changes.cursor == FRESH_LINK
     assert [row["provider_uid"] for row in changes.upserts] == ["a", "new"]
     assert changes.moved_out == ["gone"]
 
 
-@pytest.mark.anyio
-async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
+async def graph_owner_after_reset(fake_store, monkeypatch):
+    """A Graph account whose stored delta link Graph no longer accepts, with three INBOX rows."""
     from db.models.mail_message import MailMessage
     from db.models.mail_sync_state import MailSyncState
     owner = await fake_store.create_account(provider="microsoft", auth_type="oauth2", email_address="me@example.test")
@@ -288,7 +297,6 @@ async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
         fake_store.messages[f"local-{uid}"] = MailMessage(id=f"local-{uid}", account_id=owner.id, provider_uid=uid, folder="INBOX",
                                                           body_version=sync.BODY_VERSION, thread_id=uid)
     await token_setup(monkeypatch, sync_graph)
-    graph_reset(monkeypatch, GONE, [["a", "b"]], known=None)
     monkeypatch.setattr(sync, "refresh_bodies", AsyncMock(return_value=[]))
     monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
     async def upsert(*, account_id, provider_uid, folder, session=None, **fields):
@@ -297,10 +305,36 @@ async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
             row = fake_store.messages[f"local-{provider_uid}"] = MailMessage(id=f"local-{provider_uid}", account_id=account_id, provider_uid=provider_uid, folder=folder)
         return row
     monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+    return owner
+
+
+def folders(store):
+    return {row.provider_uid: row.folder for row in store.messages.values()}
+
+
+@pytest.mark.anyio
+async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
+    owner = await graph_owner_after_reset(fake_store, monkeypatch)
+    graph_reset(monkeypatch, GONE, [["a", "b"]], known=None)
     result = await sync.sync_account(owner.id)
     assert (result.status, result.error_code) == ("ok", "")
-    assert fake_store.states[owner.id].cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
-    assert {row.provider_uid: row.folder for row in fake_store.messages.values()} == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}
+    assert fake_store.states[owner.id].cursor == FRESH_LINK
+    assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}
+
+
+@pytest.mark.anyio
+async def test_graph_sync_finishes_the_inbox_check_on_a_later_poll(monkeypatch, fake_store):
+    owner = await graph_owner_after_reset(fake_store, monkeypatch)
+    monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 1)
+    pages = [["a"], ["b"]]
+    graph_reset(monkeypatch, GONE, pages, known=None)
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    assert fake_store.states[owner.id].cursor == sync_graph.INBOX_CHECK_PENDING + FRESH_LINK
+    assert folders(fake_store)["gone"] == "INBOX"
+    pages[:] = [["a", "b", "new"]]
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    assert fake_store.states[owner.id].cursor == NEXT_LINK
+    assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}
 
 
 @pytest.mark.anyio
@@ -341,14 +375,28 @@ async def test_graph_reset_reports_a_mail_that_leaves_the_inbox_while_it_restart
 
 
 @pytest.mark.anyio
-async def test_graph_reset_keeps_every_row_when_the_listing_does_not_finish(monkeypatch):
+async def test_graph_reset_keeps_the_inbox_check_pending_until_a_listing_finishes(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 2)
-    requests = graph_reset(monkeypatch, GONE, [["a"], ["b"], ["c"]])
-    changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
-    assert changes.moved_out == [] and not changes.full_rebuild
-    assert changes.cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
-    assert sum(r.url.path.endswith("/inbox/messages") for r in requests) == 2
+    pages = [["a"], ["b"], ["c"]]
+    requests = graph_reset(monkeypatch, GONE, pages)
+    owner = account("microsoft", "oauth2")
+    listings = lambda: sum(r.url.path.endswith("/inbox/messages") for r in requests)
+    polls = []
+    cursor = STORED_LINK
+    for _ in range(2):
+        polls.append(await sync_graph.fetch_changes(owner, cursor=cursor, folders=["INBOX"], limit=10, max_body_chars=100))
+        cursor = polls[-1].cursor
+    assert [(poll.moved_out, poll.full_rebuild) for poll in polls] == [([], False), ([], False)]
+    assert cursor == sync_graph.INBOX_CHECK_PENDING + NEXT_LINK
+    assert listings() == 4
+    del pages[2]
+    done = await sync_graph.fetch_changes(owner, cursor=cursor, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert (done.moved_out, done.cursor) == (["gone"], NEXT_LINK)
+    assert listings() == 6
+    later = await sync_graph.fetch_changes(owner, cursor=done.cursor, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert (later.moved_out, later.cursor) == ([], NEXT_LINK)
+    assert listings() == 6
 
 
 @pytest.mark.anyio

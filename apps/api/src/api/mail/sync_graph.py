@@ -30,7 +30,10 @@ _RESET_CODES = frozenset({"syncStateNotFound", "resyncRequired"})
 # After a reset, a listing of the inbox's ids proves which stored mails are gone; it stops after
 # this many pages and then proves nothing.
 RESET_LISTING_PAGES = 40
-_RESET_LISTING_TOP = 500
+_RESET_LISTING_TOP = 1000
+# A stored cursor with this prefix still owes that inbox check; each poll retries it until a listing
+# completes, because later delta rounds never report what left before the reset.
+INBOX_CHECK_PENDING = "inbox-check|"
 
 
 class _ResetRequired(Exception):
@@ -53,23 +56,34 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
+    pending = cursor.startswith(INBOX_CHECK_PENDING)
+    link = cursor.removeprefix(INBOX_CHECK_PENDING)
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
-            return await _delta(client, headers, cursor, limit=limit, max_body_chars=max_body_chars)
+            changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
         except _ResetRequired:
-            if not cursor:
+            if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
-        # Start over without dropping stored mail. The fresh delta starts first: a mail that leaves after
-        # its baseline comes back later as a removal, and a complete listing taken after it proves which
-        # stored mail had already left.
-        changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
-        changes.full_rebuild = False
-        present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
-        if present is not None:
-            seen = present | {row["provider_uid"] for row in changes.upserts}
-            known = await message_access.known_uids(account.id, "INBOX")
-            changes.moved_out = sorted(set(changes.moved_out) | (set(known) - seen))
+            # Start over without dropping stored mail. The fresh delta starts first: a mail that leaves
+            # after its baseline comes back later as a removal, and a complete listing taken after it
+            # proves which stored mail had already left.
+            changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
+            changes.full_rebuild = False
+            pending = True
+        if pending and not await _check_inbox(client, headers, account, changes) and changes.cursor:
+            changes.cursor = INBOX_CHECK_PENDING + changes.cursor
         return changes
+
+
+async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges) -> bool:
+    """Move out stored INBOX mail that a complete listing no longer shows; False if it did not finish."""
+    present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
+    if present is None:
+        return False
+    seen = present | {row["provider_uid"] for row in changes.upserts}
+    known = await message_access.known_uids(account.id, "INBOX")
+    changes.moved_out = sorted(set(changes.moved_out) | (set(known) - seen))
+    return True
 
 
 async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:
