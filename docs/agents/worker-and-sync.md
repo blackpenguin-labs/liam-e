@@ -52,8 +52,9 @@ inbox, at most 200 per poll and four at a time, and moves to the archive those G
 `inbox-check:<last checked id>|`, so each poll continues where the last one stopped. A Graph error
 or timeout during the check pauses it until the next poll: no further check starts, the ones already
 sent may finish, and the next poll continues at the first mail without an answer; the poll's delta
-changes still count. A mail that leaves after its check comes back as a removal in a later delta
-round.
+changes still count. The checks of one poll get 30 seconds in all; checks still open then are
+cancelled and come first on the next poll. A mail that leaves after its check comes back as a
+removal in a later delta round.
 
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for

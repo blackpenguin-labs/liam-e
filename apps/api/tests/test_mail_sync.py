@@ -3,6 +3,7 @@
 import asyncio
 import imaplib
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -488,6 +489,30 @@ async def test_graph_inbox_check_starts_no_more_checks_after_a_graph_error(monke
     assert [row["provider_uid"] for row in changes.upserts] == ["new"]
     assert (changes.moved_out, changes.cursor) == ([], f"{sync_graph.INBOX_CHECK}m01|{FRESH_LINK}")
     assert len(checked) <= stored.index("m02") + sync_graph._INBOX_CHECK_CONCURRENCY
+    assert "Graph inbox check paused" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_graph_inbox_check_stops_at_its_time_budget_and_keeps_the_delta(monkeypatch, caplog):
+    """Two checks answer at once, the others hang; the poll ends at the budget with what it has."""
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "INBOX_CHECK_SECONDS", 0.05)
+    stored = [f"m{index:02}" for index in range(8)]
+    async def graph(request):
+        if str(request.url) == STORED_LINK:
+            return GONE
+        uid = checked_id(request)
+        if uid is None:
+            return httpx.Response(200, json={"value": [{"id": "new", "subject": "N"}], "@odata.deltaLink": FRESH_LINK})
+        await asyncio.sleep(0 if uid in ("m00", "m01") else 2)
+        return httpx.Response(404) if uid == "m00" else httpx.Response(200, json={"id": uid})
+    mock_client(monkeypatch, sync_graph, graph)
+    monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={uid: f"local-{uid}" for uid in stored}))
+    started = time.monotonic()
+    changes = await poll(STORED_LINK)
+    assert time.monotonic() - started < 1
+    assert [row["provider_uid"] for row in changes.upserts] == ["new"]
+    assert (changes.moved_out, changes.cursor) == (["m00"], f"{sync_graph.INBOX_CHECK}m01|{FRESH_LINK}")
     assert "Graph inbox check paused" in caplog.text
 
 

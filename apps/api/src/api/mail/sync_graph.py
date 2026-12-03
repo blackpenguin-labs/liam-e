@@ -37,6 +37,8 @@ _RESET_CODES = frozenset({"syncStateNotFound", "resyncRequired"})
 INBOX_CHECK = "inbox-check:"
 INBOX_CHECKS_PER_POLL = 200
 _INBOX_CHECK_CONCURRENCY = 4
+# Wall-clock budget for one poll's checks, so they never hold up the delta commit or other jobs for long.
+INBOX_CHECK_SECONDS = 30
 
 
 class _ResetRequired(Exception):
@@ -91,8 +93,9 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     """Check the next stored INBOX mails after ``after`` and move out those Graph no longer has there.
 
     Returns the id to continue after while stored mails remain, or None once every one has been
-    checked. A Graph error or timeout pauses the check instead of failing the poll, so its delta
-    still counts: no further check starts, and the next poll continues at the first unanswered mail.
+    checked. A Graph error, a timeout or the end of the time budget pauses the check instead of
+    failing the poll, so its delta still counts: no further check starts, and the next poll continues
+    at the first unanswered mail.
     """
     settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > after and uid not in settled)
@@ -112,21 +115,25 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
         return response.json().get("id") == uid
 
     async def check_next() -> None:
-        # Take the next id until the batch ends or any check fails; checks already sent may finish.
+        # Take the next id until the batch ends or any check fails; checks already sent may still finish.
         while not errors and (uid := next(queue, None)) is not None:
             try:
                 answers[uid] = await still_there(uid)
             except Exception as error:
                 errors.append(error)
 
-    await asyncio.gather(*(check_next() for _ in range(_INBOX_CHECK_CONCURRENCY)))
+    try:
+        async with asyncio.timeout(INBOX_CHECK_SECONDS):
+            await asyncio.gather(*(check_next() for _ in range(_INBOX_CHECK_CONCURRENCY)))
+    except TimeoutError:
+        pass  # The checks still open are cancelled; their mails come first on the next poll.
     for error in errors:
         if not isinstance(error, httpx.HTTPError):
             raise error
     changes.moved_out = sorted(set(changes.moved_out) | {uid for uid, there in answers.items() if not there})
     unanswered = next((index for index, uid in enumerate(batch) if uid not in answers), None)
     if unanswered is not None:
-        logger.warning("Graph inbox check paused: %s", type(errors[0]).__name__)
+        logger.warning("Graph inbox check paused: %s", type(errors[0]).__name__ if errors else "time budget")
         return batch[unanswered - 1] if unanswered else after
     return batch[-1] if len(waiting) > len(batch) else None
 
