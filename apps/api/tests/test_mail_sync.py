@@ -585,9 +585,9 @@ def test_missing_mistral_access_is_not_an_expired_login(failure, code):
 
 
 # Bodies stored by an older text extraction are re-read in place: same row, new text, insight dropped.
-def stored(id, uid, *, version=0, body="", rfc="", thread="t1"):
+def stored(id, uid, *, version=0, body="", rfc="", thread="t1", validity=None):
     from db.models.mail_message import MailMessage
-    return MailMessage(id=id, account_id="a", provider_uid=uid, folder="INBOX", body_text=body, snippet=body, body_version=version, rfc_message_id=rfc, thread_id=thread)
+    return MailMessage(id=id, account_id="a", provider_uid=uid, folder="INBOX", body_text=body, snippet=body, body_version=version, rfc_message_id=rfc, thread_id=thread, imap_uidvalidity=validity)
 
 
 def refresh_store(monkeypatch, fake_store, rows, fetch_bodies, upserts=()):
@@ -746,7 +746,8 @@ class FlakyIMAP(FakeIMAP):
         return super().uid(command, *args)
 
 
-async def imap_bodies(monkeypatch, server, uids):
+def live_imap(monkeypatch, server, *, legacy=None):
+    """Route the real IMAP body reader to ``server``; ``legacy`` is the generation of pre-upgrade rows."""
     async def credentials(_): return {"imap_host": "example.org"}
     async def password(_): return "secret"
     async def check(_): pass
@@ -754,7 +755,39 @@ async def imap_bodies(monkeypatch, server, uids):
     monkeypatch.setattr(sync_imap.service, "imap_password", password)
     monkeypatch.setattr(sync_imap.transport, "check_mail_host", check)
     monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: server)
-    return await sync_imap.fetch_bodies(account(), [stored(f"m{uid}", uid) for uid in uids], max_body_chars=100)
+    monkeypatch.setattr(sync_imap.message_access, "legacy_imap_uidvalidity", AsyncMock(return_value=legacy))
+
+
+async def imap_bodies(monkeypatch, server, uids, *, validity="7", legacy=None):
+    live_imap(monkeypatch, server, legacy=legacy)
+    rows = [stored(f"m{uid}", uid, validity=validity) for uid in uids]
+    return await sync_imap.fetch_bodies(account(), rows, max_body_chars=100)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("validity", "legacy"), [("6", None), (None, "6"), (None, None)], ids=["other", "legacy-other", "unknown"])
+async def test_imap_fetch_bodies_reads_nothing_outside_the_rows_mailbox_generation(monkeypatch, validity, legacy):
+    server = FakeIMAP([5, 6], validity=7)
+    assert await imap_bodies(monkeypatch, server, ["5", "6"], validity=validity, legacy=legacy) == {}
+    assert not [c for c in server.commands if c[0] == "fetch"]
+
+
+@pytest.mark.anyio
+async def test_imap_fetch_bodies_reads_legacy_rows_of_the_live_generation(monkeypatch):
+    found = await imap_bodies(monkeypatch, FakeIMAP([5], validity=7), ["5"], validity=None, legacy="7")
+    assert found["5"]["body_text"] == "body"
+
+
+@pytest.mark.anyio
+async def test_body_refresh_keeps_the_stored_text_when_the_mailbox_generation_changed(monkeypatch, fake_store, caplog):
+    row = stored("m1", "5", body="old", validity="6")
+    refresh_store(monkeypatch, fake_store, [row], sync_imap.fetch_bodies)
+    live_imap(monkeypatch, FakeIMAP([5], validity=7))
+    monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
+    assert (await sync.sync_account("a")).status == "ok"
+    assert "refresh failed" not in caplog.text
+    assert row.body_text == "old" and row.body_version == 0
+    assert fake_store.insights["m1"] == "old insight"
 
 
 @pytest.mark.anyio

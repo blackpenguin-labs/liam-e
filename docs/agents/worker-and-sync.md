@@ -34,6 +34,8 @@ Each subsequent sync rereads up to 25 INBOX mails with an older version from the
 (without marking them read) and overwrites text and snippet in the same row; its summary is
 discarded if the text changes or remains empty. If the provider no longer knows the mail or
 returns it under a different message ID, the old text remains and only the version increases.
+IMAP rereads (text and HTML) read only rows of the live mailbox generation (UIDVALIDITY); a row of
+another or an unknown generation keeps its stored text and is asked for again later.
 A mail that cannot currently be read (server error, rate limit, connection loss) is retried
 later; the others still count. Its wait doubles per failure, from one hour to one day (remembered
 in the API process, forgotten on restart), so a few unreadable mails do not hold up the others.
