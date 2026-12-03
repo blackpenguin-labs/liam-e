@@ -59,7 +59,8 @@ def validate_secret_name(name: str) -> str:
 async def resolve_workspace_secret(name: str) -> str:
     """The value of the workspace secret ``name`` (lowercase, e.g. ``yahoo-app-password``)."""
     key = validate_secret_name(name)
-    async with httpx.AsyncClient(timeout=30) as client:
+    # The request carries the app's key: no proxy from the environment, no redirects.
+    async with httpx.AsyncClient(timeout=30, trust_env=False, follow_redirects=False) as client:
         response = await client.get(
             f"{mistral_api_url()}/v1/secrets/values",
             headers={"Authorization": f"Bearer {mistral_app_token()}"},

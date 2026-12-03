@@ -185,9 +185,14 @@ def verify_state(state: str) -> dict[str, Any]:
     return body
 
 
+def _client() -> httpx.AsyncClient:
+    # Credential-bearing requests never take a proxy from the environment or follow redirects.
+    return httpx.AsyncClient(timeout=30, trust_env=False, follow_redirects=False)
+
+
 async def _post_token(provider: str, data: dict[str, str]) -> dict[str, Any]:
     cfg = _OAUTH[provider]
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         response = await client.post(
             cfg["token_url"],
             data={
@@ -229,7 +234,7 @@ async def refresh_access_token(provider: str, *, refresh_token: str) -> dict[str
 async def fetch_account_email(provider: str, *, access_token: str) -> str:
     """The account's own email address, from the provider's userinfo endpoint."""
     cfg = _OAUTH[provider]
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with _client() as client:
         response = await client.get(
             cfg["account_url"], headers={"Authorization": f"Bearer {access_token}"}
         )
