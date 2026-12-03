@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from api.mail import insights, models_catalog, original
 from api.mcp import mail as service
 from api.mcp.access import ReadGrant, get_read_access_verifier
-from api.mcp.access_log import RedactAgentReadQuery
+from api.mcp.access_log import RedactQueryStrings
 from conftest import build_app
 from db.accessors import agent_access, mail_account, mail_message, mail_sync_state
 from db.models.mail_account import MailAccount
@@ -91,19 +91,19 @@ def authorized(indexed):
 BASE = "/api/agent-read/v1/mail"
 
 
-def test_uvicorn_access_log_hides_query_without_changing_other_routes():
-    redact = RedactAgentReadQuery()
+def test_uvicorn_access_log_hides_query_and_keeps_the_route():
+    redact = RedactQueryStrings()
     record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %s',
                                ("client", "GET", BASE + "/messages?query=private-text", "1.1", 200), None)
     assert redact.filter(record)
     assert "private-text" not in record.getMessage() and len(record.args) == 5
     other = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %s',
                               ("client", "GET", "/api/health?x=1", "1.1", 200), None)
-    assert redact.filter(other) and "?x=1" in other.getMessage()
+    assert redact.filter(other) and other.getMessage() == 'client - "GET /api/health HTTP/1.1" 200'
 
 
 def test_access_log_redacts_query_in_an_unexpected_record_shape():
-    redact = RedactAgentReadQuery()
+    redact = RedactQueryStrings()
     record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%(client)s "%(line)s" %(status)s',
                                ({"client": "client", "line": "GET " + BASE + "/messages?query=private-text HTTP/1.1", "status": 200},), None)
     assert redact.filter(record)
@@ -111,7 +111,7 @@ def test_access_log_redacts_query_in_an_unexpected_record_shape():
     plain = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "GET " + BASE + "/summary?account_ids=x 200", None, None)
     assert redact.filter(plain) and "account_ids" not in plain.getMessage()
     other = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "GET /api/health?x=1 200", None, None)
-    assert redact.filter(other) and other.getMessage() == "GET /api/health?x=1 200"
+    assert redact.filter(other) and other.getMessage() == "GET /api/health 200"
     quoted = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "GET " + BASE + "/messages?query=he\"llo it's HTTP/1.1 200", None, None)
     assert redact.filter(quoted) and "llo" not in quoted.getMessage() and quoted.getMessage().startswith("GET " + BASE + "/messages ")
     moved = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '"%s %s" %s - %s %s',
