@@ -31,7 +31,7 @@ from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
 from api.mail.state import color_indexes
-from api.mail.service import AccountConflictError, check_imap_login, upsert_account
+from api.mail.service import AccountConflictError, check_imap_login, token_gate, upsert_account
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -357,7 +357,9 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
             account = await upsert_account(provider=provider, auth_type="oauth2", email_address=email_address)
         except AccountConflictError:
             return redirect("error", "account_exists")
-    await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
+    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in.
+    async with token_gate(account.id):
+        await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
     await jobs.enqueue_sync(account.id)
     return redirect("connected", account.id)
 

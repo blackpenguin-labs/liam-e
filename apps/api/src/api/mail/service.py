@@ -11,6 +11,7 @@ import imaplib
 import logging
 import time
 from typing import Any
+from weakref import WeakValueDictionary
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,18 @@ async def imap_password(credentials: dict[str, Any]) -> str:
     )
 
 
+_token_gates: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def token_gate(account_id: str) -> asyncio.Lock:
+    """The lock held while an account's OAuth tokens are refreshed or replaced (in this process)."""
+    lock = _token_gates.get(account_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _token_gates[account_id] = lock
+    return lock
+
+
 async def save_tokens(account: MailAccount, tokens: dict[str, Any]) -> None:
     await credential_access.store_credential(
         account_id=account.id,
@@ -86,22 +99,33 @@ async def save_tokens(account: MailAccount, tokens: dict[str, Any]) -> None:
     )
 
 
+def _usable(tokens: dict[str, Any]) -> bool:
+    return bool(tokens.get("access_token")) and time.time() < int(tokens.get("expires_at", 0)) - 60
+
+
 async def valid_access_token(account: MailAccount, tokens: dict[str, Any]) -> str:
-    """A non-expired access token, refreshing (and persisting) it when necessary."""
-    if (
-        tokens.get("access_token")
-        and time.time() < int(tokens.get("expires_at", 0)) - 60
-    ):
+    """A non-expired access token, refreshing (and persisting) it when necessary.
+
+    Refreshes run one at a time per account and start from the stored tokens, not the caller's
+    copy: a caller that waited reuses a token another caller (or a reconnect) has just stored.
+    ``tokens`` is updated in place, so a caller that keeps its copy does not refresh again.
+    """
+    if _usable(tokens):
         return tokens["access_token"]
-    if not tokens.get("refresh_token"):
-        raise CredentialError(
-            f"Account {account.email_address} has no refresh token; reconnect it via OAuth"
-        )
-    refreshed = await providers.refresh_access_token(
-        account.provider, refresh_token=tokens["refresh_token"]
-    )
-    await save_tokens(account, refreshed)
-    return refreshed["access_token"]
+    async with token_gate(account.id):
+        current = await load_credentials(account)
+        if not _usable(current):
+            if not current.get("refresh_token"):
+                raise CredentialError(
+                    f"Account {account.email_address} has no refresh token; reconnect it via OAuth"
+                )
+            current = await providers.refresh_access_token(
+                account.provider, refresh_token=current["refresh_token"]
+            )
+            await save_tokens(account, current)
+    tokens.clear()
+    tokens.update(current)
+    return current["access_token"]
 
 
 def verify_imap_login(
