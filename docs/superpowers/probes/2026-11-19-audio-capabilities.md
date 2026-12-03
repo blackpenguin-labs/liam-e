@@ -74,8 +74,9 @@ Results contain only measurements and fixed reason codes.
 
 ## Release decision
 
-Both chat audio capabilities remain disabled on the Studio deployment at `017a89f`.
-The owner accepted the effective Mistral data handling for the selected models on
+At `017a89f` both chat audio capabilities were still disabled on the Studio deployment; the
+[release on 2 and 3 December 2026](#studio-release-on-2-and-3-december-2026-26) records how they
+were turned on. The owner accepted the effective Mistral data handling for the selected models on
 25 November 2026 (see [Mistral data retention](#mistral-data-retention)). Personal or
 mail-derived content still waits for the remaining checks below.
 
@@ -98,6 +99,144 @@ regular chat routes gated until the applicable checks and data-handling decision
 The device check's [model check](#synthetic-model-check) is that smoke, and its
 [upload limit check](#upload-limit-at-the-gateway) measures the gateway bound. Both are
 described below with the order of the remaining owner steps.
+
+### Studio release on 2 and 3 December 2026 (#26)
+
+Status: **Released by owner decision.** On 3 December 2026 the owner retested voice mode,
+dictation and read-aloud on the iPhone, reported that they work and accepted the release with the
+open items listed below. This record keeps the owner's live checks, the production API log and the
+tests with fakes apart, and lists what was not checked. Times are CET. Log figures come from a
+redacted, read-only digest of the production API runtime logs with status codes, counts and times
+only; it holds no audio, transcripts, identifiers or addresses. Its labels are kept: *log-verified*,
+*not in logs* and *inferred*. API paths are under `/api/v1`.
+
+#### The release gate since #228 and #231
+
+#26's step list was written for the earlier gate: `AUDIO_DEVICE_TEST_UNTIL` opened the device
+check, and `AUDIO_STT_VERIFICATION` and `AUDIO_TTS_VERIFICATION` carried a `studio_release`
+attestation in the API module's configuration. Since #228 and #231 that gate no longer exists.
+The app ignores those variables (see [Runtime contract](#runtime-contract)), and this release did
+not set them. The [owner device check](#owner-device-check) is open to the bound owner whenever
+they call it. Its [upload-limit check](#upload-limit-at-the-gateway) and
+[model check](#synthetic-model-check) store their results in `audio_settings`, and the owner turns
+dictation, read-aloud and voice mode on under „Einstellungen → Assistent → Audio“
+(`/settings/audio`). A switch works only while the stored result for the configured model and the
+current app limits counts. Read the issue's steps as mapped here:
+
+| #26 step | Current form |
+| --- | --- |
+| 1. Device check on desktop and iPhone, opened with `AUDIO_DEVICE_TEST_UNTIL` | `/audio-device-test`, also reached through „Geräteprobe öffnen“ in the audio settings; no variable. The owner checks the microphone prompt, recording, upload and sample playback; none of it is stored. |
+| 2. Gateway upload bound | The upload-limit check. When the file at the app limit reaches the app in full, it stores a passed check with the app limits. Dictation needs it. |
+| 3. Synthetic inference smoke | The model check. It stores one STT and one TTS result for the configured models. Dictation needs a passed STT result, read-aloud a passed TTS result. |
+| 4. App consent in a fresh Studio session | Unchanged. |
+| 5. Data-handling decision in this report | Unchanged; recorded for 25 November 2026 under [Mistral data retention](#mistral-data-retention). |
+| 6. Set `AUDIO_STT_VERIFICATION` and `AUDIO_TTS_VERIFICATION`, confirm `available`, run one transcription and one read-aloud | Replaced by the switches. `GET /api/v1/audio/capabilities` reports `available` from a switch that is on and a stored result that counts. One dictation and one read-aloud follow as before. |
+| 7. Follow-up PR with the evidence | This record. |
+
+Voice mode is not in #26's list. It is switched in the same settings, uses the same owner binding
+([Audio and live voice](../../agents/audio.md)) and was part of the owner's checklist.
+
+#### Session
+
+| Field | Value |
+| --- | --- |
+| Dates | 2 December 2026 (the owner's German checklist), 3 December 2026 (retest and acceptance) |
+| Devices | The owner named an iPhone with Safari. Device model, iOS and Safari versions and any desktop browser were not recorded. The API log lines carry no User-Agent, and neither the gateway nor the web module logs requests, so the log does not show which device sent a request. |
+| Deployed | `f486aeae` (#230 and #231) from 12:25:54–12:28:25 on 2 December; `58884810` (#233) from the API instance switch at 21:05:33–21:06:04 on 2 December. One API instance at a time, verified at deploy. |
+
+The digest covers 2 December 16:00 to 3 December 13:29:43. Two spans could not be read:
+
+| Span | Coverage |
+| --- | --- |
+| 2 Dec 16:00:00–16:06:32 | Not in logs: already past the log CLI's 500-line limit when first read |
+| 2 Dec 16:06:32–17:47:49 | Log-verified at the time by two overlapping reads that agreed; the raw reads were deleted later, so the figures come from the reports written then |
+| 2 Dec 17:47:49–20:19:20 | Not in logs: never read, now past the line limit |
+| 2 Dec 20:19:20 to 3 Dec 13:29:43 | Log-verified; overlapping reads well under the limit, with no missing line |
+
+#### Results per step
+
+Positive means that the step passed, negative that it failed, open that it was not checked or not
+recorded. The owner column holds what the owner observed and reported; the log column holds the
+owner's requests in the digest. On 2 December the owner reported that every checklist step passed
+except voice-mode playback; that includes the settings showing the upload-limit check and both
+model checks as passed.
+
+| Step | Result | Owner live check | Production log |
+| --- | --- | --- | --- |
+| 1. Device check on the iPhone | Positive | Passed, as part of the checklist | `GET /audio/device-test` 2 × 200 (16:31:00, 16:50:37) and `POST /audio/device-test/recording` 1 × 200 (16:50:49): log-verified. `GET /audio/device-test/sample`: 0 in all readable spans, not in logs. |
+| 1. Device check on the desktop | Open | Not recorded | Not distinguishable without a User-Agent |
+| 2. Upload-limit check | Positive | Shown as passed in the settings | 415 at 16:50:58, then 413 at 16:51:01: the two app codes the check requires at the limit and one byte above it, so the file at the limit reached the app in full. Statuses log-verified; the verdict is computed in the browser and is inferred. No `upload_limit=not_stored` warning. |
+| 3. Model check, STT and TTS | Positive | Both results shown as passed in the settings | `POST /audio/device-test/inference` 1 × 200 at 16:51:07: log-verified. The outcome per capability, `checked_at` and the resolved models are not in logs and were not read back from `audio_settings`. |
+| 4. App consent in a fresh Studio session | Open | Not checked | — |
+| 5. Data-handling decision | Positive | Recorded for 25 November 2026 in [Mistral data retention](#mistral-data-retention) | The first switch went on at 16:30:43 on 2 December, after the decision: log-verified |
+| 6. Switches on | Positive | Voice mode, dictation and read-aloud turned on | `POST /settings/audio/enable` 200 for voice mode at 16:30:43 and 16:51:16, dictation at 16:51:18 and read-aloud at 16:51:20; `POST /settings/audio/disable` 200 for voice mode at 16:30:56: log-verified. Dictation and read-aloud turn on only while their stored check counts (409 otherwise), so the checks counted at 16:51: inferred. |
+| 6. Capabilities `available` | Open | Not reported separately | `GET /audio/capabilities` is not in the digest |
+| 6. One dictation | Positive | Worked on 2 December and in the retest | `POST /audio/transcriptions` 1 × 200 at 20:54:08.981 on `f486aeae`; 0 in 16:06–17:48 and 0 after 20:54:09: log-verified |
+| 6. One read-aloud | Positive (owner only) | Worked on 2 December and in the retest | `POST /audio/speech`: 0 in all readable spans, not in logs. No server-side evidence. |
+| Voice mode on 2 December | Negative | A spoken reply stopped midway (#232) | Two voice turns on `f486aeae`, 16:58:42.675–16:59:17.008 (34.3 s) and 20:53:35.907–20:53:57.203 (21.3 s), both ended on the normal acknowledged path; transcription sockets opened at 16:58:34, 16:59:17, 20:53:28 and 20:53:57: log-verified. That code logs no reason for an ending, so the log cannot show the cut. |
+| Voice mode after #233 | Positive (owner only) | Worked in the retest on 3 December | 0 voice turns on `58884810`: not in logs. No `voice_turn_end` or `voice_transcription_end` line exists yet. |
+| Ignored `AUDIO_*` variables deleted in Studio | Open | Not checked | — The code ignores them since #231. |
+
+The owner's retest on 3 December is not reflected in the production API logs: from 20:54:09 on
+2 December to 13:29:43 on 3 December no owner request of any kind reached the production API, and
+that span was read in full under the line limit. The playback flag that #233 added (`playback` and
+`reason` with the acknowledgement, logged in `voice_turn_end`) is therefore unobserved on a real owner
+turn, and read-aloud has no server-side evidence. #232 holds the analysis of the cut and #233 the fix
+and its new log lines ([Audio and live voice](../../agents/audio.md)).
+
+#### Tests with fakes
+
+CI runs these on every pull request without a device and with the provider replaced. They check
+the code paths of the gate, not this deployment:
+
+- `apps/api/tests/test_audio_device_test.py`: the device check's owner boundary, the validated
+  recording, the upload-limit codes and the model check, which stores only codes, models and
+  limits.
+- `apps/api/tests/test_audio_settings.py`, `apps/api/tests/test_audio_capabilities.py` and the
+  PostgreSQL suite `packages/py/db/tests/test_audio_settings_pg.py`: the switches, the stored
+  results and independent STT and TTS states; passed checks alone switch nothing on.
+- `apps/api/tests/test_audio_transcriptions.py`, `apps/api/tests/test_audio_speech.py` and
+  `apps/api/tests/test_studio_audio_owner.py`: dictation and read-aloud only for the verified owner,
+  with their switch on and a passed check.
+- `apps/api/tests/test_voice_turn.py`, `apps/api/tests/test_live_audio_transport.py` and
+  `apps/web/src/chat/LiveVoice.test.tsx`: voice turns, the playback acknowledgement and playback
+  with a fake `AudioContext` (#233).
+- `apps/web/src/audio/device-checks.test.tsx` and `apps/web/src/settings/audioSettings.test.tsx`:
+  the upload-limit verdicts and the audio settings page.
+
+#### Not checked
+
+- The device check on a desktop browser; device models, browser and OS versions. The owner named
+  an iPhone with Safari only, and the logs carry no User-Agent.
+- The app consent screen in a fresh Studio session.
+- `GET /api/v1/audio/capabilities` reporting `available`: not in the digest.
+- The stored model-check results: outcome per capability, `checked_at` and resolved models. They
+  are not in logs and were not read back; the owner saw them as passed in the settings.
+- The upload-limit verdict itself, which the browser computes, and the gateway bound above the app
+  limit.
+- Read-aloud and the device-check sample on the server: no request in the readable spans.
+- Voice mode on `58884810`: no voice turn reached it, so #233's playback flag and the
+  `voice_turn_end` and `voice_transcription_end` lines were not seen on a real owner turn.
+- The owner's retest on 3 December in the logs: no owner request after 20:54:09 on 2 December.
+- Owner activity in the unreadable spans 16:00–16:06:32 and 17:47:49–20:19:20 on 2 December.
+- Whether the ignored `AUDIO_*` variables were deleted in Studio.
+- A failed or missing check leaving the other capability unchanged, live: only the tests with fakes
+  cover it.
+- Out of scope as in #26: MP4/AAC uploads and other providers. Other devices and browsers were not
+  part of this release check.
+
+#### #26 acceptance criteria
+
+#26 closes by owner decision. Criteria that this record cannot show stay open:
+
+| Criterion | State |
+| --- | --- |
+| Device-check results on desktop and iPhone with date, browser and OS versions, and a result per step | Partly met. Date and a result per step are recorded for the iPhone from the owner's report; the desktop check and all versions are open. |
+| Gateway upload bound recorded; the STT limits equal the limits the deployed path enforces | Met for the app limit. The at-limit upload reached the app (statuses log-verified, verdict inferred), and a stored upload check counts only for the current app limits (code). The bound above the app limit was not measured. |
+| Synthetic inference smoke passed through the deployed API module for each capability | Met by owner observation: one model check returned 200 (log-verified), and the owner saw both results passed. The outcome per capability is not log-verified. |
+| Data-handling decision in this report, dated before the first attestation | Met: 25 November 2026. The switches replace the attestation, and the first went on at 16:30:43 on 2 December. |
+| Each capability `available` only after its own check; a missing or failed check leaves the other unchanged | Partly met. Dictation and read-aloud were turned on after both checks (log-verified), and the gate refuses them otherwise (code and tests with fakes). `available` and a failing check were not observed live. |
+| No audio content, transcript, token, tenant ID or app URL in the repository, an issue, a PR or a log | Met for this record and its PR: status codes, counts and CET times only. |
 
 ## Runtime contract
 
@@ -204,7 +343,7 @@ through the `ended` event. Playwright restricted the browser to the loopback app
 ## Owner device check
 
 Open `/audio-device-test` in an existing Studio session, or follow „Geräteprobe öffnen“ under
-„Einstellungen → Audio“. The check is open whenever the bound owner calls it (#228); each request
+„Einstellungen → Assistent → Audio“. The check is open whenever the bound owner calls it (#228); each request
 requires the Studio owner binding, and nothing expires.
 
 The page uses the chat recorder's actual WebM/Opus output and the same multipart upload limits
@@ -267,13 +406,16 @@ it with 2.064 seconds of decoded audio.
 2. Run “Check the upload limit” once and record the verdict and each line.
 3. Run “Run the model check” once and record both results with `checked_at`.
 4. Open the app in a fresh Studio session and record whether an app consent appears.
-5. Under „Einstellungen → Audio“ confirm that both checks passed for the configured models and
+5. Under „Einstellungen → Assistent → Audio“ confirm that both checks passed for the configured models and
    the upload limit is checked, then turn on dictation, read-aloud and voice mode as needed.
 6. Confirm that `GET /api/v1/audio/capabilities` reports both as `available`, then run one
    regular transcription and one reply read aloud with synthetic speech.
 7. Delete the ignored variables `AUDIO_DEVICE_TEST_UNTIL`, `AUDIO_LIVE_TEST_ENABLED`,
    `AUDIO_LIVE_TEST_ORIGIN`, `AUDIO_LIVE_TEST_UNTIL`, `AUDIO_STT_VERIFICATION` and
    `AUDIO_TTS_VERIFICATION` from the API module in Studio.
+
+The owner ran these steps on 2 December 2026; the
+[release record](#studio-release-on-2-and-3-december-2026-26) holds the results.
 
 ## Repeat the Chromium recording offline
 
