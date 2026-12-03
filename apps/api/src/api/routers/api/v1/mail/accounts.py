@@ -341,6 +341,12 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
     except Exception as exc:
         logger.warning("OAuth exchange failed: %s", type(exc).__name__)
         return redirect("error", "oauth_exchange_failed")
+    # Encrypt before creating or reactivating the account, so a missing key leaves no account
+    # without credentials.
+    try:
+        encrypted_tokens = crypto.encrypt_payload(tokens)
+    except (crypto.TokenEncryptionNotConfiguredError, ValueError):
+        return redirect("error", "encryption_not_configured")
     account_id = payload.get("account_id")
     if account_id is not None:
         account = await account_access.get_account(account_id)
@@ -353,7 +359,7 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
             account = await upsert_account(provider=provider, auth_type="oauth2", email_address=email_address)
         except AccountConflictError:
             return redirect("error", "account_exists")
-    await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=crypto.encrypt_payload(tokens))
+    await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
     await jobs.enqueue_sync(account.id)
     return redirect("connected", account.id)
 

@@ -3,6 +3,7 @@ from db.models.mail_account import MailAccount
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
 from api.mail import providers, connectors, transport
 from utils.mistral import MistralNotConfiguredError
+from api.mail.crypto import encrypt_payload as _real_encrypt
 
 BASE = '/api/v1/mail/accounts'
 
@@ -52,6 +53,25 @@ def test_reconnect_with_other_mailbox_is_refused(client, fake_store, monkeypatch
     r = client.get(BASE + '/oauth/google/callback?code=x&state=y', follow_redirects=False)
     assert r.headers['location'] == '/accounts?error=oauth_account_mismatch'
     assert not fake_store.credentials
+
+
+@pytest.mark.parametrize('key', [None, 'not-a-fernet-key'], ids=['missing', 'malformed'])
+@pytest.mark.parametrize('reconnect', [False, True], ids=['new', 'reconnect'])
+def test_callback_without_usable_key_stores_nothing(client, fake_store, monkeypatch, key, reconnect):
+    from api.mail import crypto
+    row = account(fake_store) if reconnect else None
+    before = dict(fake_store.accounts)
+    oauth(monkeypatch)
+    monkeypatch.setattr('api.mail.crypto.encrypt_payload', _real_encrypt)
+    monkeypatch.setattr(crypto.mail_env, 'mail_token_encryption_key', key)
+    if row is not None:
+        monkeypatch.setattr(providers, 'verify_state', lambda state: {'provider': 'google', 'redirect_uri': 'https://example.test', 'account_id': row.id})
+    r = client.get(BASE + '/oauth/google/callback?code=x&state=y', follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers['location'] == '/accounts?error=encryption_not_configured'
+    assert fake_store.accounts == before
+    assert not fake_store.credentials
+    assert not fake_store.jobs
 
 
 def test_patch_display_name(client, fake_store):
