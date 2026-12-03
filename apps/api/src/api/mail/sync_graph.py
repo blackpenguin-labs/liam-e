@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
+from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
@@ -22,43 +23,106 @@ def _safe_delta_url(url: str) -> bool:
             and "@" not in urlsplit(url).netloc)
 
 
+_DELTA_START = "/me/mailFolders/inbox/messages/delta"
+_DELTA_SELECT = "id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,body,hasAttachments,isRead,internetMessageId,internetMessageHeaders,flag"
+# Error codes with which Graph rejects a delta or next link it no longer knows.
+_RESET_CODES = frozenset({"syncStateNotFound", "resyncRequired"})
+# After a reset, a listing of the inbox's ids proves which stored mails are gone; it stops after
+# this many pages and then proves nothing.
+RESET_LISTING_PAGES = 40
+_RESET_LISTING_TOP = 500
+
+
+class _ResetRequired(Exception):
+    """Graph asks for a full synchronization: the stored link cannot be continued."""
+
+
+def _reset_requested(response: httpx.Response) -> bool:
+    if response.status_code == 410:
+        return True
+    if response.status_code < 400 or response.status_code >= 500 or response.status_code in (401, 403, 429):
+        return False
+    try:
+        error = response.json().get("error") or {}
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(error, dict) and error.get("code") in _RESET_CODES
+
+
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
-    changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
-    url = cursor or "/me/mailFolders/inbox/messages/delta"
-    params = None if cursor else {"$top": str(limit), "$select": "id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,body,hasAttachments,isRead,internetMessageId,internetMessageHeaders,flag"}
-    latest: dict[str, dict[str, Any] | None] = {}
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
-        while url:
-            if url != "/me/mailFolders/inbox/messages/delta" and not _safe_delta_url(url):
-                raise ValueError("Invalid Graph delta URL")
-            response = await client.get(url, params=params, headers=headers, follow_redirects=False)
-            response.raise_for_status()
-            page = response.json()
-            for item in page.get("value", []):
-                if "@removed" in item:
-                    latest[item["id"]] = None
-                else:
-                    if item.get("hasAttachments"):
-                        item["attachments"] = await fetch_attachments(client, item["id"], headers)
-                    latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
-            url = page.get("@odata.nextLink", "")
-            params = None
-            if url and len(latest) >= limit:
-                if not _safe_delta_url(url):
-                    raise ValueError("Invalid Graph next link")
-                changes.cursor = url
-                changes.initial_pending = True
-                break
-            if not url:
-                changes.cursor = page.get("@odata.deltaLink", "")
-                if not changes.cursor or not _safe_delta_url(changes.cursor):
-                    raise ValueError("Missing or invalid Graph delta link")
+        try:
+            return await _delta(client, headers, cursor, limit=limit, max_body_chars=max_body_chars)
+        except _ResetRequired:
+            if not cursor:
+                raise ValueError("Graph refused a fresh delta enumeration") from None
+        # Start over without dropping stored mail; only a complete listing proves which are gone.
+        present = await _inbox_ids(client, {"Authorization": headers["Authorization"]})
+        changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
+        changes.full_rebuild = False
+        if present is not None:
+            seen = present | {row["provider_uid"] for row in changes.upserts}
+            known = await message_access.known_uids(account.id, "INBOX")
+            changes.moved_out = sorted(set(changes.moved_out) | (set(known) - seen))
+        return changes
+
+
+async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:
+    changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
+    url = cursor or _DELTA_START
+    params = None if cursor else {"$top": str(limit), "$select": _DELTA_SELECT}
+    latest: dict[str, dict[str, Any] | None] = {}
+    while url:
+        if url != _DELTA_START and not _safe_delta_url(url):
+            raise ValueError("Invalid Graph delta URL")
+        response = await client.get(url, params=params, headers=headers, follow_redirects=False)
+        if _reset_requested(response):
+            raise _ResetRequired()
+        response.raise_for_status()
+        page = response.json()
+        for item in page.get("value", []):
+            if "@removed" in item:
+                latest[item["id"]] = None
+            else:
+                if item.get("hasAttachments"):
+                    item["attachments"] = await fetch_attachments(client, item["id"], headers)
+                latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
+        url = page.get("@odata.nextLink", "")
+        params = None
+        if url and len(latest) >= limit:
+            if not _safe_delta_url(url):
+                raise ValueError("Invalid Graph next link")
+            changes.cursor = url
+            changes.initial_pending = True
+            break
+        if not url:
+            changes.cursor = page.get("@odata.deltaLink", "")
+            if not changes.cursor or not _safe_delta_url(changes.cursor):
+                raise ValueError("Missing or invalid Graph delta link")
     changes.upserts = [item for item in latest.values() if item is not None]
     changes.moved_out = [uid for uid, item in latest.items() if item is None]
     return changes
+
+
+async def _inbox_ids(client: httpx.AsyncClient, headers: dict[str, str]) -> set[str] | None:
+    """Every message id in the inbox, or None when the listing does not finish within its bound."""
+    ids: set[str] = set()
+    url = "/me/mailFolders/inbox/messages"
+    params: dict[str, str] | None = {"$select": "id", "$top": str(_RESET_LISTING_TOP)}
+    for _ in range(RESET_LISTING_PAGES):
+        response = await client.get(url, params=params, headers=headers, follow_redirects=False)
+        response.raise_for_status()
+        page = response.json()
+        ids.update(item["id"] for item in page.get("value", []) if item.get("id"))
+        url, params = page.get("@odata.nextLink", ""), None
+        if not url:
+            return ids
+        if not _safe_delta_url(url):
+            raise ValueError("Invalid Graph next link")
+    return None
 
 
 async def confirm_inbox(account: MailAccount, uids) -> set[str]:

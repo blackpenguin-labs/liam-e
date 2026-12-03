@@ -36,6 +36,11 @@ discarded if the text changes or remains empty. If the provider no longer knows 
 returns it under a different message ID, the old text remains and only the version increases.
 IMAP rereads (text and HTML) read only rows of the live mailbox generation (UIDVALIDITY); a row of
 another or an unknown generation keeps its stored text and is asked for again later.
+
+When Microsoft Graph rejects the stored delta or next link (`410 Gone`, or an error code such as
+`syncStateNotFound`), the sync starts a fresh delta enumeration and keeps the stored mail. It moves
+a stored INBOX mail to the archive only when a complete listing of the inbox's ids (at most 40
+pages of 500) shows that the mail is gone; a listing that does not finish moves nothing.
 A mail that cannot currently be read (server error, rate limit, connection loss) is retried
 later; the others still count. Its wait doubles per failure, from one hour to one day (remembered
 in the API process, forgotten on restart), so a few unreadable mails do not hold up the others.

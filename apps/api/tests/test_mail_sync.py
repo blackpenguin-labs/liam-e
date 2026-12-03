@@ -236,6 +236,111 @@ async def test_graph_follows_next_link_until_delta(monkeypatch):
     assert result.moved_out == ["gone"]
 
 
+STORED_LINK = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=test-only"
+
+
+def graph_reset(monkeypatch, reset, listing_pages, *, known=("a", "b", "gone")):
+    """Graph answers the stored link with ``reset``; the inbox listing has ``listing_pages`` of ids."""
+    requests = []
+    def graph(request):
+        requests.append(request)
+        path = request.url.path
+        if str(request.url) == STORED_LINK:
+            return reset
+        if path.endswith("/inbox/messages"):
+            page = int(request.url.params.get("page", "0"))
+            body = {"value": [{"id": uid} for uid in listing_pages[page]]}
+            if page + 1 < len(listing_pages):
+                body["@odata.nextLink"] = f"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?page={page + 1}"
+            return httpx.Response(200, json=body)
+        assert path.endswith("/inbox/messages/delta") and "$select" in request.url.params
+        return httpx.Response(200, json={"value": [{"id": "a", "subject": "A"}, {"id": "new", "subject": "N"}],
+                                         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/fresh-delta"})
+    mock_client(monkeypatch, sync_graph, graph)
+    if known is not None:
+        monkeypatch.setattr(sync_graph.message_access, "known_uids", AsyncMock(return_value={uid: f"local-{uid}" for uid in known}))
+    return requests
+
+
+GONE = httpx.Response(410, headers={"Location": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken="})
+EXPIRED = httpx.Response(400, json={"error": {"code": "syncStateNotFound", "message": "test-only"}})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reset", [GONE, EXPIRED], ids=["gone", "expired"])
+async def test_graph_reset_restarts_the_delta_and_archives_only_proven_absent_mail(monkeypatch, reset):
+    await token_setup(monkeypatch, sync_graph)
+    graph_reset(monkeypatch, reset, [["a"], ["b"]])
+    changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert not changes.full_rebuild
+    assert changes.cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
+    assert [row["provider_uid"] for row in changes.upserts] == ["a", "new"]
+    assert changes.moved_out == ["gone"]
+
+
+@pytest.mark.anyio
+async def test_graph_sync_recovers_from_a_reset(monkeypatch, fake_store):
+    from db.models.mail_message import MailMessage
+    from db.models.mail_sync_state import MailSyncState
+    owner = await fake_store.create_account(provider="microsoft", auth_type="oauth2", email_address="me@example.test")
+    fake_store.states[owner.id] = MailSyncState(account_id=owner.id, cursor=STORED_LINK)
+    for uid in ("a", "b", "gone"):
+        fake_store.messages[f"local-{uid}"] = MailMessage(id=f"local-{uid}", account_id=owner.id, provider_uid=uid, folder="INBOX",
+                                                          body_version=sync.BODY_VERSION, thread_id=uid)
+    await token_setup(monkeypatch, sync_graph)
+    graph_reset(monkeypatch, GONE, [["a", "b"]], known=None)
+    monkeypatch.setattr(sync, "refresh_bodies", AsyncMock(return_value=[]))
+    monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
+    async def upsert(*, account_id, provider_uid, folder, session=None, **fields):
+        row = fake_store.messages.get(f"local-{provider_uid}")
+        if row is None:
+            row = fake_store.messages[f"local-{provider_uid}"] = MailMessage(id=f"local-{provider_uid}", account_id=account_id, provider_uid=provider_uid, folder=folder)
+        return row
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+    result = await sync.sync_account(owner.id)
+    assert (result.status, result.error_code) == ("ok", "")
+    assert fake_store.states[owner.id].cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
+    assert {row.provider_uid: row.folder for row in fake_store.messages.values()} == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}
+
+
+@pytest.mark.anyio
+async def test_graph_reset_keeps_every_row_when_the_listing_does_not_finish(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "RESET_LISTING_PAGES", 2)
+    requests = graph_reset(monkeypatch, GONE, [["a"], ["b"], ["c"]])
+    changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert changes.moved_out == [] and not changes.full_rebuild
+    assert changes.cursor == "https://graph.microsoft.com/v1.0/fresh-delta"
+    assert sum(r.url.path.endswith("/inbox/messages") for r in requests) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer", [
+    httpx.Response(400, json={"error": {"code": "badRequest"}}),
+    httpx.Response(404, text="not json"),
+    httpx.Response(500),
+], ids=["other-code", "no-json", "server"])
+async def test_graph_other_errors_on_the_stored_link_are_not_a_reset(monkeypatch, answer):
+    await token_setup(monkeypatch, sync_graph)
+    requests = graph_reset(monkeypatch, answer, [["a"]])
+    with pytest.raises(httpx.HTTPStatusError):
+        await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor=STORED_LINK, folders=["INBOX"], limit=10, max_body_chars=100)
+    assert len(requests) == 1
+
+
+@pytest.mark.anyio
+async def test_graph_reset_on_a_fresh_enumeration_fails_instead_of_looping(monkeypatch):
+    await token_setup(monkeypatch, sync_graph)
+    requests = []
+    def graph(request):
+        requests.append(request)
+        return GONE
+    mock_client(monkeypatch, sync_graph, graph)
+    with pytest.raises(Exception):
+        await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor="", folders=["INBOX"], limit=10, max_body_chars=100)
+    assert len(requests) == 1
+
+
 @pytest.mark.anyio
 async def test_graph_first_sync_selects_reply_to(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
