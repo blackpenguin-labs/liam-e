@@ -40,10 +40,11 @@ INBOX_CHECKS_PER_POLL = 200
 _INBOX_CHECK_CONCURRENCY = 4
 # Wall-clock budget for one poll's checks, so they never hold up the delta commit or other jobs for long.
 INBOX_CHECK_SECONDS = 30
-# A mail Graph refuses on this many polls in a row keeps its row, like an id Graph cannot read, so one
-# mail cannot hold up the check for good. Answers that say Graph is busy or slow never count.
+# A mail Graph refuses on this many polls in a row (a client error, 4xx) keeps its row, like an id Graph
+# cannot read, so one refused mail cannot hold up the check for good. Server errors, 408, 429 and
+# timeouts say nothing about the mail: they only pause the check and never count.
 INBOX_CHECK_FAILED_POLLS = 3
-_BUSY_STATUSES = frozenset({429, 502, 503, 504})
+_TRANSIENT_CLIENT_STATUSES = frozenset({408, 429})
 
 
 @dataclass
@@ -113,8 +114,11 @@ def _split_cursor(cursor: str) -> tuple[_InboxCheck | None, str]:
 
 
 def _refused(error: Exception | None) -> bool:
-    """Whether Graph refused this one mail; busy answers and timeouts say nothing about the mail."""
-    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in _BUSY_STATUSES
+    """Whether Graph refused this one mail with a client error; server errors and timeouts say nothing about it."""
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    status = error.response.status_code
+    return 400 <= status < 500 and status not in _TRANSIENT_CLIENT_STATUSES
 
 
 async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges,
@@ -124,8 +128,8 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     Returns where the check continues while stored mails remain, or None once every one has been
     checked. A Graph error, a timeout or the end of the time budget pauses the check instead of
     failing the poll, so its delta still counts: no further check starts, and the next poll continues
-    at the first unanswered mail. A mail Graph refuses on ``INBOX_CHECK_FAILED_POLLS`` polls in a row
-    keeps its row, and the check goes on after it.
+    at the first unanswered mail. A mail Graph refuses with a client error on ``INBOX_CHECK_FAILED_POLLS``
+    polls in a row keeps its row, and the check goes on after it; a server error never moves it on.
     """
     settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > pending.after and uid not in settled)

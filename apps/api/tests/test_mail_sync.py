@@ -532,7 +532,7 @@ async def polls(count, cursor=STORED_LINK, *, before_each=None):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("refusal", [httpx.Response(403), httpx.Response(500)], ids=["forbidden", "server"])
+@pytest.mark.parametrize("refusal", [httpx.Response(403), httpx.Response(409)], ids=["forbidden", "conflict"])
 async def test_graph_inbox_check_keeps_a_mail_graph_refuses_poll_after_poll(monkeypatch, caplog, refusal):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
@@ -545,7 +545,9 @@ async def test_graph_inbox_check_keeps_a_mail_graph_refuses_poll_after_poll(monk
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("busy", [httpx.Response(429), httpx.Response(503), httpx.ReadTimeout("test-only")], ids=["throttled", "unavailable", "timeout"])
+@pytest.mark.parametrize("busy", [httpx.Response(408), httpx.Response(429), httpx.Response(500), httpx.Response(501), httpx.Response(503),
+                                  httpx.ReadTimeout("test-only"), httpx.ConnectError("test-only")],
+                         ids=["request-timeout", "throttled", "server", "not-implemented", "unavailable", "timeout", "connect"])
 async def test_graph_inbox_check_never_skips_a_mail_while_graph_is_busy(monkeypatch, caplog, busy):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
@@ -556,13 +558,31 @@ async def test_graph_inbox_check_never_skips_a_mail_while_graph_is_busy(monkeypa
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("recovered", "archived"), [(httpx.Response(404), ["b", "gone"]), (None, ["gone"])], ids=["left", "still-there"])
+async def test_graph_inbox_check_waits_at_a_mail_with_server_errors_until_graph_answers(monkeypatch, caplog, recovered, archived):
+    """A server error says nothing about the mail: the check never goes past it, and finishes once Graph answers."""
+    await token_setup(monkeypatch, sync_graph)
+    monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
+    answers = {"b": httpx.Response(500)}
+    graph_reset(monkeypatch, GONE, {"a", "b", "new"}, answers=answers)
+    results = await polls(sync_graph.INBOX_CHECK_FAILED_POLLS + 2)
+    assert results == [([], inbox_check("", link=FRESH_LINK))] + [([], inbox_check("a"))] * (sync_graph.INBOX_CHECK_FAILED_POLLS + 1)
+    assert "Graph inbox check skipped" not in caplog.text
+    answers.clear()
+    if recovered is not None:
+        answers["b"] = recovered
+    changes = await poll(results[-1][1])
+    assert (changes.moved_out, changes.cursor) == (archived, NEXT_LINK)
+
+
+@pytest.mark.anyio
 async def test_graph_inbox_check_busy_answers_neither_count_nor_reset_a_refusal(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
     monkeypatch.setattr(sync_graph, "INBOX_CHECK_FAILED_POLLS", 3)
     answers = {}
     graph_reset(monkeypatch, GONE, {"a", "new"}, answers=answers)
-    sequence = [httpx.Response(500), httpx.Response(429), httpx.Response(500), httpx.Response(500), httpx.Response(500)]
+    sequence = [httpx.Response(403), httpx.Response(500), httpx.Response(403), httpx.Response(403), httpx.Response(403)]
     results = await polls(5, before_each=lambda index: answers.update(b=sequence[index]))
     assert results == [([], inbox_check("", "b", 1, FRESH_LINK)), ([], inbox_check("a", "b", 1)), ([], inbox_check("a", "b", 2)),
                        ([], inbox_check("b")), (["gone"], NEXT_LINK)]
@@ -572,7 +592,7 @@ async def test_graph_inbox_check_busy_answers_neither_count_nor_reset_a_refusal(
 async def test_graph_inbox_check_asks_again_until_a_mail_failed_on_enough_polls(monkeypatch):
     await token_setup(monkeypatch, sync_graph)
     monkeypatch.setattr(sync_graph, "_INBOX_CHECK_CONCURRENCY", 1)
-    answers = {"b": httpx.Response(500)}
+    answers = {"b": httpx.Response(403)}
     graph_reset(monkeypatch, GONE, {"a", "new"}, answers=answers)
     cursor = STORED_LINK
     for _ in range(sync_graph.INBOX_CHECK_FAILED_POLLS - 1):
