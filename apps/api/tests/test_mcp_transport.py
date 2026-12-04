@@ -27,7 +27,7 @@ from api.mail import insights, models_catalog, original
 from api.mcp import mail as service
 from api.mcp import transport
 from api.mcp.access import ReadGrant, get_read_access_verifier
-from api.mcp.access_log import RedactAgentReadQuery
+from api.mcp.access_log import RedactQueryStrings
 from api.mcp.export import OUTPUT as READONLY_OPENAPI_PATH
 from api.mcp.registry import OPERATIONS
 from api.mcp.transport import MCP_MOUNT_PATH, McpTransportApp
@@ -693,7 +693,7 @@ def test_timeout_cancellation_fresh_instance_and_log_privacy(indexed_mail, monke
         assert secret not in all_logs
 
     # Uvicorn access log redaction also covers /api/mcp query strings.
-    redact = RedactAgentReadQuery()
+    redact = RedactQueryStrings()
     record = logging.LogRecord(
         "uvicorn.access",
         logging.INFO,

@@ -9,7 +9,10 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 active accounts; recently synced accounts and accounts whose last error was `auth_expired` are
 skipped. Manual sync and the OAuth callback after reconnection enqueue these accounts too; the
 worker must be running to execute them. `MAIL_SYNC_STALE_MINUTES` (default `10`) determines
-when a locked job is stale. After a successful sync with new mails, an insight job is enqueued
+when a locked job is stale. A sync that ends with an error fails its job instead of finishing it: connection and
+provider errors, including a failed name lookup, run again 30 and then 60 seconds after the failed run ends (three attempts in all), while `auth_expired`,
+a missing or unreadable workspace secret, missing Mistral access and a mail host outside the
+allowlist fail at once, because only the owner can fix them. The job records the sync error code. After a successful sync with new mails, an insight job is enqueued
 to fill in missing summaries. The worker uses the saved language, or the last confirmed browser hint in browser mode;
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
@@ -31,12 +34,32 @@ Each subsequent sync rereads up to 25 INBOX mails with an older version from the
 (without marking them read) and overwrites text and snippet in the same row; its summary is
 discarded if the text changes or remains empty. If the provider no longer knows the mail or
 returns it under a different message ID, the old text remains and only the version increases.
+IMAP rereads (text and HTML) read only rows of the live mailbox generation (UIDVALIDITY); a row of
+another or an unknown generation keeps its stored text and is asked for again later.
 A mail that cannot currently be read (server error, rate limit, connection loss) is retried
 later; the others still count. Its wait doubles per failure, from one hour to one day (remembered
 in the API process, forgotten on restart), so a few unreadable mails do not hold up the others.
 A summary is stored only while the mail still has the text read by the model; new text and
 discarding the old summary occur in one transaction. A reread error leaves the sync itself
 successful.
+
+When Microsoft Graph rejects the stored delta or next link (`410 Gone`, or an error code such as
+`syncStateNotFound`), the sync starts a fresh delta enumeration and keeps the stored mail. Once that
+round has reached its delta link, the sync checks the stored INBOX mails one by one against Graph's
+inbox, at most 200 per poll and four at a time, and moves to the archive those Graph answers with
+`404`. Mail the same poll has just returned needs no check, and an id Graph rejects as unreadable
+(`400`) keeps its row. Until every stored mail has been checked, the stored cursor starts with
+`inbox-check:<last checked id>|`, so each poll continues where the last one stopped. A Graph error
+or timeout during the check pauses it until the next poll: no further check starts, the ones already
+sent may finish, and the next poll continues at the first mail without an answer; the poll's delta
+changes still count. The checks of one poll get 30 seconds in all; checks still open then are
+cancelled and come first on the next poll. When Graph refuses the same mail with a client error
+on three polls in a row (a `4xx` other than `400`, `404`, `408` and `429`), that mail keeps its
+row, as for an unreadable id, and the check goes on after it; the cursor carries that mail and the
+count after the last checked id (`;<id>;<polls>`). Server errors (`5xx`), `408`, `429`, timeouts
+and connection errors say nothing about the mail: they only pause the check and never count toward
+this, so a mail Graph keeps failing on with a server error holds the check at that mail until Graph
+answers. A mail that leaves after its check comes back as a removal in a later delta round.
 
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for

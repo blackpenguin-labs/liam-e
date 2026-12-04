@@ -12,11 +12,11 @@ def test_google_tasks_requires_the_owner(client):
 def test_google_oauth_callback_query_is_redacted():
     import logging
 
-    from api.mcp.access_log import RedactAgentReadQuery
+    from api.mcp.access_log import RedactQueryStrings
 
     path = "/api/v1/google-tasks/callback"
     record = logging.LogRecord("uvicorn.access", logging.INFO, "", 1, "%s", (path + "?code=test-only&state=test-only",), None)
-    assert RedactAgentReadQuery().filter(record)
+    assert RedactQueryStrings().filter(record)
     assert record.getMessage() == path
 
 

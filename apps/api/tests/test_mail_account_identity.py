@@ -148,10 +148,12 @@ async def test_oauth_callback_refuses_address_of_imap_account(account_client, fa
     account = await fake_store.create_account(provider="imap", auth_type="imap_password", email_address="max@example.org")
     await fake_store.store_credential(account_id=account.id, kind="imap_password", encrypted_payload="unchanged")
     before = account.model_dump()
-    monkeypatch.setattr(accounts.providers, "verify_state", lambda state: {"provider": provider, "redirect_uri": "https://example.org/callback"})
+    monkeypatch.setattr(accounts.crypto.mail_env, "mail_token_encryption_key", accounts.crypto.new_key())
+    monkeypatch.setattr(accounts.providers, "authorization_url", lambda *args, **kwargs: "https://provider.example.test")
+    _, state = await accounts.oauth_intents.start(provider, redirect_uri="https://example.org/callback", account_id=None)
     monkeypatch.setattr(accounts.providers, "exchange_code", AsyncMock(return_value={"access_token": "test-only"}))
     monkeypatch.setattr(accounts.providers, "fetch_account_email", AsyncMock(return_value=account.email_address))
-    response = account_client.get(f"/accounts/oauth/{provider}/callback", params={"code": "code", "state": "state"}, follow_redirects=False)
+    response = account_client.get(f"/accounts/oauth/{provider}/callback", params={"code": "code", "state": state}, follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/accounts?error=account_exists"
     assert account.model_dump() == before

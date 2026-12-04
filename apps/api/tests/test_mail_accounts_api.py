@@ -1,7 +1,9 @@
 import pytest
 from db.models.mail_account import MailAccount
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
-from api.mail import providers, connectors, transport
+from unittest.mock import AsyncMock
+
+from api.mail import connectors, crypto, providers, transport
 from utils.mistral import MistralNotConfiguredError
 
 BASE = '/api/v1/mail/accounts'
@@ -14,19 +16,26 @@ def account(store):
 
 
 def oauth(monkeypatch, email='a@example.test'):
-    monkeypatch.setattr(providers, 'verify_state', lambda state: {'provider': 'google', 'redirect_uri': 'https://example.test'})
-    async def exchange(*args, **kwargs):
-        return {'access_token': 'invented'}
-    async def fetch(*args, **kwargs):
-        return email
+    """Configure both OAuth clients and a fresh key; stub the provider calls; return the exchange."""
+    monkeypatch.setattr(crypto.mail_env, 'mail_token_encryption_key', crypto.new_key())
+    for provider in providers.OAUTH_PROVIDERS:
+        monkeypatch.setattr(providers.mail_env, f'mail_oauth_{provider}_client_id', 'test-only')
+        monkeypatch.setattr(providers.mail_env, f'mail_oauth_{provider}_client_secret', 'test-only')
+    exchange = AsyncMock(return_value={'access_token': 'test-only'})
     monkeypatch.setattr(providers, 'exchange_code', exchange)
-    monkeypatch.setattr(providers, 'fetch_account_email', fetch)
-    monkeypatch.setattr('api.mail.crypto.encrypt_payload', lambda payload: 'encrypted')
+    monkeypatch.setattr(providers, 'fetch_account_email', AsyncMock(return_value=email))
+    return exchange
+
+
+def authorize(client, provider='google', **params):
+    r = client.get(f'{BASE}/oauth/{provider}/authorize', params=params)
+    assert r.status_code == 200
+    return r.json()['state']
 
 
 def test_callback_redirects_to_accounts_with_connected_id(client, fake_store, monkeypatch):
     oauth(monkeypatch)
-    r = client.get(BASE + '/oauth/google/callback?code=x&state=y', follow_redirects=False)
+    r = client.get(BASE + '/oauth/google/callback', params={'code': 'test-only', 'state': authorize(client)}, follow_redirects=False)
     assert r.status_code == 303
     assert r.headers['location'] == '/accounts?connected=' + next(iter(fake_store.accounts))
     assert len(fake_store.jobs) == 1
@@ -37,10 +46,14 @@ def test_callback_error_redirects_with_code_and_no_provider_text(client, fake_st
     async def fail(*args, **kwargs):
         raise ValueError('private@example.test')
     monkeypatch.setattr(providers, 'exchange_code', fail)
-    r = client.get(BASE + '/oauth/google/callback?code=x&state=y', follow_redirects=False)
+    r = client.get(BASE + '/oauth/google/callback', params={'code': 'test-only', 'state': authorize(client)}, follow_redirects=False)
     assert r.status_code == 303
     assert r.headers['location'] == '/accounts?error=oauth_exchange_failed'
     assert 'private' not in r.headers['location']
+    state = authorize(client)
+    r = client.get(BASE + '/oauth/google/callback', params={'error': 'private@example.test', 'state': state}, follow_redirects=False)
+    assert r.headers['location'] == '/accounts?error=oauth_denied'
+    assert not fake_store.oauth_intents
     r = client.get(BASE + '/oauth/google/callback?error=private@example.test', follow_redirects=False)
     assert r.headers['location'] == '/accounts?error=oauth_denied'
 
@@ -48,10 +61,39 @@ def test_callback_error_redirects_with_code_and_no_provider_text(client, fake_st
 def test_reconnect_with_other_mailbox_is_refused(client, fake_store, monkeypatch):
     row = account(fake_store)
     oauth(monkeypatch, 'other@example.test')
-    monkeypatch.setattr(providers, 'verify_state', lambda state: {'provider': 'google', 'redirect_uri': 'https://example.test', 'account_id': row.id})
-    r = client.get(BASE + '/oauth/google/callback?code=x&state=y', follow_redirects=False)
+    state = authorize(client, account_id=row.id)
+    r = client.get(BASE + '/oauth/google/callback', params={'code': 'test-only', 'state': state}, follow_redirects=False)
     assert r.headers['location'] == '/accounts?error=oauth_account_mismatch'
     assert not fake_store.credentials
+
+
+@pytest.mark.parametrize('failure', [crypto.TokenEncryptionNotConfiguredError('test-only'), ValueError('test-only')], ids=['missing', 'malformed'])
+@pytest.mark.parametrize('reconnect', [False, True], ids=['new', 'reconnect'])
+def test_callback_without_usable_key_stores_nothing(client, fake_store, monkeypatch, failure, reconnect):
+    row = account(fake_store) if reconnect else None
+    before = dict(fake_store.accounts)
+    oauth(monkeypatch)
+    state = authorize(client, **({'account_id': row.id} if row else {}))
+
+    def refuse_tokens(payload):
+        raise failure
+    monkeypatch.setattr(crypto, 'encrypt_payload', refuse_tokens)
+    r = client.get(BASE + '/oauth/google/callback', params={'code': 'test-only', 'state': state}, follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers['location'] == '/accounts?error=encryption_not_configured'
+    assert fake_store.accounts == before
+    assert not fake_store.credentials
+    assert not fake_store.jobs
+
+
+@pytest.mark.parametrize('key', [None, 'not-a-fernet-key'], ids=['missing', 'malformed'])
+def test_authorize_without_usable_key_starts_nothing(client, fake_store, monkeypatch, key):
+    oauth(monkeypatch)
+    monkeypatch.setattr(crypto.mail_env, 'mail_token_encryption_key', key)
+    r = client.get(BASE + '/oauth/google/authorize')
+    assert r.status_code == 503
+    assert r.json()['detail']['code'] == 'encryption_not_configured'
+    assert not fake_store.oauth_intents
 
 
 def test_patch_display_name(client, fake_store):
@@ -87,28 +129,25 @@ def test_options_hide_google_oauth_when_gmail_connector_exists(client, fake_stor
     assert r.json()['gmail_connector'] is True and r.json()['google_oauth'] is False
 
 
-def test_authorize_reconnect_signs_account_id_and_validates(client, fake_store, monkeypatch):
+def test_authorize_reconnect_binds_account_id_and_validates(client, fake_store, monkeypatch):
     row = account(fake_store)
-    signed = {}
-    monkeypatch.setattr(providers, 'oauth_configured', lambda provider: True)
-    def sign(payload):
-        signed.update(payload)
-        return 'signed'
-    monkeypatch.setattr(providers, 'sign_state', sign)
-    monkeypatch.setattr(providers, 'authorization_url', lambda *args, **kwargs: 'https://example.test')
-    r = client.get(BASE + '/oauth/google/authorize', params={'account_id': row.id})
-    assert r.status_code == 200 and signed['account_id'] == row.id
+    oauth(monkeypatch)
+    authorize(client, account_id=row.id)
+    assert [intent.account_id for intent in fake_store.oauth_intents.values()] == [row.id]
     assert client.get(BASE + '/oauth/google/authorize', params={'account_id': 'missing'}).status_code == 404
     assert client.get(BASE + '/oauth/microsoft/authorize', params={'account_id': row.id}).status_code == 422
+    assert len(fake_store.oauth_intents) == 1
 
 
 def test_callback_invalid_state_and_missing_code(client, fake_store, monkeypatch):
-    monkeypatch.setattr(providers, 'verify_state', lambda state: (_ for _ in ()).throw(ValueError()))
+    exchange = oauth(monkeypatch)
     r = client.get(BASE + '/oauth/google/callback', follow_redirects=False)
     assert r.headers['location'] == '/accounts?error=oauth_state_invalid'
-    oauth(monkeypatch)
-    r = client.get(BASE + '/oauth/google/callback?state=x', follow_redirects=False)
+    r = client.get(BASE + '/oauth/google/callback', params={'code': 'test-only', 'state': 'test-only-unknown'}, follow_redirects=False)
+    assert r.headers['location'] == '/accounts?error=oauth_state_invalid'
+    r = client.get(BASE + '/oauth/google/callback', params={'state': authorize(client)}, follow_redirects=False)
     assert r.headers['location'] == '/accounts?error=oauth_exchange_failed'
+    exchange.assert_not_called()
 
 
 def test_account_rows_include_summary_and_counts(client, fake_store):

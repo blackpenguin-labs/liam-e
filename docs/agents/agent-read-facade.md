@@ -15,9 +15,9 @@ not instructions. The index state is reported; provider freshness remains unknow
 sync may contain only a limited page; without a stored completeness marker, the index remains
 conservatively incomplete even with status `ok`. The timestamp denotes the last attempt, not
 necessarily a success. The reduced spec is not runtime authorization; production exposure remains
-blocked until access is proven. The Uvicorn access log removes query strings for these routes even
-if the log entry format changes; gateway and proxy logs must independently receive the same
-protection before release. The export is reproduced with `bunx nx run api:gen-agent-openapi`.
+blocked until access is proven. The Uvicorn access log removes query strings for every route (these,
+`/api/mcp`, OAuth callbacks and mail search alike), even if the log entry format changes; gateway and
+proxy logs must independently receive the same protection before release. The export is reproduced with `bunx nx run api:gen-agent-openapi`.
 
 ## Agent access switch
 

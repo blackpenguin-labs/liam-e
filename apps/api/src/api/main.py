@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+from api.mcp.access_log import install as install_access_log_filter
 from api.mcp.transport import mount_mcp_transport
 from env.api import env as http_env
 from env.logging import env as logging_env
@@ -17,6 +18,7 @@ from utils.telemetry import configure_telemetry, shutdown_telemetry
 
 def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     configure_logging(log_level=logging_env.log_level, log_format=logging_env.log_format)
+    install_access_log_filter()
     if telemetry_env.telemetry_enabled:
         configure_telemetry(
             endpoint=telemetry_env.telemetry_endpoint,

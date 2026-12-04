@@ -1,17 +1,23 @@
 """Parse Microsoft Graph messages."""
 
+import asyncio
 import json
+import logging
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
 from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_delta_url(url: str) -> bool:
@@ -22,40 +28,190 @@ def _safe_delta_url(url: str) -> bool:
             and "@" not in urlsplit(url).netloc)
 
 
+_DELTA_START = "/me/mailFolders/inbox/messages/delta"
+_DELTA_SELECT = "id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,body,hasAttachments,isRead,internetMessageId,internetMessageHeaders,flag"
+# Error codes with which Graph rejects a delta or next link it no longer knows.
+_RESET_CODES = frozenset({"syncStateNotFound", "resyncRequired"})
+# After a reset, later delta rounds never report a stored mail that left before the new round.
+# The sync therefore checks the stored INBOX mails one by one, this many per poll; a cursor
+# "inbox-check:<last checked id>|<Graph link>" says where the next poll continues.
+INBOX_CHECK = "inbox-check:"
+INBOX_CHECKS_PER_POLL = 200
+_INBOX_CHECK_CONCURRENCY = 4
+# Wall-clock budget for one poll's checks, so they never hold up the delta commit or other jobs for long.
+INBOX_CHECK_SECONDS = 30
+# A mail Graph refuses on this many polls in a row (a client error, 4xx) keeps its row, like an id Graph
+# cannot read, so one refused mail cannot hold up the check for good. Server errors, 408, 429 and
+# timeouts say nothing about the mail: they only pause the check and never count.
+INBOX_CHECK_FAILED_POLLS = 3
+_TRANSIENT_CLIENT_STATUSES = frozenset({408, 429})
+
+
+@dataclass
+class _InboxCheck:
+    """An owed inbox check: it continues after ``after``; Graph refused ``stuck`` on ``failed_polls`` polls in a row."""
+
+    after: str = ""
+    stuck: str = ""
+    failed_polls: int = 0
+
+    def cursor(self, link: str) -> str:
+        # Quoting keeps ";" and "|" out of the ids, so everything up to the first "|" is this record.
+        head = quote(self.after, safe="")
+        if self.failed_polls:
+            head += f";{quote(self.stuck, safe='')};{self.failed_polls}"
+        return f"{INBOX_CHECK}{head}|{link}"
+
+
+class _ResetRequired(Exception):
+    """Graph asks for a full synchronization: the stored link cannot be continued."""
+
+
+def _reset_requested(response: httpx.Response) -> bool:
+    if response.status_code == 410:
+        return True
+    if response.status_code < 400 or response.status_code >= 500 or response.status_code in (401, 403, 429):
+        return False
+    try:
+        error = response.json().get("error") or {}
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(error, dict) and error.get("code") in _RESET_CODES
+
+
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
-    changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
-    url = cursor or "/me/mailFolders/inbox/messages/delta"
-    params = None if cursor else {"$top": str(limit), "$select": "id,conversationId,subject,from,toRecipients,ccRecipients,replyTo,receivedDateTime,body,hasAttachments,isRead,internetMessageId,internetMessageHeaders,flag"}
-    latest: dict[str, dict[str, Any] | None] = {}
+    pending, link = _split_cursor(cursor)
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
-        while url:
-            if url != "/me/mailFolders/inbox/messages/delta" and not _safe_delta_url(url):
-                raise ValueError("Invalid Graph delta URL")
-            response = await client.get(url, params=params, headers=headers, follow_redirects=False)
-            response.raise_for_status()
-            page = response.json()
-            for item in page.get("value", []):
-                if "@removed" in item:
-                    latest[item["id"]] = None
-                else:
-                    if item.get("hasAttachments"):
-                        item["attachments"] = await fetch_attachments(client, item["id"], headers)
-                    latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
-            url = page.get("@odata.nextLink", "")
-            params = None
-            if url and len(latest) >= limit:
-                if not _safe_delta_url(url):
-                    raise ValueError("Invalid Graph next link")
-                changes.cursor = url
-                changes.initial_pending = True
-                break
-            if not url:
-                changes.cursor = page.get("@odata.deltaLink", "")
-                if not changes.cursor or not _safe_delta_url(changes.cursor):
-                    raise ValueError("Missing or invalid Graph delta link")
+        try:
+            changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
+        except _ResetRequired:
+            if not link:
+                raise ValueError("Graph refused a fresh delta enumeration") from None
+            # Start over without dropping stored mail; the inbox check below finds what already left.
+            changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
+            changes.full_rebuild = False
+            pending = _InboxCheck()
+        # Check only once the round has reached its delta link: a stored mail that leaves before the
+        # round returns it may never come back as a removal, and one that leaves after a check does.
+        if pending is not None and not changes.initial_pending:
+            pending = await _check_inbox(client, headers, account, changes, pending)
+        if pending is not None and changes.cursor:
+            changes.cursor = pending.cursor(changes.cursor)
+        return changes
+
+
+def _split_cursor(cursor: str) -> tuple[_InboxCheck | None, str]:
+    """Return the owed inbox check (None when nothing is owed) and the Graph link."""
+    if not cursor.startswith(INBOX_CHECK):
+        return None, cursor
+    head, _, link = cursor.removeprefix(INBOX_CHECK).partition("|")
+    after, _, refusal = head.partition(";")
+    stuck, _, polls = refusal.partition(";")
+    return _InboxCheck(unquote(after), unquote(stuck), int(polls) if polls.isdecimal() else 0), link
+
+
+def _refused(error: Exception | None) -> bool:
+    """Whether Graph refused this one mail with a client error; server errors and timeouts say nothing about it."""
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    status = error.response.status_code
+    return 400 <= status < 500 and status not in _TRANSIENT_CLIENT_STATUSES
+
+
+async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, changes: SyncChanges,
+                       pending: _InboxCheck) -> _InboxCheck | None:
+    """Check the next stored INBOX mails after ``pending.after`` and move out those Graph no longer has there.
+
+    Returns where the check continues while stored mails remain, or None once every one has been
+    checked. A Graph error, a timeout or the end of the time budget pauses the check instead of
+    failing the poll, so its delta still counts: no further check starts, and the next poll continues
+    at the first unanswered mail. A mail Graph refuses with a client error on ``INBOX_CHECK_FAILED_POLLS``
+    polls in a row keeps its row, and the check goes on after it; a server error never moves it on.
+    """
+    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
+    waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > pending.after and uid not in settled)
+    batch = waiting[:INBOX_CHECKS_PER_POLL]
+    queue = iter(batch)
+    answers: dict[str, bool] = {}
+    errors: dict[str, Exception] = {}
+
+    async def still_there(uid: str) -> bool:
+        response = await client.get(f"/me/mailFolders/inbox/messages/{quote(uid, safe='')}", params={"$select": "id"},
+                                    headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
+        if response.status_code == 404:
+            return False
+        if response.status_code == 400:
+            return True  # An id Graph cannot read proves nothing; keep the stored mail.
+        response.raise_for_status()
+        return response.json().get("id") == uid
+
+    async def check_next() -> None:
+        # Take the next id until the batch ends or any check fails; checks already sent may still finish.
+        while not errors and (uid := next(queue, None)) is not None:
+            try:
+                answers[uid] = await still_there(uid)
+            except Exception as error:
+                errors[uid] = error
+
+    try:
+        async with asyncio.timeout(INBOX_CHECK_SECONDS):
+            await asyncio.gather(*(check_next() for _ in range(_INBOX_CHECK_CONCURRENCY)))
+    except TimeoutError:
+        pass  # The checks still open are cancelled; their mails come first on the next poll.
+    for error in errors.values():
+        if not isinstance(error, httpx.HTTPError):
+            raise error
+    changes.moved_out = sorted(set(changes.moved_out) | {uid for uid, there in answers.items() if not there})
+    done = _InboxCheck(batch[-1]) if len(waiting) > len(batch) else None
+    first = next((index for index, uid in enumerate(batch) if uid not in answers), None)
+    if first is None:
+        return done
+    # The first unanswered mail failed, or its check was still open when the budget ran out.
+    stuck, error = batch[first], errors.get(batch[first])
+    refused = _refused(error)
+    polls = (pending.failed_polls if stuck == pending.stuck else 0) + (1 if refused else 0)
+    if not refused or polls < INBOX_CHECK_FAILED_POLLS:
+        logger.warning("Graph inbox check paused: %s", type(error).__name__ if error else "time budget")
+        return _InboxCheck(batch[first - 1] if first else pending.after, stuck if polls else "", polls)
+    logger.warning("Graph inbox check skipped a mail Graph refused on %d polls: %s", polls, type(error).__name__)
+    return _InboxCheck(stuck) if any(uid not in answers for uid in batch[first + 1:]) else done
+
+
+async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:
+    changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
+    url = cursor or _DELTA_START
+    params = None if cursor else {"$top": str(limit), "$select": _DELTA_SELECT}
+    latest: dict[str, dict[str, Any] | None] = {}
+    while url:
+        if url != _DELTA_START and not _safe_delta_url(url):
+            raise ValueError("Invalid Graph delta URL")
+        response = await client.get(url, params=params, headers=headers, follow_redirects=False)
+        if _reset_requested(response):
+            raise _ResetRequired()
+        response.raise_for_status()
+        page = response.json()
+        for item in page.get("value", []):
+            if "@removed" in item:
+                latest[item["id"]] = None
+            else:
+                if item.get("hasAttachments"):
+                    item["attachments"] = await fetch_attachments(client, item["id"], headers)
+                latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
+        url = page.get("@odata.nextLink", "")
+        params = None
+        if url and len(latest) >= limit:
+            if not _safe_delta_url(url):
+                raise ValueError("Invalid Graph next link")
+            changes.cursor = url
+            changes.initial_pending = True
+            break
+        if not url:
+            changes.cursor = page.get("@odata.deltaLink", "")
+            if not changes.cursor or not _safe_delta_url(changes.cursor):
+                raise ValueError("Missing or invalid Graph delta link")
     changes.upserts = [item for item in latest.values() if item is not None]
     changes.moved_out = [uid for uid, item in latest.items() if item is None]
     return changes

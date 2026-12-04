@@ -145,14 +145,21 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         _logout(connection)
 
 
-def _fetch_bodies(host: str, port: int, email_address: str, password: str, uids: list[str], max_body_chars: int) -> Reread:
+def _fetch_bodies(host: str, port: int, email_address: str, password: str, wanted: list[tuple[str, str | None]], max_body_chars: int) -> Reread:
+    """Read each ``(uid, generation)`` whose generation is the live INBOX UIDVALIDITY."""
     connection = transport.open_imap(host, port)
     try:
         _open_inbox(connection, email_address, password)
+        _, values = connection.response("UIDVALIDITY")
+        live = values[0].decode() if values and values[0] else ""
         found: Reread = {}
-        for uid in uids:
+        for uid, generation in wanted:
             if not uid.isdigit():
                 found[uid] = None  # not an IMAP UID: never readable
+                continue
+            if not live or generation != live:
+                # The UID may name another mail in this generation: keep the stored text and ask
+                # again after a sync has caught up with the mailbox.
                 continue
             try:
                 status, data = connection.uid("fetch", uid, "(UID BODY.PEEK[])")
@@ -201,13 +208,18 @@ async def confirm_inbox(account: MailAccount, uids, cursor: str) -> set[str]:
 
 
 async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max_body_chars: int) -> Reread:
-    """Re-read INBOX messages by UID without marking them read (BODY.PEEK); see `Reread` for the result."""
-    uids = [message.provider_uid for message in messages]
+    """Re-read INBOX messages by UID without marking them read (BODY.PEEK); see `Reread` for the result.
+
+    Only rows of the live mailbox generation (UIDVALIDITY) are read; rows of another or an unknown
+    generation get no entry, so their stored text stays and they are asked for again later.
+    """
+    wanted = [(message.provider_uid, message.imap_uidvalidity or await message_access.legacy_imap_uidvalidity(message))
+              for message in messages]
     credentials = await service.load_credentials(account)
     host = credentials["imap_host"]
     await transport.check_mail_host(host)
     password = await service.imap_password(credentials)
-    return await asyncio.to_thread(_fetch_bodies, host, int(credentials.get("imap_port", 993)), account.email_address, password, uids, max_body_chars)
+    return await asyncio.to_thread(_fetch_bodies, host, int(credentials.get("imap_port", 993)), account.email_address, password, wanted, max_body_chars)
 
 
 def _part_text(part) -> str:

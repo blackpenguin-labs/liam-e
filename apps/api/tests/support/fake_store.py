@@ -3,7 +3,7 @@
 import json
 from contextlib import asynccontextmanager
 from sqlalchemy.exc import IntegrityError
-from db.accessors import mail_account, mail_action, mail_credential, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_reference_snapshot, mail_rule_run
+from db.accessors import mail_account, mail_action, mail_credential, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
 from db.models.mail_action import MailAction
 from db.models.mail_job import MailJob
 from db.models.mail_account import MailAccount
@@ -20,6 +20,22 @@ class FakeStore:
         self.messages = {}
         self.actions = {}
         self.insights = {}
+        self.oauth_intents = {}
+
+        async def add_intent(row, *, now, keep):
+            live = sorted((item for item in self.oauth_intents.values() if item.expires_at > now), key=lambda item: item.expires_at)
+            self.oauth_intents = {item.state_digest: item for item in live[max(len(live) - (keep - 1), 0):]}
+            self.oauth_intents[row.state_digest] = row
+
+        async def consume_intent(state_digest):
+            return self.oauth_intents.pop(state_digest, None)
+
+        async def count_intents():
+            return len(self.oauth_intents)
+
+        monkeypatch.setattr(mail_oauth_intent, "add", add_intent)
+        monkeypatch.setattr(mail_oauth_intent, "consume", consume_intent)
+        monkeypatch.setattr(mail_oauth_intent, "count", count_intents)
         async def no_filings(message_ids):
             return {}
         monkeypatch.setattr(mail_filing, "for_messages", no_filings)

@@ -56,6 +56,27 @@ def test_ipv4_embedding_rejected_independently_of_stdlib_tables(ip, monkeypatch)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("answer", "transient"), [
+    (socket.gaierror(socket.EAI_AGAIN, "test-only"), True),
+    (UnicodeError("test-only"), False),
+    (["10.0.0.5"], False),
+], ids=["lookup-failed", "invalid-name", "not-public"])
+async def test_only_a_failed_lookup_is_reported_as_transient(dns, monkeypatch, answer, transient):
+    dns["news.example"] = answer
+    def getaddrinfo(host, port, **kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in answer]
+    monkeypatch.setattr(netguard.socket, "getaddrinfo", getaddrinfo)
+    for resolve in (netguard.resolve_public, netguard.resolve_public_blocking):
+        with pytest.raises(netguard.BlockedAddressError) as caught:
+            result = resolve("news.example")
+            if asyncio.iscoroutine(result):
+                await result
+        assert isinstance(caught.value, netguard.ResolutionFailedError) is transient
+
+
+@pytest.mark.anyio
 async def test_safe_https_post_rejects_http_scheme():
     with pytest.raises(netguard.BlockedAddressError):
         await netguard.safe_https_post("http://news.example/u", data="x")

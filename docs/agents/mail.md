@@ -20,10 +20,11 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `send.py` — sending via SMTP, Gmail, Graph or connector after confirmation.
 - `connectors.py` — access to Mistral Studio connectors and their tools.
 - `providers.py` — provider registry, OAuth endpoints and IMAP/SMTP presets.
+- `oauth_intents.py` — one-time own-OAuth sign-ins with PKCE `S256`, stored in `mail_oauth_intent`.
 - `service.py` — account and credential management; `crypto.py` — Fernet encryption.
 - `secrets.py` — resolve workspace secrets at runtime.
 - `netguard.py` — secure outgoing HTTPS calls against private destinations and DNS rebinding.
-- `transport.py` — mail host policy and TLS transports.
+- `transport.py` — mail host policy and TLS transports that connect only to checked addresses.
 - `headers.py` — process address and unsubscribe headers.
 - `state.py` — derive account status and colors from accounts, sync status and jobs.
 - `models_catalog.py` — cache the workspace's chat/tool-capable models for ten minutes. Public
