@@ -11,7 +11,7 @@ EXPECTED = {
     '03-evaluation.yml': [('question', True), ('current', True), ('candidates', True), ('access', True), ('criteria', True), ('breakdown', False)],
     '04-subtask.yml': [('parent', True), ('prerequisites', True), ('goal', True), ('work', True), ('out-of-scope', True), ('acceptance', True), ('verification', True), ('stop', False)],
 }
-# Organization agent assignment section (blackpenguin-labs/.github, docs/agent-assignment.md),
+# Organization agent assignment section (contract: blackpenguin-labs/.github/docs/agent-assignment.md),
 # read by the agent-labels workflow; it ends every form.
 AGENT_FIELDS = [('agent_harness', True), ('agent_model', False), ('agent_effort', True), ('agent_host', True)]
 
