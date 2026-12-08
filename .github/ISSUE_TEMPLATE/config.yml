@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a vulnerability privately
-    url: https://github.com/plagor44-ux/liam-e/security/advisories/new
+    url: https://github.com/blackpenguin-labs/liam-e/security/advisories/new
     about: Never report suspected vulnerabilities in a public issue (see SECURITY.md).
   - name: Ask a question or share an idea
-    url: https://github.com/plagor44-ux/liam-e/discussions
+    url: https://github.com/blackpenguin-labs/liam-e/discussions
     about: Questions, ideas and things you built with liam-e belong in Discussions; issues track concrete work.

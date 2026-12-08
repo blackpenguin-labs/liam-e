@@ -5,9 +5,9 @@
   </picture>
 </h1>
 
-[![CI](https://github.com/plagor44-ux/liam-e/actions/workflows/ci.yml/badge.svg)](https://github.com/plagor44-ux/liam-e/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/plagor44-ux/liam-e/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/plagor44-ux/liam-e/actions/workflows/github-code-scanning/codeql)
-[![License: Apache-2.0](https://img.shields.io/github/license/plagor44-ux/liam-e)](LICENSE)
+[![CI](https://github.com/blackpenguin-labs/liam-e/actions/workflows/ci.yml/badge.svg)](https://github.com/blackpenguin-labs/liam-e/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/blackpenguin-labs/liam-e/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/blackpenguin-labs/liam-e/actions/workflows/github-code-scanning/codeql)
+[![License: Apache-2.0](https://img.shields.io/github/license/blackpenguin-labs/liam-e)](LICENSE)
 
 liam-e brings several mail accounts into one inbox and adds an assistant you talk to in chat.
 The assistant searches your mail, reads and summarizes messages and drafts replies, but it sends
@@ -21,7 +21,7 @@ liam-e is under active development. Issues and pull requests are welcome; see
 
 **[Documentation](#further-documentation) · [Start locally](#start-locally) · [Deploy](#deploy) ·
 [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) ·
-[Discussions](https://github.com/plagor44-ux/liam-e/discussions) · [Security](SECURITY.md)**
+[Discussions](https://github.com/blackpenguin-labs/liam-e/discussions) · [Security](SECURITY.md)**
 
 <img alt="The liam-e inbox with an opened mail, its summary and due date, showing synthetic sample data" src="docs/assets/screenshot-inbox-light.png">
 
@@ -155,7 +155,7 @@ Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explain
 the checks and the rules, and the [Code of Conduct](CODE_OF_CONDUCT.md) applies in all project
 spaces. Issues labelled `good first issue` or `help wanted` are a good start, and the
 [roadmap](docs/roadmap.md) shows the direction. Ask questions and share ideas in
-[Discussions](https://github.com/plagor44-ux/liam-e/discussions). Report vulnerabilities
+[Discussions](https://github.com/blackpenguin-labs/liam-e/discussions). Report vulnerabilities
 privately ([SECURITY.md](SECURITY.md)), not in an issue.
 
 ## Built to work with coding agents
