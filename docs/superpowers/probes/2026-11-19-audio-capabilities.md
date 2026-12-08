@@ -1,6 +1,6 @@
 # Audio capability probe on 2026-11-19 CET
 
-[#26](https://github.com/plagor44-ux/liam-e/issues/26) ran against the model configuration for
+[#26](https://github.com/blackpenguin-labs/liam-e/issues/26) ran against the model configuration for
 main at 3388f19. The installed SDK was mistralai 3.7.0. The probe used HTTPX 0.28.1 and the app's
 local workspace credential resolver. Each call sent a single short German synthetic sample to
 the official provider API. The isolated process kept the credential in memory. Samples and

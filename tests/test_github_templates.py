@@ -23,7 +23,7 @@ def test_issue_forms_keep_field_ids_and_required_flags():
 def test_config_keeps_blank_issues_off_and_private_reporting():
     config = yaml.safe_load((FORMS / 'config.yml').read_text())
     assert config['blank_issues_enabled'] is False
-    assert config['contact_links'][0]['url'] == 'https://github.com/plagor44-ux/liam-e/security/advisories/new'
+    assert config['contact_links'][0]['url'] == 'https://github.com/blackpenguin-labs/liam-e/security/advisories/new'
 
 
 def test_templates_contain_no_german():

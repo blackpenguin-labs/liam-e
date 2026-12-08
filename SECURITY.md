@@ -8,7 +8,7 @@ Fixes are provided only for the current state of `main`.
 
 Please report privately through GitHub's private vulnerability reporting: open the **Security**
 tab and choose **Report a vulnerability**, or go straight to the
-[reporting form](https://github.com/plagor44-ux/liam-e/security/advisories/new). A suspected
+[reporting form](https://github.com/blackpenguin-labs/liam-e/security/advisories/new). A suspected
 vulnerability does not belong in a public issue, pull request or discussion.
 
 The report opens a draft security advisory that only you and the maintainer can see. Questions,

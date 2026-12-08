@@ -1,11 +1,11 @@
 # Roadmap
 
 This page shows where liam-e is heading. It is a direction, not a schedule or a promise: plans
-change, and the [open issues](https://github.com/plagor44-ux/liam-e/issues) remain the source of
+change, and the [open issues](https://github.com/blackpenguin-labs/liam-e/issues) remain the source of
 truth. Questions and ideas are welcome in
-[Discussions](https://github.com/plagor44-ux/liam-e/discussions).
+[Discussions](https://github.com/blackpenguin-labs/liam-e/discussions).
 
-[Release v0.1.0](https://github.com/plagor44-ux/liam-e/releases/tag/v0.1.0) lists what has shipped.
+[Release v0.1.0](https://github.com/blackpenguin-labs/liam-e/releases/tag/v0.1.0) lists what has shipped.
 
 ## Next
 
@@ -20,6 +20,6 @@ Small, well-defined issues for a first contribution:
 - The composer's skill banner wraps to three rows below 375 px (#177).
 
 All issues labelled
-[`good first issue`](https://github.com/plagor44-ux/liam-e/labels/good%20first%20issue) or
-[`help wanted`](https://github.com/plagor44-ux/liam-e/labels/help%20wanted) are open for
+[`good first issue`](https://github.com/blackpenguin-labs/liam-e/labels/good%20first%20issue) or
+[`help wanted`](https://github.com/blackpenguin-labs/liam-e/labels/help%20wanted) are open for
 contributions. [CONTRIBUTING.md](../CONTRIBUTING.md) explains the setup and the checks.
