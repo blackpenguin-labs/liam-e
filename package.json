@@ -7,8 +7,8 @@
       "packages/ts/*"
     ],
     "catalog": {
-      "typescript": "^6",
-      "@types/bun": "^1.4.3"
+      "typescript": "^7",
+      "@types/bun": "^1.4.5"
     }
   },
   "type": "module",
@@ -22,7 +22,7 @@
   },
   "devDependencies": {
     "@types/bun": "catalog:",
-    "nx": "^23.3.0",
+    "nx": "^24.1.0",
     "typescript": "catalog:"
   },
   "//overrides": "Every capability package peer-depends on `@tanstack/react-query` at `^5` and dev-depends on it at the same range. The CLI vendors them as `file:` deps, so bun installs those dev deps nested, and `^5` floats to a newer patch than the exact version apps/web pins -- two versions, so nothing hoists. Two copies is not a size problem: each has its own `QueryClientContext`, so a hook inside a capability package throws `No QueryClient set` under the app's own provider. Pin it here, next to the other cross-package singletons.",
@@ -42,14 +42,14 @@
   },
   "packageManager": "bun@1.4.0",
   "dependencies": {
-    "@mistralai-capabilities/backend-fastapi": "0.1.71",
-    "@mistralai-capabilities/base-core": "0.1.71",
-    "@mistralai-capabilities/database-postgres": "0.1.71",
-    "@mistralai-capabilities/deployment-apps": "0.1.71",
-    "@mistralai-capabilities/deployment-apps-fastapi": "0.1.71",
-    "@mistralai-capabilities/feature-fastapi-postgres": "0.1.71",
-    "@mistralai-capabilities/feature-fastapi-tanstack-start": "0.1.71",
-    "@mistralai-capabilities/feature-observability": "0.1.71",
-    "@mistralai-capabilities/frontend-tanstack-start": "0.1.71"
+    "@mistralai-capabilities/backend-fastapi": "0.1.88",
+    "@mistralai-capabilities/base-core": "0.1.88",
+    "@mistralai-capabilities/database-postgres": "0.1.88",
+    "@mistralai-capabilities/deployment-apps": "0.1.88",
+    "@mistralai-capabilities/deployment-apps-fastapi": "0.1.88",
+    "@mistralai-capabilities/feature-fastapi-postgres": "0.1.88",
+    "@mistralai-capabilities/feature-fastapi-tanstack-start": "0.1.88",
+    "@mistralai-capabilities/feature-observability": "0.1.88",
+    "@mistralai-capabilities/frontend-tanstack-start": "0.1.88"
   }
 }

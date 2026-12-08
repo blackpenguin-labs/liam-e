@@ -10,11 +10,11 @@
     "start": "tsx src/server.ts"
   },
   "dependencies": {
-    "@mistralai/mistralai": "^1.5.0"
+    "@mistralai/mistralai": "^4.0.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/node": "^26.6.11",
     "tsx": "^4.19.0",
-    "typescript": "^5.7.0"
+    "typescript": "^7.0.2"
   }
 }
