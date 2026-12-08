@@ -1,5 +1,5 @@
 # gitleaks configuration for the CI job `secrets` (.github/workflows/ci.yml), which scans the
-# whole history. The default rules stay active and nothing is allowlisted.
+# whole history. The default rules stay active, plus the rule `home-directory-path` below.
 #
 # An allowlist entry is added only for a reviewed false positive, as narrow as it can be: one
 # rule, the file it occurs in AND a regex for the exact synthetic value (`condition = "AND"`),
@@ -11,3 +11,21 @@ title = "liam-e"
 
 [extend]
 useDefault = true
+
+# No absolute local paths (AGENTS.md, "Publication and private data"). The finding is the user
+# name (group 1): the default global allowlist ignores secrets that are whole paths below /home
+# or /Users, so the rule must not report the path itself. tests/test_public_repo_hygiene.py
+# checks tracked files; this rule also covers the history.
+[[rules]]
+id = "home-directory-path"
+description = "Absolute path into a personal home directory"
+regex = '''(?:/home|/Users)/([A-Za-z][A-Za-z0-9._-]{1,31})/'''
+secretGroup = 1
+keywords = ["/home/", "/users/"]
+
+[[allowlists]]
+description = "Placeholder user name in an earlier version of the hygiene test's own fixture; not a real account."
+targetRules = ["home-directory-path"]
+condition = "AND"
+paths = ['''^tests/test_public_repo_hygiene\.py$''']
+regexes = ['''^someone$''']

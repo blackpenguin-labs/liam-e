@@ -100,7 +100,7 @@ The repository settings ticked below were verified read-only through the GitHub 
   flags the IDs in any tracked file.
 - [x] README for public readers, CONTRIBUTING.md for external contributors,
   CODE_OF_CONDUCT.md (Contributor Covenant 2.1), SECURITY.md with the reporting form, and
-  `.github/dependabot.yml` for weekly `github-actions` updates.
+  `.github/dependabot.yml` for weekly `github-actions`, `bun` and `uv` updates.
 - [ ] CI green on `main`, including the job `secrets`.
 - [ ] First deploy through `tools/deploy.sh` after the merge.
 
@@ -131,7 +131,8 @@ The repository settings ticked below were verified read-only through the GitHub 
 - [x] *Security → Secret scanning* and *Push protection:* turn on, then review the first alerts.
   Secret scanning also scans the history. On 3 December 2026 there were no alerts.
 - [x] *Security → Dependabot alerts* and *Dependabot security updates:* turn on.
-  `.github/dependabot.yml` already asks for weekly updates of the pinned actions.
+  `.github/dependabot.yml` asks for weekly updates of the pinned actions and of the `bun` and
+  `uv` workspaces.
 - [ ] Optional: *Code scanning → CodeQL default setup*.
 - [x] *Rules → Rulesets* for `main` (ruleset “Protect main”):
   - changes only through pull requests, with 0 required approvals (single owner);

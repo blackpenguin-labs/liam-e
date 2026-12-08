@@ -1,6 +1,8 @@
-# Weekly version updates for the actions in .github/workflows. The workflows pin each action to a
-# full commit SHA with its tag in a comment on the same line; Dependabot updates both. All updates
-# of one week arrive as a single grouped pull request.
+# Weekly version updates. The workflows pin each action to a full commit SHA with its tag in a
+# comment on the same line; Dependabot updates both. bun.lock covers the bun workspace (apps/*,
+# packages/ts/*), uv.lock the uv workspace. Each ecosystem opens at most one grouped pull request
+# a week, and package updates wait 7 days after a release (cooldown). Security updates arrive
+# separately as soon as an advisory is published.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -13,3 +15,29 @@ updates:
           - "*"
     commit-message:
       prefix: "ci"
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      bun:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      uv:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
