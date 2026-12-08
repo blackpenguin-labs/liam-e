@@ -1,0 +1,15 @@
+# Keeps harness:/effort:/host: labels in line with an issue's agent assignment section.
+# The reusable workflow and its contract live in blackpenguin-labs/.github
+# (docs/agent-assignment.md); it checks out nothing and only needs issues: write.
+name: agent-labels
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  labels:
+    uses: blackpenguin-labs/.github/.github/workflows/agent-labels.yml@c6fb7a11ccc9c0fe1d330ccbd6c27810165fcc11 # main 2026-12-08
