@@ -26,6 +26,11 @@ updates:
       bun:
         patterns:
           - "*"
+    ignore:
+      # TypeScript 7 (native compiler) has no JavaScript compiler API yet; @hey-api/openapi-ts
+      # (tools/gen-types.sh) needs it. Lift this once the generator supports TypeScript 7.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: "uv"
