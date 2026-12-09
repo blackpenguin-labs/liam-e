@@ -59,3 +59,57 @@ body:
     attributes:
       label: Stop conditions
       description: When work ends with a finding rather than a solution.
+  - type: markdown
+    attributes:
+      value: |
+        ## Agent assignment
+        Optional. Contract: [agent-assignment.md](https://github.com/blackpenguin-labs/.github/blob/main/docs/agent-assignment.md).
+        The fields below set the `harness:*`, `effort:*` and `host:*` labels automatically. Only the owner sets `cloud-ok`.
+  - type: dropdown
+    id: agent_harness
+    attributes:
+      label: Agent
+      options:
+        - unassigned
+        - agy (Antigravity, Gemini)
+        - Codex
+        - Claude Code
+        - Pi
+        - Mistral Vibe
+        - human
+      default: 0
+    validations:
+      required: true
+  - type: input
+    id: agent_model
+    attributes:
+      label: Model
+      description: Exact model ID as the harness accepts it, or "harness default". No aliases such as "latest".
+      placeholder: harness default
+  - type: dropdown
+    id: agent_effort
+    attributes:
+      label: Effort
+      description: Neutral scale; each harness maps it to its own setting (see the contract).
+      options:
+        - harness default
+        - low
+        - medium
+        - high
+        - xhigh
+        - max
+      default: 0
+    validations:
+      required: true
+  - type: dropdown
+    id: agent_host
+    attributes:
+      label: Host
+      options:
+        - any
+        - workstation
+        - server
+        - cloud
+      default: 0
+    validations:
+      required: true
