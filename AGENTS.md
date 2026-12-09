@@ -159,6 +159,23 @@ anything on GitHub (issues, PRs, reviews, comments), therefore already counts as
   justification in the entry. CI actions are pinned to commit SHAs.
 - What remains before publication is in [docs/publishing.md](docs/publishing.md).
 
+## Agents and assignment
+
+This file is the one rule source for every supported coding agent: agy (Antigravity, Gemini),
+Codex, Claude Code, Pi and Mistral Vibe. Claude Code reads it through `CLAUDE.md`, Gemini tools
+through `GEMINI.md`; both only import this file and add no rule of their own. Codex, Pi, agy and
+Vibe also read `AGENTS.md` directly (agy and Vibe: verify per release).
+
+- Assignment follows the organization contract, `docs/agent-assignment.md` in
+  `blackpenguin-labs/.github`: an issue names the harness, the model (exact ID or
+  `harness default`), the effort (`low`, `medium`, `high`, `xhigh`; `max` only on the owner's
+  request) and the host. The `agent-labels` workflow mirrors harness, effort and host as labels;
+  the model stays a form field. The planning tool ("it's a Plan") carries the same four fields;
+  where the two disagree, the newer entry wins and the agent says so in its status comment.
+- A pull request names harness, model, effort and host of its author. A final review comes from
+  a different harness or model family, is read-only and names the reviewed commit.
+- A model or effort choice grants no permission and changes none of the rules in this file.
+
 ## Working practices for agents
 - Documentation, issues, pull requests and commit messages are English. UI wording follows the German and English catalogues (see #65). Add a matching key in both catalogues for new UI text.
 - Before any work on the UI (`apps/web`, text, including assistant response text), read `DESIGN.md`; it governs tokens, components, responsive behavior and how text sounds.
@@ -167,6 +184,7 @@ anything on GitHub (issues, PRs, reviews, comments), therefore already counts as
 - Table changes always require a migration (`db:revision` + `db:migrate`), never hand-edited `versions/` files.
 - Before committing: run `bun run check` (builds everything, checks UI types with `tsc` and the generated client) and the affected test suites.
 - Every issue follows exactly one form in `.github/ISSUE_TEMPLATE/`: that form's `### <label>` sections in the form's order and nothing else (an empty optional field reads `_No response_`, checkboxes list every option), plus that form's label. GitHub enforces the forms only in the browser. The API and `gh issue create` accept any body, and gh cannot fill in a form (its `--template` works only interactively and lists no YAML forms). Create issues with `tools/issue_form.py create` after starting from its `skeleton`; it checks the sections, sets the label and starts the title with the form's title prefix (`Eval: ` for evaluations). After editing an issue, `tools/issue_form.py verify <number>` must pass.
+- Every form ends with the agent assignment section (`Agent`, `Model`, `Effort`, `Host`; see "Agents and assignment" above). Fill it in, `unassigned` / `harness default` / `any` when open.
 - PRs use `.github/pull_request_template.md`. One task produces exactly one branch and one PR, even when it covers several issues; each issue gets its own commits and closing keyword (`Closes #12. Closes #13.`). State explicitly in the PR what was not checked.
 - Keep this file short (about 200 lines, well under the 32 KiB that Codex reads by default). Put domain detail in the matching `docs/agents/` note and add a row to the index above. Do not import those notes here: an import loads them into every session. `CLAUDE.md` only imports this file for Claude Code; add instructions here, not there.
 

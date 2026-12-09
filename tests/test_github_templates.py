@@ -11,12 +11,15 @@ EXPECTED = {
     '03-evaluation.yml': [('question', True), ('current', True), ('candidates', True), ('access', True), ('criteria', True), ('breakdown', False)],
     '04-subtask.yml': [('parent', True), ('prerequisites', True), ('goal', True), ('work', True), ('out-of-scope', True), ('acceptance', True), ('verification', True), ('stop', False)],
 }
+# Organization agent assignment section (contract: blackpenguin-labs/.github/docs/agent-assignment.md),
+# read by the agent-labels workflow; it ends every form.
+AGENT_FIELDS = [('agent_harness', True), ('agent_model', False), ('agent_effort', True), ('agent_host', True)]
 
 
 def test_issue_forms_keep_field_ids_and_required_flags():
     for name, expected in EXPECTED.items():
         form = yaml.safe_load((FORMS / name).read_text())
-        assert [(f.get('id'), f.get('validations', {}).get('required', False)) for f in form['body'] if f['type'] != 'markdown'] == expected
+        assert [(f.get('id'), f.get('validations', {}).get('required', False)) for f in form['body'] if f['type'] != 'markdown'] == expected + AGENT_FIELDS
         assert form['labels'] == (['bug'] if name == '01-bug.yml' else ['enhancement'])
 
 
