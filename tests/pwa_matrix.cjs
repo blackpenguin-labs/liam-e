@@ -699,14 +699,44 @@ async function run() {
         return Promise.race([reg.update(), new Promise(resolve => setTimeout(resolve, ms))]);
       }), remaining);
     }
-    const controllerChange = tab => tab.evaluate(async ms => {
+    // A request counted above can come from an update check that never installs v2 (for example one
+    // that joined an older job). So tab 1 keeps calling update() until the controller changes; every
+    // wait stays bounded. On a timeout the message reports each tab's registration workers.
+    const v2RequestsBeforeWait = v2WorkerRequests;
+    const controllerChange = (tab, retryUpdate) => tab.evaluate(async ({ ms, retry }) => {
       const started = performance.now();
-      const changed = await Promise.race([window.__swChanged, new Promise(resolve => setTimeout(() => resolve(false), ms))]);
-      return { changed, waited: Math.round(performance.now() - started) };
-    }, SW_CONTROLLER_WAIT_MS);
-    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page), controllerChange(secondTab)]);
-    assert.equal(tab1Change.changed, true, `tab 1 received no controllerchange within ${tab1Change.waited} ms after the browser requested the v2 worker`);
-    assert.equal(tab2Change.changed, true, `tab 2 received no controllerchange within ${tab2Change.waited} ms after the browser requested the v2 worker`);
+      let done = false;
+      const changedPromise = window.__swChanged.then(value => { done = true; return value; });
+      const retryLoop = async () => {
+        while (retry && !done && performance.now() - started < ms) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && !reg.installing && !reg.waiting) {
+            await Promise.race([reg.update().catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
+          }
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      };
+      retryLoop();
+      const changed = await Promise.race([changedPromise, new Promise(resolve => setTimeout(() => resolve(false), ms))]);
+      done = true;
+      const describe = async worker => {
+        if (!worker) return null;
+        let script = "unknown";
+        try { script = await fetch(worker.scriptURL, { cache: "no-store" }).then(r => r.text()).then(t => (t.includes("matrix-v2") ? "v2" : "v1")); } catch {}
+        return `${worker.state}/${script}`;
+      };
+      const reg = await navigator.serviceWorker.getRegistration();
+      const workers = reg
+        ? { installing: await describe(reg.installing), waiting: await describe(reg.waiting), active: await describe(reg.active) }
+        : null;
+      return { changed, waited: Math.round(performance.now() - started), workers };
+    }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
+    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page, true), controllerChange(secondTab, false)]);
+    const changeDetail = (tab, name) =>
+      `${name} received no controllerchange within ${tab.waited} ms after the browser requested the v2 worker ` +
+      `(registration workers ${JSON.stringify(tab.workers)}, v2 worker requests before the wait ${v2RequestsBeforeWait})`;
+    assert.equal(tab1Change.changed, true, changeDetail(tab1Change, "tab 1"));
+    assert.equal(tab2Change.changed, true, changeDetail(tab2Change, "tab 2"));
     syncHold.release();
     const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
     assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
