@@ -448,7 +448,7 @@ async function run() {
 
     if (version === "v2" && req.url === "/service-worker.js") {
       v2WorkerRequests++;
-      const body = v1SwText + "\n/* matrix-v2 */\n";
+      const body = v1SwText + "\n/* matrix-v2 */\nself.addEventListener(\"message\", e => { if (e.data === \"matrix-version\" && e.ports[0]) e.ports[0].postMessage(\"v2\"); });\n";
       res.writeHead(200, {
         "Content-Type": "text/javascript; charset=utf-8",
         "Cache-Control": "no-cache",
@@ -721,8 +721,14 @@ async function run() {
       done = true;
       const describe = async worker => {
         if (!worker) return null;
-        let script = "unknown";
-        try { script = await fetch(worker.scriptURL, { cache: "no-store" }).then(r => r.text()).then(t => (t.includes("matrix-v2") ? "v2" : "v1")); } catch {}
+        // Ask the worker itself: only the v2 script answers, so a v1 worker reports "v1" after the
+        // short timeout. Fetching the script URL would return whatever the proxy serves now.
+        const script = await new Promise(resolve => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = e => resolve(e.data);
+          setTimeout(() => resolve("v1"), 500);
+          try { worker.postMessage("matrix-version", [channel.port2]); } catch { resolve("unknown"); }
+        });
         return `${worker.state}/${script}`;
       };
       const reg = await navigator.serviceWorker.getRegistration();
