@@ -60,9 +60,20 @@ export function ActiveSkillBanner({
               />
               <span id={noteId} className="le-sr">{note}</span>
               {steps.length > 0 && (
-                <Chip quiet aria-expanded={showSteps} aria-controls={showSteps ? stepsId : undefined} onClick={() => setShowSteps(prev => !prev)}>
-                  {texts.skills.showSteps(steps.length)}<Icon name="chevron-down" size="sm" />
-                </Chip>
+                // Below 375 px CSS swaps the label for the list icon and the count; the full text stays the name and tooltip.
+                <Tooltip content={texts.skills.showSteps(steps.length)} describes={false}>
+                  <Chip
+                    quiet
+                    aria-label={texts.skills.showSteps(steps.length)}
+                    aria-expanded={showSteps}
+                    aria-controls={showSteps ? stepsId : undefined}
+                    onClick={() => setShowSteps(prev => !prev)}
+                  >
+                    <span className="le-steps-short" aria-hidden="true"><Icon name="list-checks" size="sm" />{steps.length}</span>
+                    <span className="le-steps-full">{texts.skills.showSteps(steps.length)}</span>
+                    <Icon name="chevron-down" size="sm" />
+                  </Chip>
+                </Tooltip>
               )}
             </>}
         </div>
