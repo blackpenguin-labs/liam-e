@@ -296,7 +296,7 @@ export const de = {
     templateTag: 'Vorlage',
     skillTag: 'Skill',
     activeSkill: (name: string) => `Skill: ${name}`,
-    activeDuration: 'Nur für diese Nachricht',
+    activeDuration: 'Nur diese Nachricht',
     durationUntilStopped: 'Bis du ihn beendest',
     durationMenu: 'Dauer des Skills',
     durationTurnHint: 'Weitere Nachrichten laufen wieder ohne Skill.',
