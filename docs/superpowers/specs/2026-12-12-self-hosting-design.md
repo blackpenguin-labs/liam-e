@@ -68,8 +68,19 @@ Without the Studio gateway the app has no login. Proposal:
   Users API lookup; the Studio implementation stays as is.
 - Outside agent access (`x-api-key` callers) stays **off** in the self-hosted profile at first.
 
-Open question for the owner: is there already an identity provider to reuse, or should the default
-compose ship one (Authelia is the smaller option)?
+**Identity provider (decided 2026-12-12):** the owner already runs **Pocket ID**, so liam-e reuses it
+and the compose file ships no identity provider. Target setup:
+
+- liam-e is registered as an OIDC client in Pocket ID; access is limited to the owner through the
+  client's allowed user groups in Pocket ID.
+- oauth2-proxy is that OIDC client and answers Caddy's `forward_auth` (or Traefik's ForwardAuth),
+  passing the signed-in user upstream in its `X-Auth-Request-*` headers
+  ([oauth2-proxy with Caddy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/integrations/caddy)).
+- `SELFHOST_OWNER` binds the OIDC subject (preferred over the email, which can change).
+
+To verify during implementation: the exact claims Pocket ID issues (subject, email, groups) and the
+header names oauth2-proxy forwards with the chosen flags. Other OIDC providers should work the same
+way, but only Pocket ID is in scope for testing.
 
 ### D4. Secrets from environment, `.env` or files
 
