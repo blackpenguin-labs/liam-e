@@ -17,7 +17,7 @@ from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
-from api.llm import app_chat_model, chat_provider
+from api.llm import app_chat_model, chat_provider, provider_name
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
 from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
@@ -374,7 +374,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
                 if all_text: await save(True)
                 saved = True
-                yield ErrorEvent(code='model_access' if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
+                access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
+                yield ErrorEvent(code=access if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
                 return
             finally:
                 if voice_metrics is not None:

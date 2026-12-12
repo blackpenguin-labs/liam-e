@@ -606,6 +606,13 @@ test('insight error shows quiet fallback without retry', async () => {
   expect(getInsight.mock.calls.length).toBe(1)
 })
 
+test('a model server refusing access names the server, not Mistral', async () => {
+  const { getInsight } = setup({ insight: async () => { throw { detail: { code: 'insight_model_server_access' }, status: 503 } } })
+  expect(await screen.findByText('Der Modellserver lehnt die Anfrage ab, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.')).toBeTruthy()
+  expect(screen.queryByText(/Mistral/)).toBeNull()
+  expect(getInsight.mock.calls.length).toBe(1)
+})
+
 test('blocked model access says that reopening will not help, without retry', async () => {
   const { getInsight } = setup({ insight: async () => { throw { detail: { code: 'insight_model_access' }, status: 503 } } })
   expect(await screen.findByText('Mistral sperrt gerade den Zugang zum Modell, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn der Zugang in Mistral Studio wieder frei ist.')).toBeTruthy()

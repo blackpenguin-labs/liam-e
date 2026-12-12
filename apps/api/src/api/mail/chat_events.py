@@ -68,10 +68,11 @@ class DoneEvent(EventModel):
 
 
 class ErrorEvent(EventModel):
-    """`model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until
-    access or credit is restored in the Mistral account. `model_unavailable`: any other model failure."""
+    """`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until
+    access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
+    an OpenAI-compatible model server, fixed on that server. `model_unavailable`: any other model failure."""
     event: Literal['error'] = 'error'
-    code: Literal['model_unavailable', 'model_access', 'aborted', 'internal', 'context_revoked', 'calendar_reference_unavailable', 'preferences_unavailable']
+    code: Literal['model_unavailable', 'model_access', 'model_server_access', 'aborted', 'internal', 'context_revoked', 'calendar_reference_unavailable', 'preferences_unavailable']
 
 
 ChatEvent = Annotated[StartEvent | StatusEvent | DeltaEvent | MailsEvent | CalendarsEvent | ProposalEvent | SuggestionsEvent | DoneEvent | ErrorEvent, Field(discriminator='event')]

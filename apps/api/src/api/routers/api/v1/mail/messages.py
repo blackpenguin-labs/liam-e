@@ -18,6 +18,7 @@ from db.models.mail_message import MailMessage
 from fastapi import APIRouter, HTTPException, Query, Response
 
 from api.errors import refuse
+from api.llm import provider_name
 from api.locales import Locale
 from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, original
 from api.mail.headers import sender_name
@@ -196,6 +197,8 @@ async def message_insight(message_id: str, locale: Locale | None = None) -> Insi
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
     except insights.InsightModelAccess as error:
         logger.warning("Insight failed: %s status=%s", *insights.failure_codes(error))
+        if provider_name() != "mistral":
+            raise refuse(503, "insight_model_server_access", "Der Modellserver lehnt die Anfrage ab, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.") from None
         raise refuse(503, "insight_model_access", "Mistral sperrt gerade den Zugang zum Modell, deshalb fehlt die Zusammenfassung. Die Mail neu zu öffnen hilft erst, wenn der Zugang in Mistral Studio wieder frei ist.") from None
     except insights.InsightError as error:
         logger.warning("Insight failed: %s status=%s", *insights.failure_codes(error))

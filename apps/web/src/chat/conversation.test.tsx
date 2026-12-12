@@ -125,6 +125,8 @@ for (const phase of ['stopped', 'error'] as const) test(`saved partial answer is
 test.each([
   ['de', 'model_access', false],
   ['en', 'model_access', false],
+  ['de', 'model_server_access', false],
+  ['en', 'model_server_access', false],
   ['de', 'model_unavailable', true],
   ['en', 'model_unavailable', true],
 ] as const)('a %s %s error names its cause and offers a retry only when one can help', async (locale, code, retry) => {
