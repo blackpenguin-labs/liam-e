@@ -9,8 +9,10 @@ models** served by a model server that runs locally or on another host. Mistral 
 **fully supported** deployment target; the Studio path must not change behaviour. Self-hosted audio
 (dictation, read-aloud, ideally voice mode) is wanted but optional.
 
-Non-goals for now: multi-user support, a hosted SaaS offering, replacing the existing IMAP/SMTP and
-own-OAuth mail paths (they already work without Studio).
+Non-goals for now: multi-user support, a hosted SaaS offering, and rewriting the existing IMAP/SMTP
+and own-OAuth mail adapters. The adapters themselves need no Studio; what they still depend on is
+credential retrieval: IMAP app-password accounts resolve their secret reference through Studio, so
+they need the local resolver from D4 before they work self-hosted.
 
 ## Inventory: where liam-e depends on Mistral today
 
@@ -60,27 +62,29 @@ Without the Studio gateway the app has no login. Proposal:
 
 - A reverse proxy (Caddy or Traefik) terminates TLS and uses forward-auth with an OIDC provider
   (oauth2-proxy in front of an existing provider, or Authelia/Authentik).
-- The app accepts the authenticated user from a configured header **only** when the request also
-  carries a shared proxy secret (or comes from a configured proxy address), and compares the user
-  with a new owner binding `SELFHOST_OWNER`. Anything else is refused, so a misconfigured proxy fails
-  closed.
+- **Trust boundary.** The proxy strips every incoming identity header (and the proxy secret header)
+  from client requests, and sets the identity header only after a successful authentication.
+- The app accepts the authenticated user from the configured header **only** when the request also
+  carries the shared proxy secret (or comes from a configured proxy address), and compares the user
+  with a new owner binding `SELFHOST_OWNER`. A missing, empty, repeated or otherwise ambiguous
+  identity header is refused like a wrong one, so a misconfigured proxy fails closed.
 - An `OwnerVerifier` / caller-identity implementation for the self-hosted profile replaces the
   Users API lookup; the Studio implementation stays as is.
 - Outside agent access (`x-api-key` callers) stays **off** in the self-hosted profile at first.
 
-**Identity provider (decided 2026-12-12):** the owner already runs **Pocket ID**, so liam-e reuses it
-and the compose file ships no identity provider. Target setup:
+**Identity provider (decided 2026-12-12):** liam-e uses an existing, separately run OIDC provider
+(for example Pocket ID, Authelia or Authentik); the compose file ships none. Target setup:
 
-- liam-e is registered as an OIDC client in Pocket ID; access is limited to the owner through the
-  client's allowed user groups in Pocket ID.
+- liam-e is registered as an OIDC client at the provider; access is limited to the owner at the
+  provider (for example through the client's allowed groups).
 - oauth2-proxy is that OIDC client and answers Caddy's `forward_auth` (or Traefik's ForwardAuth),
   passing the signed-in user upstream in its `X-Auth-Request-*` headers
   ([oauth2-proxy with Caddy](https://oauth2-proxy.github.io/oauth2-proxy/configuration/integrations/caddy)).
 - `SELFHOST_OWNER` binds the OIDC subject (preferred over the email, which can change).
 
-To verify during implementation: the exact claims Pocket ID issues (subject, email, groups) and the
-header names oauth2-proxy forwards with the chosen flags. Other OIDC providers should work the same
-way, but only Pocket ID is in scope for testing.
+To verify during implementation: the exact claims the provider issues (subject, email, groups) and
+the header names oauth2-proxy forwards with the chosen flags. Nothing in the app may depend on one
+particular provider; the requirements are standard OIDC claims and the configured header.
 
 ### D4. Secrets from environment, `.env` or files
 
@@ -116,6 +120,11 @@ way, but only Pocket ID is in scope for testing.
   ([recipe](https://recipes.vllm.ai/mistralai/Voxtral-Mini-4B-Realtime-2602.md)), but whether its
   protocol matches what `live_provider.py` expects is **unverified**. Until checked, voice mode is
   unavailable in the self-hosted profile, while dictation and read-aloud can work.
+- Model validation is provider-specific today: `api/audio/capabilities.py` and `provider.py`
+  accept only model IDs matching `^voxtral-…` (`MODEL_PATTERN`), and the voice catalogue is
+  Mistral's. The OpenAI-compatible provider needs its own model and voice validation (configured
+  allowlist, the same size and time bounds); switching the endpoint alone would make self-hosted
+  models such as Whisper or Kokoro fail the existing checks.
 - The device check (#228) must run against the configured self-hosted models, as it does today for
   Mistral models.
 
