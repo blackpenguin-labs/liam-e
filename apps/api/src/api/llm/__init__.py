@@ -38,6 +38,7 @@ __all__ = [
     "chat_provider",
     "configured_chat_models",
     "insight_model",
+    "model_recipient",
     "provider_name",
 ]
 
@@ -54,6 +55,27 @@ def configured_chat_models() -> list[str]:
     return list(dict.fromkeys(name for name in names if name))
 
 
+def model_recipient() -> str:
+    """Who receives model requests: ``mistral``, or ``openai_compatible:<scheme>://<host>[:<port>]``.
+
+    Preference opt-ins are bound to this value (``personalization_settings``): the UI names it before
+    the owner turns an opt-in on, and a different value needs the opt-in turned on again. The path is
+    left out (the same server behind another path is the same recipient); the scheme stays in,
+    because switching to plaintext changes who can read the requests.
+    """
+    if provider_name() != "openai_compatible":
+        return "mistral"
+    parts = urlsplit(llm_env.llm_base_url.strip())
+    try:
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        host, port = "", None
+    if ":" in host:
+        host = f"[{host}]"
+    origin = f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "") if host else ""
+    return f"openai_compatible:{origin}"
+
+
 def _base_url() -> str:
     url = llm_env.llm_base_url.strip()
     if not url:
@@ -64,6 +86,9 @@ def _base_url() -> str:
     if "@" in parts.netloc:
         # httpx logs each request URL; a key belongs in LLM_API_KEY, never in the URL.
         raise LLMConfigurationError("LLM_BASE_URL must not contain credentials; set LLM_API_KEY instead")
+    if parts.query or parts.fragment or url.endswith(("?", "#")):
+        # The provider appends /chat/completions to the path; a query or fragment would swallow it.
+        raise LLMConfigurationError("LLM_BASE_URL must not contain a query string or fragment")
     try:
         host = parts.hostname
     except ValueError:
@@ -78,6 +103,10 @@ def _base_url() -> str:
     return url
 
 
+def _is_loopback(url: str) -> bool:
+    return urlsplit(url).hostname in LOOPBACK_HOSTS
+
+
 def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatProvider:
     """The configured provider; raises LLMConfigurationError before any request when it is unusable.
 
@@ -85,7 +114,10 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
     it is only called for the Mistral provider.
     """
     if provider_name() == "openai_compatible":
-        return OpenAICompatibleProvider(base_url=_base_url(), api_key=llm_env.llm_api_key)
+        url = _base_url()
+        # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
+        # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
+        return OpenAICompatibleProvider(base_url=url, api_key=llm_env.llm_api_key, direct=_is_loopback(url))
     if mistral_factory is None:
         from api.mail.chat_client import mistral_client as mistral_factory
     return MistralChatProvider(mistral_factory())

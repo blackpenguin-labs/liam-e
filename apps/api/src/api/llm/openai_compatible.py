@@ -8,7 +8,14 @@ answer text and tool calls reach the agent.
 A stream counts as complete only when it ends with ``data: [DONE]`` and its last choice carried a
 ``finish_reason``. A stream cut off before that (a dropped connection, a proxy closing it, a
 crashed server) raises ``ChatProviderResponseError``, so the agent ends the turn as a failed model
-call instead of saving a truncated answer as complete or running half-streamed tool calls.
+call instead of saving a truncated answer as complete or running half-streamed tool calls. The same
+holds for a stream or completion that ends with an unsuccessful ``finish_reason`` (``length``,
+``content_filter`` or anything else outside ``SUCCESSFUL_FINISH_REASONS``): the answer was cut off or
+withheld, so its text is never committed as complete and its tool calls never run.
+
+A provider built with ``direct=True`` (a loopback ``LLM_BASE_URL``) ignores proxy environment
+variables (``trust_env=False``), so the plaintext loopback exception never sends a request through a
+proxy.
 
 Nothing here logs: errors carry the HTTP status or a fixed text, never the answer's body, the prompt
 or the key.
@@ -24,6 +31,9 @@ from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, Provi
 CAPABILITIES = ProviderCapabilities(tool_choice=False, reasoning_effort=False)
 # Local models can take a while before their first token; connecting must not.
 TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+# A finished answer ends with "stop", or with tool calls the agent may run; the legacy
+# "function_call" means the same. Every other reason ("length", "content_filter", ...) fails the call.
+SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
 
 
 class OpenAICompatibleProvider:
@@ -32,9 +42,10 @@ class OpenAICompatibleProvider:
     # Tests replace this with an httpx.MockTransport that plays the fake server.
     transport: httpx.AsyncBaseTransport | None = None
 
-    def __init__(self, *, base_url: str, api_key: str | None = None):
+    def __init__(self, *, base_url: str, api_key: str | None = None, direct: bool = False):
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or None
+        self.direct = direct
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -43,7 +54,8 @@ class OpenAICompatibleProvider:
         return headers
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport, follow_redirects=False)
+        return httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport, follow_redirects=False,
+                                 trust_env=not self.direct)
 
     async def stream(self, request: dict[str, Any]):
         body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
@@ -68,6 +80,8 @@ class OpenAICompatibleProvider:
                         continue
                     # Only the last choice counts: a chunk after a finish reason reopens the answer.
                     finish_reason = choice.get("finish_reason") or None
+                    if finish_reason is not None and finish_reason not in SUCCESSFUL_FINISH_REASONS:
+                        raise ChatProviderResponseError("Stream finished unsuccessfully")
                     delta = _delta(choice)
                     if delta is not None:
                         yield delta
@@ -85,9 +99,13 @@ class OpenAICompatibleProvider:
         if response.status_code >= 400:
             raise ChatProviderHTTPError(response.status_code)
         try:
-            return response.json()["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            choice = response.json()["choices"][0]
+            content, finish_reason = choice["message"]["content"], choice.get("finish_reason")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise ChatProviderResponseError("Unreadable chat completion") from None
+        if finish_reason not in SUCCESSFUL_FINISH_REASONS:
+            raise ChatProviderResponseError("Completion finished unsuccessfully")
+        return content
 
 
 def _stream_choice(data: str) -> dict[str, Any] | None:
