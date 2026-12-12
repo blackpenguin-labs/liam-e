@@ -9,6 +9,7 @@ observations at the time, not necessarily the current implementation.
 | --- | --- |
 | [2026-11-13: UI and mail actions](specs/2026-11-13-oberflaeche-und-mail-aktionen-design.md) | Design for the interface and mail actions. |
 | [2026-11-18: Calendar writing, grid and English docs](specs/2026-11-18-calendar-writing-grid-and-english-docs-design.md) | Design for calendar writes, grid views and English documentation. |
+| [2026-12-12: Self-hosting with open models](specs/2026-12-12-self-hosting-design.md) | Inventory of Mistral couplings and proposed decisions for running outside Studio. |
 
 ## Plans
 
