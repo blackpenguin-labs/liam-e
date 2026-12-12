@@ -14,7 +14,9 @@ name: CI
 # Actions are pinned to full commit SHAs (tag in the comment): a moved tag cannot run other code.
 
 on:
+  # Draft pull requests run no job (CI is expensive); ready_for_review starts the run.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -32,6 +34,7 @@ env:
 
 jobs:
   check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: bun run check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -57,6 +60,7 @@ jobs:
         run: bun run check
 
   web-test:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Web tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -76,6 +80,7 @@ jobs:
         run: bunx nx run web:test
 
   pytest:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: pytest
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -95,6 +100,7 @@ jobs:
         run: bash tools/uv.sh run --no-sync pytest tests apps/api/tests packages/py -q
 
   pg-contract:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Postgres contract suite
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -138,6 +144,7 @@ jobs:
   # installed outside the workspace (no install scripts), so the lockfiles stay unchanged. Safari
   # and iOS are not covered here; the iPhone check stays a manual acceptance step (#98).
   pwa-matrix:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: PWA matrix (Chromium)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -172,6 +179,7 @@ jobs:
   # proxies `/api` to the API (502 once the API is stopped). No step reaches Mistral or a mail
   # provider.
   compose:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Compose local start
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -213,6 +221,7 @@ jobs:
   # .gitleaksignore must stay empty and `gitleaks:allow` comments do not count: a real finding is
   # rotated, never silenced by fingerprint or inline comment.
   secrets:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Secret scan (gitleaks)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
