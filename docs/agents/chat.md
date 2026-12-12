@@ -62,10 +62,20 @@ calls. The provider logs nothing; errors never carry the answer's body, the prom
 With `openai_compatible` the model catalogue lists exactly `LLM_CHAT_MODELS`, without prices and
 without asking Mistral; an empty list answers like an unreachable catalogue (`unverified`). The
 first listed model is the chat and insight default unless `MAIL_CHAT_MODEL` or `MAIL_INSIGHT_MODEL`
-is set; a set value wins even when it equals the schema default (`model_fields_set`). Preference
-extraction and its live evaluation use the chat turn's model, resolved by
-`api.preferences.extraction.extraction_model()`
+is set; a set value wins even when it equals the schema default (`model_fields_set`). The configured
+models are ordinary selectable choices (group `general`) in the chat and settings pickers; a default
+outside the list shows as a disabled, checked row. Preference extraction uses the chat turn's model
+(`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
+conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
+
+A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
+`content_filter` and any other reason fail the call like a cut-off stream, so no truncated text is
+saved as complete and no tool call runs. `LLM_BASE_URL` may not carry credentials, a query string or
+a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`).
+An access refusal (401, 402, 403) is `model_access` / `insight_model_access` under Mistral and
+`model_server_access` / `insight_model_server_access` under an OpenAI-compatible server, so the
+recovery text names the right place to fix it.
 
 ## Server-side skill runtime (#84)
 

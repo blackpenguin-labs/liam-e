@@ -24,7 +24,7 @@ from api import llm
 from api.llm import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError
 from api.llm.mistral import MistralChatProvider
 from api.llm.openai_compatible import OpenAICompatibleProvider
-from api.mail import agent, insights, models_catalog as catalog
+from api.mail import agent, context_resolver, insights, models_catalog as catalog
 from api.preferences import extraction as ex
 
 pytestmark = pytest.mark.anyio
@@ -177,7 +177,8 @@ async def test_mistral_provider_sends_todays_sdk_parameters():
 
 
 @pytest.mark.parametrize('url', ['', '   ', 'llm.test/v1', 'ftp://llm.test/v1', 'http://name@llm.test/v1',
-                                 'https://name@llm.test/v1', 'https://:8080/v1'])
+                                 'https://name@llm.test/v1', 'https://:8080/v1', 'https://llm.test/v1?key=x',
+                                 'https://llm.test/v1?', 'https://llm.test/v1#frag', 'https://llm.test/v1#'])
 def test_openai_compatible_without_a_usable_base_url_is_a_configuration_error(monkeypatch, url):
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', url)
@@ -211,6 +212,41 @@ def test_https_and_loopback_plaintext_are_allowed_without_the_opt_in(monkeypatch
     provider = llm.chat_provider(Mock())
     assert isinstance(provider, OpenAICompatibleProvider)
     assert provider.url == url + '/chat/completions'
+
+
+@pytest.mark.parametrize('url, direct', [('http://localhost:11434/v1', True), ('http://127.0.0.1:8000/v1', True),
+                                         ('http://[::1]:8080/v1', True), ('https://localhost/v1', True),
+                                         ('https://model.example.net/v1', False),
+                                         ('http://model.example.net/v1', False)])
+async def test_a_loopback_server_is_reached_without_proxy_variables(monkeypatch, url, direct):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
+    monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', True)
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', None)
+    for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+        monkeypatch.setenv(name, 'http://proxy.example.net:3128')
+    for name in ('NO_PROXY', 'no_proxy'):
+        monkeypatch.delenv(name, raising=False)
+    provider = llm.chat_provider(Mock())
+    assert provider.direct is direct
+    async with provider._client() as client:
+        assert client.trust_env is not direct
+        # A direct client has no proxy mount at all; a remote one still honours the environment.
+        assert bool(client._mounts) is not direct
+
+
+@pytest.mark.parametrize('provider_setting, url, recipient', [
+    ('mistral', '', 'mistral'),
+    ('openai_compatible', 'https://Model.Example.net/v1', 'openai_compatible:https://model.example.net'),
+    ('openai_compatible', 'https://model.example.net:8443/other/v1/', 'openai_compatible:https://model.example.net:8443'),
+    ('openai_compatible', 'http://localhost:11434/v1', 'openai_compatible:http://localhost:11434'),
+    ('openai_compatible', 'http://[::1]:8080/v1', 'openai_compatible:http://[::1]:8080'),
+    ('openai_compatible', '', 'openai_compatible:'),
+])
+def test_model_recipient_names_provider_scheme_host_and_port(monkeypatch, provider_setting, url, recipient):
+    monkeypatch.setattr(llm_env, 'llm_provider', provider_setting)
+    monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    assert llm.model_recipient() == recipient
 
 
 async def test_remote_plaintext_fails_the_turn_before_any_request(store, server, monkeypatch, caplog):  # noqa: F811
@@ -320,6 +356,8 @@ async def test_a_cut_off_stream_ends_the_turn_as_unavailable_and_keeps_text_only
     Cut(tool_call_chunks()),
     Cut(tool_call_chunks() + [finish('tool_calls')]),
     tool_call_chunks(),
+    tool_call_chunks() + [finish('length')],
+    tool_call_chunks() + [finish('content_filter')],
 ])
 async def test_a_cut_off_stream_runs_no_pending_tool_call(store, server, monkeypatch, caplog, answer):  # noqa: F811
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
@@ -360,7 +398,7 @@ async def _value(value):
     return value
 
 
-@pytest.mark.parametrize('status, code', [(401, 'model_access'), (403, 'model_access'), (429, 'model_unavailable'),
+@pytest.mark.parametrize('status, code', [(401, 'model_server_access'), (403, 'model_server_access'), (429, 'model_unavailable'),
                                           (500, 'model_unavailable'), (503, 'model_unavailable')])
 async def test_server_errors_name_the_model_failure_without_its_text(store, server, monkeypatch, caplog, status, code):  # noqa: F811
     server.answers.append(status)
@@ -369,6 +407,21 @@ async def test_server_errors_name_the_model_failure_without_its_text(store, serv
     assert events[-1].event == 'error' and events[-1].code == code
     assert f'ChatProviderHTTPError status={status}' in caplog.text
     assert PROVIDER_TEXT not in caplog.text and API_KEY not in caplog.text
+
+
+async def test_studio_access_refusal_keeps_the_mistral_code(store, studio, monkeypatch):  # noqa: F811
+    error = ChatProviderHTTPError(401)
+    monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[error]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_access'
+
+
+@pytest.mark.parametrize('reason', ['length', 'content_filter', 'unknown_reason'])
+async def test_an_unsuccessful_finish_keeps_text_only_as_stopped(store, server, reason):  # noqa: F811
+    server.answers.append(text_chunks('Anfang', finished=False) + [finish(reason)])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
 
 
 async def test_an_error_inside_the_stream_is_a_model_failure(store, server):  # noqa: F811
@@ -538,6 +591,20 @@ async def test_live_evaluation_and_runtime_extraction_resolve_the_same_model(sto
     assert runtime == variables.get('MAIL_CHAT_MODEL', 'test-model-a')
 
 
+@pytest.mark.parametrize('saved, expected', [('test-model-b', 'test-model-b'), ('gone-model', 'test-model-a'), (None, 'test-model-a')])
+async def test_live_evaluation_uses_the_model_a_new_conversation_gets(server, monkeypatch, saved, expected):
+    """A new conversation without its own model stores the saved default (or the app default when the
+    saved one is gone); runtime extraction then runs on it, and so must the live evaluation."""
+    fresh_mail_env(monkeypatch)
+    monkeypatch.setattr(catalog.chat_model_settings, 'get', AsyncMock(return_value=Mock(default_model=saved)))
+    resolve = AsyncMock(return_value=(None, None, None))
+    monkeypatch.setattr(context_resolver.chat_context, 'resolve', resolve)
+    await context_resolver.resolve_context(text='Hallo')
+    assert resolve.call_args.kwargs['model'] == expected
+    assert resolve.call_args.kwargs['preference_recipient'] == 'openai_compatible:https://llm.test'
+    assert await evaluated_models(monkeypatch) == {expected}
+
+
 async def test_live_evaluation_and_runtime_extraction_agree_in_studio(store, studio, monkeypatch):  # noqa: F811
     monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[['Antwort']]))
     runtime = await scheduled_model(store, monkeypatch)
@@ -574,6 +641,22 @@ async def test_complete_errors_carry_only_the_status(server, status):
     assert caught.value.status_code == status and PROVIDER_TEXT not in str(caught.value)
 
 
+@pytest.mark.parametrize('reason', ['length', 'content_filter', None])
+async def test_an_unsuccessful_completion_is_a_response_error(server, reason):
+    answer = completion('{"candidates": []}')
+    answer['choices'][0]['finish_reason'] = reason
+    server.answers.append(answer)
+    with pytest.raises(ChatProviderResponseError, match='unsuccessfully'):
+        await provider().complete(model='test-model-a', messages=[])
+
+
+@pytest.mark.parametrize('reason', ['stop', 'tool_calls'])
+async def test_a_successful_stream_finish_is_complete(server, reason):
+    server.answers.append(text_chunks('Antwort', finished=False) + [finish(reason)])
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'
+
+
 async def test_unreadable_completion_is_a_response_error(server):
     server.answers.append({'unexpected': True})
     with pytest.raises(ChatProviderResponseError):
@@ -601,6 +684,8 @@ async def test_a_complete_stream_may_end_with_a_usage_chunk(server):
     (text_chunks('Anfang', finished=False), 'without a finish reason'),
     ([finish(), {'choices': [{'index': 0, 'delta': {'content': 'mehr'}}]}], 'without a finish reason'),
     ([], 'without a finish reason'),
+    (text_chunks('Anfang', finished=False) + [finish('length')], 'finished unsuccessfully'),
+    (text_chunks('Anfang', finished=False) + [finish('content_filter')], 'finished unsuccessfully'),
 ])
 async def test_an_incomplete_stream_is_a_response_error(server, answer, message):
     server.answers.append(answer)
@@ -617,6 +702,8 @@ async def test_catalogue_lists_exactly_the_configured_models_without_prices(serv
     models = await catalog.list_chat_models()
     assert [m.id for m in models] == ['test-model-a', 'test-model-b']
     assert all(m.price is None and m.availability == 'available' and not m.recommended for m in models)
+    # The chat and settings pickers offer only `general` models: configured ones must be selectable.
+    assert all(m.group == 'general' for m in models)
     assert models[0].is_default and models[0].is_app_default
     assert catalog.catalog_ready()
     assert await catalog.prewarm_catalog() is None

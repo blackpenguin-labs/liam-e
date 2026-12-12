@@ -6,9 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from env.llm import env as llm_env
 from api.preferences import extraction as ex
 
 CASES = json.loads((Path(__file__).parent / 'fixtures/preference_extraction.json').read_text())
+
+
+@pytest.fixture(autouse=True)
+def mistral_provider(monkeypatch):
+    """Pin the Mistral provider, whose client the tests replace: a local LLM_PROVIDER or
+    LLM_BASE_URL must never send these synthetic texts to a real model server."""
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm_env, 'llm_base_url', '')
 
 
 def client(monkeypatch, output):

@@ -1,14 +1,17 @@
 """Synthetic-only preference evaluation. Offline by default; --live explicitly calls the chat provider.
 
-Live runs use the model runtime extraction uses for a conversation without its own model
-(``api.preferences.extraction.extraction_model``), on the configured provider (``api.llm``).
+Live runs use the model a new conversation without its own model gets, which runtime extraction
+then uses: the saved default from the chat model settings when it is still available, otherwise the
+app default (``api.mail.models_catalog.resolve_default_chat_model``, as ``api.mail.context_resolver``
+resolves it). They need the app database and call the configured provider (``api.llm``).
 """
 import argparse
 import asyncio
 import json
 from pathlib import Path
 
-from api.preferences.extraction import extract, extraction_model, validate_output
+from api.mail.models_catalog import resolve_default_chat_model
+from api.preferences.extraction import extract, validate_output
 
 FIXTURES = Path(__file__).resolve().parents[1] / 'apps/api/tests/fixtures/preference_extraction.json'
 
@@ -20,7 +23,7 @@ async def main(live=False):
     """
     matched = model_matched = 0
     cases = json.loads(FIXTURES.read_text())
-    model = extraction_model() if live else None
+    model = await resolve_default_chat_model() if live else None
     for case in cases:
         try:
             items = (await extract(case['text'], model) if live else

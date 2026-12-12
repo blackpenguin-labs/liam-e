@@ -1574,14 +1574,15 @@ export type DoneEvent = {
 /**
  * ErrorEvent
  *
- * `model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until
- * access or credit is restored in the Mistral account. `model_unavailable`: any other model failure.
+ * `model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until
+ * access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
+ * an OpenAI-compatible model server, fixed on that server. `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
     /**
      * Event
      */
@@ -2778,6 +2779,22 @@ export type MessagePageOut = {
 };
 
 /**
+ * ModelRecipientOut
+ *
+ * Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``.
+ */
+export type ModelRecipientOut = {
+    /**
+     * Origin
+     */
+    origin?: string | null;
+    /**
+     * Provider
+     */
+    provider: 'mistral' | 'openai_compatible';
+};
+
+/**
  * OAuthAuthorizeOut
  */
 export type OAuthAuthorizeOut = {
@@ -2793,8 +2810,17 @@ export type OAuthAuthorizeOut = {
 
 /**
  * PersonalizationOut
+ *
+ * ``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for
+ * ``recipient``; ``recipient_changed`` says an opt-in is stored for another recipient and needs to
+ * be turned on again before anything goes to ``recipient``.
  */
 export type PersonalizationOut = {
+    recipient: ModelRecipientOut;
+    /**
+     * Recipient Changed
+     */
+    recipient_changed: boolean;
     /**
      * Suggest Preferences
      */

@@ -2852,12 +2852,13 @@
         "type": "object"
       },
       "ErrorEvent": {
-        "description": "`model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until\naccess or credit is restored in the Mistral account. `model_unavailable`: any other model failure.",
+        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\naccess or credit is restored in the Mistral account. `model_server_access`: the same refusal from\nan OpenAI-compatible model server, fixed on that server. `model_unavailable`: any other model failure.",
         "properties": {
           "code": {
             "enum": [
               "model_unavailable",
               "model_access",
+              "model_server_access",
               "aborted",
               "internal",
               "context_revoked",
@@ -4913,6 +4914,35 @@
         "title": "MessagePageOut",
         "type": "object"
       },
+      "ModelRecipientOut": {
+        "description": "Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``.",
+        "properties": {
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
+          "provider": {
+            "enum": [
+              "mistral",
+              "openai_compatible"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ModelRecipientOut",
+        "type": "object"
+      },
       "OAuthAuthorizeOut": {
         "properties": {
           "authorization_url": {
@@ -4932,7 +4962,15 @@
         "type": "object"
       },
       "PersonalizationOut": {
+        "description": "``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for\n``recipient``; ``recipient_changed`` says an opt-in is stored for another recipient and needs to\nbe turned on again before anything goes to ``recipient``.",
         "properties": {
+          "recipient": {
+            "$ref": "#/components/schemas/ModelRecipientOut"
+          },
+          "recipient_changed": {
+            "title": "Recipient Changed",
+            "type": "boolean"
+          },
           "suggest_preferences": {
             "title": "Suggest Preferences",
             "type": "boolean"
@@ -4949,7 +4987,9 @@
         "required": [
           "use_preferences",
           "suggest_preferences",
-          "version"
+          "version",
+          "recipient",
+          "recipient_changed"
         ],
         "title": "PersonalizationOut",
         "type": "object"
