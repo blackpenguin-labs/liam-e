@@ -126,21 +126,21 @@ forward-auth, migrations as a one-shot service, and optional profiles for a mode
 Ollama) and an audio server. No seed data, worker enabled. A guide `docs/self-hosting.md` and a
 smoke test (start, log in, sync an IMAP test account against a local test server, one chat turn).
 
-## Proposed issues
+## Issues
 
-Created only after the owner has reviewed this document. Forms from `.github/ISSUE_TEMPLATE/`.
+Created on 2026-12-12 after the owner's review, from the forms in `.github/ISSUE_TEMPLATE/`.
 
-| Plan step | Form | Title |
+| Plan step | Issue | Title |
 | --- | --- | --- |
-| 2 | Change | Chat provider seam with an OpenAI-compatible backend (D1, D2) |
-| 2 | Evaluation | Eval: open models for agent tool calls and JSON output |
-| 3 | Change | Self-hosted authentication through a trusted OIDC proxy (D3) |
-| 3 | Change | Secrets and IMAP secret references without Studio (D4) |
-| 3 | Change | Studio connectors, telemetry and MCP in the self-hosted profile (D5, D6) |
-| 4 | Change | Production compose file and self-hosting guide (D8) |
-| 4 | Change | Self-hosted dictation and read-aloud through an OpenAI-compatible audio server (D7) |
-| later | Evaluation | Eval: self-hosted live voice over a realtime endpoint (D7) |
-| later | Change | Google Calendar through own OAuth (D5) |
+| 2 | #251 | Chat provider seam with an OpenAI-compatible backend (D1, D2) |
+| 2 | #252 | Eval: open models for agent tool calls and JSON output |
+| 3 | #253 | Self-hosted authentication through a trusted OIDC proxy (D3) |
+| 3 | #254 | Secrets and IMAP secret references without Studio (D4) |
+| 3 | #255 | Studio connectors, telemetry and MCP in the self-hosted profile (D5, D6) |
+| 4 | #256 | Production compose file and self-hosting guide (D8) |
+| 4 | #257 | Self-hosted dictation and read-aloud through an OpenAI-compatible audio server (D7) |
+| later | #258 | Eval: self-hosted live voice over a realtime endpoint (D7) |
+| later | #259 | Google Calendar through own OAuth (D5) |
 
 ## Risks
 
