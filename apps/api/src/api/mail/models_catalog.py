@@ -266,7 +266,7 @@ def _configured_models(default: str, app_model: str) -> list[ChatModelOut]:
             out.append(_model(app_model, default, 'unverified', app_default=app_model))
         return out
     models = [ChatModelOut(id=name, label=name, description='', is_default=name == default,
-                           is_app_default=name == app_model, availability='available', group='other',
+                           is_app_default=name == app_model, availability='available', group='general',
                            resolved_id=name) for name in names]
     return sorted(models, key=lambda m: not m.is_default)
 
