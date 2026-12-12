@@ -59,6 +59,9 @@ def _base_url() -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL")
+    if "@" in parts.netloc:
+        # httpx logs each request URL; a key belongs in LLM_API_KEY, never in the URL.
+        raise LLMConfigurationError("LLM_BASE_URL must not contain credentials; set LLM_API_KEY instead")
     return url
 
 

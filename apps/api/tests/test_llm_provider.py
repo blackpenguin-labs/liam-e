@@ -118,7 +118,7 @@ async def test_mistral_provider_sends_todays_sdk_parameters():
     ]
 
 
-@pytest.mark.parametrize('url', ['', '   ', 'llm.test/v1', 'ftp://llm.test/v1'])
+@pytest.mark.parametrize('url', ['', '   ', 'llm.test/v1', 'ftp://llm.test/v1', 'http://name@llm.test/v1'])
 def test_openai_compatible_without_a_usable_base_url_is_a_configuration_error(monkeypatch, url):
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', url)

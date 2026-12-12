@@ -43,8 +43,9 @@ the Mistral SDK directly. `LLM_PROVIDER` picks `mistral` or `openai_compatible`;
 `selfhosted`. The `mistral` provider wraps the trace-free client from `api.mail.chat_client` and sends
 exactly the SDK requests from before the seam. `openai_compatible` posts to
 `<LLM_BASE_URL>/chat/completions` (base URL including `/v1`, local or remote) with an optional
-`LLM_API_KEY` bearer token. Without a usable `LLM_BASE_URL` every model call fails with
-`LLMConfigurationError` before any request, and no Mistral client is built.
+`LLM_API_KEY` bearer token. Without a usable `LLM_BASE_URL` (missing, not http or https, or with
+credentials in the URL, which httpx would log) every model call fails with `LLMConfigurationError`
+before any request, and no Mistral client is built.
 
 Provider capabilities decide the optional parameters: only `mistral` receives `tool_choice` and the
 voice turn's `reasoning_effort`. For other providers the agent ends its last round by omitting
