@@ -29,10 +29,43 @@ retry) and with `model_unavailable` otherwise; `POST /api/v1/chat` answers both 
 names only the exception class and HTTP status (`api.mail.chat_client.status_code`, shared with
 insights). Only the model call itself (starting the stream and reading it, `_model_deltas` in
 `api/mail/agent.py`) maps to these codes (#225); an error in the turn's own steps around it (tool
-schemas, the client, revocation checks) ends the turn as `internal`, keeps partial text as stopped
+schemas, the provider, revocation checks) ends the turn as `internal`, keeps partial text as stopped
 and logs only the class. The live voice turn forwards the same codes and sends nothing after them.
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
+
+## Chat provider
+
+Chat turns, mail insights and preference extraction reach the model only through
+`api.llm.chat_provider()` (`stream()` for the agent, `complete()` for JSON answers), never through
+the Mistral SDK directly. `LLM_PROVIDER` picks `mistral` or `openai_compatible`; unset, it is
+`mistral` under `DEPLOYMENT_PROFILE=studio` (the default) and `openai_compatible` under
+`selfhosted`. The `mistral` provider wraps the trace-free client from `api.mail.chat_client` and sends
+exactly the SDK requests from before the seam. `openai_compatible` posts to
+`<LLM_BASE_URL>/chat/completions` (base URL including `/v1`, local or remote) with an optional
+`LLM_API_KEY` bearer token. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
+loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
+`LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
+`LLM_BASE_URL` (missing, not http or https, plaintext to another host without the opt-in, or with
+credentials in the URL, which httpx would log) every model call fails with `LLMConfigurationError`
+before any request, and no Mistral client is built.
+
+Provider capabilities decide the optional parameters: only `mistral` receives `tool_choice` and the
+voice turn's `reasoning_effort`. For other providers the agent ends its last round by omitting
+`tools` (Ollama rejects `tool_choice`), and streamed reasoning (`reasoning_content`) is dropped. An
+HTTP error raises `ChatProviderHTTPError` with the status only, so 401, 402 and 403 still map to
+`model_access`, and 429 and 5xx to `model_unavailable`. A stream that ends without `data: [DONE]`,
+or whose last choice carries no `finish_reason`, raises `ChatProviderResponseError`: the turn ends
+with `model_unavailable`, keeps partial text only as stopped and runs none of that round's tool
+calls. The provider logs nothing; errors never carry the answer's body, the prompt or the key.
+
+With `openai_compatible` the model catalogue lists exactly `LLM_CHAT_MODELS`, without prices and
+without asking Mistral; an empty list answers like an unreachable catalogue (`unverified`). The
+first listed model is the chat and insight default unless `MAIL_CHAT_MODEL` or `MAIL_INSIGHT_MODEL`
+is set; a set value wins even when it equals the schema default (`model_fields_set`). Preference
+extraction and its live evaluation use the chat turn's model, resolved by
+`api.preferences.extraction.extraction_model()`
+([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
 
 ## Server-side skill runtime (#84)
 

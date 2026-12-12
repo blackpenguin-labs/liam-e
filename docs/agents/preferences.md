@@ -100,9 +100,12 @@ the UI explains that selected new messages go to Mistral and do not remain only 
 stored and the turn has passed its scope checks. A turn aborted at a mail, calendar or task
 boundary does not forward its message. Input is exclusively that message's text, never history,
 mail/calendar context, tool results or assistant text. More than 2,000 characters are skipped,
-not truncated. The model matches the chat turn selection (`conversation.model`, otherwise
-`mail_chat_model`). The existing private Mistral client uses JSON mode, no tools and at most 15
-seconds runtime. There is no scheduler and no retry. A process termination can lose a suggestion;
+not truncated. The model matches the chat turn selection (`conversation.model`, otherwise the
+app's chat default `api.llm.app_chat_model()`: `MAIL_CHAT_MODEL`, or the first of `LLM_CHAT_MODELS`
+under the OpenAI-compatible provider when `MAIL_CHAT_MODEL` is not set); `extraction_model()` in
+`extraction.py` is that resolution. The call goes through the configured chat provider
+(`api.llm.chat_provider()`, the trace-free Mistral client in Studio) with JSON mode, no tools and at
+most 15 seconds runtime. There is no scheduler and no retry. A process termination can lose a suggestion;
 an already stored claim remains consumed nonetheless.
 
 Extractor version 1 requires at most three strictly validated entries with field, scope, value,
@@ -138,7 +141,8 @@ Offline and live evaluation:
 [Preference suggestions of 18.11.2026](../superpowers/probes/2026-11-18-praeferenz-vorschlaege.md).
 `bash tools/uv.sh run --no-sync python tools/preference_extraction_eval.py` checks twelve synthetic
 cases without a model. Only explicitly appending `--live` sends those twelve fixtures through the
-existing app client to Mistral; no historical data. Live, the model was right in 7 and 6 of 12 cases
+configured chat provider (Mistral in Studio) on the model runtime extraction would use,
+`extraction_model()`; no historical data. Live, the model was right in 7 and 6 of 12 cases
 respectively in two runs; validation rejected the others, so in both runs the expected result would
 be stored in all twelve cases. Salutation and signature must appear verbatim in the cited evidence;
 answer lengths are paraphrases bound to the message only through the evidence. Validation is thus

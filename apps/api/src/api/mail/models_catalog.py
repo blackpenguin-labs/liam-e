@@ -8,9 +8,11 @@ from typing import Literal, NamedTuple
 
 from pydantic import BaseModel
 from db.accessors import chat_model_settings
-from env.mail import env as mail_env
+# MAIL_CHAT_MODEL is read through api.llm.app_chat_model, which returns it unchanged for Mistral.
+from env.mail import env as mail_env  # noqa: F401
 from utils.mistral import mistral_client
 from api.errors import refuse
+from api.llm import app_chat_model, configured_chat_models, provider_name
 
 logger = logging.getLogger(__name__)
 MODEL_TEXTS = {
@@ -120,7 +122,7 @@ def _model(model_id: str, default: str, availability: Availability, resolved_id:
     label, description = MODEL_TEXTS.get(model_id, (listed.label if listed and model_id == resolved_id else model_id, ''))
     price = ChatModelPrice(input_per_million=listed.input_rate, output_per_million=listed.output_rate,
                            source=listed.source, checked_on=PRICE_DATE) if listed else None
-    app_model = mail_env.mail_chat_model if app_default is None else app_default
+    app_model = app_chat_model() if app_default is None else app_default
     return ChatModelOut(id=model_id, label=label, description=description, is_default=model_id == default,
                         is_app_default=model_id == app_model, availability=availability, group=group,
                         resolved_id=resolved_id, price=price)
@@ -138,7 +140,7 @@ def _expired(value):
 
 
 def _workspace_models(cards, default: str, *, app_default: str | None = None) -> list[ChatModelOut]:
-    app_model = mail_env.mail_chat_model if app_default is None else app_default
+    app_model = app_chat_model() if app_default is None else app_default
     bindings: dict[str, set[str]] = defaultdict(set)
     primary_ids: set[str] = set()
     unsupported: set[str] = set()
@@ -212,6 +214,9 @@ def require_available_model(model_id: str, models: list[ChatModelOut]) -> None:
 
 async def _workspace_cards():
     global _cache, _cached_at
+    if provider_name() != 'mistral':
+        # Another provider has no Mistral workspace to ask; its models come from LLM_CHAT_MODELS.
+        return None
     async with _refresh_lock:
         if _cache is not None and time.monotonic() - _cached_at < 600:
             return list(_cache)
@@ -245,12 +250,32 @@ def prewarm_catalog() -> asyncio.Task:
 
 
 def catalog_ready() -> bool:
+    if provider_name() != 'mistral':
+        return True
     return _cache is not None and time.monotonic() - _cached_at < 600
 
 
+def _configured_models(default: str, app_model: str) -> list[ChatModelOut]:
+    """Exactly the models in LLM_CHAT_MODELS, without prices: an OpenAI-compatible server
+    publishes neither capabilities nor list prices, so the operator's list is the catalogue."""
+    names = configured_chat_models()
+    if not names:
+        # Nothing configured: answer like an unreachable catalogue, so no choice is taken as valid.
+        out = [_model(default, default, 'unverified', app_default=app_model)]
+        if app_model != default:
+            out.append(_model(app_model, default, 'unverified', app_default=app_model))
+        return out
+    models = [ChatModelOut(id=name, label=name, description='', is_default=name == default,
+                           is_app_default=name == app_model, availability='available', group='other',
+                           resolved_id=name) for name in names]
+    return sorted(models, key=lambda m: not m.is_default)
+
+
 async def list_chat_models(default: str | None = None, *, app_default: str | None = None) -> list[ChatModelOut]:
-    app_model = mail_env.mail_chat_model if app_default is None else app_default
+    app_model = app_chat_model() if app_default is None else app_default
     effective = app_model if default is None else default
+    if provider_name() != 'mistral':
+        return _configured_models(effective, app_model)
     cards = await asyncio.shield(prewarm_catalog())
     if cards is None:
         out = [_model(effective, effective, 'unverified', app_default=app_model)]
@@ -261,7 +286,7 @@ async def list_chat_models(default: str | None = None, *, app_default: str | Non
 
 
 async def default_model_state(stored: str | None, *, include_models: bool = True) -> DefaultModelState:
-    app_default = mail_env.mail_chat_model
+    app_default = app_chat_model()
     if stored is None:
         models = await list_chat_models(app_default, app_default=app_default) if include_models else None
         return DefaultModelState(

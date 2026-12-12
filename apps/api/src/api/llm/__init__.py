@@ -1,0 +1,114 @@
+"""Chat provider seam: which model server chat turns, mail insights and preference extraction use.
+
+``chat_provider()`` returns the configured :class:`~api.llm.base.ChatProvider`. ``mistral`` wraps
+the trace-free Mistral SDK client and sends exactly today's requests; ``openai_compatible`` talks to
+any ``/v1/chat/completions`` server at ``LLM_BASE_URL``. Settings: :mod:`env.llm` and
+:mod:`env.deployment`. The model catalogue (``api.mail.models_catalog``) reads ``provider_name()``
+and ``configured_chat_models()`` to list the configured models without prices.
+"""
+from collections.abc import Callable
+from typing import Literal
+from urllib.parse import urlsplit
+
+from env.deployment import env as deployment_env
+from env.llm import env as llm_env
+from env.mail import env as mail_env
+
+from api.llm.base import (
+    ChatProvider,
+    ChatProviderHTTPError,
+    ChatProviderResponseError,
+    LLMConfigurationError,
+    ProviderCapabilities,
+)
+from api.llm.mistral import MistralChatProvider
+from api.llm.openai_compatible import OpenAICompatibleProvider
+
+ProviderName = Literal["mistral", "openai_compatible"]
+# Hosts that never leave the machine: plain http to them sends nothing over a network.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+__all__ = [
+    "ChatProvider",
+    "ChatProviderHTTPError",
+    "ChatProviderResponseError",
+    "LLMConfigurationError",
+    "ProviderCapabilities",
+    "app_chat_model",
+    "chat_provider",
+    "configured_chat_models",
+    "insight_model",
+    "provider_name",
+]
+
+
+def provider_name() -> ProviderName:
+    if llm_env.llm_provider:
+        return llm_env.llm_provider
+    return "openai_compatible" if deployment_env.deployment_profile == "selfhosted" else "mistral"
+
+
+def configured_chat_models() -> list[str]:
+    """``LLM_CHAT_MODELS`` in order, without blanks or repeats."""
+    names = (name.strip() for name in llm_env.llm_chat_models.split(","))
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def _base_url() -> str:
+    url = llm_env.llm_base_url.strip()
+    if not url:
+        raise LLMConfigurationError("LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL")
+    if "@" in parts.netloc:
+        # httpx logs each request URL; a key belongs in LLM_API_KEY, never in the URL.
+        raise LLMConfigurationError("LLM_BASE_URL must not contain credentials; set LLM_API_KEY instead")
+    try:
+        host = parts.hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise LLMConfigurationError("LLM_BASE_URL must name a host")
+    if parts.scheme == "http" and host not in LOOPBACK_HOSTS and not llm_env.llm_allow_insecure_http:
+        # Prompts carry mail text and the request carries LLM_API_KEY: never in plaintext by accident.
+        raise LLMConfigurationError(
+            "LLM_BASE_URL must use https unless its host is loopback; set LLM_ALLOW_INSECURE_HTTP=true to allow http"
+        )
+    return url
+
+
+def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatProvider:
+    """The configured provider; raises LLMConfigurationError before any request when it is unusable.
+
+    ``mistral_factory`` builds the Mistral client (callers pass their module's ``mistral_client``);
+    it is only called for the Mistral provider.
+    """
+    if provider_name() == "openai_compatible":
+        return OpenAICompatibleProvider(base_url=_base_url(), api_key=llm_env.llm_api_key)
+    if mistral_factory is None:
+        from api.mail.chat_client import mistral_client as mistral_factory
+    return MistralChatProvider(mistral_factory())
+
+
+def _model_default(field: str) -> str:
+    configured = getattr(mail_env, field)
+    # A supplied setting wins even when its value equals the schema default; only an unset one
+    # falls back. A blank value counts as unset (env._base drops it before validation).
+    if provider_name() != "openai_compatible" or field in mail_env.model_fields_set:
+        return configured
+    # The Mistral default names no model on another server: use the first configured one.
+    models = configured_chat_models()
+    return models[0] if models else configured
+
+
+def app_chat_model() -> str:
+    """The app's default chat model: ``MAIL_CHAT_MODEL``, or the first of ``LLM_CHAT_MODELS`` when
+    the OpenAI-compatible provider runs and ``MAIL_CHAT_MODEL`` is not set."""
+    return _model_default("mail_chat_model")
+
+
+def insight_model() -> str:
+    """The insight model: ``MAIL_INSIGHT_MODEL``, or the first of ``LLM_CHAT_MODELS`` when the
+    OpenAI-compatible provider runs and ``MAIL_INSIGHT_MODEL`` is not set."""
+    return _model_default("mail_insight_model")

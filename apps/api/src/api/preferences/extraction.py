@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from db.accessors import preference_extraction as records
 from api.mail.chat_client import mistral_client
+from api.llm import app_chat_model, chat_provider
 
 VERSION = 1
 TIMEOUT_SECONDS = 15
@@ -65,17 +66,27 @@ def validate_output(content, text):
     return result.candidates
 
 
+def extraction_model(conversation_model: str | None = None) -> str:
+    """The model extraction runs on: the chat turn's model, as the agent passes it to schedule().
+
+    That is the conversation's model, otherwise the app's chat default from ``api.llm`` (which
+    honours ``LLM_CHAT_MODELS`` under the OpenAI-compatible provider). The live evaluation
+    (``tools/preference_extraction_eval.py --live``) resolves its model here as well.
+    """
+    return conversation_model or app_chat_model()
+
+
 async def extract(text, model):
     if not 0 < len(text) <= 2000:
         return []
     async with asyncio.timeout(TIMEOUT_SECONDS):
-        response = await mistral_client().chat.complete_async(
+        content = await chat_provider(mistral_client).complete(
             model=model,
             messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': text}],
-            response_format={'type': 'json_object'},
+            json_object=True,
             max_tokens=1800,
         )
-    return validate_output(response.choices[0].message.content, text)
+    return validate_output(content, text)
 
 
 async def run(conversation_id, message_id, model):

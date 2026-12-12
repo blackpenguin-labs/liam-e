@@ -1,0 +1,129 @@
+"""Any OpenAI-compatible ``/v1/chat/completions`` server (vLLM, Ollama, llama.cpp, ...) as a chat provider.
+
+The provider sends neither ``tool_choice`` nor ``reasoning_effort`` (see ``CAPABILITIES``): not
+every server accepts them, and the agent ends its last round by omitting ``tools`` instead. Reasoning
+or thinking output a server streams beside the answer (``reasoning_content``) is dropped; only the
+answer text and tool calls reach the agent.
+
+A stream counts as complete only when it ends with ``data: [DONE]`` and its last choice carried a
+``finish_reason``. A stream cut off before that (a dropped connection, a proxy closing it, a
+crashed server) raises ``ChatProviderResponseError``, so the agent ends the turn as a failed model
+call instead of saving a truncated answer as complete or running half-streamed tool calls.
+
+Nothing here logs: errors carry the HTTP status or a fixed text, never the answer's body, the prompt
+or the key.
+"""
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+
+from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, ProviderCapabilities
+
+CAPABILITIES = ProviderCapabilities(tool_choice=False, reasoning_effort=False)
+# Local models can take a while before their first token; connecting must not.
+TIMEOUT = httpx.Timeout(120.0, connect=10.0)
+
+
+class OpenAICompatibleProvider:
+    name = "openai_compatible"
+    capabilities = CAPABILITIES
+    # Tests replace this with an httpx.MockTransport that plays the fake server.
+    transport: httpx.AsyncBaseTransport | None = None
+
+    def __init__(self, *, base_url: str, api_key: str | None = None):
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self._api_key = api_key or None
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport, follow_redirects=False)
+
+    async def stream(self, request: dict[str, Any]):
+        body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
+        body["stream"] = True
+        finish_reason = None
+        async with self._client() as client:
+            async with client.stream("POST", self.url, json=body, headers=self._headers()) as response:
+                if response.status_code >= 400:
+                    raise ChatProviderHTTPError(response.status_code)
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        if finish_reason is None:
+                            raise ChatProviderResponseError("Stream ended without a finish reason")
+                        return
+                    choice = _stream_choice(data)
+                    if choice is None:
+                        continue
+                    # Only the last choice counts: a chunk after a finish reason reopens the answer.
+                    finish_reason = choice.get("finish_reason") or None
+                    delta = _delta(choice)
+                    if delta is not None:
+                        yield delta
+        raise ChatProviderResponseError("Stream ended before [DONE]")
+
+    async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
+                       max_tokens: int | None = None) -> Any:
+        body: dict[str, Any] = {"model": model, "messages": messages}
+        if json_object:
+            body["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+        async with self._client() as client:
+            response = await client.post(self.url, json=body, headers=self._headers())
+        if response.status_code >= 400:
+            raise ChatProviderHTTPError(response.status_code)
+        try:
+            return response.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise ChatProviderResponseError("Unreadable chat completion") from None
+
+
+def _stream_choice(data: str) -> dict[str, Any] | None:
+    """The first choice of one ``data:`` line of the stream, or None for a chunk without choices (usage)."""
+    try:
+        chunk = json.loads(data)
+    except ValueError:
+        raise ChatProviderResponseError("Unreadable stream chunk") from None
+    if not isinstance(chunk, dict):
+        raise ChatProviderResponseError("Unreadable stream chunk")
+    if "error" in chunk:
+        # Some servers report a failure inside the stream; its text may quote the prompt.
+        raise ChatProviderResponseError("Model server reported an error in the stream")
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    return choices[0]
+
+
+def _delta(choice: dict[str, Any]) -> SimpleNamespace | None:
+    """A choice's delta in the shape the agent reads, or None when the choice carries none."""
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return None
+    content = delta.get("content")
+    calls = delta.get("tool_calls")
+    tool_calls = None
+    if isinstance(calls, list):
+        tool_calls = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") if isinstance(call.get("function"), dict) else {}
+            tool_calls.append(SimpleNamespace(
+                index=call.get("index"),
+                id=call.get("id"),
+                function=SimpleNamespace(name=function.get("name"), arguments=function.get("arguments")),
+            ))
+    return SimpleNamespace(content=content if isinstance(content, str) else None, tool_calls=tool_calls)

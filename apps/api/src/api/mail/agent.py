@@ -17,6 +17,7 @@ from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
+from api.llm import app_chat_model, chat_provider
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
 from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
@@ -47,18 +48,19 @@ class _ModelCallFailed(Exception):
     """The model call or its stream failed; the SDK's error is the ``__cause__``."""
 
 
-async def _model_deltas(client, kwargs: dict):
-    """Start the model's stream and yield the delta of each chunk.
+async def _model_deltas(provider, kwargs: dict):
+    """Start the provider's stream and yield the delta of each chunk.
 
     Any failure of the call, of reading the stream or of a chunk without a delta is raised as
-    _ModelCallFailed. A turn maps only these to `model_access` or `model_unavailable` (#225); its own
-    steps around the call (tool schemas, the client, revocation checks) fail as `internal`.
+    _ModelCallFailed, and so is a stream the provider reports as cut off before its end
+    (``ChatProviderResponseError``): the turn then keeps partial text only as stopped and runs none of
+    the round's tool calls. A turn maps only these to `model_access` or `model_unavailable` (#225); its
+    own steps around the call (tool schemas, the provider, revocation checks) fail as `internal`.
     """
     try:
-        stream = await client.chat.stream_async(**kwargs)
-        async with stream:
-            async for event in stream:
-                yield event.data.choices[0].delta
+        async with aclosing(provider.stream(kwargs)) as deltas:
+            async for delta in deltas:
+                yield delta
     except Exception as error:
         raise _ModelCallFailed from error
 
@@ -170,7 +172,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         except (SkillNotFoundError, SkillRevisionUnavailableError, SkillDisabledError, SkillToolUnavailableError):
             yield ErrorEvent(code='context_revoked')
             return
-    model = conversation.model or mail_env.mail_chat_model
+    model = conversation.model or app_chat_model()
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -292,7 +294,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         messages[0]['content'] += '\nGewählter Aufgabenumfang: ' + json.dumps(ctx.task_scope)
         messages[0]['content'] += '\n' + await _turn_scope_note(ctx)
         messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
-        client = None
+        provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
@@ -306,15 +308,18 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             round_text = ''
             # This turn's own steps: an error here reaches the outer handler as `internal`.
             turn_tools = tools_for_context(ctx)
+            if provider is None:
+                provider = chat_provider(mistral_client)
+            capabilities = provider.capabilities
             kwargs = {'model': model, 'messages': list(messages)}
-            if voice_response and reasoning_effort is not None:
+            if voice_response and reasoning_effort is not None and capabilities.reasoning_effort:
                 kwargs['reasoning_effort'] = reasoning_effort
-            if turn_tools:
-                kwargs['tools'] = turn_tools
             last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
-            if last and turn_tools: kwargs['tool_choice'] = 'none'
-            if client is None:
-                client = mistral_client()
+            # The last round must answer in text: with tool_choice='none' where the provider takes
+            # it, otherwise by offering no tools at all (Ollama rejects tool_choice).
+            if turn_tools and (not last or capabilities.tool_choice):
+                kwargs['tools'] = turn_tools
+            if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
                 yield ErrorEvent(code='context_revoked')
@@ -324,7 +329,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             model_started = time.monotonic()
             if voice_metrics is not None: voice_metrics.model_started = model_started
             try:
-                async with aclosing(_model_deltas(client, kwargs)) as deltas:
+                async with aclosing(_model_deltas(provider, kwargs)) as deltas:
                     delta_count = 0
                     async for delta in deltas:
                         delta_count += 1

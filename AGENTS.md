@@ -22,6 +22,7 @@ apps/web  (TanStack Start, Port 3001)                   Browser UI: chat, mail, 
 apps/api  (FastAPI, Port 3000, Route "/api")            Router tree = URL tree, groups with access rule
    │  api/routers/                                      Served routers (routers/api/...)
    │  api/mail/                                         Mail, chat and worker logic
+   │  api/llm/                                          Chat provider seam: Mistral SDK or OpenAI-compatible server
    │  api/calendar/, api/tasks/                         Calendar index, Google writes, ICS feeds; tasks
    │  api/preferences/, api/skills/                     Explicit, confirmed preferences; skill catalog and turn runtime
    │  api/mcp/, api/audio/                              Agent read facade; speech and live voice
@@ -49,7 +50,7 @@ its note; the rules in this file apply everywhere.
 | `apps/api/src/api/calendar/`, `apps/web/src/calendar/`, Google calendar reads and writes (#23), calendar in chat | [docs/agents/calendar.md](docs/agents/calendar.md) |
 | ICS subscriptions, fetching and parsing (`feed*.py`, `ics*.py`) | [docs/agents/calendar-ics.md](docs/agents/calendar-ics.md) |
 | Tables and models in `packages/py/db/` | [docs/agents/data-model.md](docs/agents/data-model.md) |
-| Templates, turn context, skills (#84, #97), chat mail access (#80) | [docs/agents/chat.md](docs/agents/chat.md) and [docs/skills.md](docs/skills.md) |
+| Templates, turn context, skills (#84, #97), chat mail access (#80), the chat provider (`api/llm/`) | [docs/agents/chat.md](docs/agents/chat.md) and [docs/skills.md](docs/skills.md) |
 | `apps/api/src/api/preferences/` (#38, #39, #40) | [docs/agents/preferences.md](docs/agents/preferences.md) |
 | `jobs.py`, the worker, periodic sync and body rereads | [docs/agents/worker-and-sync.md](docs/agents/worker-and-sync.md) |
 | Behaviour of the Studio platform and its connectors | [docs/agents/studio-probes.md](docs/agents/studio-probes.md) |
