@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from db.accessors import preference_extraction as records
 from api.mail.chat_client import mistral_client
-from api.llm import app_chat_model, chat_provider
+from api.llm import app_chat_model, chat_provider, model_recipient
 
 VERSION = 1
 TIMEOUT_SECONDS = 15
@@ -91,7 +91,8 @@ async def extract(text, model):
 
 async def run(conversation_id, message_id, model):
     try:
-        claimed = await records.claim(conversation_id, message_id, VERSION)
+        # Only while suggestions are on for the model recipient the owner was shown.
+        claimed = await records.claim(conversation_id, message_id, VERSION, recipient=model_recipient())
         if claimed is None:
             return
         activation, text = claimed

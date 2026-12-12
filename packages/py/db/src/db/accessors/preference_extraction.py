@@ -13,10 +13,13 @@ from db.models.prompt_template import OWNER_SCOPE
 from sqlalchemy import select
 
 
-async def eligible(session, conversation_id, message_id):
+async def eligible(session, conversation_id, message_id, recipient=None):
+    """``recipient`` (the configured model recipient) must be the one the suggestions were turned on
+    for; None skips that check (only the final store, after the claim checked it)."""
     settings = await settings_in_session(session)
     message = await candidates.source(session, conversation_id, message_id)
     if (not settings.suggest_preferences or not settings.suggestion_activation
+            or (recipient is not None and settings.suggestion_recipient != recipient)
             or settings.suggestion_activated_at is None
             or message.created_at <= settings.suggestion_activated_at
             or not 0 < len(message.content) <= 2000):
@@ -24,7 +27,7 @@ async def eligible(session, conversation_id, message_id):
     return settings, message
 
 
-async def claim(conversation_id, message_id, version):
+async def claim(conversation_id, message_id, version, recipient=None):
     async with get_session_maker()() as session:
         # Every chat turn calls this; with suggestions off, skip the shared preference lock.
         # A message stored before a concurrent opt-in never qualifies. The column read keeps
@@ -34,7 +37,7 @@ async def claim(conversation_id, message_id, version):
         if not enabled:
             return None
         await preferences.lock(session)
-        result = await eligible(session, conversation_id, message_id)
+        result = await eligible(session, conversation_id, message_id, recipient)
         if result is None or await session.get(PreferenceExtraction, (message_id, version)):
             return None
         settings, message = result

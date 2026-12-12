@@ -4,6 +4,7 @@ from db.accessors import chat_context, chat_settings
 from sqlalchemy.exc import SQLAlchemyError
 from db.accessors.prompt_template import StaleVersion
 from api.errors import refuse
+from api.llm import model_recipient
 from api.mail.agent_prompt import APP_PROMPT_VERSION
 from api.mail.models_catalog import resolve_default_chat_model
 from api.skills import TOOL_REGISTRY, ensure_builtin_skills
@@ -33,7 +34,9 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
                                           task_source=task_source, task_source_account_id=task_source_account_id,
                                           without_preferences=without_preferences,
                                           skill_id=skill_id, skill_revision_id=skill_revision_id,
-                                          registered_tool_names=registered_tool_names)
+                                          registered_tool_names=registered_tool_names,
+                                          # Preferences count only if turned on for this model recipient.
+                                          preference_recipient=model_recipient())
     except chat_context.SkillNotFound:
         raise refuse(404, 'skill_not_found', 'Dieser Skill existiert nicht mehr. Wähle einen anderen.') from None
     except chat_context.SkillRevisionUnavailable:

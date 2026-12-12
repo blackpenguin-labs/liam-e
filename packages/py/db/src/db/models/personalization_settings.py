@@ -1,4 +1,9 @@
-"""Independent server-owned opt-ins and the latest suggestion activation boundary."""
+"""Independent server-owned opt-ins and the latest suggestion activation boundary.
+
+``preferences_recipient`` and ``suggestion_recipient`` name the model recipient the owner was shown
+when turning each opt-in on (``api.llm.model_recipient()``). An opt-in counts only while its
+recipient is still the configured one; a changed recipient needs the opt-in turned on again.
+"""
 from datetime import datetime
 from db.models._common import utc_datetime_column
 from sqlmodel import Field, SQLModel
@@ -13,3 +18,5 @@ class PersonalizationSettings(SQLModel, table=True):
     version: int = 1
     suggestion_activation: str | None = None
     suggestion_activated_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
+    preferences_recipient: str | None = None
+    suggestion_recipient: str | None = None

@@ -103,6 +103,9 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   })
 
   if (!config) return query.isPending ? <p role="status">{t.loading}</p> : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{t.error}</Notice>
+  // Name the recipient the opt-ins are bound to; the server reports both off after it changed.
+  const to = config.recipient.provider === 'mistral' ? t.recipientMistral
+    : config.recipient.origin ? t.recipientServer(config.recipient.origin) : t.recipientServerUnknown
   // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
   // list shows both choices as switches for the save bar. Turning usage on always asks first, and the
   // suggestions switch keeps its transmission note visible before it is turned on.
@@ -118,12 +121,13 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
           if (next) setConfirm(true)
           else stageChange(false, shownSuggest)
         }} />}
-    <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation} disabled={busy} onChange={next => {
+    {config.recipient_changed && <Notice tone="info">{t.recipientChanged(to)}</Notice>}
+    <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation(to)} disabled={busy} onChange={next => {
       if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
     {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{t.conflict}</Notice>}
-    {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
+    {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true)
       else { stageChange(true, shownSuggest); setConfirm(false) }
     }}>{t.enable}</Button></div></PreferenceDialog>}

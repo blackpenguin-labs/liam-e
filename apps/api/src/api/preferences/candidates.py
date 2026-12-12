@@ -8,6 +8,7 @@ from db.engine import get_session_maker
 from db.accessors import preference_candidate as candidates, user_preference as preferences
 from db.accessors import chat_message as messages
 from api.errors import refuse
+from api.llm import model_recipient
 
 
 @asynccontextmanager
@@ -73,7 +74,13 @@ async def view(session, row):
         previous_value=previous.value if visible and previous and not previous.removed else None,
         current_value=revision.value if visible and revision and not revision.removed else None,
         current_version=current.version if current else 0, current_revision_id=current.revision_id if current else None,
-        use_preferences=(await preferences.settings_in_session(session)).use_preferences)
+        use_preferences=await preferences_in_use(session))
+
+
+async def preferences_in_use(session):
+    """Preference use as a turn sees it: on, and turned on for the configured model recipient."""
+    config = await preferences.settings_in_session(session)
+    return config.use_preferences and config.preferences_recipient == model_recipient()
 
 
 def unavailable():
@@ -168,7 +175,7 @@ async def confirm(message_id, decision):
         except preferences.PreferenceConflict:
             raise refuse(409, 'preference_quota', 'Die Grenze für Präferenzen ist erreicht. Entferne zuerst einen gespeicherten Wert.') from None
         proposal.result = proposals.ProposalResult(done=1 if outcome == 'saved' else 0,
-            preference_outcome=outcome, preferences_enabled=(await preferences.settings_in_session(session)).use_preferences)
+            preference_outcome=outcome, preferences_enabled=await preferences_in_use(session))
         updated = await messages.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
         await session.commit()
         return updated

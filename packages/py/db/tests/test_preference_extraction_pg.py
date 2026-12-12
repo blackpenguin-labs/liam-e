@@ -208,3 +208,28 @@ def test_long_and_removed_sources_never_claimed(pg_db):
             await ex.store(*ids, 1, activation, [ITEM])
         assert await rows() == []
     asyncio.run(run())
+
+
+def test_opt_ins_count_only_for_the_recipient_they_were_given_for(pg_db):
+    """Suggestions and preference use bind to the model recipient named when they were turned on."""
+    async def run():
+        row = await settings.settings()
+        enabled = await settings.update_settings(row.version, recipient='mistral', suggest_preferences=True, use_preferences=True)
+        assert enabled.suggestion_recipient == enabled.preferences_recipient == 'mistral'
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient='openai_compatible:https://model.example.net') is None
+        async with get_session_maker()() as session:
+            assert await preferences.resolve_in_session(session, None, recipient='openai_compatible:https://model.example.net') == (False, [])
+            assert (await preferences.resolve_in_session(session, None, recipient='mistral'))[0] is True
+        # Turning suggestions on again for the new recipient rebinds them with a fresh boundary.
+        server = 'openai_compatible:https://model.example.net'
+        again = await settings.update_settings(enabled.version, recipient=server, suggest_preferences=True)
+        assert again.suggestion_recipient == server and again.preferences_recipient == 'mistral'
+        assert again.suggestion_activation != enabled.suggestion_activation
+        assert await ex.claim(*ids, 1, recipient=server) is None
+        newer = await source()
+        assert await ex.claim(*newer, 1, recipient=server)
+        # Preference use stays bound to Mistral until it is turned on again itself.
+        async with get_session_maker()() as session:
+            assert await preferences.resolve_in_session(session, None, recipient=server) == (False, [])
+    asyncio.run(run())

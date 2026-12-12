@@ -1,16 +1,30 @@
 """Sectioned settings contract; UI swipe settings remain on their existing route."""
+from typing import Literal
+
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from db.accessors import user_preference
+from api.llm import model_recipient
 from api.routers.api.v1.preferences.route import PrivatePreferenceRoute
 
 router = APIRouter(route_class=PrivatePreferenceRoute)
 
 
+class ModelRecipientOut(BaseModel):
+    """Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``."""
+    provider: Literal['mistral', 'openai_compatible']
+    origin: str | None = None
+
+
 class PersonalizationOut(BaseModel):
+    """``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for
+    ``recipient``; ``recipient_changed`` says an opt-in is stored for another recipient and needs to
+    be turned on again before anything goes to ``recipient``."""
     use_preferences: bool
     suggest_preferences: bool
     version: int
+    recipient: ModelRecipientOut
+    recipient_changed: bool
 
 
 class SettingsOut(BaseModel):
@@ -37,7 +51,14 @@ class SettingsUpdate(BaseModel):
 
 
 def output(row):
-    return SettingsOut(personalization=PersonalizationOut.model_validate(row, from_attributes=True))
+    current = model_recipient()
+    provider, _, origin = current.partition(':')
+    use = row.use_preferences and row.preferences_recipient == current
+    suggest = row.suggest_preferences and row.suggestion_recipient == current
+    return SettingsOut(personalization=PersonalizationOut(
+        use_preferences=use, suggest_preferences=suggest, version=row.version,
+        recipient=ModelRecipientOut(provider=provider, origin=origin or None),
+        recipient_changed=(row.use_preferences and not use) or (row.suggest_preferences and not suggest)))
 
 
 @router.get('', operation_id='settings_get')
@@ -47,4 +68,5 @@ async def get_settings() -> SettingsOut:
 
 @router.patch('', operation_id='settings_update')
 async def update_settings(body: SettingsUpdate) -> SettingsOut:
-    return output(await user_preference.update_settings(**body.personalization.model_dump(exclude_unset=True)))
+    return output(await user_preference.update_settings(
+        recipient=model_recipient(), **body.personalization.model_dump(exclude_unset=True)))

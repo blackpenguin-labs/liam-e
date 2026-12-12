@@ -24,7 +24,10 @@ async def settings():
         return row
 
 
-async def update_settings(expected_version, **changes):
+async def update_settings(expected_version, *, recipient=None, **changes):
+    """Apply opt-in changes. Turning an opt-in on binds it to ``recipient``, the model recipient the
+    UI named; turning it on again under a new recipient rebinds it (suggestions get a new activation,
+    so messages stored before this consent never qualify)."""
     from db.accessors.user_preference import InvalidPreference, lock, revoke
     if not changes or set(changes) - {'use_preferences', 'suggest_preferences'} or any(type(v) is not bool for v in changes.values()):
         raise InvalidPreference
@@ -35,9 +38,12 @@ async def update_settings(expected_version, **changes):
             raise StaleVersion
         if changes.get('use_preferences') is False:
             await revoke(session)
-        if changes.get('suggest_preferences') is True and not row.suggest_preferences:
+        if changes.get('suggest_preferences') is True and (not row.suggest_preferences or row.suggestion_recipient != recipient):
             row.suggestion_activation = new_id()
             row.suggestion_activated_at = utcnow()
+            row.suggestion_recipient = recipient
+        if changes.get('use_preferences') is True:
+            row.preferences_recipient = recipient
         for key, value in changes.items():
             setattr(row, key, value)
         row.version += 1

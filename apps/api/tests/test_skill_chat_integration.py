@@ -303,6 +303,7 @@ async def skill_runtime(monkeypatch):
         skill_id=None,
         skill_revision_id=None,
         registered_tool_names=None,
+        preference_recipient=None,
     ):
         skill = None
         skill_rev = None

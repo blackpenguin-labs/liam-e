@@ -380,7 +380,9 @@ def test_request_tool_confirmation_and_next_answer_with_mocked_model(pg_db, monk
         await anext_turn(agent, conversation_id)
         prefix = 'Passende manuell bestätigte Stilpräferenzen'
         assert not any(m.get('content', '').startswith(prefix) for m in model.requests[-1]['messages'])
-        await p.update_settings(1, use_preferences=True)
+        from api.llm import model_recipient
+        # Turned on for the model recipient the turn uses; another recipient would read it as off.
+        await p.update_settings(1, recipient=model_recipient(), use_preferences=True)
         await anext_turn(agent, conversation_id)
         injected = [m for m in model.requests[-1]['messages'] if m.get('content', '').startswith(prefix)]
         assert len(injected) == 1 and injected[0]['role'] == 'user'

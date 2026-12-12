@@ -11,9 +11,10 @@ import type { ContextOut } from '../api/generated/types.gen'
 const original = globalThis.fetch, config = api.getConfig()
 const row = { id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', version: 1, revision_id: 'r1', source: 'manual', confirmed_at: '2026-01-01T00:00:00Z' }
 let requests: { method: string; path: string; body: any }[]
-function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>) {
+const MISTRAL = { recipient: { provider: 'mistral', origin: null }, recipient_changed: false }
+function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>, initial: Record<string, unknown> = {}) {
   requests = []
-  let current = { ...row }, personalization = { use_preferences: false, suggest_preferences: false, version: 1 }
+  let current = { ...row }, personalization: Record<string, unknown> = { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, ...initial }
   api.setConfig({ baseUrl: 'https://api.example.test' })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init), url = new URL(req.url)
@@ -42,6 +43,18 @@ function setup(path: string, respond?: (request: Request) => Promise<Response | 
   render(<RouterProvider router={router} />)
 }
 afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config) })
+
+test('texts name the model server the opt-ins are bound to, and a changed recipient asks again', async () => {
+  const server = { provider: 'openai_compatible', origin: 'https://model.example.test:8443' }
+  setup('/settings/preferences', undefined, { recipient: server, recipient_changed: true })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen und Vorschläge bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()
+  expect(screen.getByText(/ausgewählte neue Nachrichten von dir an den Modellserver https:\/\/model\.example\.test:8443 übermittelt/)).toBeTruthy()
+  expect(screen.queryByText(/Mistral/)).toBeNull()
+  const usage = screen.getByRole('switch', { name: 'Präferenzen verwenden' })
+  expect(usage.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(usage)
+  expect(within(screen.getByRole('dialog')).getByText('Passende Präferenzen werden für Antworten an den Modellserver https://model.example.test:8443 übermittelt.')).toBeTruthy()
+})
 
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
@@ -157,7 +170,7 @@ test('suggestions switch explains transmission and patches only its own opt-in v
 })
 
 test('suggestion version conflicts offer a reload or discard that restores the confirmed switch state', async () => {
-  let stored = { use_preferences: false, suggest_preferences: false, version: 1 }
+  let stored = { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL }
   setup('/settings/preferences', async req => {
     if (req.method === 'PATCH') {
       const body = await req.json() as { personalization: { expected_version: number; suggest_preferences?: boolean } }

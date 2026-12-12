@@ -94,7 +94,19 @@ list: read-only alone does not make personal values agent-safe. Write operations
 `PATCH /settings` enables `suggest_preferences` with `expected_version` independently of usage.
 Each re-enablement sets a new random activation ID and time boundary. Only own messages stored
 afterwards are eligible; neither history nor the disabled interval is backfilled. Before enabling,
-the UI explains that selected new messages go to Mistral and do not remain only in the app database.
+the UI explains that selected new messages go to the model recipient and do not remain only in the
+app database.
+
+**Recipient-bound consent.** `api.llm.model_recipient()` names who receives model requests:
+`mistral`, or `openai_compatible:<scheme>://<host>[:<port>]` (path left out). The preference
+settings show it (`recipient`: Mistral, or the model server's origin) in the transfer, suggestion
+and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
+(`preferences_recipient`, `suggestion_recipient`). An opt-in counts only while its recipient is still
+the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
+preferences as off, extraction claims nothing, and `settings_get` reports both switches off with
+`recipient_changed: true`. Turning a switch on again binds it to the new recipient; suggestions get a
+new activation, so messages from before that consent never qualify. The migration binds opt-ins
+given before this to `mistral`, the only recipient the UI named then.
 
 `api/preferences/extraction.py` starts an unawaited task in the agent once the own message is
 stored and the turn has passed its scope checks. A turn aborted at a mail, calendar or task
@@ -141,8 +153,9 @@ Offline and live evaluation:
 [Preference suggestions of 18.11.2026](../superpowers/probes/2026-11-18-praeferenz-vorschlaege.md).
 `bash tools/uv.sh run --no-sync python tools/preference_extraction_eval.py` checks twelve synthetic
 cases without a model. Only explicitly appending `--live` sends those twelve fixtures through the
-configured chat provider (Mistral in Studio) on the model runtime extraction would use,
-`extraction_model()`; no historical data. Live, the model was right in 7 and 6 of 12 cases
+configured chat provider (Mistral in Studio) on the model a new conversation gets
+(`resolve_default_chat_model()`: the saved default, otherwise the app default; it needs the app
+database); no historical data. Live, the model was right in 7 and 6 of 12 cases
 respectively in two runs; validation rejected the others, so in both runs the expected result would
 be stored in all twelve cases. Salutation and signature must appear verbatim in the cited evidence;
 answer lengths are paraphrases bound to the message only through the evidence. Validation is thus

@@ -152,7 +152,7 @@ async def configure(conversation_id, expected_version, *, revision_id=None, chan
 async def resolve(*, conversation_id, title, model, revision_id, account_id, app_prompt_version, calendar_source_ids=None,
                   task_source='none', task_source_account_id=None, without_preferences=False, context_message_id=None,
                   context_occurrence_id=None, expected_mail_scope_version=None, skill_id=None, skill_revision_id=None,
-                  registered_tool_names=None):
+                  registered_tool_names=None, preference_recipient=None):
     async with get_session_maker()() as session:
         await user_preference.lock(session)
         grants = await chat_settings.in_session(session)
@@ -172,7 +172,7 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
         enabled, preference_ids = False, []
         if not without_preferences:
             try:
-                enabled, preference_ids = await user_preference.resolve_in_session(session, account_id)
+                enabled, preference_ids = await user_preference.resolve_in_session(session, account_id, recipient=preference_recipient)
             except SQLAlchemyError:
                 raise PreferencesUnavailable from None
         # Lock order matches deletion: template before conversation.
