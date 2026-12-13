@@ -974,7 +974,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   screen sizes; controls, spacing and dialogs follow templates.
 - Manual saving confirms only the value. When usage is off, show „Gespeichert. Verwendung ist
   ausgeschaltet.“ with „Verwendung einschalten“. Only its dialog confirms: „Passende Präferenzen
-  werden für Antworten an Mistral übermittelt.“
+  werden für Antworten an Mistral übermittelt.“ The texts name the actual recipient: „Mistral“, or
+  „den Modellserver <origin>“ when an OpenAI-compatible server runs. When the recipient changed after
+  an opt-in, both switches show off with „Der Modellanbieter hat sich geändert. Präferenzen und
+  Vorschläge bleiben aus, bis du sie für … wieder einschaltest.“ An invalid model server address turns
+  nothing on and says so in its own notice, naming the setting to correct (`LLM_BASE_URL` or
+  `MISTRAL_BASE_URL`). The recipient-change notice offers „Frühere Einwilligung widerrufen“.
 - The explicitly agreed action is called „Präferenz hinzufügen“; this is not an exception for
   connecting accounts. Empty lists do not name percentages. Source of manual values: „Von dir
   eingetragen“. Field and scope are chips with visible labels above. Confirmed chat values carry
@@ -985,7 +990,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   for the save bar: „Präferenzen verwenden“ (state line „Präferenzen aus“ or „Verwendung
   eingeschaltet“; turning it on asks in the dialog first) and „Aus meinen Nachrichten Vorschläge
   machen“, which turns automatic suggestions on or off independently of usage. Its description,
-  visible before enabling, states: selected new own messages are transmitted to Mistral and do not
+  visible before enabling, states: selected new own messages are transmitted to the named recipient and do not
   remain only in the app database. Earlier messages are not backfilled. After a manual save the
   editor keeps the notice with „Verwendung einschalten“.
   Automatic suggestions carry „Aus deinem Chatbeitrag vorgeschlagen“, never open a card themselves

@@ -2852,15 +2852,18 @@
         "type": "object"
       },
       "ErrorEvent": {
-        "description": "`model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until\naccess or credit is restored in the Mistral account. `model_unavailable`: any other model failure.",
+        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\n    access or credit is restored in the Mistral account. `model_server_access`: the same refusal from\n    an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is\nno longer configured (LLM_CHAT_MODELS). `conversation_recipient_change_requires_new`: an earlier turn\nloaded preferences for another model recipient, so its history needs a new conversation. `model_unavailable`: any other model failure.",
         "properties": {
           "code": {
             "enum": [
               "model_unavailable",
               "model_access",
+              "model_server_access",
+              "model_unknown",
               "aborted",
               "internal",
               "context_revoked",
+              "conversation_recipient_change_requires_new",
               "calendar_reference_unavailable",
               "preferences_unavailable"
             ],
@@ -4913,6 +4916,40 @@
         "title": "MessagePageOut",
         "type": "object"
       },
+      "ModelRecipientOut": {
+        "description": "Who receives preference data: Mistral (``origin`` set when ``MISTRAL_BASE_URL`` points\nelsewhere than the public API), or the OpenAI-compatible server at ``origin``. ``id``\nis the opaque value an enable request sends back to say which recipient the owner was shown.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
+          "provider": {
+            "enum": [
+              "mistral",
+              "openai_compatible"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "provider"
+        ],
+        "title": "ModelRecipientOut",
+        "type": "object"
+      },
       "OAuthAuthorizeOut": {
         "properties": {
           "authorization_url": {
@@ -4932,9 +4969,21 @@
         "type": "object"
       },
       "PersonalizationOut": {
+        "description": "``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for\n``recipient``. ``use_needs_consent`` / ``suggest_needs_consent`` say that switch is stored on for\nanother recipient and must be turned on again before anything goes to ``recipient``.",
         "properties": {
+          "recipient": {
+            "$ref": "#/components/schemas/ModelRecipientOut"
+          },
+          "suggest_needs_consent": {
+            "title": "Suggest Needs Consent",
+            "type": "boolean"
+          },
           "suggest_preferences": {
             "title": "Suggest Preferences",
+            "type": "boolean"
+          },
+          "use_needs_consent": {
+            "title": "Use Needs Consent",
             "type": "boolean"
           },
           "use_preferences": {
@@ -4949,18 +4998,34 @@
         "required": [
           "use_preferences",
           "suggest_preferences",
-          "version"
+          "version",
+          "recipient",
+          "use_needs_consent",
+          "suggest_needs_consent"
         ],
         "title": "PersonalizationOut",
         "type": "object"
       },
       "PersonalizationUpdate": {
         "additionalProperties": false,
+        "description": "Turning a switch on needs ``recipient``: the ``recipient.id`` the browser showed.",
         "properties": {
           "expected_version": {
             "minimum": 1.0,
             "title": "Expected Version",
             "type": "integer"
+          },
+          "recipient": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recipient"
           },
           "suggest_preferences": {
             "anyOf": [

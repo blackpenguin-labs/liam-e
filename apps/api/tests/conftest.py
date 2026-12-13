@@ -1,6 +1,7 @@
 """Shared fixtures for the generated API tests."""
 
 import pytest
+from unittest.mock import AsyncMock
 from api.routers.api.internal.health import draining
 from env.telemetry import env as telemetry_env
 from fastapi import FastAPI
@@ -39,6 +40,20 @@ def fake_store(monkeypatch):
     from support.fake_store import FakeStore
 
     return FakeStore(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def mistral_chat_provider(monkeypatch):
+    """Every test starts on the Mistral provider, whose client the tests replace: a local LLM_PROVIDER
+    or LLM_BASE_URL must never send test data to a real model server. Provider tests switch it."""
+    from env.llm import env as llm_env
+
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm_env, 'llm_base_url', '')
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=None))
+    from env.mistral import env as mistral_env
+
+    monkeypatch.setattr(mistral_env, 'mistral_base_url', None)
 
 
 @pytest.fixture(autouse=True)

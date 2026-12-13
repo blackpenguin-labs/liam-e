@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from db.accessors import preference_extraction as records
 from api.mail.chat_client import mistral_client
+from api.llm import app_chat_model, chat_provider, model_recipient
 
 VERSION = 1
 TIMEOUT_SECONDS = 15
@@ -65,27 +66,53 @@ def validate_output(content, text):
     return result.candidates
 
 
-async def extract(text, model):
+def extraction_model(conversation_model: str | None = None) -> str:
+    """The model extraction runs on: the chat turn's model, as the agent passes it to schedule().
+
+    That is the conversation's model, otherwise the app's chat default from ``api.llm`` (which
+    honours ``LLM_CHAT_MODELS`` under the OpenAI-compatible provider). The live evaluation
+    (``tools/preference_extraction_eval.py --live``) resolves its model here as well.
+    """
+    return conversation_model or app_chat_model()
+
+
+class NoLongerAllowed(Exception):
+    """The opt-in ended while the provider resolved its credentials; nothing was sent."""
+
+
+async def extract(text, model, resend_allowed=None):
+    """``resend_allowed`` re-checks the opt-in after the provider's credentials are resolved (a lookup
+    that can take seconds) and before it sends ``text`` a second time (JSON-format fallback); without
+    it, that fallback is not used. A refused first check raises :class:`NoLongerAllowed`."""
     if not 0 < len(text) <= 2000:
         return []
     async with asyncio.timeout(TIMEOUT_SECONDS):
-        response = await mistral_client().chat.complete_async(
+        provider = chat_provider(mistral_client)
+        await provider.prepare()
+        if resend_allowed is not None and not await resend_allowed():
+            raise NoLongerAllowed
+        content = await provider.complete(
             model=model,
             messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': text}],
-            response_format={'type': 'json_object'},
+            json_object=True,
             max_tokens=1800,
+            resend_allowed=resend_allowed,
         )
-    return validate_output(response.choices[0].message.content, text)
+    return validate_output(content, text)
 
 
 async def run(conversation_id, message_id, model):
     try:
-        claimed = await records.claim(conversation_id, message_id, VERSION)
+        # Only while suggestions are on for the model recipient the owner was shown.
+        claimed = await records.claim(conversation_id, message_id, VERSION, recipient=model_recipient())
         if claimed is None:
             return
         activation, text = claimed
-        items = await extract(text, model)
+        items = await extract(text, model, resend_allowed=lambda: records.still_eligible(
+            conversation_id, message_id, VERSION, activation, recipient=model_recipient()))
         await records.store(conversation_id, message_id, VERSION, activation, items)
+    except NoLongerAllowed:
+        return
     except TimeoutError:
         logger.warning('preference_extraction_timeout')
     except Exception:

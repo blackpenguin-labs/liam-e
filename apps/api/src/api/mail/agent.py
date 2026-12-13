@@ -17,8 +17,10 @@ from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
+from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
+from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
-from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
+from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
@@ -47,46 +49,56 @@ class _ModelCallFailed(Exception):
     """The model call or its stream failed; the SDK's error is the ``__cause__``."""
 
 
-async def _model_deltas(client, kwargs: dict):
-    """Start the model's stream and yield the delta of each chunk.
+async def _model_deltas(provider, kwargs: dict):
+    """Start the provider's stream and yield the delta of each chunk.
 
     Any failure of the call, of reading the stream or of a chunk without a delta is raised as
-    _ModelCallFailed. A turn maps only these to `model_access` or `model_unavailable` (#225); its own
-    steps around the call (tool schemas, the client, revocation checks) fail as `internal`.
+    _ModelCallFailed, and so is a stream the provider reports as cut off before its end
+    (``ChatProviderResponseError``): the turn then keeps partial text only as stopped and runs none of
+    the round's tool calls. A turn maps only these to `model_access` or `model_unavailable` (#225); its
+    own steps around the call (tool schemas, the provider, revocation checks) fail as `internal`.
     """
     try:
-        stream = await client.chat.stream_async(**kwargs)
-        async with stream:
-            async for event in stream:
-                yield event.data.choices[0].delta
+        async with aclosing(provider.stream(kwargs)) as deltas:
+            async for delta in deltas:
+                yield delta
     except Exception as error:
         raise _ModelCallFailed from error
 
 
 def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=None):
-    """Repair incomplete tool exchanges before sending history to the model."""
+    """Repair incomplete tool exchanges before sending history to the model.
+
+    Each assistant tool call is sent as one group with its results, in call order: a result is the
+    first unclaimed tool row after the call with its id and from the same turn context. Anything
+    stored in between (the proposal card a ``create_draft`` call saves before its result, or rows of
+    an overlapping turn) follows the group, because strict servers refuse anything between a tool
+    call and its results. Calls without a result and results without a call are dropped. Empty
+    arguments are sent as ``{}``, the way the call ran (Ollama refuses an empty string)."""
     result = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
-    kept = set()
+    claimed = set()
     for i, row in enumerate(history):
         if row.role == 'tool':
-            try: call_id = json.loads(row.tool_payload_json).get('tool_call_id')
-            except (ValueError, TypeError): continue
-            if call_id in kept:
-                result.append({'role':'tool', 'tool_call_id':call_id, 'name':row.tool_name, 'content':row.content})
-            continue
+            continue  # sent with its call
         if row.role == 'assistant' and row.tool_payload_json:
             try:
-                calls = json.loads(row.tool_payload_json)
-                later = set()
-                for other in history[i + 1:]:
-                    if other.role == 'tool':
-                        try: later.add(json.loads(other.tool_payload_json).get('tool_call_id'))
-                        except (ValueError, TypeError): pass
-                calls = [c for c in calls if c.get('id') in later]
-            except (ValueError, TypeError, AttributeError): calls = []
-            if calls:
-                kept.update(c['id'] for c in calls)
-                result.append({'role':'assistant', 'content':row.content, 'tool_calls':calls})
+                calls = [c for c in json.loads(row.tool_payload_json) if isinstance(c, dict)]
+            except (ValueError, TypeError):
+                calls = []
+            kept, results = [], []
+            for call in calls:
+                j = next((j for j in range(i + 1, len(history)) if j not in claimed
+                          and _result_of(history[j], call.get('id'), row.context_id)), None)
+                if j is None:
+                    continue
+                claimed.add(j)
+                function = dict(call.get('function') or {})
+                function['arguments'] = function.get('arguments') or '{}'
+                kept.append({**call, 'function': function})
+                results.append({'role':'tool', 'tool_call_id':call['id'], 'name':history[j].tool_name, 'content':history[j].content})
+            if kept:
+                result.append({'role':'assistant', 'content':row.content, 'tool_calls':kept})
+                result.extend(results)
             elif row.content:
                 result.append({'role':'assistant', 'content':row.content})
         elif row.role in ('user', 'assistant', 'draft', 'proposal'):
@@ -95,6 +107,18 @@ def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=Non
                 content += '\n\n[App language instruction]\n' + reply_language_instruction(locale)
             result.append({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
     return result
+
+
+def _result_of(row, call_id, context_id) -> bool:
+    """Whether ``row`` is the tool result for ``call_id`` from the call's own turn context."""
+    if row.role != 'tool' or not call_id:
+        return False
+    if context_id and row.context_id and row.context_id != context_id:
+        return False
+    try:
+        return json.loads(row.tool_payload_json).get('tool_call_id') == call_id
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def visible_messages(rows):
@@ -170,7 +194,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         except (SkillNotFoundError, SkillRevisionUnavailableError, SkillDisabledError, SkillToolUnavailableError):
             yield ErrorEvent(code='context_revoked')
             return
-    model = conversation.model or mail_env.mail_chat_model
+    model = conversation.model or app_chat_model()
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -208,6 +232,16 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             voice_metrics.resolved_model = resolved_model if resolved_model in models_catalog.PUBLISHED_RATES else None
             voice_metrics.model_source = ('catalog_timeout' if timed_out else 'unresolved' if resolved_model is None or (voice_model != 'chat' and not selected)
                                           else 'selected' if selected else 'chat')
+    # Checked on the final model, after a voice turn's own model choice.
+    if provider_name() == 'openai_compatible':
+        configured = configured_chat_models()
+        # A conversation pinned to a model outside LLM_CHAT_MODELS (removed since, or never listed
+        # because the list is empty) sends nothing; the operator's own default (MAIL_CHAT_MODEL, or
+        # the first listed model) stays usable even outside the list.
+        if model not in configured and model != app_chat_model():
+            logger.warning('Chat model not configured')
+            yield ErrorEvent(code='model_unknown')
+            return
     user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
     all_text = ''
     mails, suggestions, calendars = [], [], []
@@ -260,6 +294,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     or json.loads(previous.task_scope_json) != ctx.task_scope):
                 yield ErrorEvent(code='context_revoked')
                 return
+        # Preferences loaded by any earlier turn (even one another replica appended after this turn
+        # resolved its context) may sit in its text, a signed draft say: that history goes only to
+        # the recipient those preferences were granted for.
+        recipient = model_recipient()
+        for previous in contexts.values():
+            if json.loads(previous.preference_revision_ids_json or '[]') and previous.preference_recipient != recipient:
+                yield ErrorEvent(code='conversation_recipient_change_requires_new')
+                return
         # The creator drafts from the owner's own words: it runs only in a conversation that
         # never left creator mode, so no earlier mail, calendar or task text is in its history.
         if active_skill is not None and active_skill.origin == 'builtin' and active_skill.slug == SKILL_CREATOR_SLUG:
@@ -292,7 +334,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         messages[0]['content'] += '\nGewählter Aufgabenumfang: ' + json.dumps(ctx.task_scope)
         messages[0]['content'] += '\n' + await _turn_scope_note(ctx)
         messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
-        client = None
+        provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
@@ -304,17 +346,24 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             calls = []
             calls_by_index = {}
             round_text = ''
+            reasoning_details: list[dict] | None = None  # set once a delta sends the field, even empty
             # This turn's own steps: an error here reaches the outer handler as `internal`.
             turn_tools = tools_for_context(ctx)
+            if provider is None:
+                provider = chat_provider(mistral_client)
+            capabilities = provider.capabilities
             kwargs = {'model': model, 'messages': list(messages)}
-            if voice_response and reasoning_effort is not None:
+            if voice_response and reasoning_effort is not None and capabilities.reasoning_effort:
                 kwargs['reasoning_effort'] = reasoning_effort
-            if turn_tools:
-                kwargs['tools'] = turn_tools
             last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
-            if last and turn_tools: kwargs['tool_choice'] = 'none'
-            if client is None:
-                client = mistral_client()
+            # The last round must answer in text: with tool_choice='none' where the provider takes
+            # it, otherwise by offering no tools at all (Ollama rejects tool_choice).
+            if turn_tools and (not last or capabilities.tool_choice):
+                kwargs['tools'] = turn_tools
+            if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
+            # Credentials first (a secrets lookup can take seconds), then the grant: nothing slow may
+            # sit between the last check and the request. A configuration error fails as `internal`.
+            await provider.prepare()
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
                 yield ErrorEvent(code='context_revoked')
@@ -324,7 +373,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             model_started = time.monotonic()
             if voice_metrics is not None: voice_metrics.model_started = model_started
             try:
-                async with aclosing(_model_deltas(client, kwargs)) as deltas:
+                async with aclosing(_model_deltas(provider, kwargs)) as deltas:
                     delta_count = 0
                     async for delta in deltas:
                         delta_count += 1
@@ -341,27 +390,21 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             all_text += content
                             round_text += content
                             yield DeltaEvent(text=content)
+                        details = getattr(delta, 'reasoning_details', None)
+                        if isinstance(details, list):
+                            reasoning_details = reasoning_details or []
+                            add_reasoning_details(reasoning_details, details)
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
-                            for pos, call in enumerate(tool_calls):
-                                index = getattr(call, 'index', None)
-                                if not isinstance(index, int): index = pos
-                                id = getattr(call, 'id', None)
-                                id = id if isinstance(id, str) and id not in ('', 'null') else ''
-                                item = calls_by_index.get(index)
-                                if not id and item is None and calls:
-                                    item = calls[-1]
-                                if item is None or (id and item['id'] and item['id'] != id):
-                                    item = {'id':'', 'type':'function', 'function':{'name':'', 'arguments':''}}
-                                    calls.append(item)
-                                calls_by_index[index] = item
-                                function = getattr(call, 'function', None)
-                                name = getattr(function, 'name', None)
-                                args = getattr(function, 'arguments', None)
-                                if id: item['id'] = id
-                                if isinstance(name, str) and name and not item['function']['name']: item['function']['name'] = name
-                                if isinstance(args, dict): args = json.dumps(args)
-                                if isinstance(args, str): item['function']['arguments'] += args
+                            try:
+                                merge_tool_call_fragments(calls, calls_by_index, tool_calls)
+                            except ChatProviderResponseError as error:
+                                raise _ModelCallFailed() from error
+                    try:
+                        check_merged_round(calls, calls_by_index)
+                        check_tool_round(calls, TOOL_REGISTRY.has, declared_parameters)
+                    except ChatProviderResponseError as error:
+                        raise _ModelCallFailed() from error
             except _ModelCallFailed as failure:
                 error = failure.__cause__
                 # Class and status only: the error text may quote the provider's answer.
@@ -369,7 +412,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
                 if all_text: await save(True)
                 saved = True
-                yield ErrorEvent(code='model_access' if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
+                access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
+                yield ErrorEvent(code=access if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
                 return
             finally:
                 if voice_metrics is not None:
@@ -414,14 +458,23 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     while id in used_ids: id = f'call_{uuid.uuid4().hex}'
                     call['id'] = id
                     used_ids.add(id)
+                # Empty arguments run as {} and are sent back that way (Ollama refuses an empty string).
+                call['function']['arguments'] = call['function']['arguments'] or '{}'
             # Candidate values live only in the deletable candidate row, not in
             # historical tool arguments. Runtime calls retain their original input.
             persisted_payload = json.loads(json.dumps(payload))
             for entry in persisted_payload:
+                # A thought signature only serves this turn's follow-ups to the same provider.
+                entry.pop('extra_content', None)
                 if entry.get('function', {}).get('name') == 'propose_preference':
                     entry['function']['arguments'] = '{}'
             await message_access.add_message(conversation_id=conversation.id, role='assistant', content='', tool_payload_json=json.dumps(persisted_payload), context_id=snapshot.id)
-            messages.append({'role':'assistant', 'content':round_text, 'tool_calls':payload})
+            sent_round = {'role':'assistant', 'content':round_text, 'tool_calls':payload}
+            if reasoning_details is not None:
+                # OpenRouter's reasoning blocks (Gemini 3's signature) go back unchanged this turn only;
+                # an empty list too (DeepSeek through OpenRouter requires it).
+                sent_round['reasoning_details'] = reasoning_details
+            messages.append(sent_round)
             for call in payload:
                 if not await chat_context.is_live(snapshot.id):
                     if all_text: await save(True)
@@ -481,3 +534,340 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         if all_text: await save(True)
         saved = True
         yield ErrorEvent(code='internal')
+
+
+def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
+    """Collect a delta's ``reasoning_details`` (OpenRouter's reasoning blocks, which carry Gemini 3's
+    encrypted signature) in order. A fragment with the same ``index`` and ``type`` as the last block,
+    and no other ``id``, continues it: its text fields are appended, its other fields set."""
+    if not isinstance(fragments, list):
+        return
+    for fragment in fragments:
+        if not isinstance(fragment, dict):
+            continue
+        last = blocks[-1] if blocks else None
+        if (last is not None and 'index' in fragment and fragment.get('index') == last.get('index')
+                and fragment.get('type') == last.get('type')
+                and fragment.get('id') in (None, last.get('id'))):
+            for key, value in fragment.items():
+                if key in ('text', 'summary', 'data', 'signature') and isinstance(value, str) and isinstance(last.get(key), str):
+                    last[key] += value
+                elif value is not None:
+                    last[key] = value
+        else:
+            blocks.append(dict(fragment))
+
+
+def _brings_something(call) -> bool:
+    index = getattr(call, 'index', None)
+    sent = getattr(call, 'model_fields_set', None)
+    call_id = getattr(call, 'id', None)
+    function = getattr(call, 'function', None)
+    name = getattr(function, 'name', None)
+    args = getattr(function, 'arguments', None)
+    return bool((isinstance(index, int) and (sent is None or 'index' in sent))
+                or (isinstance(call_id, str) and call_id not in ('', 'null'))
+                or (isinstance(name, str) and name) or (args is not None and args != ''))
+
+
+def _closable_empty(call: dict, calls_by_index: dict) -> bool:
+    """Whether ``call`` got its id, name and index from the provider and no argument text at all."""
+    return (call['function']['arguments'] == '' and bool(call['id']) and bool(call['function']['name'])
+            and calls_by_index.get(('index', id(call))) is not None
+            and not calls_by_index.get(('inferred', id(call))))
+
+
+def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
+    """Fail a round in which a call opened after unattributed arguments (a fragment without id or
+    name brought them) never got arguments of its own, from a fragment carrying its id, name or
+    index: the unattributed arguments may have been its own, and another unattributed fragment
+    cannot settle that."""
+    for call in calls:
+        if calls_by_index.get(('claimable', id(call))) and not calls_by_index.get(('own_args', id(call))):
+            raise ChatProviderResponseError("Ambiguous tool call fragment")
+
+
+def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
+    """Merge one delta's tool-call fragments into ``calls``.
+
+    One rule (no new call opens while a call has no name, no two entries of one delta share a call (except arguments alone, sent with the index of the call the previous entry went to), and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
+    belong to exactly one call, or the round fails (``ChatProviderResponseError``, so the turn ends
+    as ``model_unavailable`` before any tool runs). "Open" means arguments that are not yet one JSON
+    object. An index counts only when the provider sent it: the Mistral SDK fills a missing
+    ``index`` with 0, which ``model_fields_set`` tells apart.
+
+    1. A known id names its call; an index that names another call fails.
+    2. A known index names the call holding it. Without an id, that call must be the only open call
+       (arguments after its end fail). A new id on it is the call's late id when it has none and no
+       other call is open, or (a server reusing index 0) a new call once every call is complete and
+       the holder got its id and index from one fragment and no call without either could take
+       the fragment as its late identity. Once a fragment with no id, index or name, or one joined
+       to an existing call by inference, brought arguments, no new call opens in the round.
+       A call with its id, name and index and no argument text at all closes as ``{}`` when a new
+       call brings its own id, index and name; afterwards a fragment without id or index fails. Once any fragment without id or name brought arguments,
+       every new call (after arguments sent only with an index: one at that index or without one) must get arguments from a fragment carrying its id, name or index before the
+       round ends (``check_merged_round``). JSON whitespace after the holder's end is
+       kept.
+    3. A new id without an index or arguments fails while an indexed call without an id could take
+       it (its late id or a new call). A new id or index attaches to the one call, from an earlier
+       delta, that holds no index and lacks every identifier the fragment brings (a name or arguments streamed before their identifiers) when
+       no other call is open; with arguments that call must still be open. Otherwise it starts a
+       new call once every call is complete, so a server that interleaves parallel calls is
+       refused.
+    4. A fragment with neither continues the only open call (never one this delta already opened
+       or matched) or starts a new call once every call is complete. A name alone goes to the one
+       call that could take it: one without a name, one with this very name (a repeat) or an open
+       one whose name may still be streaming; several fail.
+
+    ``calls_by_index`` maps each sent index to its call, keeps each call's index under
+    ``('index', id(call))`` and marks under ``('inferred', id(call))`` a call whose id or index
+    joined it in a later fragment. ``check_tool_round`` validates the assembled round."""
+    used = []  # calls this delta already opened or matched
+    last = None  # the call the previous entry of this delta went to
+    # A delta with several entries never joins one to an existing call by inference (a late id,
+    # index or name, or an anonymous continuation): another entry could have been its owner.
+    several = sum(1 for call in fragments if _brings_something(call)) > 1
+
+    def index_of(item):
+        return calls_by_index.get(('index', id(item)))
+
+    def fail():
+        raise ChatProviderResponseError("Ambiguous tool call fragment")
+
+    for call in fragments:
+        index = getattr(call, 'index', None)
+        sent = getattr(call, 'model_fields_set', None)
+        explicit = isinstance(index, int) and (sent is None or 'index' in sent)
+        call_id = getattr(call, 'id', None)
+        call_id = call_id if isinstance(call_id, str) and call_id not in ('', 'null') else ''
+        function = getattr(call, 'function', None)
+        name = getattr(function, 'name', None)
+        args = getattr(function, 'arguments', None)
+        has_name = isinstance(name, str) and name != ''
+        has_args = args is not None and args != ''
+        if not (call_id or explicit or has_name or has_args):
+            continue  # brings nothing
+        open_calls = [known for known in calls if _incomplete(known['function']['arguments'])]
+        by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
+        by_index = calls_by_index.get(index) if explicit else None
+        item = None
+        claimable = False  # a new call that may own earlier unattributed arguments
+        if by_id is not None:  # 1
+            if explicit and by_index is not None and by_index is not by_id:
+                fail()
+            if explicit and index_of(by_id) not in (None, index):
+                fail()
+            item = by_id
+        elif by_index is not None:  # 2
+            others_open = [known for known in open_calls if known is not by_index]
+            if not call_id or not by_index['id']:
+                # A continuation, or the late id of a call that has none.
+                # JSON whitespace after a complete call's end (Kimi K2.6 sends one) changes nothing.
+                late_args = has_args and not (isinstance(args, str) and args.strip() == '')
+                if others_open or (late_args and by_index not in open_calls):
+                    fail()
+                item = by_index
+            elif open_calls or calls_by_index.get(('inferred', id(by_index))) or (not has_args and any(
+                    known is not by_index and id(known) not in used and not known['id']
+                    and index_of(known) is None and (not has_name or known['function']['name'] in ('', name))
+                    for known in calls)):
+                # A reused index is only told apart from a contradiction when the holder got its id
+                # and index from one fragment, and from a late identity when no call without either
+                # could take the fragment.
+                fail()
+        elif call_id or explicit:  # 3
+            if call_id and not explicit and not has_args and any(
+                    id(known) not in used and not known['id'] and index_of(known) is not None
+                    and (not has_name or known['function']['name'] in ('', name)) for known in calls):
+                # The late id of an indexed call or a new call without arguments: refused, never guessed.
+                fail()
+            # A call that holds an index is reached only through that index, never by a late id.
+            neither = [known for known in calls if id(known) not in used
+                       and (not call_id or not known['id']) and index_of(known) is None
+                       and (not has_name or known['function']['name'] in ('', name))]
+            if len(neither) > 1:
+                fail()
+            if neither and [known for known in open_calls if known is not neither[0]]:
+                fail()
+            if neither and (not has_args or neither[0] in open_calls):
+                item = neither[0]
+            elif (not neither and call_id and explicit and has_name and len(open_calls) == 1
+                  and _closable_empty(open_calls[0], calls_by_index)):
+                # A parameterless call sent with ``arguments: ""`` and nothing after it (Claude
+                # through some gateways) ends when the next fully identified call starts: it closes
+                # as ``{}``, a later fragment for its index fails, and so does any anonymous one.
+                open_calls[0]['function']['arguments'] = '{}'
+                calls_by_index[('closed_empty',)] = True
+            elif open_calls:
+                fail()
+        elif has_name and not has_args:  # 4, a name alone
+            # Every call that could take it counts: a call without a name, a call with this very
+            # name (a repeat), and an open call whose name may still be streaming.
+            owners = [known for known in calls if id(known) not in used
+                      and (not known['function']['name'] or known['function']['name'] == name
+                           or known in open_calls)]
+            if len(owners) > 1 or (not owners and open_calls):
+                fail()
+            item = owners[0] if owners else None
+        else:  # 4
+            if len(open_calls) > 1 or calls_by_index.get(('closed_empty',)):
+                fail()
+            if open_calls:
+                if id(open_calls[0]) in used:
+                    fail()
+                item = open_calls[0]
+        if item is not None and id(item) in used and not (
+                # vLLM (speculative decoding) may batch a call's header and the start of its
+                # arguments as two adjacent entries at the same index: arguments alone, sent with
+                # that very index, continue the call the previous entry opened or matched.
+                last == id(item) and by_index is item and explicit and not call_id and not has_name
+                and has_args and not calls_by_index.get(('inferred', id(item)))):
+            # Two entries of one delta never belong to the same call.
+            fail()
+        # A fragment joined to an existing call by inference (a late id or index, no id or index at
+        # all, or an id or index that itself joined by inference) proves nothing about whose
+        # arguments it brings.
+        guessed = item is not None and (
+            (explicit and index_of(item) is None) or (call_id and not item['id'])
+            or (by_id is None and by_index is None)
+            # matched only through an id or index that joined it by inference earlier
+            or bool(calls_by_index.get(('inferred', id(item)))))
+        if several and guessed:
+            fail()  # another entry of this delta could have been the call's owner
+        if item is None:
+            # Arguments that came earlier without an id or name (by index, or anonymously) could be
+            # this call's; it must bring its own before the round ends (``check_merged_round``).
+            if any(not known['function']['name'] for known in calls):
+                # A later name could belong to the nameless call or to this one.
+                fail()
+            if calls_by_index.get(('anonymous',)):
+                # After arguments with no id, index or name, any later identity could have been
+                # theirs: no new call is opened in that round.
+                fail()
+            # Arguments sent only with an index belong to the call holding it, so they can only be
+            # a new call's own when it takes that index again (or brings no index to tell).
+            claimable = bool(calls_by_index.get(('unattributed',))) or bool(
+                calls_by_index.get(('unattributed_by_index',))
+                and (not explicit or calls_by_index.get(('unattributed_at', index))))
+            item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
+            calls.append(item)
+        elif (explicit and index_of(item) is None) or (call_id and not item['id']):
+            # An id or index joined to a call from an earlier fragment is inferred, not sent together.
+            if several:
+                fail()
+            calls_by_index[('inferred', id(item))] = True
+        elif several and by_id is None and by_index is None:
+            fail()  # a name or arguments joined to an existing call without its id or index
+        used.append(id(item))
+        last = id(item)
+        if claimable:
+            calls_by_index[('claimable', id(item))] = True
+        if explicit:
+            calls_by_index[index] = item
+            calls_by_index[('index', id(item))] = index
+        if has_args and ((not call_id and not has_name) or guessed):
+            # For the whole round: a later call could own these arguments (with only an index sent,
+            # a later call at that index or without one).
+            if explicit and not guessed:
+                calls_by_index[('unattributed_by_index',)] = True
+                calls_by_index[('unattributed_at', index)] = True
+            else:
+                calls_by_index[('unattributed',)] = True
+            if not explicit or guessed:
+                calls_by_index[('anonymous',)] = True
+        if has_args and not guessed and (call_id or has_name or explicit) \
+                and not (isinstance(args, str) and not args.strip()):
+            calls_by_index[('own_args', id(item))] = True
+        if call_id:
+            item['id'] = call_id
+        # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
+        # name with each delta must not double it.
+        if has_name and name != item['function']['name']:
+            item['function']['name'] += name
+        if isinstance(args, dict):
+            args = json.dumps(args)
+        if isinstance(args, str):
+            item['function']['arguments'] += args
+        extra = getattr(call, 'extra_content', None)
+        if isinstance(extra, dict):
+            # Opaque provider data (Gemini's thought signature) goes back with the call this turn.
+            item['extra_content'] = {**item.get('extra_content', {}), **extra}
+
+
+def declared_parameters(name: str) -> dict[str, dict] | None:
+    """The top-level argument schemas a registered tool declares, by name (``None`` when unknown)."""
+    tool = TOOL_REGISTRY.get(name)
+    if tool is None:
+        return None
+    properties = tool.parameters.get('properties')
+    return {key: value if isinstance(value, dict) else {} for key, value in properties.items()} \
+        if isinstance(properties, dict) else {}
+
+
+_JSON_TYPES = {
+    'string': lambda value: isinstance(value, str),
+    'integer': lambda value: isinstance(value, int) and not isinstance(value, bool),
+    'number': lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    'boolean': lambda value: isinstance(value, bool),
+    'array': lambda value: isinstance(value, list),
+    'object': lambda value: isinstance(value, dict),
+    'null': lambda value: value is None,
+}
+
+
+def _matches(value, schema: dict) -> bool:
+    """Whether ``value`` has the schema's declared type (and enum, and item type), one level deep."""
+    declared = schema.get('type')
+    types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
+    if types is not None and not any(_JSON_TYPES.get(kind, lambda _: False)(value) for kind in types):
+        return False
+    if 'enum' in schema and value not in schema['enum']:
+        return False
+    items = schema.get('items')
+    if isinstance(value, list) and isinstance(items, dict):
+        return all(_matches(item, items) for item in value)
+    return True
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        # Two copies of one argument (Qwen may repeat a parameter): json.loads would keep the last.
+        raise ValueError('duplicate key')
+    return dict(pairs)
+
+
+def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
+    """Refuse a tool round that did not assemble cleanly before any tool runs.
+
+    Every call needs a name (a registered tool's, when ``known`` is given), and its arguments must be
+    empty or one JSON object. A leftover fragment (a nameless call, two names or two objects joined
+    in one call) means the stream could not be assembled unambiguously, so no call of the round may
+    run with a filter missing. With ``declared``, an argument the tool does not declare, a value of
+    another type than declared (``null`` included, unless declared) and a repeated key fail the
+    round too: a filter wrapped once more (Ollama has sent ``{"name": ..., "arguments": {...}}``),
+    a ``null`` filter or one of two copies would otherwise run the tool without the filter meant."""
+    for call in calls:
+        arguments, name = call['function']['arguments'], call['function']['name']
+        if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
+            raise ChatProviderResponseError("Malformed tool call round")
+        if declared is not None and arguments:
+            allowed = declared(name)
+            if allowed is None:
+                continue
+            try:
+                values = json.loads(arguments, object_pairs_hook=_unique_keys)
+            except ValueError:
+                raise ChatProviderResponseError("Malformed tool call round") from None
+            # Every supplied value must have its declared type: ``"query": null`` would run an
+            # unfiltered search. An omitted argument keeps the tool's default.
+            if any(key not in allowed or not _matches(value, allowed[key]) for key, value in values.items()):
+                raise ChatProviderResponseError("Malformed tool call round")
+
+
+def _incomplete(arguments: str) -> bool:
+    """Whether streamed arguments still lack the end of their JSON object."""
+    try:
+        return not isinstance(json.loads(arguments), dict)
+    except ValueError:
+        return True

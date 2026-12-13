@@ -7,6 +7,7 @@ from pathlib import Path
 import db.engine
 import env.db
 import pytest
+from unittest.mock import AsyncMock
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
@@ -41,3 +42,17 @@ def pg_db(monkeypatch):
         asyncio.run(db.engine.dispose_engine())
         monkeypatch.undo()
         asyncio.run(admin(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+
+
+
+@pytest.fixture(autouse=True)
+def mistral_chat_provider(monkeypatch):
+    """Contracts that run chat turns replace the Mistral client: a local LLM_PROVIDER, LLM_BASE_URL
+    or MISTRAL_BASE_URL must never send their synthetic data to a real model server."""
+    from env.llm import env as llm_env
+    from env.mistral import env as mistral_env
+
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm_env, 'llm_base_url', '')
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=None))
+    monkeypatch.setattr(mistral_env, 'mistral_base_url', None)

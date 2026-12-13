@@ -10,6 +10,7 @@ from db.models.chat_message import ChatMessage
 
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 ITEM = SimpleNamespace(key='answer_length', scope='global', value='Kurz')
+SERVER = 'openai_compatible:https://model.example.net'
 
 
 async def source(content='Bitte antworte künftig kurz.', role='user'):
@@ -23,9 +24,9 @@ async def source(content='Bitte antworte künftig kurz.', role='user'):
         return conversation.id, message.id
 
 
-async def toggle(**changes):
+async def toggle(recipient='mistral', **changes):
     row = await settings.settings()
-    return await settings.update_settings(row.version, **changes)
+    return await settings.update_settings(row.version, recipient=recipient, **changes)
 
 
 async def rows():
@@ -39,14 +40,14 @@ def test_activation_boundaries_and_independent_switches(pg_db):
         assert not initial.use_preferences and not initial.suggest_preferences
         old = await source()
         enabled = await toggle(suggest_preferences=True)
-        assert enabled.suggestion_activation and not enabled.use_preferences
+        assert enabled.suggestion_activation and enabled.preferences_recipient is None
         assert await ex.claim(*old, 1) is None
         new = await source()
         assert await ex.claim(*new, 1)
         await toggle(suggest_preferences=False, use_preferences=True)
         gap = await source()
         again = await toggle(suggest_preferences=True)
-        assert again.use_preferences and again.suggestion_activation != enabled.suggestion_activation
+        assert again.preferences_recipient == 'mistral' and again.suggestion_activation != enabled.suggestion_activation
         assert await ex.claim(*gap, 1) is None
         assert await ex.claim(*new, 2) is None
     asyncio.run(run())
@@ -208,3 +209,289 @@ def test_long_and_removed_sources_never_claimed(pg_db):
             await ex.store(*ids, 1, activation, [ITEM])
         assert await rows() == []
     asyncio.run(run())
+
+
+def test_opt_ins_count_only_for_the_recipient_they_were_given_for(pg_db):
+    """Suggestions and preference use bind to the model recipient named when they were turned on."""
+    async def run():
+        row = await settings.settings()
+        enabled = await settings.update_settings(row.version, recipient='mistral', suggest_preferences=True, use_preferences=True)
+        assert enabled.suggestion_recipient == enabled.preferences_recipient == 'mistral'
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient='openai_compatible:https://model.example.net') is None
+        async with get_session_maker()() as session:
+            assert await preferences.resolve_in_session(session, None, recipient='openai_compatible:https://model.example.net') == (False, [])
+            assert (await preferences.resolve_in_session(session, None, recipient='mistral'))[0] is True
+        # Turning suggestions on again for the new recipient rebinds them with a fresh boundary.
+        server = 'openai_compatible:https://model.example.net'
+        again = await settings.update_settings(enabled.version, recipient=server, suggest_preferences=True)
+        assert again.suggestion_recipient == server and again.preferences_recipient == 'mistral'
+        assert again.suggestion_activation != enabled.suggestion_activation
+        assert await ex.claim(*ids, 1, recipient=server) is None
+        newer = await source()
+        assert await ex.claim(*newer, 1, recipient=server)
+        # Preference use stays bound to Mistral until it is turned on again itself.
+        async with get_session_maker()() as session:
+            assert await preferences.resolve_in_session(session, None, recipient=server) == (False, [])
+    asyncio.run(run())
+
+
+def test_a_claim_stays_eligible_only_while_its_consent_holds(pg_db):
+    """The JSON-format fallback may resend a claimed message only while this holds."""
+    async def run():
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', suggest_preferences=True)
+        ids = await source()
+        activation, _ = await ex.claim(*ids, 1, recipient='mistral')
+        assert await ex.still_eligible(*ids, 1, activation, recipient='mistral')
+        assert not await ex.still_eligible(*ids, 1, activation, recipient='openai_compatible:https://model.example.net')
+        await settings.update_settings(on.version, suggest_preferences=False)
+        assert not await ex.still_eligible(*ids, 1, activation, recipient='mistral')
+    asyncio.run(run())
+
+
+def test_rebinding_preference_use_ends_turns_that_loaded_them(pg_db):
+    async def run():
+        from db.accessors import chat_context
+        from db.models.chat_context import ChatContext
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient='mistral')
+        assert context.preferences_enabled and context.preference_revision_ids_json != '[]'
+        await settings.update_settings(on.version, recipient='openai_compatible:https://model.example.net', use_preferences=True)
+        async with get_session_maker()() as session:
+            assert (await session.get(ChatContext, context.id)).revoked
+    asyncio.run(run())
+
+
+def test_downgrading_the_recipient_binding_turns_every_opt_in_off(pg_db):
+    """The older code cannot tell which recipient an opt-in was given for, so none survives it."""
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from db import engine
+
+    async def seed():
+        from db.accessors import chat_context
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
+        await settings.update_settings(on.version, recipient='openai_compatible:https://model.example.net',
+                                       suggest_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient='mistral')
+        assert context.preferences_enabled and context.preference_revision_ids_json != '[]'
+        return context.id, (await settings.settings()).version
+
+    context_id, version = asyncio.run(seed())
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '058040c0667e')
+
+    async def verify():
+        async with engine.get_session_maker()() as session:
+            row = (await session.execute(text(
+                'SELECT use_preferences, suggest_preferences, suggestion_activation, version FROM personalization_settings'))).one()
+            assert tuple(row) == (False, False, None, version + 1)
+            revoked, scope = (await session.execute(text('SELECT revoked, mail_scope_version FROM chat_context WHERE id = :id'),
+                                                    {'id': context_id})).one()
+            # Revoked, and with no mail scope version the older resolver refuses to continue it.
+            assert revoked and scope is None
+
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')
+
+
+async def legacy_write(sql):
+    """A write by code from before the recipient binding: no recipient-writer marker."""
+    from sqlalchemy import text
+    async with get_session_maker()() as session:
+        await session.execute(text(sql))
+        await session.commit()
+
+
+def test_the_legacy_flags_stay_off(pg_db):
+    """Code from before the recipient binding reads only the flags, with whatever endpoint it is
+    configured for: no grant, not even one for public Mistral, may show there."""
+    server, custom = 'openai_compatible:https://model.example.net', 'mistral:https://gateway.example.net'
+    async def run():
+        row = await settings.settings()
+        for recipient in (server, custom, 'mistral'):
+            row = await settings.update_settings(row.version, recipient=recipient, use_preferences=True, suggest_preferences=True)
+            assert (row.preferences_recipient, row.suggestion_recipient) == (recipient, recipient)
+            assert (row.use_preferences, row.suggest_preferences) == (False, False)
+        off = await settings.update_settings(row.version, use_preferences=False, suggest_preferences=False)
+        assert (off.preferences_recipient, off.suggestion_recipient) == (None, None)
+        with pytest.raises(Exception):
+            await settings.update_settings(off.version, use_preferences=True)  # an enable names its recipient
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('write', [
+    'UPDATE personalization_settings SET use_preferences = false, version = version + 1',
+    'UPDATE personalization_settings SET suggest_preferences = false, suggestion_activation = NULL, version = version + 1',
+    'UPDATE personalization_settings SET use_preferences = true, suggest_preferences = true, version = version + 1',
+])
+def test_any_older_writer_ends_every_grant(pg_db, write):
+    """The browser may have read an active grant from a newer replica and sent its PATCH to an older
+    one, which writes only the (always false) flags: its intent cannot be told, so every grant ends,
+    with the turns that loaded preferences, and the flags stay off."""
+    from sqlalchemy import text
+    async def run():
+        from db.accessors import chat_context
+        row = await settings.settings()
+        server = 'openai_compatible:https://model.example.net'
+        await settings.update_settings(row.version, recipient=server, use_preferences=True, suggest_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient=server)
+        assert context.preference_revision_ids_json != '[]' and context.preference_recipient == server
+        await legacy_write(write)
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
+        assert (row.use_preferences, row.suggest_preferences) == (False, False)
+        async with get_session_maker()() as session:
+            assert (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': context.id})).scalar_one()
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient=server) is None
+    asyncio.run(run())
+
+
+def test_history_with_preferences_is_not_replayed_to_another_recipient(pg_db):
+    """A turn that loaded preferences may have put them into its answer (a signed draft): the
+    conversation continues only with the recipient those preferences were granted for."""
+    from db.accessors import chat_context
+    server = 'openai_compatible:https://model.example.net'
+    async def run():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        common = dict(title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, preference_recipient='mistral', **common)
+        assert context.preference_recipient == 'mistral'
+        async with get_session_maker()() as session:
+            session.add(ChatMessage(conversation_id=conversation.id, role='assistant', context_id=context.id, content='Gruß, Test'))
+            await session.commit()
+        for without in (False, True):
+            with pytest.raises(chat_context.RecipientChange):
+                await chat_context.resolve(conversation_id=conversation.id, preference_recipient=server,
+                                           without_preferences=without, **common)
+        _, same, _ = await chat_context.resolve(conversation_id=conversation.id, preference_recipient='mistral', **common)
+        assert same.preference_recipient == 'mistral'
+        # A turn without loaded preferences records no recipient and binds nothing.
+        _, plain, _ = await chat_context.resolve(conversation_id=None, preference_recipient=server, without_preferences=True, **common)
+        assert plain.preference_recipient is None
+    asyncio.run(run())
+
+
+def test_the_downgrade_waits_for_a_turn_holding_the_preference_lock(pg_db):
+    """A turn resolving its context holds lock 380038; the downgrade's revocation must come after it."""
+    import threading
+    from pathlib import Path
+    import asyncpg
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.engine import make_url
+    import env.db
+    from db import engine
+
+    url = make_url(env.db.env.async_database_url).set(drivername='postgresql')
+    locked, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    async def hold():
+        connection = await asyncpg.connect(url.render_as_string(hide_password=False))
+        try:
+            async with connection.transaction():
+                await connection.execute('SELECT pg_advisory_xact_lock(380038)')
+                locked.set()
+                await asyncio.to_thread(release.wait, 30)
+        finally:
+            await connection.close()
+
+    holder = threading.Thread(target=lambda: asyncio.run(hold()))
+    holder.start()
+    assert locked.wait(30)
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    downgrade = threading.Thread(target=lambda: (command.downgrade(config, '058040c0667e'), done.set()))
+    downgrade.start()
+    try:
+        assert not done.wait(2)  # blocked behind the turn
+    finally:
+        release.set()
+        holder.join(30)
+    downgrade.join(60)
+    assert done.is_set()
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')
+
+
+def test_a_conversation_with_the_same_recipient_continues_after_the_upgrade(pg_db):
+    from db.accessors import chat_context
+    async def run():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        common = dict(title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, preference_recipient=SERVER, **common)
+        async with get_session_maker()() as session:
+            session.add(ChatMessage(conversation_id=conversation.id, role='assistant', context_id=context.id, content='Gruß, Test'))
+            await session.commit()
+        _, again, _ = await chat_context.resolve(conversation_id=conversation.id, preference_recipient=SERVER, **common)
+        assert again.preference_recipient == SERVER
+    asyncio.run(run())
+
+
+def _alembic():
+    from pathlib import Path
+    from alembic.config import Config
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    return config
+
+
+def test_a_down_up_cycle_asks_for_consent_again(pg_db):
+    """The code below the binding cannot tell recipients apart, so a downgrade ends every grant and
+    the upgrade back does not revive one."""
+    from alembic import command
+    from db import engine
+    async def grant():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True, suggest_preferences=True)
+    asyncio.run(grant())
+    config = _alembic()
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '058040c0667e')
+    command.upgrade(config, 'heads')
+    async def verify():
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())
+
+
+@pytest.mark.parametrize('draft', ['41d0babf1b41', '38dd36890196', '5d8865caf72b', 'a7ccf835debf'])
+def test_a_database_stamped_by_an_unmerged_draft_is_refused(pg_db, draft):
+    """Drafts of this binding were never released; a database stamped by one stops the migration
+    instead of being carried forward with grants it cannot vouch for."""
+    from alembic import command
+    from alembic.util.exc import CommandError
+    from sqlalchemy import text
+    from db import engine
+    async def stamp():
+        async with engine.get_session_maker()() as session:
+            await session.execute(text('UPDATE alembic_version SET version_num = :draft'), {'draft': draft})
+            await session.commit()
+    asyncio.run(stamp())
+    asyncio.run(engine.dispose_engine())
+    with pytest.raises(CommandError):
+        command.upgrade(_alembic(), 'heads')

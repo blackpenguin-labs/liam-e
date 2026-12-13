@@ -35,6 +35,22 @@ def test_revoked_context_rest_message_and_stream_code_cover_all_scopes(monkeypat
     assert events == [{'event': 'error', 'code': 'context_revoked'}]
 
 
+def test_a_recipient_change_found_by_the_agent_answers_409(monkeypatch):
+    from api.routers.api.v1.chat import stream
+    from api.mail.chat_events import ErrorEvent
+    async def changed(**kwargs):
+        yield ErrorEvent(code='conversation_recipient_change_requires_new')
+    monkeypatch.setattr(agent, 'run_turn_events', changed)
+    monkeypatch.setattr(stream, 'run_turn_events', changed)
+    client = TestClient(build_app())
+    response = client.post('/api/v1/chat', json={'message': 'Hallo'})
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'conversation_recipient_change_requires_new'
+    with client.stream('POST', '/api/v1/chat/stream', json={'text': 'Hallo'}) as response:
+        events = [json.loads(line[5:]) for line in response.iter_lines() if line.startswith('data:')]
+    assert events == [{'event': 'error', 'code': 'conversation_recipient_change_requires_new'}]
+
+
 def test_stream_emits_sse_frames(monkeypatch):
     from api.routers.api.v1.chat import stream
     from api.mail.chat_events import StartEvent, DeltaEvent, DoneEvent

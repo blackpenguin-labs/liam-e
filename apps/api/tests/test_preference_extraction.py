@@ -10,9 +10,11 @@ from api.preferences import extraction as ex
 
 CASES = json.loads((Path(__file__).parent / 'fixtures/preference_extraction.json').read_text())
 
+# The shared conftest pins the Mistral provider, whose client these tests replace.
+
 
 def client(monkeypatch, output):
-    complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=output))]))
+    complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=output), finish_reason="stop")]))
     monkeypatch.setattr(ex, 'mistral_client', lambda: SimpleNamespace(chat=SimpleNamespace(complete_async=complete)))
     return complete
 
@@ -80,8 +82,10 @@ def test_long_input_is_not_sent(monkeypatch):
 
 @pytest.mark.parametrize('mode', ['timeout', 'model', 'json'])
 def test_failures_are_detached_and_never_persist(monkeypatch, mode):
-    client(monkeypatch, 'invalid')
+    complete = client(monkeypatch, 'invalid')
     monkeypatch.setattr(ex.records, 'claim', AsyncMock(return_value=('activation', CASES[0]['text'])))
+    # The grant check before sending must pass, so each case really reaches the model.
+    monkeypatch.setattr(ex.records, 'still_eligible', AsyncMock(return_value=True))
     store = AsyncMock()
     monkeypatch.setattr(ex.records, 'store', store)
     if mode != 'json':
@@ -100,6 +104,7 @@ def test_failures_are_detached_and_never_persist(monkeypatch, mode):
         await asyncio.gather(*ex._tasks)
         return answer
     assert asyncio.run(turn()) == 'answer'
+    complete.assert_awaited_once()
     store.assert_not_awaited()
 
 

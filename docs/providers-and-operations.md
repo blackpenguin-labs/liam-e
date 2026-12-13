@@ -69,6 +69,8 @@ confirmed proposal card.
 - **IMAP/SMTP.** Create one workspace secret per account with the app password, for example `yahoo-app-password`. The form contains the secret name. liam-e stores it encrypted together with the server configuration and reads the password when needed. A new value under the same name takes effect on next access. The API alternatively accepts `password` as an encrypted stored app password. Put own server names, comma-separated, in the runtime variable `MAIL_IMAP_ALLOWED_HOSTS`. The application checks the host against the allowlist and for public DNS addresses. When it connects, the transport resolves the name once, checks every address in that answer and dials only those checked addresses; it checks TLS certificates against the server name. [Secret resolution](../apps/api/src/api/mail/secrets.py), [Mail transport](../apps/api/src/api/mail/transport.py).
 - **Fernet key.** `MAIL_TOKEN_ENCRYPTION_KEY` protects credential payloads and the PKCE verifiers of open OAuth sign-ins; without it, OAuth sign-in does not start. Keep the same key available across updates. Changing it makes data already encrypted with it unreadable and ends open sign-ins. [Fernet use](../apps/api/src/api/mail/crypto.py), [OAuth sign-ins](../apps/api/src/api/mail/oauth_intents.py).
 
+- **Chat model provider.** Studio needs nothing: chat, insights and preference extraction use the Mistral SDK. To use an OpenAI-compatible server instead (vLLM, Ollama, llama.cpp, local or remote), set `LLM_PROVIDER=openai_compatible` (or `DEPLOYMENT_PROFILE=selfhosted`), `LLM_BASE_URL` to its base URL including `/v1`, `LLM_CHAT_MODELS` to its chat models, comma-separated, and optionally the secret `LLM_API_KEY` (workspace secret `llm_api_key`). `LLM_BASE_URL` must use `https` unless its host is `localhost`, `127.0.0.1` or `::1`; plain `http` to another host needs `LLM_ALLOW_INSECURE_HTTP=true`, because prompts, mail text and the key would travel unencrypted. `LLM_THINKING` turns the server's thinking off, whose output the app drops: `disabled` for DeepSeek's, Moonshot's or Xiaomi's API (the default for `api.deepseek.com`, `api.moonshot.ai`, `api.moonshot.cn` and `api.xiaomimimo.com`, whose thinking mode refuses tool follow-ups without replayed reasoning), `template` for vLLM, SGLang or llama.cpp serving a model such as Qwen3 (`chat_template_kwargs.enable_thinking=false`), `server` to leave the server's default. `LLM_MAX_TOKENS_FIELD` (`max_tokens` or `max_completion_tokens`) names the token-limit field for a custom gateway; unset, OpenAI's API and Azure OpenAI get `max_completion_tokens`. `LLM_STREAM_END=eof` accepts a stream that closes cleanly after a successful finish reason without `data: [DONE]` (Hugging Face Transformers Serve); unset or `done`, the `[DONE]` line is required. The model list then shows exactly these models, without prices. [Provider seam](../apps/api/src/api/llm/), [LLM settings](../packages/py/env/src/env/llm.py), [Chat provider rules](agents/chat.md#chat-provider).
+
 For fields marked `WorkspaceSecret` in settings, the API can load workspace secrets at startup.
 To do so, set `MISTRAL_SECRETS_ENABLED=true` in the API module and `MISTRAL_API_KEY` from the
 same workspace with access to secret values. The workspace secrets there are named, for example,
@@ -159,6 +161,20 @@ fails. Before deploying such a release, strip the prefix in the app's database:
 `UPDATE mail_sync_state SET cursor = substr(cursor, strpos(cursor, '|') + 1) WHERE cursor LIKE 'inbox-check:%';`
 The account then continues from its Graph delta link without the check.
 [Graph sync](../apps/api/src/api/mail/sync_graph.py), [Worker and sync](agents/worker-and-sync.md).
+
+**Upgrading or rolling back across the preference recipient binding.** Revision `714a0719a474`
+binds preference opt-ins and turns that loaded preferences to a model recipient. Code from before
+it cannot tell recipients apart, so do not run old and new replicas side by side: stop (drain)
+every older API and worker before the new release's pre-start runs the migration (and so before it
+serves chat). The revision takes the preference lock `380038` before its first table change, so a
+turn that is still finishing waits instead of deadlocking. The database still guards a mixed
+window: the legacy flags stay false, and any settings write by older code ends every grant.
+Rolling back below it is supported but keeps no consent: it turns both opt-ins off, revokes the
+turns that loaded preferences and makes their conversations impossible to continue (their history
+may carry preferences granted for another recipient); after upgrading again the owner opts in
+again and starts new conversations. Databases migrated by an unreleased draft of this binding
+(revisions `41d0babf1b41`, `38dd36890196`, `5d8865caf72b`, `a7ccf835debf`) are refused by Alembic;
+recreate such a development database. [Preferences](agents/preferences.md).
 
 Studio provides the app and its API. Releasing operations as MCP tools is a separate step.
 The full OpenAPI also includes operations that perform actions. For HTTP connectors follow

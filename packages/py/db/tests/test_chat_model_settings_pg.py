@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG
 class _FakeStream:
     def __init__(self, chunks):
         self._chunks = iter(chunks)
+        self._finished = False
 
     async def __aenter__(self):
         return self
@@ -37,6 +38,10 @@ class _FakeStream:
         try:
             chunk = next(self._chunks)
         except StopIteration:
+            if not self._finished:
+                # Like the SDK stream, a finished stream ends with a choice carrying its reason.
+                self._finished = True
+                return NS(data=NS(choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason='stop')]))
             raise StopAsyncIteration from None
         if isinstance(chunk, str):
             return NS(data=NS(choices=[NS(delta=NS(content=chunk, tool_calls=None))]))
