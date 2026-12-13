@@ -785,6 +785,7 @@ export const de = {
     skill_tool_unavailable: 'Ein für diesen Skill benötigtes Werkzeug steht derzeit nicht zur Verfügung.',
     calendar_reference_unavailable: 'Dieser Termin ist für den Chat nicht mehr verfügbar. Entferne den Terminbezug oder öffne einen anderen Termin.',
     conversation_scope_change_requires_new: 'Diese Unterhaltung gilt für andere Konten oder Kalender. Starte für die neue Auswahl eine neue Unterhaltung; der bisherige Verlauf bleibt erhalten.',
+    conversation_recipient_change_requires_new: 'Diese Unterhaltung hat Präferenzen genutzt, die für einen anderen Modellanbieter freigegeben waren. Starte eine neue Unterhaltung; der bisherige Verlauf bleibt erhalten.',
     context_unavailable: 'Die Unterhaltung oder ihre Vorlage ist nicht mehr verfügbar. Starte eine neue Unterhaltung.',
     context_invalid: 'Ein Konto oder Kalender aus deiner Auswahl ist nicht verfügbar. Prüfe deine Auswahl und versuch es noch mal.',
     version_conflict: 'Die Unterhaltung wurde inzwischen geändert. Versuch es noch mal.',

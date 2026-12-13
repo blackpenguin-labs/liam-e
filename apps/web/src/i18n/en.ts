@@ -795,6 +795,7 @@ export const en = {
     skill_tool_unavailable: 'A tool required by this skill is currently unavailable.',
     calendar_reference_unavailable: 'This event is no longer available to chat. Remove the reference or open another event.',
     conversation_scope_change_requires_new: 'Start a new conversation for the new selection. You can still read this one.',
+    conversation_recipient_change_requires_new: 'This conversation used preferences shared with another model provider. Start a new conversation. You can still read this one.',
     context_unavailable: 'The conversation or its template is no longer available. Start a new conversation.',
     context_invalid: 'An account or calendar in your selection is unavailable. Check the selection and try again.',
     version_conflict: 'The conversation has changed. Try again.',

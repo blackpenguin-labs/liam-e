@@ -96,8 +96,10 @@ empty completed answer. `delta.content` is text, `null` or a list of `{"type": "
 any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
-repeats the whole name does not double it. A known id or an explicit index names the call; only a
-fragment with neither continues the last call, and a new id or a new index starts a new call. Preference extraction uses the chat turn's model
+repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()`: a
+known id or an explicit index names the call; only a fragment with neither continues the last call,
+and a new id or a new index starts a new call. An index counts only when sent (the Mistral SDK fills
+a missing one with 0; `model_fields_set` tells them apart). Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

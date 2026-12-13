@@ -39,14 +39,14 @@ def test_activation_boundaries_and_independent_switches(pg_db):
         assert not initial.use_preferences and not initial.suggest_preferences
         old = await source()
         enabled = await toggle(suggest_preferences=True)
-        assert enabled.suggestion_activation and not enabled.use_preferences
+        assert enabled.suggestion_activation and enabled.preferences_recipient is None
         assert await ex.claim(*old, 1) is None
         new = await source()
         assert await ex.claim(*new, 1)
         await toggle(suggest_preferences=False, use_preferences=True)
         gap = await source()
         again = await toggle(suggest_preferences=True)
-        assert again.use_preferences and again.suggestion_activation != enabled.suggestion_activation
+        assert again.preferences_recipient == 'mistral' and again.suggestion_activation != enabled.suggestion_activation
         assert await ex.claim(*gap, 1) is None
         assert await ex.claim(*new, 2) is None
     asyncio.run(run())
@@ -305,76 +305,85 @@ def test_downgrading_the_recipient_binding_turns_every_opt_in_off(pg_db):
     command.upgrade(config, 'heads')
 
 
-def test_legacy_flags_mirror_only_mistral_grants(pg_db):
-    """Code from before the recipient binding reads only the flags and always talks to Mistral: a
-    grant for another model server must never show there (rolling upgrade, rollback)."""
-    server = 'openai_compatible:https://model.example.net'
+async def legacy_write(sql):
+    """A write by code from before the recipient binding: no recipient-writer marker."""
+    from sqlalchemy import text
+    async with get_session_maker()() as session:
+        await session.execute(text(sql))
+        await session.commit()
+
+
+def test_the_legacy_flags_stay_off(pg_db):
+    """Code from before the recipient binding reads only the flags, with whatever endpoint it is
+    configured for: no grant, not even one for public Mistral, may show there."""
+    server, custom = 'openai_compatible:https://model.example.net', 'mistral:https://gateway.example.net'
     async def run():
         row = await settings.settings()
-        on = await settings.update_settings(row.version, recipient=server, use_preferences=True, suggest_preferences=True)
-        assert (on.preferences_recipient, on.suggestion_recipient) == (server, server)
-        assert (on.use_preferences, on.suggest_preferences) == (False, False)
-        mistral = await settings.update_settings(on.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
-        assert (mistral.use_preferences, mistral.suggest_preferences) == (True, True)
-        off = await settings.update_settings(mistral.version, use_preferences=False, suggest_preferences=False)
-        assert (off.preferences_recipient, off.suggestion_recipient, off.use_preferences, off.suggest_preferences) == (None, None, False, False)
+        for recipient in (server, custom, 'mistral'):
+            row = await settings.update_settings(row.version, recipient=recipient, use_preferences=True, suggest_preferences=True)
+            assert (row.preferences_recipient, row.suggestion_recipient) == (recipient, recipient)
+            assert (row.use_preferences, row.suggest_preferences) == (False, False)
+        off = await settings.update_settings(row.version, use_preferences=False, suggest_preferences=False)
+        assert (off.preferences_recipient, off.suggestion_recipient) == (None, None)
         with pytest.raises(Exception):
             await settings.update_settings(off.version, use_preferences=True)  # an enable names its recipient
     asyncio.run(run())
 
 
-def test_a_legacy_flag_without_a_recipient_grants_nothing(pg_db):
-    """An older worker that turns a flag on during a rolling upgrade sets no recipient: new code asks again."""
+@pytest.mark.parametrize('write', [
+    'UPDATE personalization_settings SET use_preferences = false, version = version + 1',
+    'UPDATE personalization_settings SET suggest_preferences = false, suggestion_activation = NULL, version = version + 1',
+    'UPDATE personalization_settings SET use_preferences = true, suggest_preferences = true, version = version + 1',
+])
+def test_any_older_writer_ends_every_grant(pg_db, write):
+    """The browser may have read an active grant from a newer replica and sent its PATCH to an older
+    one, which writes only the (always false) flags: its intent cannot be told, so every grant ends,
+    with the turns that loaded preferences, and the flags stay off."""
+    from sqlalchemy import text
     async def run():
-        from sqlalchemy import text
-        async with get_session_maker()() as session:
-            await settings.settings_in_session(session)
-            await session.commit()
-        async with get_session_maker()() as session:
-            await session.execute(text('UPDATE personalization_settings SET use_preferences = true, suggest_preferences = true'))
-            await session.commit()
+        from db.accessors import chat_context
+        row = await settings.settings()
+        server = 'openai_compatible:https://model.example.net'
+        await settings.update_settings(row.version, recipient=server, use_preferences=True, suggest_preferences=True)
         await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient=server)
+        assert context.preference_revision_ids_json != '[]' and context.preference_recipient == server
+        await legacy_write(write)
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
+        assert (row.use_preferences, row.suggest_preferences) == (False, False)
+        async with get_session_maker()() as session:
+            assert (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': context.id})).scalar_one()
         ids = await source()
-        assert await ex.claim(*ids, 1, recipient='mistral') is None
+        assert await ex.claim(*ids, 1, recipient=server) is None
     asyncio.run(run())
 
 
-def test_an_older_writers_opt_out_ends_the_grant(pg_db):
-    """An older API writes only the legacy flags: its opt-out must end the grant newer code reads."""
-    from sqlalchemy import text
+def test_history_with_preferences_is_not_replayed_to_another_recipient(pg_db):
+    """A turn that loaded preferences may have put them into its answer (a signed draft): the
+    conversation continues only with the recipient those preferences were granted for."""
+    from db.accessors import chat_context
     server = 'openai_compatible:https://model.example.net'
     async def run():
         row = await settings.settings()
-        await settings.update_settings(row.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
-        async with get_session_maker()() as session:
-            await session.execute(text('UPDATE personalization_settings SET use_preferences = false, version = version + 1'))
-            await session.commit()
-        row = await settings.settings()
-        assert (row.preferences_recipient, row.suggestion_recipient) == (None, 'mistral')
-        async with get_session_maker()() as session:
-            await session.execute(text('UPDATE personalization_settings SET suggest_preferences = false, '
-                                       'suggestion_activation = NULL, version = version + 1'))
-            await session.commit()
-        row = await settings.settings()
-        assert (row.preferences_recipient, row.suggestion_recipient) == (None, None)
+        await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
         await preferences.create(key='answer_length', scope='*', value='Kurz')
-        ids = await source()
-        assert await ex.claim(*ids, 1, recipient='mistral') is None
-        # A newer writer that rebinds a Mistral grant to another server keeps the new recipient.
-        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
-        moved = await settings.update_settings(on.version, recipient=server, use_preferences=True, suggest_preferences=True)
-        assert (moved.preferences_recipient, moved.suggestion_recipient) == (server, server)
-        assert (moved.use_preferences, moved.suggest_preferences) == (False, False)
-    asyncio.run(run())
-
-
-def test_a_custom_mistral_endpoint_never_shows_in_the_legacy_flags(pg_db):
-    custom = 'mistral:https://gateway.example.net'
-    async def run():
-        row = await settings.settings()
-        on = await settings.update_settings(row.version, recipient=custom, use_preferences=True, suggest_preferences=True)
-        assert (on.preferences_recipient, on.suggestion_recipient) == (custom, custom)
-        assert (on.use_preferences, on.suggest_preferences) == (False, False)
+        common = dict(title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, preference_recipient='mistral', **common)
+        assert context.preference_recipient == 'mistral'
+        async with get_session_maker()() as session:
+            session.add(ChatMessage(conversation_id=conversation.id, role='assistant', context_id=context.id, content='Gruß, Test'))
+            await session.commit()
+        for without in (False, True):
+            with pytest.raises(chat_context.RecipientChange):
+                await chat_context.resolve(conversation_id=conversation.id, preference_recipient=server,
+                                           without_preferences=without, **common)
+        _, same, _ = await chat_context.resolve(conversation_id=conversation.id, preference_recipient='mistral', **common)
+        assert same.preference_recipient == 'mistral'
+        # A turn without loaded preferences records no recipient and binds nothing.
+        _, plain, _ = await chat_context.resolve(conversation_id=None, preference_recipient=server, without_preferences=True, **common)
+        assert plain.preference_recipient is None
     asyncio.run(run())
 
 

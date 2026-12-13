@@ -107,13 +107,18 @@ settings show it (`recipient`: Mistral, or the model server's origin) in the tra
 and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
 (`preferences_recipient`, `suggestion_recipient`); these columns are the grants, `NULL` meaning off,
 and turning a switch off clears its recipient. The older booleans `use_preferences` and
-`suggest_preferences` in the table mirror only grants for the public Mistral API (`mistral`, never a
-custom `MISTRAL_BASE_URL`), so code from before the recipient columns (a rollback or a mixed-version
-rollout) never sends preferences or messages to another model server. A database trigger
-(`personalization_legacy_opt_out`) clears a recipient when an older writer turns its flag off and
-leaves the recipient as it was, so an opt-out made on an older instance ends the grant everywhere.
-The downgrade takes the preference lock `380038` before it revokes, so a turn resolving its
-context finishes first and is revoked too. An opt-in counts only while its recipient is still the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
+`suggest_preferences` stay false: code from before the recipient columns reads only them, with
+whatever endpoint it is configured for, so no grant shows there. A database trigger
+(`personalization_legacy_writer`) keeps them false and treats any write without the recipient-writer
+marker (`set_config('liam.preference_writer', 'recipient', true)`, set by `update_settings`) as an
+older writer whose intent cannot be told: it ends every grant and revokes the turns that loaded
+preferences, so an opt-out sent to an older replica during a rolling upgrade is honoured and an
+opt-in there asks again. A turn that loaded preferences records their recipient
+(`chat_context.preference_recipient`); a later turn of that conversation for another recipient
+answers 409 `conversation_recipient_change_requires_new`, even without preferences, because the
+history may carry them (a signed draft). The downgrade takes the preference lock `380038` before it
+revokes, so a turn resolving its context finishes first and is revoked too; an extraction claim ends
+its unlocked read before it waits for that lock. An opt-in counts only while its recipient is still the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
 preferences as off, extraction claims nothing, and `settings_get` reports that switch off with
 `use_needs_consent` / `suggest_needs_consent`, which the UI names one by one. Turning a switch on
 sends the `recipient.id` the browser showed; a different current recipient answers 409

@@ -26,27 +26,35 @@ def upgrade() -> None:
     # Every opt-in given before this revision was given in Studio, where the UI named Mistral.
     op.execute("UPDATE personalization_settings SET preferences_recipient = 'mistral' WHERE use_preferences")
     op.execute("UPDATE personalization_settings SET suggestion_recipient = 'mistral' WHERE suggest_preferences")
-    # During a rolling upgrade an older API still writes only the legacy flags. Its opt-out (a flag
-    # turned off with the recipient left as it was) must end the grant the newer code reads, so the
-    # database clears the recipient with it. A newer writer that rebinds a grant changes the
-    # recipient in the same UPDATE and is left alone.
+    # The code before this revision reads only the legacy flags, with whatever endpoint it is
+    # configured for, so they stay false from here on and no grant shows there.
+    op.execute("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false")
+    # During a rolling upgrade an older API may still write the row. Its intent cannot be read from
+    # the legacy flags (they are always false here), so any write without the recipient-writer marker
+    # (`set_config('liam.preference_writer', 'recipient', true)`, set by the newer accessor) ends
+    # every grant and the turns that loaded preferences: an opt-out made there is honoured, an opt-in
+    # made there asks again.
     op.execute("""
-        CREATE FUNCTION personalization_legacy_opt_out() RETURNS trigger LANGUAGE plpgsql AS $$
+        CREATE FUNCTION personalization_legacy_writer() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF OLD.use_preferences AND NOT NEW.use_preferences
-                    AND NEW.preferences_recipient IS NOT DISTINCT FROM OLD.preferences_recipient THEN
+            IF TG_OP = 'UPDATE' AND coalesce(current_setting('liam.preference_writer', true), '') <> 'recipient' THEN
+                IF OLD.preferences_recipient IS NOT NULL THEN
+                    UPDATE chat_context SET revoked = true
+                        WHERE preferences_enabled AND NOT revoked AND preference_revision_ids_json <> '[]';
+                END IF;
                 NEW.preferences_recipient := NULL;
-            END IF;
-            IF OLD.suggest_preferences AND NOT NEW.suggest_preferences
-                    AND NEW.suggestion_recipient IS NOT DISTINCT FROM OLD.suggestion_recipient THEN
                 NEW.suggestion_recipient := NULL;
+                NEW.suggestion_activation := NULL;
+                NEW.suggestion_activated_at := NULL;
             END IF;
+            NEW.use_preferences := false;
+            NEW.suggest_preferences := false;
             RETURN NEW;
         END
         $$
     """)
-    op.execute("CREATE TRIGGER personalization_legacy_opt_out BEFORE UPDATE ON personalization_settings "
-               "FOR EACH ROW EXECUTE FUNCTION personalization_legacy_opt_out()")
+    op.execute("CREATE TRIGGER personalization_legacy_writer BEFORE INSERT OR UPDATE ON personalization_settings "
+               "FOR EACH ROW EXECUTE FUNCTION personalization_legacy_writer()")
 
 
 def downgrade() -> None:
@@ -56,8 +64,8 @@ def downgrade() -> None:
     # preference use off does. The preference lock (as `user_preference.lock`) makes a turn that is
     # resolving its context finish first, so its context is revoked too.
     op.execute("SELECT pg_advisory_xact_lock(380038)")
-    op.execute("DROP TRIGGER personalization_legacy_opt_out ON personalization_settings")
-    op.execute("DROP FUNCTION personalization_legacy_opt_out()")
+    op.execute("DROP TRIGGER personalization_legacy_writer ON personalization_settings")
+    op.execute("DROP FUNCTION personalization_legacy_writer()")
     op.execute("UPDATE chat_context SET revoked = true WHERE preferences_enabled AND NOT revoked "
                "AND preference_revision_ids_json <> '[]'")
     op.execute("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false, "

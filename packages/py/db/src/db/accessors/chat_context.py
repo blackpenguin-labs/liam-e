@@ -38,6 +38,11 @@ class ScopeChange(Exception):
     pass
 
 
+class RecipientChange(Exception):
+    """An earlier turn of the conversation loaded preferences for another model recipient: its
+    history (a draft signed with a preference, say) must not be replayed to the current one."""
+
+
 class SkillNotFound(Exception):
     pass
 
@@ -233,6 +238,8 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                     or calendar_source.stored_feed_bindings(prior) != bindings
                     or json.loads(prior.task_scope_json) != task_scope):
                 raise ScopeChange
+            if json.loads(prior.preference_revision_ids_json) and prior.preference_recipient != preference_recipient:
+                raise RecipientChange
         conversation.account_scope_json = provenance
         snapshot = ChatContext(conversation_id=conversation.id, prompt_revision_id=selected,
                                prompt_hash=revision.content_hash if revision else None,
@@ -240,6 +247,7 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                                calendar_scope_json=json.dumps(calendar_ids), calendar_feed_bindings_json=json.dumps(bindings, sort_keys=True),
                                task_scope_json=json.dumps(task_scope),
                                preferences_enabled=enabled, preference_revision_ids_json=json.dumps(preference_ids),
+                               preference_recipient=preference_recipient if preference_ids else None,
                                skill_id=skill.id if skill else None,
                                skill_revision_id=skill_revision.id if skill_revision else None,
                                skill_hash=skill_revision.content_hash if skill_revision else None)

@@ -82,8 +82,10 @@ def test_long_input_is_not_sent(monkeypatch):
 
 @pytest.mark.parametrize('mode', ['timeout', 'model', 'json'])
 def test_failures_are_detached_and_never_persist(monkeypatch, mode):
-    client(monkeypatch, 'invalid')
+    complete = client(monkeypatch, 'invalid')
     monkeypatch.setattr(ex.records, 'claim', AsyncMock(return_value=('activation', CASES[0]['text'])))
+    # The grant check before sending must pass, so each case really reaches the model.
+    monkeypatch.setattr(ex.records, 'still_eligible', AsyncMock(return_value=True))
     store = AsyncMock()
     monkeypatch.setattr(ex.records, 'store', store)
     if mode != 'json':
@@ -102,6 +104,7 @@ def test_failures_are_detached_and_never_persist(monkeypatch, mode):
         await asyncio.gather(*ex._tasks)
         return answer
     assert asyncio.run(turn()) == 'answer'
+    complete.assert_awaited_once()
     store.assert_not_awaited()
 
 

@@ -352,6 +352,7 @@ for (const path of ['/', '/chat/c']) test(`invalid context names both account an
 for (const [code, action] of [
   ['preferences_unavailable', de.preferences.continueWithout],
   ['conversation_scope_change_requires_new', de.shell.newConversation],
+  ['conversation_recipient_change_requires_new', de.shell.newConversation],
 ] as const) test(`voice refusal ${code} offers the existing recovery action`, async () => {
   const originalSocket = globalThis.WebSocket
   let socket!: FakeSocket
@@ -483,6 +484,16 @@ test('account change in a conversation offers a new conversation instead of a re
   await waitFor(() => expect(router.state.location.pathname).toBe('/'))
   expect((await screen.findByPlaceholderText('Frag etwas zu deinen Mails …') as HTMLTextAreaElement).value).toBe('Meine Frage')
   expect(screen.queryByRole('button', { name: 'Alle Konten' })).toBeNull()
+})
+
+test('a conversation whose preferences went to another model provider offers a new conversation', async () => {
+  const { router } = setup('/chat/c', false, 'a')
+  globalThis.fetch = (() => Promise.resolve(new Response(JSON.stringify({ detail: { code: 'conversation_recipient_change_requires_new' } }), { status: 409 }))) as unknown as typeof fetch
+  await send()
+  const notice = (await screen.findByText(/Präferenzen genutzt, die für einen anderen Modellanbieter/)).closest('[role="alert"]') as HTMLElement
+  expect(within(notice).queryByRole('button', { name: 'Noch mal versuchen' })).toBeNull()
+  fireEvent.click(within(notice).getByRole('button', { name: 'Neue Unterhaltung' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/'))
 })
 
 test('in a conversation the other task choices say they need a new conversation', async () => {

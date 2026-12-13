@@ -51,6 +51,8 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
         raise refuse(404, 'calendar_reference_unavailable', 'Dieser Termin ist für den Chat nicht mehr verfügbar.') from None
     except chat_context.ContextUnavailable:
         raise refuse(404, 'context_unavailable', 'Die Unterhaltung oder Vorlage ist nicht verfügbar. Starte eine neue Unterhaltung.') from None
+    except chat_context.RecipientChange:
+        raise refuse(409, 'conversation_recipient_change_requires_new', 'Diese Unterhaltung hat Präferenzen genutzt, die für einen anderen Modellanbieter freigegeben waren. Starte eine neue Unterhaltung; der bisherige Verlauf bleibt erhalten.') from None
     except chat_context.ScopeChange:
         raise refuse(409, 'conversation_scope_change_requires_new', 'Für andere Konten, Kalender oder Aufgaben brauchst du eine neue Unterhaltung. Der bisherige Verlauf bleibt erhalten.') from None
     except StaleVersion:

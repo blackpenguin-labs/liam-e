@@ -361,32 +361,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             yield DeltaEvent(text=content)
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
-                            for call in tool_calls:
-                                index = getattr(call, 'index', None)
-                                explicit = isinstance(index, int)
-                                id = getattr(call, 'id', None)
-                                id = id if isinstance(id, str) and id not in ('', 'null') else ''
-                                # A known id or an explicit index names the call; only a fragment with neither
-                                # continues the last one. A new id or a new index starts a new call.
-                                item = next((known for known in calls if id and known['id'] == id), None)
-                                if item is None and explicit:
-                                    item = calls_by_index.get(index)
-                                    if item is not None and id and item['id'] and item['id'] != id: item = None
-                                if item is None and not id and not explicit and calls:
-                                    item = calls[-1]
-                                if item is None:
-                                    item = {'id':'', 'type':'function', 'function':{'name':'', 'arguments':''}}
-                                    calls.append(item)
-                                if explicit: calls_by_index[index] = item
-                                function = getattr(call, 'function', None)
-                                name = getattr(function, 'name', None)
-                                args = getattr(function, 'arguments', None)
-                                if id: item['id'] = id
-                                # OpenAI-compatible servers may stream a name in fragments; a server that resends
-                                # the whole name with each delta must not double it.
-                                if isinstance(name, str) and name and name != item['function']['name']: item['function']['name'] += name
-                                if isinstance(args, dict): args = json.dumps(args)
-                                if isinstance(args, str): item['function']['arguments'] += args
+                            merge_tool_call_fragments(calls, calls_by_index, tool_calls)
             except _ModelCallFailed as failure:
                 error = failure.__cause__
                 # Class and status only: the error text may quote the provider's answer.
@@ -507,3 +482,43 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         if all_text: await save(True)
         saved = True
         yield ErrorEvent(code='internal')
+
+
+def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
+    """Merge one delta's tool-call fragments into ``calls``.
+
+    A known id or an explicit index names the call; only a fragment with neither continues the last
+    one, and a new id or a new index starts a new call. An index counts as explicit only when the
+    provider sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set``
+    tells apart."""
+    for call in fragments:
+        index = getattr(call, 'index', None)
+        sent = getattr(call, 'model_fields_set', None)
+        explicit = isinstance(index, int) and (sent is None or 'index' in sent)
+        id = getattr(call, 'id', None)
+        id = id if isinstance(id, str) and id not in ('', 'null') else ''
+        item = next((known for known in calls if id and known['id'] == id), None)
+        if item is None and explicit:
+            item = calls_by_index.get(index)
+            if item is not None and id and item['id'] and item['id'] != id:
+                item = None
+        if item is None and not id and not explicit and calls:
+            item = calls[-1]
+        if item is None:
+            item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
+            calls.append(item)
+        if explicit:
+            calls_by_index[index] = item
+        function = getattr(call, 'function', None)
+        name = getattr(function, 'name', None)
+        args = getattr(function, 'arguments', None)
+        if id:
+            item['id'] = id
+        # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
+        # name with each delta must not double it.
+        if isinstance(name, str) and name and name != item['function']['name']:
+            item['function']['name'] += name
+        if isinstance(args, dict):
+            args = json.dumps(args)
+        if isinstance(args, str):
+            item['function']['arguments'] += args

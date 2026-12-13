@@ -1428,7 +1428,7 @@ def test_the_secrets_reader_follows_no_redirect(monkeypatch):
     class Redirect(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(302)
-            self.send_header('Location', f'http://127.0.0.1:{target.server_port}{self.path}')
+            self.send_header('Location', f'http://127.0.0.1:{target.server_port}/v1/users/me')  # a fixed path, never the request's
             self.end_headers()
         def log_message(self, *args):
             pass
@@ -1447,3 +1447,31 @@ def test_the_secrets_reader_follows_no_redirect(monkeypatch):
     finally:
         for server in (target, origin):
             server.shutdown(); server.server_close()
+
+
+# --- Review round 12 -----------------------------------------------------------------------------
+
+def test_a_mistral_sdk_continuation_without_index_joins_the_last_call():
+    """The SDK fills a missing index with 0; only an index the provider sent names a call."""
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    deltas = [
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": '}}],
+        [{'function': {'name': '', 'arguments': '["B"]}'}}],
+    ]
+    for delta in deltas:
+        fragments = [ToolCall.model_validate(fragment) for fragment in delta]
+        agent.merge_tool_call_fragments(calls, by_index, fragments)
+    assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', {'texts': ['A']}), ('call_b', {'texts': ['B']})]
+
+
+def test_mistral_sdk_calls_with_their_own_ids_stay_apart():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': {'texts': ['A']}}}),
+        ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': {'texts': ['B']}}}),
+    ])
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]

@@ -36,6 +36,10 @@ async def claim(conversation_id, message_id, version, recipient=None):
             PersonalizationSettings.owner_scope == OWNER_SCOPE))).scalar()
         if not enabled:
             return None
+        # End the read before taking the lock: holding the table's share lock while waiting for
+        # 380038 would deadlock with a writer (the downgrade) that takes 380038 first. The locked
+        # check below reads everything again.
+        await session.rollback()
         await preferences.lock(session)
         result = await eligible(session, conversation_id, message_id, recipient)
         if result is None or await session.get(PreferenceExtraction, (message_id, version)):

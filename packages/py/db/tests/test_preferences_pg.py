@@ -19,7 +19,7 @@ def test_revision_concurrency_and_account_removal(pg_db):
         await p.update_settings(1, recipient='mistral', use_preferences=True)
         with pytest.raises(p.StaleVersion):
             await p.update_settings(1, use_preferences=False)
-        assert (await p.update_settings(2, recipient='mistral', suggest_preferences=True)).suggest_preferences
+        assert (await p.update_settings(2, recipient='mistral', suggest_preferences=True)).suggestion_recipient == 'mistral'
         assert await a.delete_account(account.id)
         assert await p.list_preferences() == []
         old = (await r.get_revisions([row.revision_id]))[0]

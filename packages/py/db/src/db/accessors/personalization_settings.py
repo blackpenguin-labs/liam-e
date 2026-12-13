@@ -1,4 +1,5 @@
 """Sectioned personalization settings, serialized with preference resolution/mutations."""
+from sqlalchemy import text
 from db.engine import get_session_maker
 from db.models._common import new_id, utcnow
 from db.models.personalization_settings import PersonalizationSettings
@@ -24,11 +25,9 @@ async def settings():
         return row
 
 
-def legacy_grant(recipient: str | None) -> bool:
-    """Whether a grant for ``recipient`` may show in the legacy flags: only one for the public Mistral
-    API, which is where the code before the recipient binding sends. A custom ``MISTRAL_BASE_URL``
-    (``mistral:<origin>``) never shows there."""
-    return recipient == 'mistral'
+# Tells the database trigger ``personalization_legacy_writer`` (migration 41d0babf1b41) that this
+# transaction writes the recipient columns; any other writer is code from before them.
+RECIPIENT_WRITER = "SELECT set_config('liam.preference_writer', 'recipient', true)"
 
 
 async def update_settings(expected_version, *, recipient=None, **changes):
@@ -40,6 +39,7 @@ async def update_settings(expected_version, *, recipient=None, **changes):
         raise InvalidPreference
     async with get_session_maker()() as session:
         await lock(session)
+        await session.execute(text(RECIPIENT_WRITER))
         row = await settings_in_session(session)
         if row.version != expected_version:
             raise StaleVersion
@@ -52,16 +52,14 @@ async def update_settings(expected_version, *, recipient=None, **changes):
         if suggest is True and row.suggestion_recipient != recipient:
             row.suggestion_activation = new_id()
             row.suggestion_activated_at = utcnow()
-        # The grant is the recipient column. The legacy flags, which the code before the recipient
-        # binding reads alone and which always talks to Mistral, are set only for a Mistral grant, so
-        # an older worker still running during a rolling upgrade never acts on a grant for another
-        # model server.
+        # The grant is the recipient column. The legacy flags stay off: the code before the recipient
+        # binding reads only them, with whatever endpoint it is configured for, so no grant may show
+        # there (the database trigger enforces this too).
         if use is not None:
             row.preferences_recipient = recipient if use else None
-            row.use_preferences = use and legacy_grant(recipient)
         if suggest is not None:
             row.suggestion_recipient = recipient if suggest else None
-            row.suggest_preferences = suggest and legacy_grant(recipient)
+        row.use_preferences = row.suggest_preferences = False
         row.version += 1
         await session.commit()
         return row
