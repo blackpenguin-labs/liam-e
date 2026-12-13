@@ -2669,3 +2669,18 @@ async def test_parallel_calls_in_one_delta_still_run(store, server, monkeypatch)
         [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': '{}'}},
          {'index': 1, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
     assert events[-1].event == 'done' and sorted(ran) == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+# --- Review round 41 -----------------------------------------------------------------------------
+
+async def test_no_new_call_opens_while_an_earlier_call_has_no_name(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 'a', 'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'id': 'b', 'index': 0, 'function': {'arguments': '{}'}}],
+        [{'index': 0, 'function': {'name': 'search_messages'}}],
+        [{'function': {'name': 'list_accounts'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0

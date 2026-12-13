@@ -583,7 +583,7 @@ def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    One rule (no two entries of one delta share a call, and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
+    One rule (no new call opens while a call has no name, no two entries of one delta share a call, and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
     belong to exactly one call, or the round fails (``ChatProviderResponseError``, so the turn ends
     as ``model_unavailable`` before any tool runs). "Open" means arguments that are not yet one JSON
     object. An index counts only when the provider sent it: the Mistral SDK fills a missing
@@ -705,6 +705,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is None:
             # Arguments that came earlier without an id or name (by index, or anonymously) could be
             # this call's; it must bring its own before the round ends (``check_merged_round``).
+            if any(not known['function']['name'] for known in calls):
+                # A later name could belong to the nameless call or to this one.
+                fail()
             if calls_by_index.get(('anonymous',)):
                 # After arguments with no id, index or name, any later identity could have been
                 # theirs: no new call is opened in that round.
