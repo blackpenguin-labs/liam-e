@@ -346,6 +346,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             calls = []
             calls_by_index = {}
             round_text = ''
+            reasoning_details: list[dict] = []
             # This turn's own steps: an error here reaches the outer handler as `internal`.
             turn_tools = tools_for_context(ctx)
             if provider is None:
@@ -389,6 +390,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             all_text += content
                             round_text += content
                             yield DeltaEvent(text=content)
+                        add_reasoning_details(reasoning_details, getattr(delta, 'reasoning_details', None))
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
                             try:
@@ -463,7 +465,11 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 if entry.get('function', {}).get('name') == 'propose_preference':
                     entry['function']['arguments'] = '{}'
             await message_access.add_message(conversation_id=conversation.id, role='assistant', content='', tool_payload_json=json.dumps(persisted_payload), context_id=snapshot.id)
-            messages.append({'role':'assistant', 'content':round_text, 'tool_calls':payload})
+            sent_round = {'role':'assistant', 'content':round_text, 'tool_calls':payload}
+            if reasoning_details:
+                # OpenRouter's reasoning blocks (Gemini 3's signature) go back unchanged this turn only.
+                sent_round['reasoning_details'] = reasoning_details
+            messages.append(sent_round)
             for call in payload:
                 if not await chat_context.is_live(snapshot.id):
                     if all_text: await save(True)
@@ -525,6 +531,27 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         yield ErrorEvent(code='internal')
 
 
+def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
+    """Collect a delta's ``reasoning_details`` (OpenRouter's reasoning blocks, which carry Gemini 3's
+    encrypted signature) in order. A fragment with the same ``index`` and ``type`` as the last block
+    continues it: its text fields are appended, its other fields set."""
+    if not isinstance(fragments, list):
+        return
+    for fragment in fragments:
+        if not isinstance(fragment, dict):
+            continue
+        last = blocks[-1] if blocks else None
+        if (last is not None and 'index' in fragment and fragment.get('index') == last.get('index')
+                and fragment.get('type') == last.get('type')):
+            for key, value in fragment.items():
+                if key in ('text', 'summary', 'data', 'signature') and isinstance(value, str) and isinstance(last.get(key), str):
+                    last[key] += value
+                elif value is not None:
+                    last[key] = value
+        else:
+            blocks.append(dict(fragment))
+
+
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
@@ -538,8 +565,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     2. A known index names the call holding it. Without an id, that call must be the only open call
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete.
-    3. A new id or index attaches to the one call, from an earlier delta, that holds no index and
-       lacks every identifier the fragment brings (a name or arguments streamed before their identifiers) when
+    3. A new id without an index or arguments fails while an indexed call without an id could take
+       it (its late id or a new call). A new id or index attaches to the one call, from an earlier
+       delta, that holds no index and lacks every identifier the fragment brings (a name or arguments streamed before their identifiers) when
        no other call is open; with arguments that call must still be open. Otherwise it starts a
        new call once every call is complete, so a server that interleaves parallel calls is
        refused.
@@ -591,6 +619,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             elif open_calls:
                 fail()
         elif call_id or explicit:  # 3
+            if call_id and not explicit and not has_args and any(
+                    id(known) not in used and not known['id'] and index_of(known) is not None
+                    and (not has_name or known['function']['name'] in ('', name)) for known in calls):
+                # The late id of an indexed call or a new call without arguments: refused, never guessed.
+                fail()
             # A call that holds an index is reached only through that index, never by a late id.
             neither = [known for known in calls if id(known) not in used
                        and (not call_id or not known['id']) and index_of(known) is None

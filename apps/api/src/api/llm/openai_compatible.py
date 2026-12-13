@@ -393,4 +393,8 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
                 function=SimpleNamespace(name=function.get("name"), arguments=function.get("arguments")),
                 extra_content=extra if isinstance(extra, dict) else None,
             ))
-    return SimpleNamespace(content=content if isinstance(content, str) else None, tool_calls=tool_calls)
+    # OpenRouter streams reasoning blocks (Gemini 3's encrypted signature among them) that must go
+    # back unchanged with the tool round; the agent keeps them for the turn only.
+    details = delta.get("reasoning_details")
+    return SimpleNamespace(content=content if isinstance(content, str) else None, tool_calls=tool_calls,
+                           reasoning_details=details if isinstance(details, list) else None)

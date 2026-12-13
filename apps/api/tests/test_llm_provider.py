@@ -2360,3 +2360,46 @@ async def test_a_thought_signature_goes_back_with_its_call_in_the_same_turn(stor
     assert sent['extra_content'] == signature
     stored = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
     assert 'extra_content' not in json.loads(stored[0].tool_payload_json)[0]
+
+
+# --- Review round 30 -----------------------------------------------------------------------------
+
+async def test_a_late_id_beside_a_complete_indexed_call_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'id': 'a', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+SIGNATURE_BLOCK = {'type': 'reasoning.encrypted', 'id': 'callA1234', 'format': 'google-gemini-v1', 'index': 0,
+                   'data': 'synthetic-encrypted'}
+
+
+class SignatureGateway(FakeServer):
+    """A gateway that refuses a tool follow-up whose assistant round lacks the reasoning blocks."""
+
+    def handler(self, request):
+        body = json.loads(request.content)
+        rounds = [m for m in body['messages'] if m.get('role') == 'assistant' and m.get('tool_calls')]
+        if rounds and rounds[-1].get('reasoning_details') != [SIGNATURE_BLOCK]:
+            self.requests.append(request)
+            return httpx.Response(400, json={'error': {'message': PROVIDER_TEXT}})
+        return super().handler(request)
+
+
+async def test_openrouter_reasoning_blocks_go_back_with_the_tool_round(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    gateway = SignatureGateway()
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(gateway.handler))
+    first, rest = dict(SIGNATURE_BLOCK, data='synthetic-'), {'type': 'reasoning.encrypted', 'index': 0, 'data': 'encrypted'}
+    events, ran = await dispatched(monkeypatch, gateway, [
+        {'choices': [{'index': 0, 'delta': {'reasoning_details': [first]}}]},
+        {'choices': [{'index': 0, 'delta': {'reasoning_details': [rest], 'tool_calls': [{'index': 0, 'id': 'callA1234',
+            'type': 'function', 'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done' and ran == [('list_accounts', {})] and len(gateway.requests) == 2
+    assert not any('synthetic' in (row.tool_payload_json or '') + (row.content or '') for row in store.rows)
