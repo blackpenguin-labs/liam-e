@@ -1841,6 +1841,7 @@ def test_a_workspace_secret_added_later_is_found_without_a_restart(monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import parse_qs, urlsplit
+
     from env import _mistral_secrets
 
     secrets = {}
