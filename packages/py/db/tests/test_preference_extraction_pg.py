@@ -337,3 +337,86 @@ def test_a_legacy_flag_without_a_recipient_grants_nothing(pg_db):
         ids = await source()
         assert await ex.claim(*ids, 1, recipient='mistral') is None
     asyncio.run(run())
+
+
+def test_an_older_writers_opt_out_ends_the_grant(pg_db):
+    """An older API writes only the legacy flags: its opt-out must end the grant newer code reads."""
+    from sqlalchemy import text
+    server = 'openai_compatible:https://model.example.net'
+    async def run():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
+        async with get_session_maker()() as session:
+            await session.execute(text('UPDATE personalization_settings SET use_preferences = false, version = version + 1'))
+            await session.commit()
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient) == (None, 'mistral')
+        async with get_session_maker()() as session:
+            await session.execute(text('UPDATE personalization_settings SET suggest_preferences = false, '
+                                       'suggestion_activation = NULL, version = version + 1'))
+            await session.commit()
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient) == (None, None)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient='mistral') is None
+        # A newer writer that rebinds a Mistral grant to another server keeps the new recipient.
+        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
+        moved = await settings.update_settings(on.version, recipient=server, use_preferences=True, suggest_preferences=True)
+        assert (moved.preferences_recipient, moved.suggestion_recipient) == (server, server)
+        assert (moved.use_preferences, moved.suggest_preferences) == (False, False)
+    asyncio.run(run())
+
+
+def test_a_custom_mistral_endpoint_never_shows_in_the_legacy_flags(pg_db):
+    custom = 'mistral:https://gateway.example.net'
+    async def run():
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient=custom, use_preferences=True, suggest_preferences=True)
+        assert (on.preferences_recipient, on.suggestion_recipient) == (custom, custom)
+        assert (on.use_preferences, on.suggest_preferences) == (False, False)
+    asyncio.run(run())
+
+
+def test_the_downgrade_waits_for_a_turn_holding_the_preference_lock(pg_db):
+    """A turn resolving its context holds lock 380038; the downgrade's revocation must come after it."""
+    import threading
+    from pathlib import Path
+    import asyncpg
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.engine import make_url
+    import env.db
+    from db import engine
+
+    url = make_url(env.db.env.async_database_url).set(drivername='postgresql')
+    locked, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    async def hold():
+        connection = await asyncpg.connect(url.render_as_string(hide_password=False))
+        try:
+            async with connection.transaction():
+                await connection.execute('SELECT pg_advisory_xact_lock(380038)')
+                locked.set()
+                await asyncio.to_thread(release.wait, 30)
+        finally:
+            await connection.close()
+
+    holder = threading.Thread(target=lambda: asyncio.run(hold()))
+    holder.start()
+    assert locked.wait(30)
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    downgrade = threading.Thread(target=lambda: (command.downgrade(config, '058040c0667e'), done.set()))
+    downgrade.start()
+    try:
+        assert not done.wait(2)  # blocked behind the turn
+    finally:
+        release.set()
+        holder.join(30)
+    downgrade.join(60)
+    assert done.is_set()
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')

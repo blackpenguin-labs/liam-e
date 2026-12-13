@@ -1386,3 +1386,64 @@ def test_a_studio_worker_reads_the_key_with_its_service_account_token(monkeypatc
     monkeypatch.setenv('MISTRAL_SA_TOKEN_PATH', str(tmp_path / 'not-mounted'))
     assert env.llm._lookup() is None
     assert len(reads) == 1
+
+
+# --- Review round 11 -----------------------------------------------------------------------------
+
+async def test_a_fragment_without_id_or_index_continues_the_last_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers += [
+        [{'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": '}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'function': {'arguments': '["B"]}'}}]}}]},
+         finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    calls = server.bodies[1]['messages'][-3]['tool_calls']
+    assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', {'texts': ['A']}), ('call_b', {'texts': ['B']})]
+
+
+def test_the_secrets_reader_follows_no_redirect(monkeypatch):
+    """urllib would resend the bearer credential to the redirect target, even on another origin."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from env import _mistral_secrets
+
+    seen = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get('Authorization'))
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{}')
+        def log_message(self, *args):
+            pass
+
+    target = HTTPServer(('127.0.0.1', 0), Target)
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{target.server_port}{self.path}')
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+
+    origin = HTTPServer(('127.0.0.1', 0), Redirect)
+    for name in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (target, origin)]
+    for thread in threads:
+        thread.start()
+    try:
+        workspace = _mistral_secrets._Workspace(f'http://127.0.0.1:{origin.server_port}', 'test-only-sa-token')
+        assert workspace.read(['llm_api_key']) == {}
+        assert seen == []
+    finally:
+        for server in (target, origin):
+            server.shutdown(); server.server_close()

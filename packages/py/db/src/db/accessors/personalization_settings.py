@@ -25,8 +25,10 @@ async def settings():
 
 
 def legacy_grant(recipient: str | None) -> bool:
-    """Whether a grant for ``recipient`` may show in the legacy flags: only a Mistral one."""
-    return bool(recipient) and recipient.split(':', 1)[0] == 'mistral'
+    """Whether a grant for ``recipient`` may show in the legacy flags: only one for the public Mistral
+    API, which is where the code before the recipient binding sends. A custom ``MISTRAL_BASE_URL``
+    (``mistral:<origin>``) never shows there."""
+    return recipient == 'mistral'
 
 
 async def update_settings(expected_version, *, recipient=None, **changes):

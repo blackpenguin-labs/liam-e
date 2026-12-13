@@ -361,21 +361,23 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             yield DeltaEvent(text=content)
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
-                            for pos, call in enumerate(tool_calls):
+                            for call in tool_calls:
                                 index = getattr(call, 'index', None)
                                 explicit = isinstance(index, int)
-                                if not explicit: index = pos
                                 id = getattr(call, 'id', None)
                                 id = id if isinstance(id, str) and id not in ('', 'null') else ''
-                                item = calls_by_index.get(index)
-                                # A fragment without id or index continues the last call; a new explicit index
-                                # starts a new call even without an id.
-                                if not id and not explicit and item is None and calls:
+                                # A known id or an explicit index names the call; only a fragment with neither
+                                # continues the last one. A new id or a new index starts a new call.
+                                item = next((known for known in calls if id and known['id'] == id), None)
+                                if item is None and explicit:
+                                    item = calls_by_index.get(index)
+                                    if item is not None and id and item['id'] and item['id'] != id: item = None
+                                if item is None and not id and not explicit and calls:
                                     item = calls[-1]
-                                if item is None or (id and item['id'] and item['id'] != id):
+                                if item is None:
                                     item = {'id':'', 'type':'function', 'function':{'name':'', 'arguments':''}}
                                     calls.append(item)
-                                calls_by_index[index] = item
+                                if explicit: calls_by_index[index] = item
                                 function = getattr(call, 'function', None)
                                 name = getattr(function, 'name', None)
                                 args = getattr(function, 'arguments', None)

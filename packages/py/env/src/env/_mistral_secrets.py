@@ -19,7 +19,8 @@ raises :class:`WorkspaceSecretsForbiddenError`, since the settings it would fill
 
 The bootstrap reads ``os.environ`` directly rather than ``env.mistral``, which is itself a settings
 class built through this source. Requests use ``urllib`` so the ``env`` package stays a leaf; it
-honours ``HTTPS_PROXY``, ``NO_PROXY`` and ``SSL_CERT_FILE`` as the Mistral SDK clients do.
+honours ``HTTPS_PROXY``, ``NO_PROXY`` and ``SSL_CERT_FILE`` as the Mistral SDK clients do, and follows
+no redirect, so the credential never goes to another location.
 """
 
 import json
@@ -33,7 +34,7 @@ from itertools import batched
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pydantic import AliasChoices, AliasPath
 from pydantic.fields import FieldInfo
@@ -55,6 +56,14 @@ _FAILURES = (OSError, ValueError, KeyError, TypeError)
 def _env(name: str) -> str | None:
     value = os.environ.get(name, "").strip()
     return value or None
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuses every redirect: urllib would resend the bearer credential to the new location, even
+    on another origin. A redirect answer fails the request like any other HTTP error."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        return None
 
 
 class WorkspaceSecretsForbiddenError(RuntimeError):
@@ -93,7 +102,7 @@ class _Workspace:
     def _get(self, path: str, query: Mapping[str, str] | None = None) -> Any:
         url = f"{self._api_url}{path}" + (f"?{urlencode(query, safe=':,')}" if query else "")
         request = Request(url, headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"})
-        with urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
+        with build_opener(_NoRedirect).open(request, timeout=_TIMEOUT_SECONDS) as response:
             return json.load(response)
 
     def _list_names(self) -> frozenset[str]:
