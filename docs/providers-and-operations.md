@@ -162,18 +162,19 @@ fails. Before deploying such a release, strip the prefix in the app's database:
 The account then continues from its Graph delta link without the check.
 [Graph sync](../apps/api/src/api/mail/sync_graph.py), [Worker and sync](agents/worker-and-sync.md).
 
-**Upgrading or rolling back across the preference recipient binding.** Revisions `41d0babf1b41`,
-`38dd36890196`, `5d8865caf72b` and `a7ccf835debf` bind preference opt-ins and turns that loaded preferences to a model
-recipient. Code from before them cannot tell recipients apart, so do not run old and new replicas
-side by side: stop (drain) every older API and worker before the new release's pre-start runs the
-migrations (and so before it serves chat). Each of these revisions takes the preference lock
-`380038` before its first table change, so a turn that is still finishing waits instead of
-deadlocking. The
-database still guards a mixed window: the legacy flags stay false, and any settings write by older
-code ends every grant. Rolling back below `41d0babf1b41` turns both opt-ins off, revokes the turns
-that loaded preferences and makes their conversations impossible to continue (their history may
-carry preferences granted for another recipient); the owner opts in again and starts new
-conversations. [Preferences](agents/preferences.md).
+**Upgrading or rolling back across the preference recipient binding.** Revision `714a0719a474`
+binds preference opt-ins and turns that loaded preferences to a model recipient. Code from before
+it cannot tell recipients apart, so do not run old and new replicas side by side: stop (drain)
+every older API and worker before the new release's pre-start runs the migration (and so before it
+serves chat). The revision takes the preference lock `380038` before its first table change, so a
+turn that is still finishing waits instead of deadlocking. The database still guards a mixed
+window: the legacy flags stay false, and any settings write by older code ends every grant.
+Rolling back below it is supported but keeps no consent: it turns both opt-ins off, revokes the
+turns that loaded preferences and makes their conversations impossible to continue (their history
+may carry preferences granted for another recipient); after upgrading again the owner opts in
+again and starts new conversations. Databases migrated by an unreleased draft of this binding
+(revisions `41d0babf1b41`, `38dd36890196`, `5d8865caf72b`, `a7ccf835debf`) are refused by Alembic;
+recreate such a development database. [Preferences](agents/preferences.md).
 
 Studio provides the app and its API. Releasing operations as MCP tools is a separate step.
 The full OpenAPI also includes operations that perform actions. For HTTP connectors follow

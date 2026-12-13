@@ -528,7 +528,12 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                     raise ChatProviderResponseError("Ambiguous tool call fragment")
                 item = pending[0] if pending else None
         if item is None and not call_id and not explicit and calls and id(calls[-1]) not in used:
-            item = calls[-1]
+            # An anonymous fragment continues the last call while its arguments are incomplete (or
+            # when it brings nothing); after a finished call, a named or argument-bearing entry is a
+            # new call.
+            brings = getattr(getattr(call, 'function', None), 'name', None) or getattr(getattr(call, 'function', None), 'arguments', None)
+            if _incomplete(calls[-1]['function']['arguments']) or not brings:
+                item = calls[-1]
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)

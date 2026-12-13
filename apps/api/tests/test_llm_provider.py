@@ -1584,3 +1584,26 @@ async def test_two_complete_entries_of_one_delta_both_run(store, server, monkeyp
     assert events[-1].event == 'done'
     calls = server.bodies[1]['messages'][-3]['tool_calls']
     assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+
+
+# --- Review round 17 -----------------------------------------------------------------------------
+
+def test_complete_anonymous_calls_after_a_finished_call_stay_apart():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': '{"query": "A"}'}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}}),
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': '{"query": "C"}'}})])
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'query': 'A'}, {'query': 'B'}, {'query': 'C'}]
+
+
+def test_an_anonymous_fragment_still_continues_an_incomplete_call():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': '{"query": '}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': '', 'arguments': '"A"}'}})])
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'query': 'A'}]

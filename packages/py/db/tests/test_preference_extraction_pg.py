@@ -434,98 +434,6 @@ def test_the_downgrade_waits_for_a_turn_holding_the_preference_lock(pg_db):
     command.upgrade(config, 'heads')
 
 
-def test_a_database_stamped_by_an_earlier_draft_reaches_the_same_state(pg_db):
-    """An earlier draft of 41d0babf1b41 installed `personalization_legacy_opt_out` and labelled turns
-    `mistral`; the successor revision removes both and installs the writer trigger."""
-    from pathlib import Path
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import text
-    from db import engine
-    project = Path(__file__).resolve().parents[1]
-    config = Config(str(project / 'alembic.ini'))
-    config.set_main_option('script_location', str(project / 'src/db/migrations'))
-    asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '38dd36890196')
-
-    async def stamp_draft():
-        async with engine.get_session_maker()() as session:
-            await session.execute(text("CREATE FUNCTION personalization_legacy_opt_out() RETURNS trigger LANGUAGE plpgsql "
-                                       "AS $$ BEGIN RETURN NEW; END $$"))
-            await session.execute(text("CREATE TRIGGER personalization_legacy_opt_out BEFORE UPDATE ON personalization_settings "
-                                       "FOR EACH ROW EXECUTE FUNCTION personalization_legacy_opt_out()"))
-            await session.execute(text("INSERT INTO personalization_settings (owner_scope, use_preferences, suggest_preferences, version) "
-                                       "VALUES ('installation', true, true, 1) ON CONFLICT (owner_scope) DO UPDATE "
-                                       "SET use_preferences = true, suggest_preferences = true"))
-            await session.commit()
-        _, context, _ = await __import__('db.accessors.chat_context', fromlist=['resolve']).resolve(
-            conversation_id=None, title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
-        _, recorded, _ = await __import__('db.accessors.chat_context', fromlist=['resolve']).resolve(
-            conversation_id=None, title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
-        async with engine.get_session_maker()() as session:
-            await session.execute(text("UPDATE chat_context SET preference_recipient = 'mistral', "
-                                       "preference_revision_ids_json = '[\"r1\"]' WHERE id = :id"), {'id': context.id})
-            await session.execute(text("UPDATE chat_context SET preference_recipient = :server, "
-                                       "preference_revision_ids_json = '[\"r1\"]' WHERE id = :id"), {'id': recorded.id, 'server': SERVER})
-            await session.commit()
-        return context.id, recorded.id
-
-    context_id, origin_id = asyncio.run(stamp_draft())
-    asyncio.run(engine.dispose_engine())
-    command.upgrade(config, 'heads')
-
-    async def verify():
-        async with engine.get_session_maker()() as session:
-            triggers = set((await session.execute(text(
-                "SELECT tgname FROM pg_trigger WHERE tgrelid = 'personalization_settings'::regclass AND NOT tgisinternal"))).scalars())
-            assert triggers == {'personalization_legacy_writer'}
-            flags = (await session.execute(text('SELECT use_preferences, suggest_preferences FROM personalization_settings'))).one()
-            assert tuple(flags) == (False, False)
-            labels = dict((await session.execute(text('SELECT id, preference_recipient FROM chat_context'))).all())
-            # The ambiguous `mistral` label becomes unknown; a recipient a turn recorded itself stays.
-            assert labels[context_id] is None and labels[origin_id] == SERVER
-    asyncio.run(verify())
-    asyncio.run(engine.dispose_engine())
-
-
-def test_a_rollback_to_the_opt_in_binding_cannot_continue_preference_history(pg_db):
-    """Stopping exactly at 41d0babf1b41 drops the per-turn recipient: those conversations must not
-    be continued by code that would replay them to any recipient."""
-    from pathlib import Path
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import text
-    from db import engine
-    from db.accessors import chat_context
-
-    async def seed():
-        row = await settings.settings()
-        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True)
-        await preferences.create(key='answer_length', scope='*', value='Kurz')
-        _, used, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
-                                                account_id=None, app_prompt_version='test', preference_recipient=SERVER)
-        _, plain, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
-                                                 account_id=None, app_prompt_version='test', preference_recipient=SERVER,
-                                                 without_preferences=True)
-        assert used.preference_revision_ids_json != '[]' and plain.preference_revision_ids_json == '[]'
-        return used.id, plain.id
-
-    used_id, plain_id = asyncio.run(seed())
-    project = Path(__file__).resolve().parents[1]
-    config = Config(str(project / 'alembic.ini'))
-    config.set_main_option('script_location', str(project / 'src/db/migrations'))
-    asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '41d0babf1b41')
-
-    async def verify():
-        async with engine.get_session_maker()() as session:
-            scopes = dict((await session.execute(text('SELECT id, mail_scope_version FROM chat_context'))).all())
-            assert scopes[used_id] is None and scopes[plain_id] is not None
-    asyncio.run(verify())
-    asyncio.run(engine.dispose_engine())
-    command.upgrade(config, 'heads')
-
-
 def test_a_conversation_with_the_same_recipient_continues_after_the_upgrade(pg_db):
     from db.accessors import chat_context
     async def run():
@@ -542,55 +450,6 @@ def test_a_conversation_with_the_same_recipient_continues_after_the_upgrade(pg_d
     asyncio.run(run())
 
 
-def test_an_opt_out_kept_by_an_earlier_draft_does_not_come_back(pg_db):
-    """An earlier draft cleared only the flag when a switch was turned off and kept the recipient
-    (and the suggestion activation). The successor revision must not read that as a grant."""
-    from pathlib import Path
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import text
-    from db import engine
-    from db.accessors import chat_context
-
-    async def seed():
-        row = await settings.settings()
-        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True, suggest_preferences=True)
-        await preferences.create(key='answer_length', scope='*', value='Kurz')
-        _, used, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
-                                                account_id=None, app_prompt_version='test', preference_recipient=SERVER)
-        return used.id
-
-    used_id = asyncio.run(seed())
-    project = Path(__file__).resolve().parents[1]
-    config = Config(str(project / 'alembic.ini'))
-    config.set_main_option('script_location', str(project / 'src/db/migrations'))
-    asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '38dd36890196')
-
-    async def draft_state():
-        # As the draft left it: the switches turned off by clearing only the flags.
-        async with engine.get_session_maker()() as session:
-            await session.execute(text("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false, "
-                                       "preferences_recipient = :server, suggestion_recipient = :server, "
-                                       "suggestion_activation = 'test-only-activation'"), {'server': SERVER})
-            await session.execute(text("UPDATE chat_context SET revoked = false WHERE id = :id"), {'id': used_id})
-            await session.commit()
-    asyncio.run(draft_state())
-    asyncio.run(engine.dispose_engine())
-    command.upgrade(config, 'heads')
-
-    async def verify():
-        row = await settings.settings()
-        assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
-        async with get_session_maker()() as session:
-            assert (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': used_id})).scalar_one()
-            assert await preferences.resolve_in_session(session, None, recipient=SERVER) == (False, [])
-        ids = await source()
-        assert await ex.claim(*ids, 1, recipient=SERVER) is None
-    asyncio.run(verify())
-    asyncio.run(engine.dispose_engine())
-
-
 def _alembic():
     from pathlib import Path
     from alembic.config import Config
@@ -600,85 +459,39 @@ def _alembic():
     return config
 
 
-def _grant_and_load():
-    from db.accessors import chat_context
-    async def run():
+def test_a_down_up_cycle_asks_for_consent_again(pg_db):
+    """The code below the binding cannot tell recipients apart, so a downgrade ends every grant and
+    the upgrade back does not revive one."""
+    from alembic import command
+    from db import engine
+    async def grant():
         row = await settings.settings()
         await settings.update_settings(row.version, recipient=SERVER, use_preferences=True, suggest_preferences=True)
-        await preferences.create(key='answer_length', scope='*', value='Kurz')
-        _, used, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
-                                                account_id=None, app_prompt_version='test', preference_recipient=SERVER)
-        return used.id
-    return asyncio.run(run())
-
-
-def _grants():
-    async def run():
-        row = await settings.settings()
-        return row.preferences_recipient, row.suggestion_recipient
-    return asyncio.run(run())
-
-
-def test_a_database_stamped_without_reconciliation_asks_for_fresh_consent(pg_db):
-    """A database at 5d8865caf72b from a draft that forced the flags off without reconciling cannot
-    tell an active grant from one kept after an opt-out: the successor ends every grant."""
-    from alembic import command
-    from sqlalchemy import text
-    from db import engine
-    used_id = _grant_and_load()
+    asyncio.run(grant())
     config = _alembic()
     asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '5d8865caf72b')  # the successor's downgrade changes nothing: the draft's stamp
+    command.downgrade(config, '058040c0667e')
     command.upgrade(config, 'heads')
     async def verify():
         row = await settings.settings()
         assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
-        async with get_session_maker()() as session:
-            assert (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': used_id})).scalar_one()
     asyncio.run(verify())
     asyncio.run(engine.dispose_engine())
 
 
-@pytest.mark.parametrize('withdraw', [False, True])
-def test_a_down_up_cycle_keeps_an_active_grant_and_honours_a_withdrawal(pg_db, withdraw):
+@pytest.mark.parametrize('draft', ['41d0babf1b41', '38dd36890196', '5d8865caf72b', 'a7ccf835debf'])
+def test_a_database_stamped_by_an_unmerged_draft_is_refused(pg_db, draft):
+    """Drafts of this binding were never released; a database stamped by one stops the migration
+    instead of being carried forward with grants it cannot vouch for."""
     from alembic import command
+    from alembic.util.exc import CommandError
     from sqlalchemy import text
     from db import engine
-    _grant_and_load()
-    config = _alembic()
-    asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '38dd36890196')
-    if withdraw:
-        async def turn_off():  # as the code at that revision turns a switch off
-            async with engine.get_session_maker()() as session:
-                await session.execute(text('UPDATE personalization_settings SET use_preferences = false, preferences_recipient = NULL, '
-                                           'suggest_preferences = false, suggestion_recipient = NULL, version = version + 1'))
-                await session.commit()
-        asyncio.run(turn_off())
-    asyncio.run(engine.dispose_engine())
-    command.upgrade(config, 'heads')
-    assert _grants() == ((None, None) if withdraw else (SERVER, SERVER))
-    asyncio.run(engine.dispose_engine())
-
-
-def test_a_same_named_trigger_elsewhere_does_not_skip_reconciliation(pg_db):
-    from alembic import command
-    from sqlalchemy import text
-    from db import engine
-    _grant_and_load()
-    config = _alembic()
-    asyncio.run(engine.dispose_engine())
-    command.downgrade(config, '38dd36890196')
-    async def draft_state():
+    async def stamp():
         async with engine.get_session_maker()() as session:
-            await session.execute(text("CREATE FUNCTION test_only_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"))
-            await session.execute(text("CREATE TRIGGER personalization_legacy_writer BEFORE UPDATE ON chat_context "
-                                       "FOR EACH ROW EXECUTE FUNCTION test_only_noop()"))
-            # An opt-out the earlier draft recorded by clearing only the flags.
-            await session.execute(text('UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false'))
+            await session.execute(text('UPDATE alembic_version SET version_num = :draft'), {'draft': draft})
             await session.commit()
-    asyncio.run(draft_state())
+    asyncio.run(stamp())
     asyncio.run(engine.dispose_engine())
-    command.upgrade(config, 'heads')
-    assert _grants() == (None, None)
-    asyncio.run(engine.dispose_engine())
+    with pytest.raises(CommandError):
+        command.upgrade(_alembic(), 'heads')

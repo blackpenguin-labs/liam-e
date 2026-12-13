@@ -25,7 +25,7 @@ async def settings():
         return row
 
 
-# Tells the database trigger ``personalization_legacy_writer`` (migration 41d0babf1b41) that this
+# Tells the database trigger ``personalization_legacy_writer`` (migration 714a0719a474) that this
 # transaction writes the recipient columns; any other writer is code from before them.
 RECIPIENT_WRITER = "SELECT set_config('liam.preference_writer', 'recipient', true)"
 

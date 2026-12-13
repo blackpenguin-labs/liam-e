@@ -7,7 +7,7 @@ recipient is still the configured one; a changed recipient needs the opt-in turn
 The recipient columns are the grants (None = off). ``use_preferences`` and ``suggest_preferences``
 are legacy flags that stay false: the code before the recipient binding reads them alone, with
 whatever endpoint it is configured for. A database trigger keeps them false and ends every grant
-when such older code writes the row during a rolling upgrade (migration 41d0babf1b41).
+when such older code writes the row during a rolling upgrade (migration 714a0719a474).
 """
 from datetime import datetime
 from db.models._common import utc_datetime_column
