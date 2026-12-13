@@ -22,6 +22,29 @@ def upgrade() -> None:
     # them is brought to the same state as a fresh one.
     op.execute("DROP TRIGGER IF EXISTS personalization_legacy_opt_out ON personalization_settings")
     op.execute("DROP FUNCTION IF EXISTS personalization_legacy_opt_out()")
+    # Earlier drafts kept a recipient when a switch was turned off (only the flag was cleared). Where
+    # the flags still carry meaning (no writer trigger yet), a recipient whose flag is off cannot be
+    # told from a withdrawn grant: it is cleared, with the suggestion activation, and the turns that
+    # loaded preferences end. The owner opts in again.
+    op.execute("""
+        DO $$
+        DECLARE cleared integer;
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'personalization_legacy_writer') THEN
+                UPDATE personalization_settings SET preferences_recipient = NULL
+                    WHERE NOT use_preferences AND preferences_recipient IS NOT NULL;
+                GET DIAGNOSTICS cleared = ROW_COUNT;
+                IF cleared > 0 THEN
+                    UPDATE chat_context SET revoked = true
+                        WHERE preferences_enabled AND NOT revoked AND preference_revision_ids_json <> '[]';
+                END IF;
+                UPDATE personalization_settings SET suggestion_recipient = NULL, suggestion_activation = NULL,
+                    suggestion_activated_at = NULL
+                    WHERE NOT suggest_preferences AND suggestion_recipient IS NOT NULL;
+            END IF;
+        END
+        $$
+    """)
     op.execute("DROP TRIGGER IF EXISTS personalization_legacy_writer ON personalization_settings")
     # The earlier draft's backfill wrote the literal `mistral` for turns it could not prove; those
     # labels become unknown. Recipients recorded by a turn itself name an origin and stay.

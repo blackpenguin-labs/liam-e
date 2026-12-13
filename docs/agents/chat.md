@@ -100,7 +100,8 @@ repeats the whole name does not double it. Fragments merge in `agent.merge_tool_
 known id or an explicit index names the call; only a fragment with neither continues the last call,
 and a new id or a new index starts a new call. An index counts only when sent (the Mistral SDK fills
 a missing one with 0; `model_fields_set` tells them apart). A first explicit index without an id
-binds to the one call that has none yet; with several such calls the round fails as
+binds to the one call from an earlier delta that has none yet and whose arguments are incomplete
+(entries of one delta never merge); with several such calls the round fails as
 `model_unavailable` instead of guessing. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)

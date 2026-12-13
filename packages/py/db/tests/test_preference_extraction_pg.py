@@ -540,3 +540,52 @@ def test_a_conversation_with_the_same_recipient_continues_after_the_upgrade(pg_d
         _, again, _ = await chat_context.resolve(conversation_id=conversation.id, preference_recipient=SERVER, **common)
         assert again.preference_recipient == SERVER
     asyncio.run(run())
+
+
+def test_an_opt_out_kept_by_an_earlier_draft_does_not_come_back(pg_db):
+    """An earlier draft cleared only the flag when a switch was turned off and kept the recipient
+    (and the suggestion activation). The successor revision must not read that as a grant."""
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from db import engine
+    from db.accessors import chat_context
+
+    async def seed():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True, suggest_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, used, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                account_id=None, app_prompt_version='test', preference_recipient=SERVER)
+        return used.id
+
+    used_id = asyncio.run(seed())
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '38dd36890196')
+
+    async def draft_state():
+        # As the draft left it: the switches turned off by clearing only the flags.
+        async with engine.get_session_maker()() as session:
+            await session.execute(text("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false, "
+                                       "preferences_recipient = :server, suggestion_recipient = :server, "
+                                       "suggestion_activation = 'test-only-activation'"), {'server': SERVER})
+            await session.execute(text("UPDATE chat_context SET revoked = false WHERE id = :id"), {'id': used_id})
+            await session.commit()
+    asyncio.run(draft_state())
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')
+
+    async def verify():
+        row = await settings.settings()
+        assert (row.preferences_recipient, row.suggestion_recipient, row.suggestion_activation) == (None, None, None)
+        async with get_session_maker()() as session:
+            assert (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': used_id})).scalar_one()
+            assert await preferences.resolve_in_session(session, None, recipient=SERVER) == (False, [])
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient=SERVER) is None
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())

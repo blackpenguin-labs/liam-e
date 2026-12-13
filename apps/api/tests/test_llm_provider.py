@@ -1527,3 +1527,18 @@ def test_complete_calls_in_one_delta_stay_apart():
         ToolCall.model_validate({'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}})])
     assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
     assert calls[0]['id'] == 'call_a'
+
+
+
+# --- Review round 15 -----------------------------------------------------------------------------
+
+def test_a_new_index_in_the_same_delta_never_takes_over_an_open_call():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
+        ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'index': 0, 'function': {'name': '', 'arguments': '{"query": "A"}'}})])
+    assert [(call['id'], call['function']['name'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', 'search_messages', {'query': 'A'}), ('', 'search_messages', {'query': 'B'})]

@@ -502,9 +502,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     A known id or an explicit index names the call, and a new id or a new index starts a new call. A
     fragment with neither continues the last call. An index counts as explicit only when the provider
     sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set`` tells apart.
-    A first explicit index without an id binds to the one call that has no index yet and whose
-    arguments are still incomplete; with several such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
+    A first explicit index without an id binds to the one call from an earlier delta that has no
+    index yet and whose arguments are still incomplete; with several such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
     land on the wrong call."""
+    fresh = []  # calls opened by this delta: separate entries of one delta never merge
     for call in fragments:
         index = getattr(call, 'index', None)
         sent = getattr(call, 'model_fields_set', None)
@@ -519,7 +520,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             elif item is None and not call_id:
                 # Only a call without an index whose arguments are still incomplete can continue.
                 bound = [id(known) for known in calls_by_index.values()]
-                pending = [known for known in calls if id(known) not in bound and _incomplete(known['function']['arguments'])]
+                pending = [known for known in calls if id(known) not in bound and id(known) not in fresh
+                           and _incomplete(known['function']['arguments'])]
                 if len(pending) > 1:
                     raise ChatProviderResponseError("Ambiguous tool call fragment")
                 item = pending[0] if pending else None
@@ -528,6 +530,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
+            fresh.append(id(item))
         if explicit:
             calls_by_index[index] = item
         function = getattr(call, 'function', None)

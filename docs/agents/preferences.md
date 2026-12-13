@@ -109,7 +109,8 @@ and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores
 and turning a switch off clears its recipient. The older booleans `use_preferences` and
 `suggest_preferences` stay false: code from before the recipient columns reads only them, with
 whatever endpoint it is configured for, so no grant shows there. A database trigger
-(`personalization_legacy_writer`, revision `5d8865caf72b`) keeps them false and treats any write without the recipient-writer
+(`personalization_legacy_writer`, revision `5d8865caf72b`; before installing it, that revision clears
+a recipient whose flag is off, since earlier drafts kept it on opt-out) keeps them false and treats any write without the recipient-writer
 marker (`set_config('liam.preference_writer', 'recipient', true)`, set by `update_settings`) as an
 older writer whose intent cannot be told: it ends every grant and revokes the turns that loaded
 preferences, so an opt-out sent to an older replica during a rolling upgrade is honoured and an
