@@ -2010,14 +2010,20 @@ def ToolCallFragment(index, call_id, name, arguments):
 
 # --- Review round 21 -----------------------------------------------------------------------------
 
-async def test_an_index_only_fragment_for_a_reused_index_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('deltas', [
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+     [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+     [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]],
+    # The second call and the index-only fragment in one delta.
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+     [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': ''}},
+      {'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]],
+])
+async def test_an_index_only_fragment_for_a_reused_index_runs_no_tool(store, server, monkeypatch, deltas):  # noqa: F811
     forbid_mistral(monkeypatch)
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
     monkeypatch.setattr(agent, 'execute_tool', tool)
-    server.answers.append(stream_answer(
-        [{'index': 0, 'id': 'a', 'function': {'name': 'search_messages', 'arguments': ''}}],
-        [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': ''}}],
-        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]))
+    server.answers.append(stream_answer(*deltas))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
     assert tool.call_count == 0

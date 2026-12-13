@@ -538,7 +538,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     more than one call is open, it needs the full name of exactly one of them, otherwise the round
     fails. Any argument value, ``{}`` included, counts as supplied.
     An index-only fragment for an index that more than one open call has held (a server reusing
-    index 0) fails the round. Implicit matching never picks a call this delta already opened or
+    index 0) fails the round, even when one of them opened in the same delta. Implicit matching never picks a call this delta already opened or
     matched.
     ``check_tool_round`` validates the assembled round before any tool runs."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
@@ -561,8 +561,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             by_index = None  # a server that reuses an index for a new call id
         if by_id is None and by_index is not None and not call_id:
             # An index-only continuation: every open call ever bound to this index could own it.
+            # A call this delta opened counts as well: which of them the server meant is unknown.
             owners = [known for known in calls_by_index.get(('all', index), [])
-                      if id(known) not in used and _incomplete(known['function']['arguments'])]
+                      if _incomplete(known['function']['arguments'])]
             if len(owners) > 1:
                 raise ChatProviderResponseError("Ambiguous tool call fragment")
         item = by_id or by_index

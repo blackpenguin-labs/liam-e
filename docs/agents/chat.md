@@ -110,7 +110,8 @@ repeats the whole name does not double it. Fragments merge in `agent.merge_tool_
 known id or an explicit index names the call (an id and an index naming different calls fail the
 round); a new id or index first binds to the one open call that lacks it and has no other name (a
 name streamed before its identifiers), and several such calls fail the round, as does an
-index-only fragment for an index that more than one open call has held (a server reusing index 0). Only a fragment with neither continues the call matched
+index-only fragment for an index that more than one open call has held (a server reusing index 0),
+even when one of them opened in the same delta. Only a fragment with neither continues the call matched
 most recently across deltas (not merely the last one created), and a new id or a new index starts a
 new call. Any argument value, `{}` included, counts as supplied; an anonymous name fragment still
 joins a call that has arguments but no name yet. While more than one call is open, an anonymous
