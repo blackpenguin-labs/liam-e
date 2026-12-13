@@ -2632,3 +2632,17 @@ async def test_streamed_parallel_calls_with_index_continuations_still_run(store,
         [{'index': 1, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': ''}}],
         [{'index': 1, 'function': {'arguments': '{"query": "invoice"}'}}]))
     assert events[-1].event == 'done' and ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+# --- Review round 39 -----------------------------------------------------------------------------
+
+async def test_two_entries_of_one_delta_never_share_a_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 'a'}],
+        [{'function': {'name': 'list_accounts'}}, {'id': 'a', 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'id': 'b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}, {'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
