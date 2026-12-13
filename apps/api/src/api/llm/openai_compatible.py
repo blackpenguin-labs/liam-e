@@ -128,9 +128,21 @@ class OpenAICompatibleProvider:
         body["stream"] = True
         finish_reason = None
         headers = await self._headers()
-        with _quiet_transport():
-            async for delta in self._stream(body, headers):
+        # The suppression wraps each read and the close, never a yield: the consumer may resume the
+        # stream from another task (the chat route reads each event in its own task), where a
+        # context variable set across a yield would not hold.
+        inner = self._stream(body, headers)
+        try:
+            while True:
+                with _quiet_transport():
+                    try:
+                        delta = await anext(inner)
+                    except StopAsyncIteration:
+                        return
                 yield delta
+        finally:
+            with _quiet_transport():
+                await inner.aclose()
 
     async def _stream(self, body: dict[str, Any], headers: dict[str, str]):
         finish_reason = None
@@ -153,7 +165,7 @@ class OpenAICompatibleProvider:
                     finish_reason = choice.get("finish_reason") or None
                     if finish_reason is not None and finish_reason not in SUCCESSFUL_FINISH_REASONS:
                         raise ChatProviderResponseError("Stream finished unsuccessfully")
-                    delta = _delta(choice)
+                    delta = _delta(choice, finished=finish_reason is not None)
                     if delta is not None:
                         yield delta
         raise ChatProviderResponseError("Stream ended before [DONE]")
@@ -276,12 +288,21 @@ def _stream_choice(data: str) -> dict[str, Any] | None:
     return choices[0]
 
 
-def _delta(choice: dict[str, Any]) -> SimpleNamespace | None:
-    """A choice's delta in the shape the agent reads, or None when the choice carries none."""
+def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
+    """A choice's delta in the shape the agent reads, or None when a finishing choice carries none.
+
+    A choice without a usable delta before the finish reason fails the stream: skipping it could
+    save a partial answer as complete. A refusal (``delta.refusal``) is shown as answer text, so a
+    refused request never ends as an empty completed answer."""
     delta = choice.get("delta")
-    if not isinstance(delta, dict):
+    if delta is None and finished:
         return None
+    if not isinstance(delta, dict):
+        raise ChatProviderResponseError("Unreadable stream chunk")
     content = delta.get("content")
+    refusal = delta.get("refusal")
+    if isinstance(refusal, str) and refusal:
+        content = (content if isinstance(content, str) else "") + refusal
     calls = delta.get("tool_calls")
     tool_calls = None
     if isinstance(calls, list):

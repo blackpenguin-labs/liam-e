@@ -173,15 +173,6 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='context_revoked')
             return
     model = conversation.model or app_chat_model()
-    if provider_name() == 'openai_compatible':
-        configured = configured_chat_models()
-        # A conversation pinned to a model outside LLM_CHAT_MODELS (removed since, or never listed
-        # because the list is empty) sends nothing; the operator's own default (MAIL_CHAT_MODEL, or
-        # the first listed model) stays usable even outside the list.
-        if model not in configured and model != app_chat_model():
-            logger.warning('Chat model not configured')
-            yield ErrorEvent(code='model_unknown')
-            return
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -219,6 +210,16 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             voice_metrics.resolved_model = resolved_model if resolved_model in models_catalog.PUBLISHED_RATES else None
             voice_metrics.model_source = ('catalog_timeout' if timed_out else 'unresolved' if resolved_model is None or (voice_model != 'chat' and not selected)
                                           else 'selected' if selected else 'chat')
+    # Checked on the final model, after a voice turn's own model choice.
+    if provider_name() == 'openai_compatible':
+        configured = configured_chat_models()
+        # A conversation pinned to a model outside LLM_CHAT_MODELS (removed since, or never listed
+        # because the list is empty) sends nothing; the operator's own default (MAIL_CHAT_MODEL, or
+        # the first listed model) stays usable even outside the list.
+        if model not in configured and model != app_chat_model():
+            logger.warning('Chat model not configured')
+            yield ErrorEvent(code='model_unknown')
+            return
     user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
     all_text = ''
     mails, suggestions, calendars = [], [], []

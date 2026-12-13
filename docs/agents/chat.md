@@ -51,7 +51,8 @@ fixed `LLMConfigurationError` before any request, so the transport never logs it
 request on a grant only after `provider.prepare()` has resolved the credentials: the agent and
 insights call it before their last `chat_context.is_live()` check, extraction re-checks its claim
 after it, so no slow lookup sits between the check and the request. httpx and httpcore records
-(request and response headers) are dropped while a model request runs. The Mistral chat client
+(request and response headers) are dropped during each read and the close of a model request, never
+across a `yield`, so the suppression holds when the chat route resumes the stream from another task. The Mistral chat client
 follows no redirects: a 307 or 308 would resend the body to another origin. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
 loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
 `LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
@@ -77,10 +78,13 @@ models are ordinary selectable choices (group `general`) in the chat and setting
 outside the list (`MAIL_CHAT_MODEL` set to another model) is listed as `unlisted` with `is_default`,
 so the pickers show it as a disabled, checked row and no request accepts it. A conversation pinned
 to a model not in `LLM_CHAT_MODELS` (removed since, or any model while the list is empty), other
-than that operator default, ends its turn with `model_unknown` before any request. The stream parser
+than that operator default, ends its turn with `model_unknown` before any request; a voice turn is
+checked on its final model, after its own voice model choice. The stream parser
 joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF and drops one leading
 byte order mark. A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
-any other malformed `choices` fails the stream. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+any other malformed `choices` fails the stream, and so does a choice without an object `delta`
+before the finish reason. A streamed `delta.refusal` is shown as answer text, never saved as an
+empty completed answer. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)

@@ -98,7 +98,8 @@ the UI explains that selected new messages go to the model recipient and do not 
 app database.
 
 **Recipient-bound consent.** `api.llm.model_recipient()` names who receives model requests:
-`mistral`, `mistral:<origin>` when `MISTRAL_BASE_URL` points anywhere but `https://api.mistral.ai`,
+`mistral`, `mistral:<origin>` when `MISTRAL_BASE_URL` points anywhere but `https://api.mistral.ai` (`mistral:`
+when it holds whitespace or control characters),
 or `openai_compatible:<origin>` (`openai_compatible:` for any `LLM_BASE_URL` model calls refuse, including one with whitespace or control characters), with origin `<scheme>://<host>[:<port>]` (path left out, the scheme's default port 80 or 443 dropped). Whether
 Studio itself sets `MISTRAL_BASE_URL` is not verified; if it set another origin, existing opt-ins
 would ask for consent again (fail-safe). The preference

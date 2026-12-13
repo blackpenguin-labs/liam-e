@@ -1086,13 +1086,96 @@ async def test_model_requests_drop_transport_debug_records(monkeypatch):
     assert seen == ['outside a model request']
 
 
-async def test_a_stream_keeps_transport_records_quiet_until_it_ends(server):
+async def test_transport_records_stay_quiet_when_each_read_runs_in_its_own_task(monkeypatch):
+    """The chat route resumes the stream from a new task for every event (sse_frames)."""
+    import asyncio
     from api.llm import openai_compatible
+    wire = logging.getLogger('httpcore.http11')
+    seen = []
+    class Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+    handler = Keep(level=logging.DEBUG)
+    monkeypatch.setattr(wire, 'level', logging.DEBUG)
+    wire.addHandler(handler)
+    chunks = text_chunks('An', 'twort')
+
+    async def body():
+        for chunk in chunks:
+            wire.debug('receive_response_body set-cookie=synthetic-session')
+            yield f'data: {json.dumps(chunk)}\n\n'.encode()
+        wire.debug('receive_response_body set-cookie=synthetic-session')
+        yield b'data: [DONE]\n\n'
+
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(
+        lambda request: httpx.Response(200, content=body(), headers={'content-type': 'text/event-stream'})))
+    stream = provider().stream({'model': 'test-model-a', 'messages': []})
+    texts = []
+    try:
+        while True:
+            try:
+                delta = await asyncio.ensure_future(anext(stream))
+            except StopAsyncIteration:
+                break
+            texts.append(delta.content or '')
+            # Between reads, in the consumer's own context, nothing stays suppressed.
+            assert openai_compatible._IN_MODEL_REQUEST.get() is False
+    finally:
+        wire.removeHandler(handler)
+    assert ''.join(texts) == 'Antwort'
+    assert seen == []
+
+
+@pytest.mark.parametrize('override', ['https://gateway.exa\nmple.net/v1', 'https://gateway.example.net/v\t1'])
+def test_a_mistral_endpoint_with_control_characters_names_no_recipient(monkeypatch, override):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', override)
+    assert llm.model_recipient() == 'mistral:'
+
+
+async def test_a_voice_turn_checks_the_voice_model_not_the_removed_text_model(store, server, monkeypatch):  # noqa: F811
+    from api.mail.models_catalog import ChatModelOut
+    models = [ChatModelOut(id='test-model-b', label='x', description='', is_default=False, resolved_id='test-model-b')]
+    monkeypatch.setattr(agent.models_catalog, 'list_chat_models', Mock(side_effect=lambda *a, **k: _value(models)))
+    conversation = await store.create(model='removed-model')
     server.answers.append(text_chunks('Antwort'))
-    states = []
-    async for _ in provider().stream({'model': 'test-model-a', 'messages': []}):
-        states.append(openai_compatible._IN_MODEL_REQUEST.get())
-    assert states and all(states) and openai_compatible._IN_MODEL_REQUEST.get() is False
+    snapshot = store.snapshot('voice-context')
+    events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Hallo', voice_response=True,
+                                                     live_voice_turn=True, voice_model='test-model-b',
+                                                     resolved_context=(conversation, snapshot, None))]
+    assert events[-1].event == 'done' and server.bodies[0]['model'] == 'test-model-b'
+
+
+async def test_a_voice_turn_without_a_listed_final_model_sends_nothing(store, server, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(agent.models_catalog, 'list_chat_models', Mock(side_effect=lambda *a, **k: _value([])))
+    conversation = await store.create(model='removed-model')
+    snapshot = store.snapshot('voice-context')
+    events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Hallo', voice_response=True,
+                                                     live_voice_turn=True, voice_model='other-removed',
+                                                     resolved_context=(conversation, snapshot, None))]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unknown' and server.requests == []
+
+
+async def test_a_streamed_refusal_is_shown_as_the_answer(store, server):  # noqa: F811
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': None, 'refusal': 'Dazu kann ich nichts sagen.'}}]},
+                           finish('stop')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert store.rows[-1].content == 'Dazu kann ich nichts sagen.' and not store.rows[-1].stopped
+
+
+@pytest.mark.parametrize('choice', [{'index': 0, 'delta': 'x'}, {'index': 0, 'delta': ['x']}, {'index': 0}])
+async def test_a_malformed_delta_before_the_finish_fails_the_turn(store, server, choice):  # noqa: F811
+    server.answers.append(text_chunks('Anfang', finished=False) + [{'choices': [choice]}] + [finish()])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
+
+
+async def test_a_finishing_choice_may_carry_no_delta(server):
+    server.answers.append(text_chunks('Antwort', finished=False) + [{'choices': [{'index': 0, 'finish_reason': 'stop'}]}])
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'
 
 
 @pytest.mark.parametrize('url', ['https://model.exa\nmple.net/v1', 'https://model.example.net/v\t1', 'https://model.example.net/v1\x7f'])

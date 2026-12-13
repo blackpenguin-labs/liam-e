@@ -97,6 +97,9 @@ def model_recipient() -> str:
         override = (mistral_env.mistral_base_url or "").strip()
         if not override:
             return "mistral"
+        if any(char.isspace() or not char.isprintable() for char in override):
+            # urlsplit() would drop the tab or newline the SDK refuses: name no recipient.
+            return "mistral:"
         origin = _origin(override)
         return "mistral" if origin == MISTRAL_PUBLIC_ORIGIN else f"mistral:{origin or ''}"
     # Only a URL model calls accept names a recipient: consent saved for one they refuse (a query
