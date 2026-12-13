@@ -72,7 +72,11 @@ conversation gets (`resolve_default_chat_model()`, the saved default or the app 
 A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
 `content_filter` and any other reason fail the call like a cut-off stream, so no truncated text is
 saved as complete and no tool call runs. `LLM_BASE_URL` may not carry credentials, a query string or
-a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`).
+a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`). JSON mode
+(insights, preference extraction) sends `response_format: json_object`; a server that answers 400
+(LM Studio accepts only `json_schema` or `text`) gets the same request once more with an open object
+schema, and the process remembers that URL. Checked live against LM Studio with
+`ministral-3-8b-instruct-2512`: streaming, a tool call (`tool_calls`) and the `length` failure.
 An access refusal (401, 402, 403) is `model_access` / `insight_model_access` under Mistral and
 `model_server_access` / `insight_model_server_access` under an OpenAI-compatible server, so the
 recovery text names the right place to fix it.

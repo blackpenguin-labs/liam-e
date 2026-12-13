@@ -34,6 +34,12 @@ TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 # A finished answer ends with "stop", or with tool calls the agent may run; the legacy
 # "function_call" means the same. Every other reason ("length", "content_filter", ...) fails the call.
 SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
+# JSON mode: "json_object" where the server accepts it (vLLM, Ollama, llama.cpp); otherwise the same
+# request once more with an open object schema, which LM Studio requires. Callers validate the JSON.
+JSON_OBJECT_FORMAT = {"type": "json_object"}
+JSON_SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "json_object", "schema": {"type": "object"}}}
+# Completion URLs that refused "json_object" but accepted the schema, for this process.
+_JSON_SCHEMA_ONLY: set[str] = set()
 
 
 class OpenAICompatibleProvider:
@@ -90,12 +96,22 @@ class OpenAICompatibleProvider:
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None) -> Any:
         body: dict[str, Any] = {"model": model, "messages": messages}
-        if json_object:
-            body["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         async with self._client() as client:
-            response = await client.post(self.url, json=body, headers=self._headers())
+            if not json_object:
+                response = await client.post(self.url, json=body, headers=self._headers())
+            else:
+                schema_first = self.url in _JSON_SCHEMA_ONLY
+                body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
+                response = await client.post(self.url, json=body, headers=self._headers())
+                if response.status_code == 400 and not schema_first:
+                    # Some servers (LM Studio) accept only "json_schema" or "text": ask once with an
+                    # open object schema and remember the answer for this URL.
+                    body["response_format"] = JSON_SCHEMA_FORMAT
+                    response = await client.post(self.url, json=body, headers=self._headers())
+                    if response.status_code < 400:
+                        _JSON_SCHEMA_ONLY.add(self.url)
         if response.status_code >= 400:
             raise ChatProviderHTTPError(response.status_code)
         try:

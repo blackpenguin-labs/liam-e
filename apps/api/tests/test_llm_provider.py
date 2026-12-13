@@ -657,6 +657,38 @@ async def test_a_successful_stream_finish_is_complete(server, reason):
     assert ''.join(d.content or '' for d in deltas) == 'Antwort'
 
 
+@pytest.fixture
+def fresh_json_mode(monkeypatch):
+    from api.llm import openai_compatible
+    monkeypatch.setattr(openai_compatible, '_JSON_SCHEMA_ONLY', set())
+
+
+async def test_json_mode_falls_back_to_an_object_schema_once_per_server(server, fresh_json_mode):
+    server.answers += [400, completion('{"ok": true}'), completion('{"ok": true}')]
+    assert await provider().complete(model='test-model-a', messages=[], json_object=True) == '{"ok": true}'
+    assert [b['response_format']['type'] for b in server.bodies] == ['json_object', 'json_schema']
+    assert server.bodies[1]['response_format']['json_schema']['schema'] == {'type': 'object'}
+    # The server's answer is remembered: the next call asks with the schema directly.
+    await provider().complete(model='test-model-a', messages=[], json_object=True)
+    assert server.bodies[2]['response_format']['type'] == 'json_schema' and len(server.requests) == 3
+
+
+@pytest.mark.parametrize('second', [400, 500])
+async def test_json_mode_fallback_failures_carry_only_the_status(server, fresh_json_mode, second):
+    server.answers += [400, second]
+    with pytest.raises(ChatProviderHTTPError) as caught:
+        await provider().complete(model='test-model-a', messages=[], json_object=True)
+    assert caught.value.status_code == second and PROVIDER_TEXT not in str(caught.value)
+    assert len(server.requests) == 2
+
+
+async def test_plain_completion_never_retries_a_400(server, fresh_json_mode):
+    server.answers.append(400)
+    with pytest.raises(ChatProviderHTTPError):
+        await provider().complete(model='test-model-a', messages=[])
+    assert len(server.requests) == 1 and 'response_format' not in server.bodies[0]
+
+
 async def test_unreadable_completion_is_a_response_error(server):
     server.answers.append({'unexpected': True})
     with pytest.raises(ChatProviderResponseError):
