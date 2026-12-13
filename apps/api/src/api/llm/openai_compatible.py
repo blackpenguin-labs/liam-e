@@ -164,6 +164,7 @@ class OpenAICompatibleProvider:
 
     async def _stream(self, body: dict[str, Any], headers: dict[str, str]):
         finish_reason = None
+        completion_id = None  # one stream is one completion: every chunk carries the same id
         async with self._client() as client:
             async with client.stream("POST", self.url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
@@ -176,9 +177,14 @@ class OpenAICompatibleProvider:
                         if finish_reason is None:
                             raise ChatProviderResponseError("Stream ended without a finish reason")
                         return
-                    choice = _stream_choice(data)
+                    chunk_id, choice = _stream_choice(data)
                     if choice is None or _annotation_only(choice):
                         continue
+                    if chunk_id:
+                        # Another completion's finish must never release this one's tool calls.
+                        if completion_id is not None and chunk_id != completion_id:
+                            raise ChatProviderResponseError("Stream mixed completions")
+                        completion_id = chunk_id
                     # Only the last choice counts: a chunk after a finish reason reopens the answer.
                     finish_reason = choice.get("finish_reason") or None
                     if finish_reason is not None and finish_reason not in SUCCESSFUL_FINISH_REASONS:
@@ -310,10 +316,11 @@ at the start of the stream is dropped, as the event-stream format requires."""
         yield "\n".join(data)
 
 
-def _stream_choice(data: str) -> dict[str, Any] | None:
-    """The first choice of one ``data:`` line of the stream, or None for a metadata-only chunk (no
-    ``choices``, ``null`` or an empty list, as a usage chunk). Malformed choices fail the stream, so a
-    partial answer is never taken as complete."""
+def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
+    """The completion id (None when empty) and the first choice of one ``data:`` line of the
+    stream; the choice is None for a metadata-only chunk (no ``choices``, ``null`` or an empty list,
+    as a usage chunk). Malformed choices fail the stream, so a partial answer is never taken as
+    complete."""
     try:
         chunk = json.loads(data)
     except ValueError:
@@ -323,16 +330,17 @@ def _stream_choice(data: str) -> dict[str, Any] | None:
     if "error" in chunk:
         # Some servers report a failure inside the stream; its text may quote the prompt.
         raise ChatProviderResponseError("Model server reported an error in the stream")
+    chunk_id = chunk.get("id") if isinstance(chunk.get("id"), str) and chunk.get("id") else None
     choices = chunk.get("choices")
     if choices is None or choices == []:
-        return None
+        return chunk_id, None
     if not isinstance(choices, list) or not isinstance(choices[0], dict):
         raise ChatProviderResponseError("Unreadable stream chunk")
     # The request asks for one choice: another choice's text, tool calls or finish reason must never
     # be read as this one's.
     if len(choices) != 1 or choices[0].get("index", 0) not in (0, None):
         raise ChatProviderResponseError("Unexpected stream choice")
-    return choices[0]
+    return chunk_id, choices[0]
 
 
 def _annotation_only(choice: dict[str, Any]) -> bool:

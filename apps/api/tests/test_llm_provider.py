@@ -2736,3 +2736,28 @@ async def test_a_delta_with_several_entries_never_uses_an_inferred_index(store, 
         [{'index': 0, 'function': {'name': 'list_accounts'}}, {'index': 1, 'function': {'name': 'search_messages'}}]))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Review round 45 -----------------------------------------------------------------------------
+
+async def test_another_completions_finish_never_releases_pending_calls(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        {'id': 'chatcmpl-a', 'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 's', 'function': {'name': 'search_messages', 'arguments': ''}}]}}]},
+        {'id': 'chatcmpl-b', 'choices': [{'index': 0, 'delta': {'content': 'Fertig'}, 'finish_reason': 'stop'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_chunks_with_one_completion_id_and_empty_ids_still_stream(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([
+        {'id': 'chatcmpl-a', 'choices': [{'index': 0, 'delta': {'content': 'Ant'}}]},
+        {'id': '', 'choices': [{'index': 0, 'delta': {'content': 'wort'}}]},
+        {'id': 'chatcmpl-a', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+        {'id': 'chatcmpl-other', 'choices': [], 'usage': {'total_tokens': 3}}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done' and ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'
