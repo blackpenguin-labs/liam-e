@@ -374,6 +374,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 merge_tool_call_fragments(calls, calls_by_index, tool_calls)
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
+                    try:
+                        check_tool_round(calls)
+                    except ChatProviderResponseError as error:
+                        raise _ModelCallFailed() from error
             except _ModelCallFailed as failure:
                 error = failure.__cause__
                 # Class and status only: the error text may quote the provider's answer.
@@ -500,13 +504,18 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     """Merge one delta's tool-call fragments into ``calls``.
 
     A known id or an explicit index names the call, and a new id or a new index starts a new call. A
-    fragment with neither continues the last call. An index counts as explicit only when the provider
-    sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set`` tells apart.
+    fragment with neither continues the call matched most recently, across deltas (kept under the
+    non-integer key ``LAST`` in ``calls_by_index``), not merely the last call created. An index counts
+    as explicit only when the provider sent it: the Mistral SDK fills a missing ``index`` with 0,
+    which ``model_fields_set`` tells apart.
     Implicit matching (no id, or a first explicit index) never picks a call this delta already
     opened or matched.
     A first explicit index without an id binds to the one call from an earlier delta that has no
-    index yet and whose arguments are still incomplete; with several such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
-    land on the wrong call."""
+    index yet and whose arguments are still incomplete; with several such calls it is ambiguous and
+    fails the round (``ChatProviderResponseError``), so arguments never land on the wrong call.
+    An anonymous fragment continues that call while its arguments are incomplete, when it brings
+    nothing, or when it brings only the name of a call that still has none. Any argument value,
+    ``{}`` included, counts as supplied. ``check_tool_round`` validates the assembled round."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
     for call in fragments:
         index = getattr(call, 'index', None)
@@ -514,6 +523,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         explicit = isinstance(index, int) and (sent is None or 'index' in sent)
         call_id = getattr(call, 'id', None)
         call_id = call_id if isinstance(call_id, str) and call_id not in ('', 'null') else ''
+        function = getattr(call, 'function', None)
+        name = getattr(function, 'name', None)
+        args = getattr(function, 'arguments', None)
         item = next((known for known in calls if call_id and known['id'] == call_id), None)
         if item is None and explicit:
             item = calls_by_index.get(index)
@@ -521,28 +533,26 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 item = None
             elif item is None and not call_id:
                 # Only a call without an index whose arguments are still incomplete can continue.
-                bound = [id(known) for known in calls_by_index.values()]
+                bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
                 pending = [known for known in calls if id(known) not in bound and id(known) not in used
                            and _incomplete(known['function']['arguments'])]
                 if len(pending) > 1:
                     raise ChatProviderResponseError("Ambiguous tool call fragment")
                 item = pending[0] if pending else None
-        if item is None and not call_id and not explicit and calls and id(calls[-1]) not in used:
-            # An anonymous fragment continues the last call while its arguments are incomplete (or
-            # when it brings nothing); after a finished call, a named or argument-bearing entry is a
-            # new call.
-            brings = getattr(getattr(call, 'function', None), 'name', None) or getattr(getattr(call, 'function', None), 'arguments', None)
-            if _incomplete(calls[-1]['function']['arguments']) or not brings:
-                item = calls[-1]
+        last = calls_by_index.get(LAST)
+        if item is None and not call_id and not explicit and last is not None and id(last) not in used:
+            has_name = isinstance(name, str) and name != ''
+            has_args = args is not None and args != ''
+            if (_incomplete(last['function']['arguments']) or not (has_name or has_args)
+                    or (has_name and not has_args and not last['function']['name'])):
+                item = last
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         used.append(id(item))
         if explicit:
             calls_by_index[index] = item
-        function = getattr(call, 'function', None)
-        name = getattr(function, 'name', None)
-        args = getattr(function, 'arguments', None)
+        calls_by_index[LAST] = item
         if call_id:
             item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
@@ -553,6 +563,21 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             args = json.dumps(args)
         if isinstance(args, str):
             item['function']['arguments'] += args
+
+
+LAST = 'last'  # key in ``calls_by_index`` for the call matched most recently
+
+
+def check_tool_round(calls: list[dict]) -> None:
+    """Refuse a tool round that did not assemble cleanly before any tool runs.
+
+    Every call needs a name, and its arguments must be empty or one JSON object. A leftover fragment
+    (a nameless call, or two objects joined in one call) means the stream could not be assembled
+    unambiguously, so no call of the round may run with a filter missing."""
+    for call in calls:
+        arguments = call['function']['arguments']
+        if not call['function']['name'] or (arguments and _incomplete(arguments)):
+            raise ChatProviderResponseError("Malformed tool call round")
 
 
 def _incomplete(arguments: str) -> bool:

@@ -15,6 +15,11 @@ each request: under Mistral
 the process never reads an ``llm_api_key`` workspace secret.
 ``LLM_CHAT_MODELS`` lists the server's chat models, comma-separated; the first one is the chat and
 insight default unless ``MAIL_CHAT_MODEL`` or ``MAIL_INSIGHT_MODEL`` is set.
+``LLM_THINKING`` decides whether requests ask the server to turn thinking off
+(``"thinking": {"type": "disabled"}``): ``disabled`` always sends it, ``server`` never does and
+leaves the server's default. Unset, it is sent only to DeepSeek's own API (``api.deepseek.com``),
+whose default thinking mode refuses a request with tools (HTTP 400) unless every earlier assistant
+message carries its ``reasoning_content``, which the app does not keep.
 """
 
 import asyncio
@@ -32,6 +37,7 @@ class Env(BaseEnv):
     llm_base_url: str = ""
     llm_chat_models: str = ""
     llm_allow_insecure_http: bool = False
+    llm_thinking: Literal["disabled", "server"] | None = None
 
 
 class KeyEnv(BaseEnv):

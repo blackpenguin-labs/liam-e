@@ -3,7 +3,10 @@
 The provider sends neither ``tool_choice`` nor ``reasoning_effort`` (see ``CAPABILITIES``): not
 every server accepts them, and the agent ends its last round by omitting ``tools`` instead. Reasoning
 or thinking output a server streams beside the answer (``reasoning_content``) is dropped; only the
-answer text and tool calls reach the agent.
+answer text and tool calls reach the agent. Because it is not kept, a provider built with
+``thinking_off`` asks the server to turn thinking off (``"thinking": {"type": "disabled"}``) in every
+request: DeepSeek's thinking mode refuses a request with tools unless each earlier assistant message
+carries its ``reasoning_content`` (``LLM_THINKING`` in ``env.llm``).
 
 A stream counts as complete only when it ends with ``data: [DONE]`` and its last choice carried a
 ``finish_reason``. A stream cut off before that (a dropped connection, a proxy closing it, a
@@ -38,6 +41,7 @@ import httpx
 
 from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
 
+THINKING_OFF = {"type": "disabled"}
 CAPABILITIES = ProviderCapabilities(tool_choice=False, reasoning_effort=False)
 # Local models can take a while before their first token; connecting must not.
 TIMEOUT = httpx.Timeout(120.0, connect=10.0)
@@ -89,12 +93,13 @@ class OpenAICompatibleProvider:
     transport: httpx.AsyncBaseTransport | None = None
 
     def __init__(self, *, base_url: str, api_key: str | Callable[[], Awaitable[str | None]] | None = None,
-                 direct: bool = False):
+                 direct: bool = False, thinking_off: bool = False):
         """``api_key`` is the key itself or an async callable that resolves it before each request
         (``env.llm.api_key``, which may ask the workspace secrets service)."""
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or None
         self.direct = direct
+        self.thinking_off = thinking_off
         self._prepared: dict[str, str] | None = None
 
     async def prepare(self) -> None:
@@ -130,6 +135,8 @@ class OpenAICompatibleProvider:
             # refused by strict OpenAI-compatible servers.
             body["messages"] = [_without_tool_name(message) for message in body["messages"]]
         body["stream"] = True
+        if self.thinking_off:
+            body["thinking"] = THINKING_OFF
         finish_reason = None
         headers = await self._headers()
         # The suppression wraps each read and the close, never a yield: the consumer may resume the
@@ -189,6 +196,8 @@ class OpenAICompatibleProvider:
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
+        if self.thinking_off:
+            body["thinking"] = THINKING_OFF
         headers = await self._headers()
         with _quiet_transport():
             response = await self._post(body, headers, model, json_object, resend_allowed)

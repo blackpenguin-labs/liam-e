@@ -66,7 +66,11 @@ before any request, and no Mistral client is built.
 
 Provider capabilities decide the optional parameters: only `mistral` receives `tool_choice` and the
 voice turn's `reasoning_effort`. For other providers the agent ends its last round by omitting
-`tools` (Ollama rejects `tool_choice`), and streamed reasoning (`reasoning_content`) is dropped. An
+`tools` (Ollama rejects `tool_choice`), and streamed reasoning (`reasoning_content`) is dropped.
+Because it is not kept, `LLM_THINKING=disabled` sends `"thinking": {"type": "disabled"}` with every
+request (`server` never does; unset, only `api.deepseek.com` gets it): DeepSeek's default thinking
+mode refuses a request with tools (HTTP 400) unless every earlier assistant message carries its
+`reasoning_content`. An
 HTTP error raises `ChatProviderHTTPError` with the status only, so 401, 402 and 403 still map to
 `model_access`, and 429 and 5xx to `model_unavailable`. A stream that ends without `data: [DONE]`,
 or whose last choice carries no `finish_reason`, raises `ChatProviderResponseError`: the turn ends
@@ -97,13 +101,17 @@ any other shape fails the stream. Text that arrives in the same choice as an uns
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()`: a
-known id or an explicit index names the call; only a fragment with neither continues the last call,
-and a new id or a new index starts a new call. An index counts only when sent (the Mistral SDK fills
+known id or an explicit index names the call; only a fragment with neither continues the call matched
+most recently across deltas (not merely the last one created), and a new id or a new index starts a
+new call. Any argument value, `{}` included, counts as supplied; an anonymous name fragment still
+joins a call that has arguments but no name yet. An index counts only when sent (the Mistral SDK fills
 a missing one with 0; `model_fields_set` tells them apart). A first explicit index without an id
 binds to the one call from an earlier delta that has none yet and whose arguments are incomplete
 (implicit matching never picks a call the same delta already opened or matched, and an anonymous
 named or argument-bearing entry after a finished call starts a new call); with several such calls the round fails as
-`model_unavailable` instead of guessing. Preference extraction uses the chat turn's model
+`model_unavailable` instead of guessing. Before any tool runs, `agent.check_tool_round()` refuses a
+round with a nameless call or arguments that are not empty or one JSON object (`model_unavailable`),
+so a leftover fragment never leaves a call running without its filter. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

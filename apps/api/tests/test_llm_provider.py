@@ -122,6 +122,7 @@ def server(monkeypatch):
     monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=API_KEY))
     monkeypatch.setattr(llm_env, 'llm_chat_models', 'test-model-a, test-model-b,test-model-a,')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
+    monkeypatch.setattr(llm_env, 'llm_thinking', None)
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
     # A turn schedules preference extraction in the background; it has its own tests below.
     monkeypatch.setattr('api.preferences.extraction.schedule', Mock())
@@ -1607,3 +1608,127 @@ def test_an_anonymous_fragment_still_continues_an_incomplete_call():
     agent.merge_tool_call_fragments(calls, by_index, [
         ToolCall.model_validate({'function': {'name': '', 'arguments': '"A"}'}})])
     assert [json.loads(call['function']['arguments']) for call in calls] == [{'query': 'A'}]
+
+
+# --- Review round 18 -----------------------------------------------------------------------------
+
+def stream_answer(*deltas):
+    """A tool-call stream: one chunk per list of tool-call entries, then the tool_calls finish."""
+    return [{'choices': [{'index': 0, 'delta': {'tool_calls': entries}}]} for entries in deltas] + [finish('tool_calls')]
+
+
+async def dispatched(monkeypatch, server, answer):
+    """Run a turn whose first round streams ``answer``; return the turn's events and every executed
+    call as (name, arguments)."""
+    from api.mail.agent_tools import ToolOutcome
+    ran = []
+
+    async def execute(name, args, ctx):
+        ran.append((name, args))
+        return ToolOutcome(content='{}')
+
+    monkeypatch.setattr(agent, 'execute_tool', execute)
+    server.answers += [answer, text_chunks('Antwort')]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    return events, ran
+
+
+async def test_an_anonymous_fragment_follows_the_call_resumed_by_index(store, server, monkeypatch):  # noqa: F811
+    """Open A, complete B, resume A by index as search_messages, then A's query anonymously."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': '', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        [{'index': 0, 'function': {'name': 'search_messages'}}],
+        [{'function': {'arguments': '{"query": "Rechnung"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'Rechnung'}), ('list_accounts', {})]
+
+
+async def test_an_empty_argument_object_starts_a_call_that_takes_its_name_later(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "Rechnung"}'}}],
+        [{'function': {'arguments': {}}}],
+        [{'function': {'name': 'list_accounts'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'Rechnung'}), ('list_accounts', {})]
+
+
+def test_an_empty_argument_object_counts_as_supplied():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': {'query': 'A'}}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': '', 'arguments': {}}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'function': {'name': 'list_accounts', 'arguments': ''}})])
+    assert [(call['function']['name'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('search_messages', {'query': 'A'}), ('list_accounts', {})]
+
+
+@pytest.mark.parametrize('answer', [
+    # A leftover fragment without a name: no call of the round may run.
+    stream_answer([{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': '{}'}}],
+                  [{'index': 1, 'function': {'arguments': '{"query": "Rechnung"}'}}]),
+    # Two objects in one call.
+    stream_answer([{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': '{}'}}],
+                  [{'index': 0, 'function': {'arguments': '{"query": "Rechnung"}'}}]),
+])
+async def test_a_round_that_did_not_assemble_runs_no_tool(store, server, monkeypatch, answer):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(answer)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert len(server.requests) == 1 and not tool.called
+
+
+class ReplayingServer(FakeServer):
+    """A server in DeepSeek's default thinking mode: a request with tools needs every earlier
+    assistant message's ``reasoning_content`` (HTTP 400 otherwise) unless thinking is turned off."""
+
+    def handler(self, request):
+        body = json.loads(request.content)
+        thinking = body.get('thinking') != {'type': 'disabled'}
+        if thinking and body.get('tools') and any(
+                m.get('role') == 'assistant' and 'reasoning_content' not in m for m in body['messages']):
+            self.requests.append(request)
+            return httpx.Response(400, json={'error': {'message': PROVIDER_TEXT}})
+        return super().handler(request)
+
+
+@pytest.mark.parametrize('base_url, setting, sent', [
+    ('https://api.deepseek.com/v1', None, True),
+    ('https://API.DeepSeek.com/v1', None, True),
+    ('https://llm.test/v1', 'disabled', True),
+    ('https://llm.test/v1', None, False),
+    ('https://api.deepseek.com/v1', 'server', False),
+])
+async def test_thinking_is_turned_off_where_a_tool_follow_up_needs_its_reasoning(store, server, monkeypatch, base_url, setting, sent):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    fake = ReplayingServer()
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(llm_env, 'llm_base_url', base_url)
+    monkeypatch.setattr(llm_env, 'llm_thinking', setting)
+    fake.answers += [
+        [{'choices': [{'index': 0, 'delta': {'reasoning_content': 'synthetic-hidden-reasoning'}}]}]
+        + tool_call_chunks() + [finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert all(('thinking' in body) == sent for body in fake.bodies)
+    if sent:
+        assert events[-1].event == 'done' and fake.bodies[1]['thinking'] == {'type': 'disabled'}
+    else:
+        # The documented failure where thinking stays on: the tool follow-up is refused.
+        assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and len(fake.requests) == 2
+
+
+async def test_a_completion_turns_thinking_off_as_well(server):
+    server.answers.append(completion('{}'))
+    await OpenAICompatibleProvider(base_url=BASE_URL, api_key=API_KEY, thinking_off=True).complete(
+        model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}])
+    assert server.bodies[0]['thinking'] == {'type': 'disabled'}

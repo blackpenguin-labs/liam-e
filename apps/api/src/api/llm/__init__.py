@@ -165,6 +165,16 @@ def _is_loopback(url: str) -> bool:
     return urlsplit(url).hostname in LOOPBACK_HOSTS
 
 
+THINKING_REPLAY_HOSTS = frozenset({"api.deepseek.com"})
+
+
+def _thinking_off(url: str) -> bool:
+    """Whether requests ask the server to turn thinking off (``LLM_THINKING``; see ``env.llm``)."""
+    if llm_env.llm_thinking is not None:
+        return llm_env.llm_thinking == "disabled"
+    return urlsplit(url).hostname in THINKING_REPLAY_HOSTS
+
+
 def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatProvider:
     """The configured provider; raises LLMConfigurationError before any request when it is unusable.
 
@@ -175,7 +185,8 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
         url = _base_url()
         # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
         # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
-        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=_is_loopback(url))
+        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=_is_loopback(url),
+                                        thinking_off=_thinking_off(url))
     if mistral_factory is None:
         from api.mail.chat_client import mistral_client as mistral_factory
     return MistralChatProvider(mistral_factory())
