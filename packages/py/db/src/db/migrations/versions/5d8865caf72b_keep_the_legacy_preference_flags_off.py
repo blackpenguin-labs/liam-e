@@ -30,7 +30,10 @@ def upgrade() -> None:
         DO $$
         DECLARE cleared integer;
         BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'personalization_legacy_writer') THEN
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'personalization_settings'::regclass
+                           AND tgname = 'personalization_legacy_writer') THEN
+                -- Tells revision a7ccf835debf that the grants were reconciled from meaningful flags.
+                PERFORM set_config('liam.preference_grants_reconciled', 'on', true);
                 UPDATE personalization_settings SET preferences_recipient = NULL
                     WHERE NOT use_preferences AND preferences_recipient IS NOT NULL;
                 GET DIAGNOSTICS cleared = ROW_COUNT;
@@ -84,3 +87,7 @@ def downgrade() -> None:
     op.execute("SELECT pg_advisory_xact_lock(380038)")
     op.execute("DROP TRIGGER IF EXISTS personalization_legacy_writer ON personalization_settings")
     op.execute("DROP FUNCTION IF EXISTS personalization_legacy_writer()")
+    # Keep the grants readable from the flags, as the revision below expects, so a later upgrade
+    # tells an active grant from an opt-out.
+    op.execute("UPDATE personalization_settings SET use_preferences = preferences_recipient IS NOT NULL, "
+               "suggest_preferences = suggestion_recipient IS NOT NULL")

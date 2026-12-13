@@ -1542,3 +1542,45 @@ def test_a_new_index_in_the_same_delta_never_takes_over_an_open_call():
         ToolCall.model_validate({'index': 0, 'function': {'name': '', 'arguments': '{"query": "A"}'}})])
     assert [(call['id'], call['function']['name'], json.loads(call['function']['arguments'])) for call in calls] == [
         ('call_a', 'search_messages', {'query': 'A'}), ('', 'search_messages', {'query': 'B'})]
+
+
+
+# --- Review round 16 -----------------------------------------------------------------------------
+
+def test_an_anonymous_entry_never_continues_a_call_of_the_same_delta():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': '{"query": "A"}'}}),
+        ToolCall.model_validate({'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
+    assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', {'query': 'A'}), ('', {'query': 'B'})]
+
+
+def test_an_indexed_entry_never_takes_a_call_the_same_delta_matched_by_id():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': '', 'arguments': '{"query": '}}),
+        ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': '', 'arguments': '"A"}'}})])
+    assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', {'query': 'A'}), ('', {'query': 'B'})]
+
+
+async def test_two_complete_entries_of_one_delta_both_run(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers += [
+        [{'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}},
+            {'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}}]}}]},
+         finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    calls = server.bodies[1]['messages'][-3]['tool_calls']
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]

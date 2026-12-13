@@ -163,7 +163,7 @@ The account then continues from its Graph delta link without the check.
 [Graph sync](../apps/api/src/api/mail/sync_graph.py), [Worker and sync](agents/worker-and-sync.md).
 
 **Upgrading or rolling back across the preference recipient binding.** Revisions `41d0babf1b41`,
-`38dd36890196` and `5d8865caf72b` bind preference opt-ins and turns that loaded preferences to a model
+`38dd36890196`, `5d8865caf72b` and `a7ccf835debf` bind preference opt-ins and turns that loaded preferences to a model
 recipient. Code from before them cannot tell recipients apart, so do not run old and new replicas
 side by side: stop (drain) every older API and worker before the new release's pre-start runs the
 migrations (and so before it serves chat). Each of these revisions takes the preference lock
