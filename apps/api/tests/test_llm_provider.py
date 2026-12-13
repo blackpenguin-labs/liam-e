@@ -1493,14 +1493,14 @@ def test_a_first_explicit_index_binds_to_the_one_pending_call():
 
 
 def test_an_explicit_index_with_several_pending_calls_fails_the_round():
+    """A second call opening while the first is still open already fails: neither the second nor a
+    later index-only fragment could be assigned for certain."""
     from mistralai.client.models import ToolCall
     calls, by_index = [], {}
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
-        ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': ''}})])
     with pytest.raises(ChatProviderResponseError):
         agent.merge_tool_call_fragments(calls, by_index, [
-            ToolCall.model_validate({'index': 0, 'function': {'name': '', 'arguments': '{"query": "x"}'}})])
+            ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
+            ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': ''}})])
 
 
 async def test_an_ambiguous_tool_fragment_fails_the_turn(store, server, monkeypatch):  # noqa: F811
@@ -1534,15 +1534,14 @@ def test_complete_calls_in_one_delta_stay_apart():
 # --- Review round 15 -----------------------------------------------------------------------------
 
 def test_a_new_index_in_the_same_delta_never_takes_over_an_open_call():
+    """A new index while another call is open is ambiguous: the round fails instead of merging."""
     from mistralai.client.models import ToolCall
     calls, by_index = [], {}
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
-        ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'index': 0, 'function': {'name': '', 'arguments': '{"query": "A"}'}})])
-    assert [(call['id'], call['function']['name'], json.loads(call['function']['arguments'])) for call in calls] == [
-        ('call_a', 'search_messages', {'query': 'A'}), ('', 'search_messages', {'query': 'B'})]
+    with pytest.raises(ChatProviderResponseError):
+        agent.merge_tool_call_fragments(calls, by_index, [
+            ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
+            ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
+    assert [json.loads(call['function']['arguments'] or '{}') for call in calls] == [{}]
 
 
 
@@ -1563,13 +1562,10 @@ def test_an_indexed_entry_never_takes_a_call_the_same_delta_matched_by_id():
     calls, by_index = [], {}
     agent.merge_tool_call_fragments(calls, by_index, [
         ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}})])
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': '', 'arguments': '{"query": '}}),
-        ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': '', 'arguments': '"A"}'}})])
-    assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
-        ('call_a', {'query': 'A'}), ('', {'query': 'B'})]
+    with pytest.raises(ChatProviderResponseError):  # a new call while call_a is open
+        agent.merge_tool_call_fragments(calls, by_index, [
+            ToolCall.model_validate({'id': 'call_a', 'function': {'name': '', 'arguments': '{"query": '}}),
+            ToolCall.model_validate({'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "B"}'}})])
 
 
 async def test_two_complete_entries_of_one_delta_both_run(store, server, monkeypatch):  # noqa: F811
@@ -1633,16 +1629,19 @@ async def dispatched(monkeypatch, server, answer):
     return events, ran
 
 
-async def test_an_anonymous_fragment_follows_the_call_resumed_by_index(store, server, monkeypatch):  # noqa: F811
-    """Open A, complete B, resume A by index as search_messages, then A's query anonymously."""
+async def test_interleaved_calls_run_no_tool(store, server, monkeypatch):  # noqa: F811
+    """Open A, complete B while A is open, resume A by index, then A's query anonymously: B starting
+    while A is open already fails the round."""
     forbid_mistral(monkeypatch)
-    events, ran = await dispatched(monkeypatch, server, stream_answer(
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
         [{'index': 0, 'id': 'call_a', 'function': {'name': '', 'arguments': ''}}],
         [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
         [{'index': 0, 'function': {'name': 'search_messages'}}],
         [{'function': {'arguments': '{"query": "Rechnung"}'}}]))
-    assert events[-1].event == 'done'
-    assert ran == [('search_messages', {'query': 'Rechnung'}), ('list_accounts', {})]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
 async def test_an_empty_argument_object_starts_a_call_that_takes_its_name_later(store, server, monkeypatch):  # noqa: F811
@@ -1998,11 +1997,10 @@ def test_a_restored_workspace_secret_value_is_read_again(monkeypatch):
 
 def test_an_id_and_an_index_naming_different_calls_fail_the_round():
     calls, by_index = [], {}
-    agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCallFragment(0, 'call_a', 'search_messages', '{"query": '),
-        ToolCallFragment(1, 'call_b', 'search_messages', '{"query": ')])
+    agent.merge_tool_call_fragments(calls, by_index, [ToolCallFragment(0, 'call_a', 'search_messages', '{"query": "A"}')])
+    agent.merge_tool_call_fragments(calls, by_index, [ToolCallFragment(1, 'call_b', 'search_messages', '{"query": ')])
     with pytest.raises(ChatProviderResponseError):
-        agent.merge_tool_call_fragments(calls, by_index, [ToolCallFragment(1, 'call_a', None, '"A"}')])
+        agent.merge_tool_call_fragments(calls, by_index, [ToolCallFragment(1, 'call_a', None, '"B"}')])
 
 
 def ToolCallFragment(index, call_id, name, arguments):
@@ -2198,3 +2196,26 @@ async def test_another_mistral_choice_runs_no_tool(store, monkeypatch):  # noqa:
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Review round 26 -----------------------------------------------------------------------------
+
+async def test_a_late_id_never_binds_to_a_call_holding_another_index(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 1, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        [{'index': 0, 'id': 'a', 'function': {'name': 'search_messages'}}]))
+    assert ('search_messages', {}) not in ran
+    if events[-1].event == 'done':
+        assert sorted(ran) == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+    else:
+        assert events[-1].code == 'model_unavailable' and ran == []
+
+
+async def test_a_late_index_for_a_complete_search_adds_no_second_search(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'function': {'name': 'search_messages'}}]))
+    assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]

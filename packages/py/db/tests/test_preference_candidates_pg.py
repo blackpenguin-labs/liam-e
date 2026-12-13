@@ -356,7 +356,7 @@ def test_request_tool_confirmation_and_next_answer_with_mocked_model(pg_db, monk
             def __aiter__(self):
                 return self.generate()
             async def generate(self):
-                yield NS(data=NS(choices=[NS(delta=self.delta)]))
+                yield NS(data=NS(choices=[NS(delta=self.delta, finish_reason='stop')]))
         class Model:
             def __init__(self):
                 self.chat, self.requests = self, []

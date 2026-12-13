@@ -11,8 +11,8 @@ pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG
 # The shared conftest pins the Mistral provider; preference use below is turned on for that recipient.
 
 
-def delta(content=None, calls=None):
-    return NS(data=NS(choices=[NS(delta=NS(content=content, tool_calls=calls))]))
+def delta(content=None, calls=None, finish=None):
+    return NS(data=NS(choices=[NS(delta=NS(content=content, tool_calls=calls), finish_reason=finish)]))
 
 
 class Stream:
@@ -20,7 +20,7 @@ class Stream:
     async def __aexit__(self, *args): pass
     def __aiter__(self): return self.generate()
     async def generate(self):
-        yield delta('Antwort')
+        yield delta('Antwort', finish='stop')
 
 
 def test_real_model_payload_scope_and_history(pg_db, monkeypatch, caplog):
@@ -176,7 +176,7 @@ def test_paused_stream_actual_revocation(pg_db, monkeypatch, action):
                 yield delta('Teil')
                 entered.set()
                 await release.wait()
-                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"texts":["Weiter"]}'))])
+                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"texts":["Weiter"]}'))], finish='tool_calls')
         requests = []
         async def stream_async(**kw):
             requests.append(kw)

@@ -106,17 +106,17 @@ empty completed answer. `delta.content` is text, `null` or a list of `{"type": "
 any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
-repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()` under one rule: a fragment that cannot be
-assigned to exactly one call fails the round as `model_unavailable` before any tool runs. A known id
-names its call (an id and an index naming different calls fail). Any other fragment that brings an
-id, a name or arguments fails while two or more calls are still open (arguments not yet one JSON
-object), because it could belong to either or to a call whose id or index has not arrived yet.
-Otherwise an explicit index names its call (an index counts only when sent: the Mistral SDK fills a
-missing one with 0; `model_fields_set` tells them apart), a new id without arguments binds to the one
-call without an id (even a complete one; several fail), a new id or index otherwise binds to the open
-call that lacks it or starts a new call, and a fragment with neither continues the call matched most
-recently while its arguments are incomplete, when it brings nothing, or when it brings only the name
-of a call that still has none. Any argument value, `{}` included, counts as supplied. Before any tool
+repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()` under one rule: every fragment that brings an
+id, an index, a name or arguments must belong to exactly one call, or the round fails as
+`model_unavailable` before any tool runs ("open" means arguments not yet one JSON object; an index
+counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
+(an index naming another call fails). A known index names its holder, which must then be the only
+open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
+server reusing index 0). A new id or index attaches to the one call from an earlier delta that lacks
+every identifier it brings, when no other call is open, or starts a new call once every call is
+complete. A fragment with neither continues the only open call, gives a complete nameless call its
+name, or starts a new call once every call is complete. A server that interleaves parallel calls is
+therefore refused. Any argument value, `{}` included, counts as supplied. Before any tool
 runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
 (two joined names) or arguments that are not empty or one JSON object. A server that streams
 parallel calls interleaved without repeating each call's id is therefore refused. Preference extraction uses the chat turn's model

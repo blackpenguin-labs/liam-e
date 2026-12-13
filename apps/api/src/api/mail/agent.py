@@ -526,21 +526,35 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    The rule: a fragment that cannot be assigned to exactly one call fails the round
-    (``ChatProviderResponseError``, so the turn ends as ``model_unavailable`` before any tool runs).
-    A known id names its call; an id and an index naming different calls fail. Any other fragment
-    that brings something (an id, a name or arguments) fails while two or more calls are still open
-    (arguments that are not yet one JSON object). Otherwise an explicit index names its call (an
-    index counts only when the provider sent it: the Mistral SDK fills a missing ``index`` with 0,
-    which ``model_fields_set`` tells apart); a new id without arguments binds to the one call without
-    an id (complete or not), a new id or index otherwise to the open call that lacks it, or starts a
-    new call; and a fragment with neither continues the call matched most recently
-    (kept under the non-integer key ``LAST``) while its arguments are incomplete, when the fragment
-    brings nothing, or when it brings only the name of a call that still has none. Any argument
-    value, ``{}`` included, counts as supplied. Implicit matching never picks a call this delta
-    already opened or matched. ``check_tool_round`` validates the assembled round before any tool
-    runs."""
-    used = []  # calls this delta already opened or matched: separate entries of one delta never merge
+    One rule: every fragment that brings something (an id, an index, a name or arguments) must
+    belong to exactly one call, or the round fails (``ChatProviderResponseError``, so the turn ends
+    as ``model_unavailable`` before any tool runs). "Open" means arguments that are not yet one JSON
+    object. An index counts only when the provider sent it: the Mistral SDK fills a missing
+    ``index`` with 0, which ``model_fields_set`` tells apart.
+
+    1. A known id names its call; an index that names another call fails.
+    2. A known index names the call holding it. Without an id, that call must be the only open call
+       (arguments after its end fail). A new id on it is the call's late id when it has none and no
+       other call is open, or (a server reusing index 0) a new call once every call is complete.
+    3. A new id or index attaches to the one call, from an earlier delta, that lacks every
+       identifier the fragment brings (a name or arguments streamed before their identifiers) when
+       no other call is open; with arguments that call must still be open. Otherwise it starts a
+       new call once every call is complete, so a server that interleaves parallel calls is
+       refused.
+    4. A fragment with neither continues the only open call (never one this delta already opened
+       or matched), joins its name to a complete call that still has none, or starts a new call
+       once every call is complete.
+
+    ``calls_by_index`` maps each sent index to its call and keeps each call's index under
+    ``('index', id(call))``. ``check_tool_round`` validates the assembled round."""
+    used = []  # calls this delta already opened or matched
+
+    def index_of(item):
+        return calls_by_index.get(('index', id(item)))
+
+    def fail():
+        raise ChatProviderResponseError("Ambiguous tool call fragment")
+
     for call in fragments:
         index = getattr(call, 'index', None)
         sent = getattr(call, 'model_fields_set', None)
@@ -552,85 +566,63 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         args = getattr(function, 'arguments', None)
         has_name = isinstance(name, str) and name != ''
         has_args = args is not None and args != ''
+        if not (call_id or explicit or has_name or has_args):
+            continue  # brings nothing
+        open_calls = [known for known in calls if _incomplete(known['function']['arguments'])]
         by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
         by_index = calls_by_index.get(index) if explicit else None
-        if by_id is not None and by_index is not None and by_id is not by_index:
-            raise ChatProviderResponseError("Tool call id and index name different calls")
-        # Only a known id names a call for certain. While two or more calls are still open, any other
-        # fragment could belong to either of them (or to a call whose id or index has not arrived
-        # yet), so the round fails before any tool runs.
-        if (by_id is None and (has_name or has_args or call_id)
-                and sum(_incomplete(known['function']['arguments']) for known in calls) > 1):
-            raise ChatProviderResponseError("Ambiguous tool call fragment")
-        if by_id is None and by_index is not None and call_id and by_index['id'] and by_index['id'] != call_id:
-            by_index = None  # a server that reuses an index for a new call id
-        if by_id is None and by_index is not None and not call_id:
-            # An index-only continuation: every open call ever bound to this index could own it.
-            # A call this delta opened counts as well: which of them the server meant is unknown.
-            owners = [known for known in calls_by_index.get(('all', index), [])
-                      if _incomplete(known['function']['arguments'])]
-            if len(owners) > 1:
-                raise ChatProviderResponseError("Ambiguous tool call fragment")
-        if by_id is None and by_index is not None and call_id and not by_index['id']:
-            # A new id on an index whose call has none yet: any other open call without an id or an
-            # index could be the one the id names as well.
-            bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
-            rivals = [known for known in calls if known is not by_index and id(known) not in used
-                      and not known['id'] and id(known) not in bound
-                      and _incomplete(known['function']['arguments'])
-                      and (not has_name or known['function']['name'] in ('', name))]
-            if rivals and _incomplete(by_index['function']['arguments']):
-                raise ChatProviderResponseError("Ambiguous tool call fragment")
-        item = by_id or by_index
-        if item is None and call_id and not has_args:
-            # A new id without arguments may be the late id of a call streamed without one, even a
-            # call whose arguments are complete; with several such calls the round fails.
-            idless = [known for known in calls if not known['id'] and id(known) not in used
-                      and (not has_name or known['function']['name'] in ('', name))]
-            if len(idless) > 1:
-                raise ChatProviderResponseError("Ambiguous tool call fragment")
-            item = idless[0] if idless else None
-        if item is None and (call_id or explicit):
-            # A newly supplied id or index may belong to an open call that does not have one yet
-            # (a name streamed first, its identifiers later); with several such calls it is
-            # ambiguous and fails the round.
-            bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
-            pending = [known for known in calls if id(known) not in used
-                       and _incomplete(known['function']['arguments'])
-                       and (not call_id or not known['id']) and (not explicit or id(known) not in bound)
+        item = None
+        if by_id is not None:  # 1
+            if explicit and by_index is not None and by_index is not by_id:
+                fail()
+            if explicit and index_of(by_id) not in (None, index):
+                fail()
+            item = by_id
+        elif by_index is not None:  # 2
+            others_open = [known for known in open_calls if known is not by_index]
+            if not call_id or not by_index['id']:
+                # A continuation, or the late id of a call that has none.
+                if others_open or (has_args and by_index not in open_calls):
+                    fail()
+                item = by_index
+            elif open_calls:
+                fail()
+        elif call_id or explicit:  # 3
+            neither = [known for known in calls if id(known) not in used
+                       and (not call_id or not known['id']) and (not explicit or index_of(known) is None)
                        and (not has_name or known['function']['name'] in ('', name))]
-            if len(pending) > 1:
-                raise ChatProviderResponseError("Ambiguous tool call fragment")
-            item = pending[0] if pending else None
-        last = calls_by_index.get(LAST)
-        if item is None and not call_id and not explicit and (has_name or has_args):
-            # With more than one call still open, only a repeated full name tells which one an
-            # anonymous fragment belongs to; anything else is ambiguous and fails the round.
-            open_calls = [known for known in calls if id(known) not in used and _incomplete(known['function']['arguments'])]
-            if len(open_calls) > 1 or (has_name and any(known['function']['name'] == name for known in open_calls)):
-                owners = [known for known in open_calls if has_name and known['function']['name'] == name]
-                if len(owners) != 1:
-                    raise ChatProviderResponseError("Ambiguous tool call fragment")
-                item = owners[0]
-        if (item is None and not call_id and not explicit and last is not None and id(last) not in used
-                and (_incomplete(last['function']['arguments']) or not (has_name or has_args)
-                     or (has_name and not has_args and not last['function']['name']))):
-            item = last
+            if len(neither) > 1:
+                fail()
+            if neither and [known for known in open_calls if known is not neither[0]]:
+                fail()
+            if neither and (not has_args or neither[0] in open_calls):
+                item = neither[0]
+            elif open_calls:
+                fail()
+        else:  # 4
+            last = calls_by_index.get(LAST)
+            if len(open_calls) > 1:
+                fail()
+            if open_calls:
+                if id(open_calls[0]) in used:
+                    fail()
+                item = open_calls[0]
+            elif (has_name and not has_args and last is not None and not last['function']['name']
+                    and id(last) not in used):
+                item = last
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         used.append(id(item))
         if explicit:
             calls_by_index[index] = item
-            holders = calls_by_index.setdefault(('all', index), [])
-            if all(known is not item for known in holders):
-                holders.append(item)
+            calls_by_index[('index', id(item))] = index
         calls_by_index[LAST] = item
         if call_id:
             item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
         # name with each delta must not double it.
-        if isinstance(name, str) and name and name != item['function']['name']:
+        if has_name and name != item['function']['name']:
             item['function']['name'] += name
         if isinstance(args, dict):
             args = json.dumps(args)
