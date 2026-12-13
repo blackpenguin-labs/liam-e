@@ -715,6 +715,19 @@ async def test_mail_summary_against_an_openai_compatible_server(server, stored_i
     assert 'stream' not in body and 'tools' not in body
 
 
+async def test_mail_summary_falls_back_to_its_own_schema(server, stored_insights, monkeypatch, fresh_json_mode):
+    """LM Studio refuses json_object; the schema it then gets enforces the insight's shape and caps."""
+    forbid_mistral(monkeypatch)
+    server.answers += [400, completion(json.dumps({'points': ['Wichtig'], 'deadline': None,
+                                                   'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1))
+    assert json.loads(row.points_json) == ['Wichtig']
+    schema_format = server.bodies[1]['response_format']
+    assert schema_format == {'type': 'json_schema', 'json_schema': insights.INSIGHT_SCHEMA}
+    points = schema_format['json_schema']['schema']['properties']['points']
+    assert points['maxItems'] == 3 and points['items']['maxLength'] == 200
+
+
 async def test_explicit_insight_model_wins_over_the_configured_list(server, stored_insights, monkeypatch):
     monkeypatch.setattr(mail_env, 'mail_insight_model', 'test-model-small')
     server.answers.append(completion(json.dumps({'points': [], 'deadline': None, 'needs_reply': False, 'followups': []})))
@@ -751,6 +764,16 @@ async def test_preference_extraction_against_an_openai_compatible_server(server,
     (body,) = server.bodies
     assert body == {'model': 'test-model-b', 'max_tokens': 1800, 'response_format': {'type': 'json_object'},
                     'messages': [{'role': 'system', 'content': ex.SYSTEM}, {'role': 'user', 'content': case['text']}]}
+
+
+async def test_preference_extraction_falls_back_to_its_own_schema(server, monkeypatch, fresh_json_mode):
+    forbid_mistral(monkeypatch)
+    case = next(c for c in EXTRACTION_CASES if c['expected'] > 0)
+    server.answers += [400, completion(json.dumps({'candidates': case['candidates']}))]
+    result = await ex.extract(case['text'], 'test-model-b', resend_allowed=allowed)
+    assert len(result) == case['expected']
+    assert server.bodies[1]['response_format'] == {'type': 'json_schema', 'json_schema': ex.EXTRACTION_SCHEMA}
+    assert server.bodies[1]['response_format']['json_schema']['schema']['properties']['candidates']['maxItems'] == 3
 
 
 async def test_preference_extraction_without_base_url_makes_no_request(server, monkeypatch):

@@ -55,8 +55,9 @@ TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 # ("length", "content_filter", the legacy "function_call" whose payload the agent never reads, ...)
 # fails the call.
 SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls"})
-# JSON mode: "json_object" where the server accepts it (vLLM, Ollama, llama.cpp), otherwise an open
-# object schema, which LM Studio requires. Callers validate the JSON either way.
+# JSON mode: "json_object" where the server accepts it (vLLM, Ollama, llama.cpp), otherwise a JSON
+# schema, which LM Studio requires: the caller's own when it passes one (the server's grammar then
+# enforces the shape), else an open object schema. Callers validate the JSON either way.
 JSON_OBJECT_FORMAT = {"type": "json_object"}
 JSON_SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "json_object", "schema": {"type": "object"}}}
 # (completion URL, model) pairs that refused "json_object" but accepted the schema, for this process.
@@ -218,7 +219,8 @@ class OpenAICompatibleProvider:
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None,
-                       resend_allowed: Callable[[], Awaitable[bool]] | None = None) -> Any:
+                       resend_allowed: Callable[[], Awaitable[bool]] | None = None,
+                       json_schema: dict[str, Any] | None = None) -> Any:
         """One completion. With ``json_object``, a 400 for the JSON format sends the same request once
         more in the other format, but only when ``resend_allowed`` is given and still returns True:
         the request carries the caller's data (a mail, a message), so the caller re-checks its grant
@@ -229,7 +231,7 @@ class OpenAICompatibleProvider:
         body.update(self.thinking_off)
         headers = await self._headers()
         with _quiet_transport():
-            response = await self._post(body, headers, model, json_object, resend_allowed)
+            response = await self._post(body, headers, model, json_object, resend_allowed, json_schema)
         if response.status_code >= 400:
             raise ChatProviderHTTPError(response.status_code)
         try:
@@ -242,16 +244,18 @@ class OpenAICompatibleProvider:
         return content
 
     async def _post(self, body: dict[str, Any], headers: dict[str, str], model: str, json_object: bool,
-                    resend_allowed: Callable[[], Awaitable[bool]] | None) -> httpx.Response:
+                    resend_allowed: Callable[[], Awaitable[bool]] | None,
+                    json_schema: dict[str, Any] | None = None) -> httpx.Response:
         async with self._client() as client:
             if not json_object:
                 return await client.post(self.url, json=body, headers=headers)
+            schema_format = {"type": "json_schema", "json_schema": json_schema} if json_schema else JSON_SCHEMA_FORMAT
             key = (self.url, model)
             schema_first = key in _JSON_SCHEMA_ONLY
-            body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
+            body["response_format"] = schema_format if schema_first else JSON_OBJECT_FORMAT
             response = await client.post(self.url, json=body, headers=headers)
             if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
-                body["response_format"] = JSON_OBJECT_FORMAT if schema_first else JSON_SCHEMA_FORMAT
+                body["response_format"] = JSON_OBJECT_FORMAT if schema_first else schema_format
                 response = await client.post(self.url, json=body, headers=headers)
                 if response.status_code < 400:
                     if schema_first:

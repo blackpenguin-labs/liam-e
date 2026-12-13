@@ -147,8 +147,9 @@ trusts the CA named by `SSL_CERT_FILE` (or, when that is unset, `SSL_CERT_DIR`),
 `trust_env`. JSON mode
 (insights, preference extraction) sends `response_format: json_object`; a server that answers 400
 (LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format
-(insights send a token limit, `INSIGHT_MAX_TOKENS`, so a degenerate answer fails as `length`
-instead of running into the read timeout), and the process remembers the schema per URL and model (dropped again when the schema is refused).
+(the caller's own output schema, `INSIGHT_SCHEMA` or `EXTRACTION_SCHEMA`, so the server's grammar
+enforces the shape; insights also send a token limit, `INSIGHT_MAX_TOKENS`, so a degenerate answer
+fails as `length` instead of running into the read timeout), and the process remembers the schema per URL and model (dropped again when the schema is refused).
 That second send happens only when the caller passes `resend_allowed` and it still returns True:
 insights re-check the chat grant (`chat_context.is_live`), extraction re-checks its claim; without
 it the 400 is raised. Checked live against LM Studio with

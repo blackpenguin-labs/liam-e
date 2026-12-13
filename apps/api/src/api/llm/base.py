@@ -59,8 +59,13 @@ class ChatProvider(Protocol):
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None,
-                       resend_allowed: Callable[[], Awaitable[bool]] | None = None) -> Any:
+                       resend_allowed: Callable[[], Awaitable[bool]] | None = None,
+                       json_schema: dict[str, Any] | None = None) -> Any:
         """Complete a chat without tools and return the answer's message content.
+
+        ``json_schema`` (``{"name": ..., "schema": ...}``) describes the JSON answer for a provider
+        that sends a schema in JSON mode (the OpenAI-compatible ``json_schema`` format, which LM Studio
+        requires): the server's grammar then enforces the shape. Callers validate the answer either way.
 
         ``resend_allowed`` re-checks the caller's grant before a provider sends the same data a second
         time (the OpenAI-compatible JSON-format fallback); a provider that never resends ignores it."""

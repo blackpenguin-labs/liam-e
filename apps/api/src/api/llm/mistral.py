@@ -113,7 +113,7 @@ class MistralChatProvider:
                 raise ChatProviderResponseError("Stream ended without a finish reason")
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
-                       max_tokens: int | None = None, resend_allowed=None) -> Any:
+                       max_tokens: int | None = None, resend_allowed=None, json_schema=None) -> Any:
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if json_object:
             kwargs["response_format"] = {"type": "json_object"}

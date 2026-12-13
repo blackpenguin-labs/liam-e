@@ -91,8 +91,18 @@ class InsightPayload(BaseModel):
         return value
 
 
+def _insight_schema() -> dict:
+    """The answer's JSON schema for servers that enforce one, with the caps the validators apply."""
+    schema = InsightPayload.model_json_schema()
+    for field, count in (("points", 3), ("followups", 2)):
+        schema["properties"][field]["maxItems"] = count
+        schema["properties"][field]["items"]["maxLength"] = 200
+    return schema
+
+
 # The answer holds at most three points and two follow-ups of about 200 characters each.
 INSIGHT_MAX_TOKENS = 1200
+INSIGHT_SCHEMA = {"name": "mail_insight", "schema": _insight_schema()}
 
 
 class InsightError(RuntimeError):
@@ -180,6 +190,7 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 json_object=True,
+                json_schema=INSIGHT_SCHEMA,
                 # A degenerate answer (a small local model repeating one string) ends as a "length"
                 # failure within seconds instead of running into the read timeout.
                 max_tokens=INSIGHT_MAX_TOKENS,

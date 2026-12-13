@@ -48,6 +48,9 @@ class ExtractionOutput(BaseModel):
     candidates: list[ExtractedCandidate] = Field(max_length=3)
 
 
+EXTRACTION_SCHEMA = {'name': 'preference_extraction', 'schema': ExtractionOutput.model_json_schema()}
+
+
 def _words(value):
     return ' '.join(value.casefold().split()).strip(' .,;:!?')
 
@@ -95,6 +98,7 @@ async def extract(text, model, resend_allowed=None):
             model=model,
             messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': text}],
             json_object=True,
+            json_schema=EXTRACTION_SCHEMA,
             max_tokens=1800,
             resend_allowed=resend_allowed,
         )
