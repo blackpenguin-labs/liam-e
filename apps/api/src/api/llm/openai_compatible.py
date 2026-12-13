@@ -21,6 +21,7 @@ Nothing here logs: errors carry the HTTP status or a fixed text, never the answe
 or the key.
 """
 import json
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,15 +32,18 @@ from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, Provi
 CAPABILITIES = ProviderCapabilities(tool_choice=False, reasoning_effort=False)
 # Local models can take a while before their first token; connecting must not.
 TIMEOUT = httpx.Timeout(120.0, connect=10.0)
-# A finished answer ends with "stop", or with tool calls the agent may run; the legacy
-# "function_call" means the same. Every other reason ("length", "content_filter", ...) fails the call.
-SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
-# JSON mode: "json_object" where the server accepts it (vLLM, Ollama, llama.cpp); otherwise the same
-# request once more with an open object schema, which LM Studio requires. Callers validate the JSON.
+# A finished answer ends with "stop", or with tool calls the agent may run. Every other reason
+# ("length", "content_filter", the legacy "function_call" whose payload the agent never reads, ...)
+# fails the call.
+SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls"})
+# JSON mode: "json_object" where the server accepts it (vLLM, Ollama, llama.cpp), otherwise an open
+# object schema, which LM Studio requires. Callers validate the JSON either way.
 JSON_OBJECT_FORMAT = {"type": "json_object"}
 JSON_SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "json_object", "schema": {"type": "object"}}}
-# Completion URLs that refused "json_object" but accepted the schema, for this process.
-_JSON_SCHEMA_ONLY: set[str] = set()
+# (completion URL, model) pairs that refused "json_object" but accepted the schema, for this process.
+# A gateway can serve models with different support, so the answer is kept per model; it is dropped
+# again when the schema is refused.
+_JSON_SCHEMA_ONLY: set[tuple[str, str]] = set()
 
 
 class OpenAICompatibleProvider:
@@ -94,7 +98,12 @@ class OpenAICompatibleProvider:
         raise ChatProviderResponseError("Stream ended before [DONE]")
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
-                       max_tokens: int | None = None) -> Any:
+                       max_tokens: int | None = None,
+                       resend_allowed: Callable[[], Awaitable[bool]] | None = None) -> Any:
+        """One completion. With ``json_object``, a 400 for the JSON format sends the same request once
+        more in the other format, but only when ``resend_allowed`` is given and still returns True:
+        the request carries the caller's data (a mail, a message), so the caller re-checks its grant
+        before it leaves a second time. Without it, the 400 is raised."""
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
@@ -102,16 +111,18 @@ class OpenAICompatibleProvider:
             if not json_object:
                 response = await client.post(self.url, json=body, headers=self._headers())
             else:
-                schema_first = self.url in _JSON_SCHEMA_ONLY
+                key = (self.url, model)
+                schema_first = key in _JSON_SCHEMA_ONLY
                 body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
                 response = await client.post(self.url, json=body, headers=self._headers())
-                if response.status_code == 400 and not schema_first:
-                    # Some servers (LM Studio) accept only "json_schema" or "text": ask once with an
-                    # open object schema and remember the answer for this URL.
-                    body["response_format"] = JSON_SCHEMA_FORMAT
+                if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
+                    body["response_format"] = JSON_OBJECT_FORMAT if schema_first else JSON_SCHEMA_FORMAT
                     response = await client.post(self.url, json=body, headers=self._headers())
                     if response.status_code < 400:
-                        _JSON_SCHEMA_ONLY.add(self.url)
+                        if schema_first:
+                            _JSON_SCHEMA_ONLY.discard(key)
+                        else:
+                            _JSON_SCHEMA_ONLY.add(key)
         if response.status_code >= 400:
             raise ChatProviderHTTPError(response.status_code)
         try:

@@ -1,5 +1,5 @@
 """The chat provider interface shared by the agent, mail insights and preference extraction."""
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -52,6 +52,10 @@ class ChatProvider(Protocol):
         ...
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
-                       max_tokens: int | None = None) -> Any:
-        """Complete a chat without tools and return the answer's message content."""
+                       max_tokens: int | None = None,
+                       resend_allowed: Callable[[], Awaitable[bool]] | None = None) -> Any:
+        """Complete a chat without tools and return the answer's message content.
+
+        ``resend_allowed`` re-checks the caller's grant before a provider sends the same data a second
+        time (the OpenAI-compatible JSON-format fallback); a provider that never resends ignores it."""
         ...

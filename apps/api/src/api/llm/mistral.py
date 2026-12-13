@@ -21,7 +21,7 @@ class MistralChatProvider:
                 yield event.data.choices[0].delta
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
-                       max_tokens: int | None = None) -> Any:
+                       max_tokens: int | None = None, resend_allowed=None) -> Any:
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if json_object:
             kwargs["response_format"] = {"type": "json_object"}

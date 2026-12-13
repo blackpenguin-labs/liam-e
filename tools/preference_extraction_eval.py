@@ -16,6 +16,11 @@ from api.preferences.extraction import extract, validate_output
 FIXTURES = Path(__file__).resolve().parents[1] / 'apps/api/tests/fixtures/preference_extraction.json'
 
 
+async def synthetic():
+    """The fixtures are synthetic, so the JSON-format fallback may send them again."""
+    return True
+
+
 async def main(live=False):
     """Print per case what would be stored; `rejected` means validation dropped the model output.
 
@@ -26,7 +31,7 @@ async def main(live=False):
     model = await resolve_default_chat_model() if live else None
     for case in cases:
         try:
-            items = (await extract(case['text'], model) if live else
+            items = (await extract(case['text'], model, resend_allowed=synthetic) if live else
                      validate_output(json.dumps({'candidates': case['candidates']}), case['text']))
             got = len(items)
         except ValueError:

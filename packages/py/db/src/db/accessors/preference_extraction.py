@@ -47,6 +47,16 @@ async def claim(conversation_id, message_id, version, recipient=None):
         return activation, message.content
 
 
+async def still_eligible(conversation_id, message_id, version, activation, recipient=None):
+    """Whether a claimed message may still go to ``recipient``: suggestions are on for it, under the
+    same activation, and the claim is unconsumed. Read-only."""
+    async with get_session_maker()() as session:
+        result = await eligible(session, conversation_id, message_id, recipient)
+        claim = await session.get(PreferenceExtraction, (message_id, version))
+        return (result is not None and claim is not None and claim.activation == activation
+                and result[0].suggestion_activation == activation)
+
+
 async def store(conversation_id, message_id, version, activation, items):
     async with get_session_maker()() as session:
         await preferences.lock(session)

@@ -233,3 +233,17 @@ def test_opt_ins_count_only_for_the_recipient_they_were_given_for(pg_db):
         async with get_session_maker()() as session:
             assert await preferences.resolve_in_session(session, None, recipient=server) == (False, [])
     asyncio.run(run())
+
+
+def test_a_claim_stays_eligible_only_while_its_consent_holds(pg_db):
+    """The JSON-format fallback may resend a claimed message only while this holds."""
+    async def run():
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', suggest_preferences=True)
+        ids = await source()
+        activation, _ = await ex.claim(*ids, 1, recipient='mistral')
+        assert await ex.still_eligible(*ids, 1, activation, recipient='mistral')
+        assert not await ex.still_eligible(*ids, 1, activation, recipient='openai_compatible:https://model.example.net')
+        await settings.update_settings(on.version, suggest_preferences=False)
+        assert not await ex.still_eligible(*ids, 1, activation, recipient='mistral')
+    asyncio.run(run())

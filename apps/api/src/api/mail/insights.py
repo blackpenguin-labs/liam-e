@@ -119,6 +119,11 @@ class MessageNotFound(LookupError):
     """The requested message does not exist."""
 
 
+async def _always() -> bool:
+    """No chat grant binds an insight the owner's browser asked for."""
+    return True
+
+
 def escape_delimiters(text: str) -> str:
     return unicodedata.normalize("NFKC", text).replace("<", "&lt;").replace(">", "&gt;")
 
@@ -166,6 +171,8 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 json_object=True,
+                # A provider that sends the mail a second time (JSON-format fallback) asks first.
+                resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
             )
         except Exception as error:
             if status_code(error) in ACCESS_ERROR_STATUSES:

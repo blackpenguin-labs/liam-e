@@ -65,11 +65,12 @@ def model_recipient() -> str:
     """
     if provider_name() != "openai_compatible":
         return "mistral"
-    parts = urlsplit(llm_env.llm_base_url.strip())
     try:
+        parts = urlsplit(llm_env.llm_base_url.strip())
         host, port = parts.hostname or "", parts.port
     except ValueError:
-        host, port = "", None
+        # A malformed URL (e.g. an unclosed IPv6 bracket) names no recipient; turns fail on it anyway.
+        return "openai_compatible:"
     if ":" in host:
         host = f"[{host}]"
     origin = f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "") if host else ""
@@ -80,7 +81,10 @@ def _base_url() -> str:
     url = llm_env.llm_base_url.strip()
     if not url:
         raise LLMConfigurationError("LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL") from None
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL")
     if "@" in parts.netloc:
@@ -104,6 +108,7 @@ def _base_url() -> str:
 
 
 def _is_loopback(url: str) -> bool:
+    # Called only with a URL _base_url() has already parsed.
     return urlsplit(url).hostname in LOOPBACK_HOSTS
 
 

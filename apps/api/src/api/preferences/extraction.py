@@ -76,7 +76,9 @@ def extraction_model(conversation_model: str | None = None) -> str:
     return conversation_model or app_chat_model()
 
 
-async def extract(text, model):
+async def extract(text, model, resend_allowed=None):
+    """``resend_allowed`` re-checks the opt-in before the provider sends ``text`` a second time
+    (JSON-format fallback); without it, that fallback is not used."""
     if not 0 < len(text) <= 2000:
         return []
     async with asyncio.timeout(TIMEOUT_SECONDS):
@@ -85,6 +87,7 @@ async def extract(text, model):
             messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': text}],
             json_object=True,
             max_tokens=1800,
+            resend_allowed=resend_allowed,
         )
     return validate_output(content, text)
 
@@ -96,7 +99,8 @@ async def run(conversation_id, message_id, model):
         if claimed is None:
             return
         activation, text = claimed
-        items = await extract(text, model)
+        items = await extract(text, model, resend_allowed=lambda: records.still_eligible(
+            conversation_id, message_id, VERSION, activation, recipient=model_recipient()))
         await records.store(conversation_id, message_id, VERSION, activation, items)
     except TimeoutError:
         logger.warning('preference_extraction_timeout')
