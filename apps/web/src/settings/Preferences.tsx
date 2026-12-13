@@ -26,10 +26,11 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   const query = useQuery(personalizationQuery()), refresh = useRefresh()
   // The recipient shown when the usage dialog opened; consent from it is consent for that one only.
   const [confirm, setConfirm] = useState<string | false>(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
-  const [moved, setMoved] = useState(false)
+  // Why the last change failed: the recipient moved, the server names no valid recipient, or a conflict.
+  const [reason, setReason] = useState<'moved' | 'unknown' | 'conflict'>('conflict')
   const failed = (cause: unknown) => {
     const code = codeOf(cause)
-    setMoved(code === 'preference_recipient_changed' || code === 'preference_recipient_unknown')
+    setReason(code === 'preference_recipient_changed' ? 'moved' : code === 'preference_recipient_unknown' ? 'unknown' : 'conflict')
     setError(true)
   }
   const [draft, setDraft] = useState<{
@@ -54,7 +55,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     if (!staleDraft && !staleDialog) return
     if (staleDraft) setDraft(undefined)
     if (staleDialog) setConfirm(false)
-    setMoved(true); setError(true)
+    setReason('moved'); setError(true)
   }, [currentRecipient, draft, confirm])
 
   const shownUse = saved ? (config?.use_preferences ?? false) : (draft?.use_preferences ?? config?.use_preferences ?? false)
@@ -155,7 +156,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{moved ? t.recipientMoved : t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true, 'use_preferences', confirm)
       else { stageChange(true, shownSuggest, confirm); setConfirm(false) }

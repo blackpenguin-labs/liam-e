@@ -53,5 +53,5 @@ def mistral_chat_provider(monkeypatch):
 
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
-    monkeypatch.setattr(llm_env, 'llm_api_key', None)
+    monkeypatch.setattr('env.llm.api_key', lambda: None)
     monkeypatch.setattr(mistral_env, 'mistral_base_url', None)

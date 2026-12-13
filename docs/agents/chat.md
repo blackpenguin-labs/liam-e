@@ -43,7 +43,8 @@ the Mistral SDK directly. `LLM_PROVIDER` picks `mistral` or `openai_compatible`;
 `selfhosted`. The `mistral` provider wraps the trace-free client from `api.mail.chat_client` and sends
 exactly the SDK requests from before the seam. `openai_compatible` posts to
 `<LLM_BASE_URL>/chat/completions` (base URL including `/v1`, local or remote) with an optional
-`LLM_API_KEY` bearer token. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
+`LLM_API_KEY` bearer token (its own settings class, read only when this provider is built, so a
+Mistral deployment never reads an `llm_api_key` workspace secret). `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
 loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
 `LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
 `LLM_BASE_URL` (missing, not http or https, plaintext to another host without the opt-in, or with
@@ -66,9 +67,11 @@ is set; a set value wins even when it equals the schema default (`model_fields_s
 models are ordinary selectable choices (group `general`) in the chat and settings pickers. A default
 outside the list (`MAIL_CHAT_MODEL` set to another model) is listed as `unlisted` with `is_default`,
 so the pickers show it as a disabled, checked row and no request accepts it. A conversation pinned
-to a model no longer in `LLM_CHAT_MODELS` (other than that operator default) ends its turn with
-`model_unknown` before any request. The stream parser joins multi-line `data:` fields per event and
-splits lines only at CR, LF or CRLF. Preference extraction uses the chat turn's model
+to a model not in `LLM_CHAT_MODELS` (removed since, or any model while the list is empty), other
+than that operator default, ends its turn with `model_unknown` before any request. The stream parser
+joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF and drops one leading
+byte order mark. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+repeats the whole name does not double it. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
@@ -77,7 +80,8 @@ A stream or completion counts only when it finishes with `stop` or `tool_calls`;
 `content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail
 the call like a cut-off stream, so no truncated text is
 saved as complete and no tool call runs. `LLM_BASE_URL` may not carry credentials, a query string or
-a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`). JSON mode
+a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`); it still
+trusts the CA named by `SSL_CERT_FILE` / `SSL_CERT_DIR`, which httpx reads only with `trust_env`. JSON mode
 (insights, preference extraction) sends `response_format: json_object`; a server that answers 400
 (LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format,
 and the process remembers the schema per URL and model (dropped again when the schema is refused).

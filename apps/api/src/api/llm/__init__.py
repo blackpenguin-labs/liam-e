@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Literal
 from urllib.parse import urlsplit
 
+import env.llm as llm_settings
 from env.deployment import env as deployment_env
 from env.llm import env as llm_env
 from env.mail import env as mail_env
@@ -58,9 +59,13 @@ def configured_chat_models() -> list[str]:
     return list(dict.fromkeys(name for name in names if name))
 
 
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
 def _origin(url: str) -> str | None:
-    """``<scheme>://<host>[:<port>]`` of an http(s) URL, lowercased, or None when it names no valid
-    host and port (an unclosed IPv6 bracket, a non-numeric or out-of-range port, no host)."""
+    """``<scheme>://<host>[:<port>]`` of an http(s) URL, lowercased and without the scheme's
+    default port, or None when it names no valid host and port (an unclosed IPv6 bracket, a
+    non-numeric or out-of-range port, no host)."""
     try:
         parts = urlsplit(url.strip())
         host, port = parts.hostname or "", parts.port
@@ -70,7 +75,11 @@ def _origin(url: str) -> str | None:
         return None
     if ":" in host:
         host = f"[{host}]"
-    return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "")
+    scheme = parts.scheme.lower()
+    # The scheme's default port names the same server as no port at all.
+    if port == DEFAULT_PORTS[scheme]:
+        port = None
+    return f"{scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
 def model_recipient() -> str:
@@ -137,7 +146,7 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
         url = _base_url()
         # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
         # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
-        return OpenAICompatibleProvider(base_url=url, api_key=llm_env.llm_api_key, direct=_is_loopback(url))
+        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key(), direct=_is_loopback(url))
     if mistral_factory is None:
         from api.mail.chat_client import mistral_client as mistral_factory
     return MistralChatProvider(mistral_factory())

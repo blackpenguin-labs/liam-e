@@ -15,13 +15,17 @@ withheld, so its text is never committed as complete and its tool calls never ru
 
 A provider built with ``direct=True`` (a loopback ``LLM_BASE_URL``) ignores proxy environment
 variables (``trust_env=False``), so the plaintext loopback exception never sends a request through a
-proxy.
+proxy. It still honours ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` (which httpx reads only with
+``trust_env``), so a local server behind a private CA keeps working over https.
 
 Nothing here logs: errors carry the HTTP status or a fixed text, never the answer's body, the prompt
 or the key.
 """
+import functools
 import json
+import os
 import re
+import ssl
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -65,8 +69,13 @@ class OpenAICompatibleProvider:
         return headers
 
     def _client(self) -> httpx.AsyncClient:
+        verify: ssl.SSLContext | bool = True
+        if self.direct:
+            cafile, capath = os.environ.get("SSL_CERT_FILE") or None, os.environ.get("SSL_CERT_DIR") or None
+            if cafile or capath:
+                verify = _ssl_context(cafile, capath)
         return httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport, follow_redirects=False,
-                                 trust_env=not self.direct)
+                                 trust_env=not self.direct, verify=verify)
 
     async def stream(self, request: dict[str, Any]):
         body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
@@ -137,15 +146,28 @@ class OpenAICompatibleProvider:
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
+@functools.lru_cache(maxsize=4)
+def _ssl_context(cafile: str | None, capath: str | None) -> ssl.SSLContext:
+    """The trust store httpx builds from SSL_CERT_FILE / SSL_CERT_DIR when it trusts the environment:
+    only the named certificates, not the defaults."""
+    return ssl.create_default_context(cafile=cafile, capath=capath)
+
+
 async def _sse_data(response: httpx.Response):
     """The data of each server-sent event: its ``data:`` lines joined with newlines, dispatched at
     the blank line that ends the event. Lines end only at CR, LF or CRLF (never at the Unicode line
     separators ``aiter_lines()`` also splits on, which are valid inside JSON strings). Other fields
     and comments are ignored. A last event without its closing blank line still counts, because
-    completeness is decided by ``[DONE]`` and the finish reason, not by framing."""
-    buffer, data = "", []
+    completeness is decided by ``[DONE]`` and the finish reason, not by framing. One byte order mark
+at the start of the stream is dropped, as the event-stream format requires."""
+    buffer, data, started = "", [], False
     async for text in response.aiter_text():
         buffer += text
+        if not started:
+            if not buffer:
+                continue
+            started = True
+            buffer = buffer.removeprefix("\ufeff")
         while (match := _LINE_END.search(buffer)) is not None:
             if match.group() == "\r" and match.end() == len(buffer):
                 break  # maybe the first half of a CRLF split across chunks

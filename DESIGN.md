@@ -977,7 +977,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   werden für Antworten an Mistral übermittelt.“ The texts name the actual recipient: „Mistral“, or
   „den Modellserver <origin>“ when an OpenAI-compatible server runs. When the recipient changed after
   an opt-in, both switches show off with „Der Modellanbieter hat sich geändert. Präferenzen und
-  Vorschläge bleiben aus, bis du sie für … wieder einschaltest.“
+  Vorschläge bleiben aus, bis du sie für … wieder einschaltest.“ An invalid `LLM_BASE_URL` turns
+  nothing on and says so in its own notice, naming the setting to correct.
 - The explicitly agreed action is called „Präferenz hinzufügen“; this is not an exception for
   connecting accounts. Empty lists do not name percentages. Source of manual values: „Von dir
   eingetragen“. Field and scope are chips with visible labels above. Confirmed chat values carry

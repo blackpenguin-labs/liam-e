@@ -263,3 +263,43 @@ def test_rebinding_preference_use_ends_turns_that_loaded_them(pg_db):
         async with get_session_maker()() as session:
             assert (await session.get(ChatContext, context.id)).revoked
     asyncio.run(run())
+
+
+def test_downgrading_the_recipient_binding_turns_every_opt_in_off(pg_db):
+    """The older code cannot tell which recipient an opt-in was given for, so none survives it."""
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from db import engine
+
+    async def seed():
+        from db.accessors import chat_context
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
+        await settings.update_settings(on.version, recipient='openai_compatible:https://model.example.net',
+                                       suggest_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient='mistral')
+        assert context.preferences_enabled and context.preference_revision_ids_json != '[]'
+        return context.id, (await settings.settings()).version
+
+    context_id, version = asyncio.run(seed())
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '058040c0667e')
+
+    async def verify():
+        async with engine.get_session_maker()() as session:
+            row = (await session.execute(text(
+                'SELECT use_preferences, suggest_preferences, suggestion_activation, version FROM personalization_settings'))).one()
+            assert tuple(row) == (False, False, None, version + 1)
+            revoked = (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': context_id})).scalar_one()
+            assert revoked
+
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')

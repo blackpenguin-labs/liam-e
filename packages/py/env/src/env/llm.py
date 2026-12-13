@@ -9,11 +9,14 @@ vLLM, Ollama or llama.cpp). Unset, it is ``mistral`` in the ``studio`` deploymen
 (e.g. ``http://localhost:11434/v1``). It must use ``https`` unless its host is loopback
 (``localhost``, ``127.0.0.1``, ``::1``): prompts carry mail text and the key. ``LLM_ALLOW_INSECURE_HTTP``
 is the explicit opt-in for plain ``http`` to another host (e.g. a server on a trusted private
-network). ``LLM_API_KEY`` is optional and sent as a bearer token.
+network). ``LLM_API_KEY`` is optional and sent as a bearer token. It lives in its own settings class
+read on first use by :func:`api_key`, which only the OpenAI-compatible provider calls: under Mistral
+the process never reads an ``llm_api_key`` workspace secret.
 ``LLM_CHAT_MODELS`` lists the server's chat models, comma-separated; the first one is the chat and
 insight default unless ``MAIL_CHAT_MODEL`` or ``MAIL_INSIGHT_MODEL`` is set.
 """
 
+from functools import cache
 from typing import Annotated, Literal
 
 from env._base import BaseEnv
@@ -23,9 +26,22 @@ from env._mistral_secrets import WorkspaceSecret
 class Env(BaseEnv):
     llm_provider: Literal["mistral", "openai_compatible"] | None = None
     llm_base_url: str = ""
-    llm_api_key: Annotated[str | None, WorkspaceSecret()] = None
     llm_chat_models: str = ""
     llm_allow_insecure_http: bool = False
 
 
+class KeyEnv(BaseEnv):
+    llm_api_key: Annotated[str | None, WorkspaceSecret()] = None
+
+
 env = Env()
+
+
+@cache
+def _key_env() -> KeyEnv:
+    return KeyEnv()
+
+
+def api_key() -> str | None:
+    """``LLM_API_KEY``, read from the environment, ``.env`` or the workspace secrets on first call."""
+    return _key_env().llm_api_key

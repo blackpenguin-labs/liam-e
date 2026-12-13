@@ -94,6 +94,17 @@ test('enabling sends the shown recipient and explains a recipient change instead
   expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: SERVER.id } })
 })
 
+test('an invalid model server address gets its own notice naming LLM_BASE_URL', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: SERVER })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
+  expect(screen.queryByText(/Der Modellanbieter hat sich geändert, deshalb/)).toBeNull()
+})
+
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
   expect(await screen.findByText('test-only')).toBeTruthy()

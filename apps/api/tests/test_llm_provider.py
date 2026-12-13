@@ -107,7 +107,7 @@ def studio(monkeypatch):
     monkeypatch.setattr(deployment_env, 'deployment_profile', 'studio')
     monkeypatch.setattr(llm_env, 'llm_provider', None)
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
-    monkeypatch.setattr(llm_env, 'llm_api_key', None)
+    monkeypatch.setattr('env.llm.api_key', lambda: None)
     monkeypatch.setattr(llm_env, 'llm_chat_models', '')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr('api.preferences.extraction.schedule', Mock())
@@ -118,7 +118,7 @@ def server(monkeypatch):
     fake = FakeServer()
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', BASE_URL)
-    monkeypatch.setattr(llm_env, 'llm_api_key', API_KEY)
+    monkeypatch.setattr('env.llm.api_key', lambda: API_KEY)
     monkeypatch.setattr(llm_env, 'llm_chat_models', 'test-model-a, test-model-b,test-model-a,')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
@@ -162,6 +162,20 @@ def test_default_provider_wraps_the_given_mistral_client(studio, monkeypatch):
     provider = llm.chat_provider(lambda: client)
     assert isinstance(provider, MistralChatProvider) and provider.client is client
     assert provider.capabilities.tool_choice and provider.capabilities.reasoning_effort
+
+
+def test_the_key_is_read_only_for_the_openai_compatible_provider(studio, monkeypatch):
+    import env.llm
+    # The key's settings class is separate, so building the provider settings reads no secret.
+    assert 'llm_api_key' not in type(llm_env).model_fields
+    assert 'llm_api_key' in env.llm.KeyEnv.model_fields
+    reads = []
+    monkeypatch.setattr('env.llm.api_key', lambda: reads.append(1) or API_KEY)
+    llm.chat_provider(Mock())
+    assert reads == []
+    monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
+    monkeypatch.setattr(llm_env, 'llm_base_url', BASE_URL)
+    assert llm.chat_provider(Mock())._api_key == API_KEY and reads == [1]
 
 
 async def test_mistral_provider_sends_todays_sdk_parameters():
@@ -237,12 +251,46 @@ async def test_a_loopback_server_is_reached_without_proxy_variables(monkeypatch,
         assert bool(client._mounts) is not direct
 
 
+async def test_a_direct_client_still_honours_the_ca_settings(monkeypatch, tmp_path):
+    from api.llm import openai_compatible
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from datetime import UTC, datetime, timedelta
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'Synthetic test CA')])
+    now = datetime.now(UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
+    cafile = tmp_path / 'ca.pem'
+    cafile.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv('SSL_CERT_FILE', str(cafile))
+    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    openai_compatible._ssl_context.cache_clear()
+    built = []
+    real = openai_compatible._ssl_context.__wrapped__
+    monkeypatch.setattr(openai_compatible, '_ssl_context', lambda cafile, capath: built.append((cafile, capath)) or real(cafile, capath))
+    async with OpenAICompatibleProvider(base_url='https://localhost/v1', direct=True)._client() as client:
+        assert client.trust_env is False
+    assert built == [(str(cafile), None)]
+    # Only the named CA is trusted, as httpx does when it reads SSL_CERT_FILE itself.
+    assert [c['subject'] for c in real(str(cafile), None).get_ca_certs()] == [((('commonName', 'Synthetic test CA'),),)]
+    built.clear()
+    async with OpenAICompatibleProvider(base_url='https://model.example.net/v1')._client():
+        pass
+    assert built == []  # a remote client leaves the CA settings to httpx
+
+
 @pytest.mark.parametrize('provider_setting, url, recipient', [
     ('mistral', '', 'mistral'),
     ('openai_compatible', 'https://Model.Example.net/v1', 'openai_compatible:https://model.example.net'),
     ('openai_compatible', 'https://model.example.net:8443/other/v1/', 'openai_compatible:https://model.example.net:8443'),
     ('openai_compatible', 'http://localhost:11434/v1', 'openai_compatible:http://localhost:11434'),
     ('openai_compatible', 'http://[::1]:8080/v1', 'openai_compatible:http://[::1]:8080'),
+    ('openai_compatible', 'https://model.example.net:443/v1', 'openai_compatible:https://model.example.net'),
+    ('openai_compatible', 'http://model.example.net:80/v1', 'openai_compatible:http://model.example.net'),
+    ('openai_compatible', 'http://model.example.net:443/v1', 'openai_compatible:http://model.example.net:443'),
     ('openai_compatible', '', 'openai_compatible:'),
     ('openai_compatible', 'http://[::1/v1', 'openai_compatible:'),
     ('openai_compatible', 'https://llm.test:65536/v1', 'openai_compatible:'),
@@ -350,6 +398,23 @@ async def test_chat_turn_with_a_tool_call_against_an_openai_compatible_server(st
     assert API_KEY not in caplog.text and 'Synthetische Bitte' not in caplog.text
 
 
+async def test_a_tool_name_streamed_in_fragments_is_joined(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers += [
+        [{'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 'call_a', 'type': 'function', 'function': {'name': 'suggest_', 'arguments': ''}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'followups', 'arguments': '{"texts": '}}]}}]},
+         # A server that repeats the whole name with a later delta must not double it.
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '["Mails lesen"]}'}}]}}]},
+         finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Synthetische Bitte')]
+    assert events[-1].event == 'done'
+    assert any(e.event == 'suggestions' and e.items == ['Mails lesen'] for e in events)
+    assert server.bodies[1]['messages'][-1]['name'] == 'suggest_followups'
+
+
 def assistant_rows(store):  # noqa: F811
     return [row for row in store.rows if row.role == 'assistant']
 
@@ -449,6 +514,17 @@ async def test_a_conversation_on_a_model_no_longer_configured_sends_nothing(stor
     assert server.requests == [] and 'removed-model' not in caplog.text
 
 
+async def test_without_a_model_list_only_the_default_model_is_sent(store, server, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(llm_env, 'llm_chat_models', '')
+    pinned = await store.create(model='unlisted-model')
+    events = [e async for e in agent.run_turn_events(conversation_id=pinned.id, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unknown' and server.requests == []
+    default = await store.create(model=llm.app_chat_model())
+    server.answers.append(text_chunks('Antwort'))
+    events = [e async for e in agent.run_turn_events(conversation_id=default.id, text='Hallo')]
+    assert events[-1].event == 'done' and server.bodies[0]['model'] == llm.app_chat_model()
+
+
 async def test_the_operators_default_outside_the_list_still_works(store, server, monkeypatch):  # noqa: F811
     monkeypatch.setattr(agent.mail_env, 'mail_chat_model', 'operator-model')
     monkeypatch.setattr(mail_env, '__pydantic_fields_set__', set(mail_env.model_fields_set) | {'mail_chat_model'})
@@ -473,6 +549,13 @@ async def test_sse_events_join_data_lines_and_split_only_on_cr_lf(monkeypatch):
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
     deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
     assert ''.join(d.content or '' for d in deltas) == 'a\u2028b\u0085c'
+
+
+async def test_one_leading_byte_order_mark_is_dropped(monkeypatch):
+    body = '\ufeff' + ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in text_chunks('Antwort')) + 'data: [DONE]\n\n'
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'
 
 
 async def test_an_error_inside_the_stream_is_a_model_failure(store, server):  # noqa: F811

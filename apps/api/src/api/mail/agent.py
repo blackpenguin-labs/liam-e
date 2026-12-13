@@ -175,9 +175,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     model = conversation.model or app_chat_model()
     if provider_name() == 'openai_compatible':
         configured = configured_chat_models()
-        # A conversation pinned to a model since removed from LLM_CHAT_MODELS sends nothing; the
-        # operator's own default (MAIL_CHAT_MODEL) stays usable even outside the list.
-        if configured and model not in configured and model != app_chat_model():
+        # A conversation pinned to a model outside LLM_CHAT_MODELS (removed since, or never listed
+        # because the list is empty) sends nothing; the operator's own default (MAIL_CHAT_MODEL, or
+        # the first listed model) stays usable even outside the list.
+        if model not in configured and model != app_chat_model():
             logger.warning('Chat model not configured')
             yield ErrorEvent(code='model_unknown')
             return
@@ -372,7 +373,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 name = getattr(function, 'name', None)
                                 args = getattr(function, 'arguments', None)
                                 if id: item['id'] = id
-                                if isinstance(name, str) and name and not item['function']['name']: item['function']['name'] = name
+                                # OpenAI-compatible servers may stream a name in fragments; a server that resends
+                                # the whole name with each delta must not double it.
+                                if isinstance(name, str) and name and name != item['function']['name']: item['function']['name'] += name
                                 if isinstance(args, dict): args = json.dumps(args)
                                 if isinstance(args, str): item['function']['arguments'] += args
             except _ModelCallFailed as failure:
