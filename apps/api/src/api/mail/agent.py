@@ -605,7 +605,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        to an existing call by inference, brought arguments, no new call opens in the round.
        A call with its id, name and index and no argument text at all closes as ``{}`` when a new
        call brings its own id, index and name; afterwards a fragment without id or index fails. Once any fragment without id or name brought arguments,
-       every new call must get arguments from a fragment carrying its id, name or index before the
+       every new call (after arguments sent only with an index: one at that index or without one) must get arguments from a fragment carrying its id, name or index before the
        round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
@@ -738,7 +738,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 # After arguments with no id, index or name, any later identity could have been
                 # theirs: no new call is opened in that round.
                 fail()
-            claimable = bool(calls_by_index.get(('unattributed',)))
+            # Arguments sent only with an index belong to the call holding it, so they can only be
+            # a new call's own when it takes that index again (or brings no index to tell).
+            claimable = bool(calls_by_index.get(('unattributed',))) or bool(
+                calls_by_index.get(('unattributed_by_index',))
+                and (not explicit or calls_by_index.get(('unattributed_at', index))))
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         elif (explicit and index_of(item) is None) or (call_id and not item['id']):
@@ -755,8 +759,13 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
         if has_args and ((not call_id and not has_name) or guessed):
-            # For the whole round: any later call could own these arguments.
-            calls_by_index[('unattributed',)] = True
+            # For the whole round: a later call could own these arguments (with only an index sent,
+            # a later call at that index or without one).
+            if explicit and not guessed:
+                calls_by_index[('unattributed_by_index',)] = True
+                calls_by_index[('unattributed_at', index)] = True
+            else:
+                calls_by_index[('unattributed',)] = True
             if not explicit or guessed:
                 calls_by_index[('anonymous',)] = True
         if has_args and not guessed and (call_id or has_name or explicit) \

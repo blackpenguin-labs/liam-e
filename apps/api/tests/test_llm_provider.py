@@ -2886,6 +2886,29 @@ async def test_a_parameterless_call_with_empty_arguments_closes_when_the_next_ca
     assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
 
 
+async def test_a_trailing_parameterless_call_with_empty_arguments_runs(store, server, monkeypatch):  # noqa: F811
+    """The reverse order: a search's arguments come with only its index, then an empty parameterless call."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': ''}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice'}), ('list_accounts', {})]
+
+
+async def test_a_new_call_reusing_an_index_with_index_only_arguments_needs_its_own(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': ''}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
 @pytest.mark.parametrize('late', [
     [{'index': 0, 'function': {'arguments': '{"query": "x"}'}}],  # the closed call's index
     [{'function': {'arguments': '{"query": "x"}'}}],  # anonymous: could have been the closed call's
