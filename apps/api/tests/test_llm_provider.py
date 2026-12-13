@@ -2935,6 +2935,24 @@ async def test_a_batched_second_entry_needs_the_same_index_and_nothing_else(stor
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
+async def test_a_filter_wrapped_once_more_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    """Ollama has sent a call's ``{name, arguments}`` wrapper as its arguments: never search unfiltered."""
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"name": "search_messages", "arguments": {"query": "invoice"}}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def test_declared_parameters_follow_the_tool_schema():
+    assert {'query', 'account_id'} <= agent.declared_parameters('search_messages')
+    assert agent.declared_parameters('list_accounts') == set()
+    assert agent.declared_parameters('no_such_tool') is None
+
+
 @pytest.mark.parametrize('late', [
     [{'index': 0, 'function': {'arguments': '{"query": "x"}'}}],  # the closed call's index
     [{'function': {'arguments': '{"query": "x"}'}}],  # anonymous: could have been the closed call's

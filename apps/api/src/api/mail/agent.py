@@ -402,7 +402,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 raise _ModelCallFailed() from error
                     try:
                         check_merged_round(calls, calls_by_index)
-                        check_tool_round(calls, TOOL_REGISTRY.has)
+                        check_tool_round(calls, TOOL_REGISTRY.has, declared_parameters)
                     except ChatProviderResponseError as error:
                         raise _ModelCallFailed() from error
             except _ModelCallFailed as failure:
@@ -794,17 +794,30 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             item['extra_content'] = {**item.get('extra_content', {}), **extra}
 
 
-def check_tool_round(calls: list[dict], known=None) -> None:
+def declared_parameters(name: str) -> set[str] | None:
+    """The top-level argument names a registered tool declares (``None`` when unknown)."""
+    tool = TOOL_REGISTRY.get(name)
+    properties = tool.parameters.get('properties') if tool is not None else None
+    return set(properties) if isinstance(properties, dict) else (set() if tool is not None else None)
+
+
+def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
     """Refuse a tool round that did not assemble cleanly before any tool runs.
 
     Every call needs a name (a registered tool's, when ``known`` is given), and its arguments must be
     empty or one JSON object. A leftover fragment (a nameless call, two names or two objects joined
     in one call) means the stream could not be assembled unambiguously, so no call of the round may
-    run with a filter missing."""
+    run with a filter missing. With ``declared``, an argument the tool does not declare fails the
+    round too: a filter wrapped once more (Ollama has sent ``{"name": ..., "arguments": {...}}``)
+    would otherwise run the tool without it."""
     for call in calls:
         arguments, name = call['function']['arguments'], call['function']['name']
         if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
             raise ChatProviderResponseError("Malformed tool call round")
+        if declared is not None and arguments:
+            allowed = declared(name)
+            if allowed is not None and not set(json.loads(arguments)) <= allowed:
+                raise ChatProviderResponseError("Malformed tool call round")
 
 
 def _incomplete(arguments: str) -> bool:
