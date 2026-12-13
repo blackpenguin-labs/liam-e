@@ -24,6 +24,11 @@ async def settings():
         return row
 
 
+def legacy_grant(recipient: str | None) -> bool:
+    """Whether a grant for ``recipient`` may show in the legacy flags: only a Mistral one."""
+    return bool(recipient) and recipient.split(':', 1)[0] == 'mistral'
+
+
 async def update_settings(expected_version, *, recipient=None, **changes):
     """Apply opt-in changes. Turning an opt-in on binds it to ``recipient``, the model recipient the
     UI named; turning it on again under a new recipient rebinds it (suggestions get a new activation,
@@ -36,18 +41,25 @@ async def update_settings(expected_version, *, recipient=None, **changes):
         row = await settings_in_session(session)
         if row.version != expected_version:
             raise StaleVersion
-        if changes.get('use_preferences') is False or (
-                changes.get('use_preferences') is True and row.use_preferences and row.preferences_recipient != recipient):
+        if True in changes.values() and not recipient:
+            raise InvalidPreference
+        use, suggest = changes.get('use_preferences'), changes.get('suggest_preferences')
+        if use is False or (use is True and row.preferences_recipient is not None and row.preferences_recipient != recipient):
             # Off, or rebound to another recipient: turns that loaded preferences for the old one end.
             await revoke(session)
-        if changes.get('suggest_preferences') is True and (not row.suggest_preferences or row.suggestion_recipient != recipient):
+        if suggest is True and row.suggestion_recipient != recipient:
             row.suggestion_activation = new_id()
             row.suggestion_activated_at = utcnow()
-            row.suggestion_recipient = recipient
-        if changes.get('use_preferences') is True:
-            row.preferences_recipient = recipient
-        for key, value in changes.items():
-            setattr(row, key, value)
+        # The grant is the recipient column. The legacy flags, which the code before the recipient
+        # binding reads alone and which always talks to Mistral, are set only for a Mistral grant, so
+        # an older worker still running during a rolling upgrade never acts on a grant for another
+        # model server.
+        if use is not None:
+            row.preferences_recipient = recipient if use else None
+            row.use_preferences = use and legacy_grant(recipient)
+        if suggest is not None:
+            row.suggestion_recipient = recipient if suggest else None
+            row.suggest_preferences = suggest and legacy_grant(recipient)
         row.version += 1
         await session.commit()
         return row

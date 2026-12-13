@@ -80,7 +80,7 @@ async def view(session, row):
 async def preferences_in_use(session):
     """Preference use as a turn sees it: on, and turned on for the configured model recipient."""
     config = await preferences.settings_in_session(session)
-    return config.use_preferences and config.preferences_recipient == model_recipient()
+    return config.preferences_recipient is not None and config.preferences_recipient == model_recipient()
 
 
 def unavailable():

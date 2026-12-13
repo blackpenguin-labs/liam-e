@@ -125,6 +125,10 @@ class OpenAICompatibleProvider:
 
     async def stream(self, request: dict[str, Any]):
         body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
+        if isinstance(body.get("messages"), list):
+            # A tool result names its call by ``tool_call_id``; the Mistral-only ``name`` field is
+            # refused by strict OpenAI-compatible servers.
+            body["messages"] = [_without_tool_name(message) for message in body["messages"]]
         body["stream"] = True
         finish_reason = None
         headers = await self._headers()
@@ -232,6 +236,12 @@ def _checked_key(key: str) -> str:
     return key
 
 
+def _without_tool_name(message: Any) -> Any:
+    if isinstance(message, dict) and message.get("role") == "tool" and "name" in message:
+        return {key: value for key, value in message.items() if key != "name"}
+    return message
+
+
 @functools.lru_cache(maxsize=4)
 def _ssl_context(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     """The trust store httpx builds from SSL_CERT_FILE / SSL_CERT_DIR when it trusts the environment:
@@ -246,7 +256,7 @@ async def _sse_data(response: httpx.Response):
     and comments are ignored. A last event without its closing blank line still counts, because
     completeness is decided by ``[DONE]`` and the finish reason, not by framing. One byte order mark
 at the start of the stream is dropped, as the event-stream format requires."""
-    buffer, data, started = "", [], False
+    buffer, data, started, after_cr = "", [], False, False
     async for text in response.aiter_text():
         buffer += text
         if not started:
@@ -254,10 +264,17 @@ at the start of the stream is dropped, as the event-stream format requires."""
                 continue
             started = True
             buffer = buffer.removeprefix("\ufeff")
+        if after_cr and buffer:
+            # The previous chunk ended with a CR that was already taken as a line end; an LF opening
+            # this chunk is the second half of that CRLF, not an empty line.
+            buffer = buffer.removeprefix("\n")
+            after_cr = False
         while (match := _LINE_END.search(buffer)) is not None:
-            if match.group() == "\r" and match.end() == len(buffer):
-                break  # maybe the first half of a CRLF split across chunks
             line, buffer = buffer[:match.start()], buffer[match.end():]
+            if match.group() == "\r" and not buffer:
+                # A CR at the end of the chunk ends its line at once, so an event the server closes
+                # with CR CR is dispatched without waiting for more bytes.
+                after_cr = True
             if not line:
                 if data:
                     yield "\n".join(data)
@@ -305,6 +322,15 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
     if not isinstance(delta, dict):
         raise ChatProviderResponseError("Unreadable stream chunk")
     content = delta.get("content")
+    if isinstance(content, list):
+        # Some servers send content parts; only text parts carry answer text.
+        if not all(isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                   for part in content):
+            raise ChatProviderResponseError("Unreadable stream chunk")
+        content = "".join(part["text"] for part in content)
+    elif content is not None and not isinstance(content, str):
+        # Dropping it could save a partial answer as complete.
+        raise ChatProviderResponseError("Unreadable stream chunk")
     refusal = delta.get("refusal")
     if isinstance(refusal, str) and refusal:
         content = (content if isinstance(content, str) else "") + refusal
@@ -318,7 +344,12 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
         for call in calls:
             if not isinstance(call, dict):
                 raise ChatProviderResponseError("Unreadable tool call")
-            function = call.get("function") if isinstance(call.get("function"), dict) else {}
+            function = call.get("function")
+            if function is None:
+                function = {}  # an id-only fragment
+            elif not isinstance(function, dict):
+                # Dropping it would run the tool with empty arguments.
+                raise ChatProviderResponseError("Unreadable tool call")
             arguments = function.get("arguments")
             if arguments is not None and not isinstance(arguments, (str, dict)):
                 # The agent accumulates only text or an object; any other shape would run the tool

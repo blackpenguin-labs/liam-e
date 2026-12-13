@@ -56,15 +56,17 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   // turning on waits for a reload.
   const recipient: ModelRecipientOut | undefined = config?.recipient
   const currentRecipient = recipient?.id
+  // A refetch that names no recipient at all voids it the same way, reported as missing.
+  const loaded = config !== undefined
   useEffect(() => {
-    if (!currentRecipient) return
+    if (!loaded) return
     const staleDraft = draft?.recipient !== undefined && draft.recipient !== currentRecipient
     const staleDialog = confirm !== false && confirm !== currentRecipient
     if (!staleDraft && !staleDialog) return
     if (staleDraft) setDraft(undefined)
     if (staleDialog) setConfirm(false)
-    setReason('moved'); setError(true)
-  }, [currentRecipient, draft, confirm])
+    setReason(currentRecipient ? 'moved' : 'missing'); setError(true)
+  }, [loaded, currentRecipient, draft, confirm])
 
   const shownUse = saved ? (config?.use_preferences ?? false) : (draft?.use_preferences ?? config?.use_preferences ?? false)
   const shownSuggest = saved ? (config?.suggest_preferences ?? false) : (draft?.suggest_preferences ?? config?.suggest_preferences ?? false)

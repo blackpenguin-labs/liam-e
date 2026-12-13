@@ -105,8 +105,11 @@ Studio itself sets `MISTRAL_BASE_URL` is not verified; if it set another origin,
 would ask for consent again (fail-safe). The preference
 settings show it (`recipient`: Mistral, or the model server's origin) in the transfer, suggestion
 and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
-(`preferences_recipient`, `suggestion_recipient`). An opt-in counts only while its recipient is still
-the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
+(`preferences_recipient`, `suggestion_recipient`); these columns are the grants, `NULL` meaning off,
+and turning a switch off clears its recipient. The older booleans `use_preferences` and
+`suggest_preferences` in the table mirror only grants for Mistral, so code from before the recipient
+columns (a rollback or a mixed-version rollout) never sends preferences or messages to another
+model server. An opt-in counts only while its recipient is still the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
 preferences as off, extraction claims nothing, and `settings_get` reports that switch off with
 `use_needs_consent` / `suggest_needs_consent`, which the UI names one by one. Turning a switch on
 sends the `recipient.id` the browser showed; a different current recipient answers 409

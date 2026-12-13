@@ -152,7 +152,7 @@ async def resolve_in_session(session, account_id, *, skip=False, recipient=None)
         UserPreference.removed_at.is_(None),
     ).values(removed_at=utcnow()))
     config = await settings_in_session(session)
-    if skip or not config.use_preferences or (recipient is not None and config.preferences_recipient != recipient):
+    if skip or config.preferences_recipient is None or (recipient is not None and config.preferences_recipient != recipient):
         return False, []
     rows = list((await session.execute(select(UserPreference).where(
         UserPreference.owner_scope == OWNER_SCOPE, UserPreference.status == 'active',

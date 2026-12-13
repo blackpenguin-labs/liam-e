@@ -3,6 +3,7 @@
 All content is synthetic; the fake server records each request so the tests can check exactly what
 a provider sends.
 """
+import asyncio
 import importlib.util
 import json
 import logging
@@ -458,7 +459,8 @@ async def test_chat_turn_with_a_tool_call_against_an_openai_compatible_server(st
         assert body['model'] == 'test-model-a' and body['stream'] is True and body['tools']
         assert 'tool_choice' not in body and 'reasoning_effort' not in body
     assert second['messages'][-2]['tool_calls'][0]['id'] == 'call_a'
-    assert second['messages'][-1] == {'role': 'tool', 'name': 'suggest_followups', 'tool_call_id': 'call_a',
+    # The Mistral-only `name` field of a tool result is not sent to an OpenAI-compatible server.
+    assert second['messages'][-1] == {'role': 'tool', 'tool_call_id': 'call_a',
                                       'content': second['messages'][-1]['content']}
     assert store.rows[-1].content == 'Antwort'
     assert 'synthetic-hidden-reasoning' not in store.rows[-1].content
@@ -480,7 +482,7 @@ async def test_a_tool_name_streamed_in_fragments_is_joined(store, server, monkey
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Synthetische Bitte')]
     assert events[-1].event == 'done'
     assert any(e.event == 'suggestions' and e.items == ['Mails lesen'] for e in events)
-    assert server.bodies[1]['messages'][-1]['name'] == 'suggest_followups'
+    assert server.bodies[1]['messages'][-2]['tool_calls'][0]['function']['name'] == 'suggest_followups'
 
 
 def assistant_rows(store):  # noqa: F811
@@ -1273,3 +1275,114 @@ def test_a_mistral_endpoint_is_checked_unstripped(monkeypatch, override):
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', override)
     assert llm.model_recipient() == 'mistral:'
+
+
+# --- Review round 10 -----------------------------------------------------------------------------
+
+async def test_tool_results_reach_the_server_without_a_name(server):
+    server.answers.append(text_chunks('Antwort'))
+    messages = [{'role': 'user', 'content': 'Hallo'},
+                {'role': 'tool', 'name': 'suggest_followups', 'tool_call_id': 'call_a', 'content': '{}'}]
+    await collect(provider().stream({'model': 'test-model-a', 'messages': messages}))
+    assert server.bodies[0]['messages'] == [messages[0], {'role': 'tool', 'tool_call_id': 'call_a', 'content': '{}'}]
+    assert messages[1]['name'] == 'suggest_followups'  # the caller's list is left alone
+
+
+async def test_two_calls_with_new_indices_and_no_ids_stay_apart(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers += [
+        [{'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}}]}}]},
+         finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    calls = server.bodies[1]['messages'][-3]['tool_calls']
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+
+
+@pytest.mark.parametrize('function', ['suggest_followups', ['x'], 3])
+async def test_a_malformed_function_fails_the_stream(server, function):
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'tool_calls': [
+        {'index': 0, 'id': 'call_a', 'function': function}]}}]}, finish('tool_calls')])
+    with pytest.raises(ChatProviderResponseError):
+        await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+
+
+async def test_an_id_only_tool_call_fragment_is_read(server):
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_a'}]}}]},
+                           finish('tool_calls')])
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert deltas[0].tool_calls[0].id == 'call_a' and deltas[0].tool_calls[0].function.name is None
+
+
+async def test_text_content_parts_are_joined(server):
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'content': [
+        {'type': 'text', 'text': 'Ant'}, {'type': 'text', 'text': 'wort'}]}}]}, finish()])
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'
+
+
+@pytest.mark.parametrize('content', [3, {'text': 'x'}, [{'type': 'image_url', 'image_url': {}}], ['x'], [{'type': 'text', 'text': 3}]])
+async def test_content_of_another_shape_fails_the_stream(server, content):
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'content': content}}]}, finish()])
+    with pytest.raises(ChatProviderResponseError):
+        await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+
+
+async def test_an_event_closed_by_cr_cr_is_read_while_the_connection_stays_open(monkeypatch):
+    forever = asyncio.Event()
+
+    async def body():
+        yield ('data: ' + json.dumps(text_chunks('Antwort')[0]) + '\r\r').encode()
+        yield ('data: ' + json.dumps(finish()) + '\r').encode()
+        yield b'\n\r\n'  # a CRLF split across chunks, then the blank line
+        yield b'data: [DONE]\r\r'
+        await forever.wait()  # the server keeps the connection open
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        200, content=body(), headers={'content-type': 'text/event-stream'}))
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', transport)
+    deltas = await asyncio.wait_for(collect(provider().stream({'model': 'test-model-a', 'messages': []})), 5)
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'
+
+
+def test_a_studio_worker_reads_the_key_with_its_service_account_token(monkeypatch, tmp_path):
+    import env.llm
+    token = tmp_path / 'token'
+    token.write_text('test-only-sa-token\n')
+    reads = []
+
+    class Workspace:
+        def read(self, names):
+            reads.append(list(names))
+            return {'llm_api_key': 'test-only-key'}
+
+    def workspace(api_url, api_key):
+        assert (api_url, api_key) == ('https://api.mistral.ai', 'test-only-sa-token')
+        return Workspace()
+
+    class NoKey:
+        llm_api_key = None
+
+    monkeypatch.setattr(env.llm, 'KeyEnv', NoKey)
+    monkeypatch.setattr(env.llm._mistral_secrets, '_workspace', workspace)
+    monkeypatch.delenv('MISTRAL_API_KEY', raising=False)
+    monkeypatch.delenv('MISTRAL_BASE_URL', raising=False)
+    monkeypatch.setenv('MISTRAL_SA_TOKEN_PATH', str(token))
+    monkeypatch.setenv('MISTRAL_SECRETS_ENABLED', 'true')
+    assert env.llm._lookup() == 'test-only-key'
+    assert reads == [['llm_api_key']]
+    # Not without the secrets source switched on, and never when a key is set.
+    monkeypatch.setenv('MISTRAL_SECRETS_ENABLED', 'false')
+    assert env.llm._lookup() is None
+    monkeypatch.setenv('MISTRAL_SECRETS_ENABLED', 'true')
+    monkeypatch.setenv('MISTRAL_API_KEY', 'test-only-app-key')
+    assert env.llm._lookup() is None
+    monkeypatch.delenv('MISTRAL_API_KEY')
+    monkeypatch.setenv('MISTRAL_SA_TOKEN_PATH', str(tmp_path / 'not-mounted'))
+    assert env.llm._lookup() is None
+    assert len(reads) == 1

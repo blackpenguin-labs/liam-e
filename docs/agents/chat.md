@@ -46,6 +46,9 @@ exactly the SDK requests from before the seam. `openai_compatible` posts to
 `LLM_API_KEY` bearer token. The key has its own settings class, resolved by `env.llm.api_key()` in a
 worker thread before each request (never under Mistral, never blocking the event loop); a found key
 is kept, a missing one is looked up again, since a failed secrets lookup looks like an absent key.
+On a Studio worker with only `MISTRAL_SA_TOKEN_PATH` (no `MISTRAL_API_KEY`) and
+`MISTRAL_SECRETS_ENABLED`, the `llm_api_key` workspace secret alone is read with the service-account
+token, rereading the token file on each lookup.
 Surrounding whitespace is dropped; a key with spaces, control or non-ASCII characters fails with a
 fixed `LLMConfigurationError` before any request, so the transport never logs it. Callers gate a
 request on a grant only after `provider.prepare()` has resolved the credentials: the agent and
@@ -82,14 +85,18 @@ than that operator default, ends its turn with `model_unknown` before any reques
 checked on its final model, after its own voice model choice. The chat offers a retry for
 `model_unknown` while the model menu has a selectable model (choosing one changes the conversation),
 otherwise a new conversation, which gets the app default. The stream parser
-joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF and drops one leading
-byte order mark. A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
+joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF (a CR ending a chunk
+ends its line at once, and an LF opening the next chunk completes that CRLF) and drops one leading
+byte order mark. Tool results go out without the Mistral-only `name` field (`tool_call_id` names
+the call). A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
 any other malformed `choices` fails the stream, and so does a choice without an object `delta`
 before the finish reason. A streamed `delta.refusal` is shown as answer text, never saved as an
-empty completed answer. Text that arrives in the same choice as an unsuccessful finish reason is kept
-(only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects and
-their `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
-repeats the whole name does not double it. Preference extraction uses the chat turn's model
+empty completed answer. `delta.content` is text, `null` or a list of `{"type": "text"}` parts (joined);
+any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
+(only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
+id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+repeats the whole name does not double it. A fragment without id continues the call of its index;
+only a fragment with neither id nor index continues the last call, so a new index starts a new call. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

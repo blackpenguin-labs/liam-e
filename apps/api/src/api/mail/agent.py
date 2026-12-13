@@ -363,11 +363,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         if not last and isinstance(tool_calls, list):
                             for pos, call in enumerate(tool_calls):
                                 index = getattr(call, 'index', None)
-                                if not isinstance(index, int): index = pos
+                                explicit = isinstance(index, int)
+                                if not explicit: index = pos
                                 id = getattr(call, 'id', None)
                                 id = id if isinstance(id, str) and id not in ('', 'null') else ''
                                 item = calls_by_index.get(index)
-                                if not id and item is None and calls:
+                                # A fragment without id or index continues the last call; a new explicit index
+                                # starts a new call even without an id.
+                                if not id and not explicit and item is None and calls:
                                     item = calls[-1]
                                 if item is None or (id and item['id'] and item['id'] != id):
                                     item = {'id':'', 'type':'function', 'function':{'name':'', 'arguments':''}}

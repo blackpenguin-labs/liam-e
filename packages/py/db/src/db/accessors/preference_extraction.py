@@ -18,7 +18,7 @@ async def eligible(session, conversation_id, message_id, recipient=None):
     for; None skips that check (only the final store, after the claim checked it)."""
     settings = await settings_in_session(session)
     message = await candidates.source(session, conversation_id, message_id)
-    if (not settings.suggest_preferences or not settings.suggestion_activation
+    if (settings.suggestion_recipient is None or not settings.suggestion_activation
             or (recipient is not None and settings.suggestion_recipient != recipient)
             or settings.suggestion_activated_at is None
             or message.created_at <= settings.suggestion_activated_at
@@ -32,7 +32,7 @@ async def claim(conversation_id, message_id, version, recipient=None):
         # Every chat turn calls this; with suggestions off, skip the shared preference lock.
         # A message stored before a concurrent opt-in never qualifies. The column read keeps
         # the row out of the identity map, so the locked check below reads it again.
-        enabled = (await session.execute(select(PersonalizationSettings.suggest_preferences).where(
+        enabled = (await session.execute(select(PersonalizationSettings.suggestion_recipient).where(
             PersonalizationSettings.owner_scope == OWNER_SCOPE))).scalar()
         if not enabled:
             return None

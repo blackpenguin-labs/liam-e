@@ -3,6 +3,11 @@
 ``preferences_recipient`` and ``suggestion_recipient`` name the model recipient the owner was shown
 when turning each opt-in on (``api.llm.model_recipient()``). An opt-in counts only while its
 recipient is still the configured one; a changed recipient needs the opt-in turned on again.
+
+The recipient columns are the grants (None = off). ``use_preferences`` and ``suggest_preferences``
+are legacy flags: the code before the recipient binding reads them alone and always talks to Mistral,
+so they mirror only Mistral grants and stay off for a grant to another model server (rolling
+upgrades, rollbacks).
 """
 from datetime import datetime
 from db.models._common import utc_datetime_column

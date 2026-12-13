@@ -77,6 +77,24 @@ test('a refetch that reports another recipient drops the draft instead of saving
   expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
 })
 
+test('a refetch that names no recipient drops a draft enable instead of saving it', async () => {
+  let recipient: Record<string, unknown> | undefined = MISTRAL.recipient
+  setup('/settings/preferences', async req => {
+    if (new URL(req.url).pathname.endsWith('/settings') && req.method === 'GET')
+      return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, recipient } })
+    return undefined
+  })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
+  recipient = undefined
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  expect(await screen.findByText(/Lade den aktuellen Stand, bevor du etwas einschaltest/)).toBeTruthy()
+  const save = screen.queryByRole('button', { name: 'Auswahl speichern' }) as HTMLButtonElement | null
+  expect(save === null || save.disabled).toBe(true)
+  expect(screen.getByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }).getAttribute('aria-checked')).toBe('false')
+  expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
+})
+
 test('the notice names only the switch that still needs consent', async () => {
   setup('/settings/preferences', undefined, { recipient: SERVER, suggest_preferences: true, use_needs_consent: true })
   expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()

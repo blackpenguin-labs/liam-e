@@ -23,9 +23,9 @@ async def source(content='Bitte antworte künftig kurz.', role='user'):
         return conversation.id, message.id
 
 
-async def toggle(**changes):
+async def toggle(recipient='mistral', **changes):
     row = await settings.settings()
-    return await settings.update_settings(row.version, **changes)
+    return await settings.update_settings(row.version, recipient=recipient, **changes)
 
 
 async def rows():
@@ -303,3 +303,37 @@ def test_downgrading_the_recipient_binding_turns_every_opt_in_off(pg_db):
     asyncio.run(verify())
     asyncio.run(engine.dispose_engine())
     command.upgrade(config, 'heads')
+
+
+def test_legacy_flags_mirror_only_mistral_grants(pg_db):
+    """Code from before the recipient binding reads only the flags and always talks to Mistral: a
+    grant for another model server must never show there (rolling upgrade, rollback)."""
+    server = 'openai_compatible:https://model.example.net'
+    async def run():
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient=server, use_preferences=True, suggest_preferences=True)
+        assert (on.preferences_recipient, on.suggestion_recipient) == (server, server)
+        assert (on.use_preferences, on.suggest_preferences) == (False, False)
+        mistral = await settings.update_settings(on.version, recipient='mistral', use_preferences=True, suggest_preferences=True)
+        assert (mistral.use_preferences, mistral.suggest_preferences) == (True, True)
+        off = await settings.update_settings(mistral.version, use_preferences=False, suggest_preferences=False)
+        assert (off.preferences_recipient, off.suggestion_recipient, off.use_preferences, off.suggest_preferences) == (None, None, False, False)
+        with pytest.raises(Exception):
+            await settings.update_settings(off.version, use_preferences=True)  # an enable names its recipient
+    asyncio.run(run())
+
+
+def test_a_legacy_flag_without_a_recipient_grants_nothing(pg_db):
+    """An older worker that turns a flag on during a rolling upgrade sets no recipient: new code asks again."""
+    async def run():
+        from sqlalchemy import text
+        async with get_session_maker()() as session:
+            await settings.settings_in_session(session)
+            await session.commit()
+        async with get_session_maker()() as session:
+            await session.execute(text('UPDATE personalization_settings SET use_preferences = true, suggest_preferences = true'))
+            await session.commit()
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        ids = await source()
+        assert await ex.claim(*ids, 1, recipient='mistral') is None
+    asyncio.run(run())

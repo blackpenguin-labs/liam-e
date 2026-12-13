@@ -174,7 +174,7 @@ def test_browser_confirm_conflict_cancel_and_next_turn_resolution(pg_db):
             assert (await client.post(path, json=body)).status_code == 409
             async with get_session_maker()() as session:
                 assert await p.resolve_in_session(session, None) == (False, [])
-            await p.update_settings(1, use_preferences=True)
+            await p.update_settings(1, recipient='mistral', use_preferences=True)
             async with get_session_maker()() as session:
                 enabled, revisions = await p.resolve_in_session(session, None)
                 assert enabled and len(revisions) == 1

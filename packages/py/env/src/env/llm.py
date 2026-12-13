@@ -18,8 +18,11 @@ insight default unless ``MAIL_CHAT_MODEL`` or ``MAIL_INSIGHT_MODEL`` is set.
 """
 
 import asyncio
+import os
+from pathlib import Path
 from typing import Annotated, Literal
 
+from env import _mistral_secrets
 from env._base import BaseEnv
 from env._mistral_secrets import WorkspaceSecret
 
@@ -53,5 +56,30 @@ async def api_key() -> str | None:
     """
     global _found_key
     if _found_key is None:
-        _found_key = await asyncio.to_thread(lambda: KeyEnv().llm_api_key) or None
+        _found_key = await asyncio.to_thread(_lookup) or None
     return _found_key
+
+
+def _lookup() -> str | None:
+    return KeyEnv().llm_api_key or _service_account_lookup()
+
+
+def _service_account_lookup() -> str | None:
+    """``llm_api_key`` read with the worker's service-account token.
+
+    A deployed Studio worker gets its credential as a token file in ``MISTRAL_SA_TOKEN_PATH`` where
+    the platform reserves ``MISTRAL_API_KEY``, so the secrets source (which needs the key) reads
+    nothing there. Only this one secret is read this way; the file is read on each lookup because the
+    platform rotates it."""
+    token_path = os.environ.get("MISTRAL_SA_TOKEN_PATH", "").strip()
+    enabled = os.environ.get("MISTRAL_SECRETS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not token_path or not enabled or os.environ.get("MISTRAL_API_KEY", "").strip():
+        return None
+    try:
+        token = Path(token_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not token:
+        return None
+    api_url = (os.environ.get("MISTRAL_BASE_URL", "").strip() or _mistral_secrets._PUBLIC_API).rstrip("/")
+    return _mistral_secrets._workspace(api_url, token).read(["llm_api_key"]).get("llm_api_key") or None

@@ -60,13 +60,14 @@ class SettingsUpdate(BaseModel):
 def output(row):
     current = model_recipient()
     provider, _, origin = current.partition(':')
-    use = row.use_preferences and row.preferences_recipient == current
-    suggest = row.suggest_preferences and row.suggestion_recipient == current
+    # The recipient columns are the grants; the legacy flags only mirror Mistral grants.
+    use = row.preferences_recipient is not None and row.preferences_recipient == current
+    suggest = row.suggestion_recipient is not None and row.suggestion_recipient == current
     return SettingsOut(personalization=PersonalizationOut(
         use_preferences=use, suggest_preferences=suggest, version=row.version,
         recipient=ModelRecipientOut(id=current, provider=provider, origin=origin or None),
-        use_needs_consent=row.use_preferences and not use,
-        suggest_needs_consent=row.suggest_preferences and not suggest))
+        use_needs_consent=row.preferences_recipient is not None and not use,
+        suggest_needs_consent=row.suggestion_recipient is not None and not suggest))
 
 
 @router.get('', operation_id='settings_get')
