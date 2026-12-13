@@ -189,7 +189,11 @@ class OpenAICompatibleProvider:
                     # A delta of another message must never complete this one's tool calls.
                     raw_delta = choice.get("delta")
                     message = raw_delta.get("index") if isinstance(raw_delta, dict) else None
-                    if isinstance(message, int) and not isinstance(message, bool):
+                    if isinstance(message, float) and message.is_integer():
+                        message = int(message)  # JSON ``1.0`` is the integer 1
+                    elif message is not None and (isinstance(message, bool) or not isinstance(message, int)):
+                        raise ChatProviderResponseError("Unreadable stream chunk")
+                    if message is not None:
                         if message_index is not None and message != message_index:
                             raise ChatProviderResponseError("Stream mixed messages")
                         message_index = message
