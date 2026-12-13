@@ -148,8 +148,10 @@ trusts the CA named by `SSL_CERT_FILE` (or, when that is unset, `SSL_CERT_DIR`),
 (insights, preference extraction) sends `response_format: json_object`; a server that answers 400
 (LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format
 (the caller's own output schema, `INSIGHT_SCHEMA` or `EXTRACTION_SCHEMA`, so the server's grammar
-enforces the shape; insights also send a token limit, `INSIGHT_MAX_TOKENS`, so a degenerate answer
-fails as `length` instead of running into the read timeout), and the process remembers the schema per URL and model (dropped again when the schema is refused).
+enforces the shape; insights also send a token limit, `INSIGHT_MAX_TOKENS` (800), so a degenerate answer fails as
+`length` instead of running on (on a server slower than about seven tokens per second it can
+still reach the 120 s read timeout first); a 400 makes the next attempt ask without a limit,
+after the grant check, since vLLM refuses a reservation that does not fit the remaining context), and the process remembers the schema per URL and model (dropped again when the schema is refused).
 That second send happens only when the caller passes `resend_allowed` and it still returns True:
 insights re-check the chat grant (`chat_context.is_live`), extraction re-checks its claim; without
 it the 400 is raised. Checked live against LM Studio with

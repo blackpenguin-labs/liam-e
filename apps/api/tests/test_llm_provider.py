@@ -951,12 +951,26 @@ async def test_plain_completion_never_retries_a_400(server, fresh_json_mode):
 
 async def test_insight_resend_rechecks_the_chat_grant(server, stored_insights, monkeypatch, fresh_json_mode):
     """A grant revoked while the first request ran stops the JSON-format fallback from resending the mail."""
-    live = AsyncMock(side_effect=[True, False])
+    live = AsyncMock(side_effect=[True, False, False])
     monkeypatch.setattr(insights.chat_context, 'is_live', live)
     server.answers.append(400)
     with pytest.raises(insights.InsightError):
         await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
-    assert len(server.requests) == 1 and live.await_count == 2
+    # Neither the format fallback nor the attempt without a token limit sends the mail again.
+    assert len(server.requests) == 1 and live.await_count == 3
+
+
+async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_insights, monkeypatch, fresh_json_mode):
+    """vLLM refuses a reservation that does not fit the model's remaining context (HTTP 400)."""
+    live = AsyncMock(return_value=True)
+    monkeypatch.setattr(insights.chat_context, 'is_live', live)
+    server.answers += [400, 400, completion(json.dumps({'points': ['Kurz'], 'deadline': None,
+                                                        'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert json.loads(row.points_json) == ['Kurz']
+    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None]
+    # The grant is checked before every send of the mail.
+    assert live.await_count == 3
 
 
 async def test_unreadable_completion_is_a_response_error(server):
