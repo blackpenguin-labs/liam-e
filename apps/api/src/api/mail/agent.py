@@ -570,7 +570,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     2. A known index names the call holding it. Without an id, that call must be the only open call
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete and
-       the holder got its id and index from one fragment. JSON whitespace after the holder's end is
+       the holder got its id and index from one fragment and no call without either could take
+       the fragment as its late identity. JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
        it (its late id or a new call). A new id or index attaches to the one call, from an earlier
@@ -626,9 +627,13 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 if others_open or (late_args and by_index not in open_calls):
                     fail()
                 item = by_index
-            elif open_calls or calls_by_index.get(('inferred', id(by_index))):
+            elif open_calls or calls_by_index.get(('inferred', id(by_index))) or (not has_args and any(
+                    known is not by_index and id(known) not in used and not known['id']
+                    and index_of(known) is None and (not has_name or known['function']['name'] in ('', name))
+                    for known in calls)):
                 # A reused index is only told apart from a contradiction when the holder got its id
-                # and index from one fragment.
+                # and index from one fragment, and from a late identity when no call without either
+                # could take the fragment.
                 fail()
         elif call_id or explicit:  # 3
             if call_id and not explicit and not has_args and any(

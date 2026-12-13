@@ -68,7 +68,7 @@ Provider capabilities decide the optional parameters: only `mistral` receives `t
 voice turn's `reasoning_effort`. For other providers the agent ends its last round by omitting
 `tools` (Ollama rejects `tool_choice`), and streamed reasoning (`reasoning_content`) is dropped.
 Because it is not kept, `LLM_THINKING` can turn thinking off in every request: `disabled` sends
-DeepSeek's `"thinking": {"type": "disabled"}` (unset, only `api.deepseek.com` gets it, because its
+DeepSeek's `"thinking": {"type": "disabled"}` (unset, only `api.deepseek.com` and Moonshot's `api.moonshot.ai`/`api.moonshot.cn` get it, because their
 default thinking mode refuses a request with tools, HTTP 400, unless every earlier assistant message
 carries its `reasoning_content`), `template` sends `"chat_template_kwargs": {"enable_thinking": false}`
 (vLLM, SGLang or llama.cpp with a template such as Qwen3's), and `server` sends neither. History
@@ -112,7 +112,7 @@ id, an index, a name or arguments must belong to exactly one call, or the round 
 counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
 (an index naming another call fails). A known index names its holder, which must then be the only
 open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
-server reusing index 0) when the holder got its id and index from one fragment; JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
+server reusing index 0) when the holder got its id and index from one fragment and no call without either could take it as its late identity; JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
 lacks every identifier it brings (a call holding an index is reached only through it; a new id without an index or arguments fails while such a call without an id could take it), when no other call is open, or starts a new call once every call is
 complete. A fragment with neither continues the only open call or starts a new call once every call
 is complete; a name alone goes to the one call that could take it (one without a name, one with this

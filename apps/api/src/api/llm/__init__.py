@@ -165,7 +165,7 @@ def _is_loopback(url: str) -> bool:
     return urlsplit(url).hostname in LOOPBACK_HOSTS
 
 
-THINKING_REPLAY_HOSTS = frozenset({"api.deepseek.com"})
+THINKING_REPLAY_HOSTS = frozenset({"api.deepseek.com", "api.moonshot.ai", "api.moonshot.cn"})
 
 
 def _thinking_off(url: str) -> dict | None:

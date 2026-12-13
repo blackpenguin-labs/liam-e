@@ -2468,3 +2468,41 @@ async def test_a_tool_round_without_text_sends_null_content(store, server, monke
     assert again[-1].event == 'done'
     replayed = [m for m in server.bodies[-1]['messages'] if m['role'] == 'assistant' and m.get('tool_calls')]
     assert replayed and all(m['content'] is None for m in replayed)
+
+
+# --- Review round 32 -----------------------------------------------------------------------------
+
+async def test_a_reused_index_never_doubles_an_unidentified_search(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+@pytest.mark.parametrize('base_url', ['https://api.moonshot.ai/v1', 'https://api.moonshot.cn/v1'])
+async def test_moonshot_gets_thinking_off_so_the_tool_follow_up_is_accepted(store, server, monkeypatch, base_url):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    fake = ReplayingServer()
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(llm_env, 'llm_base_url', base_url)
+    fake.answers += [
+        [{'choices': [{'index': 0, 'delta': {'reasoning_content': 'synthetic-hidden-reasoning'}}]}]
+        + tool_call_chunks() + [finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done' and len(fake.bodies) == 2
+    assert all(body['thinking'] == {'type': 'disabled'} for body in fake.bodies)
+
+
+async def test_moonshot_keeps_the_operators_thinking_setting(store, server, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(llm_env, 'llm_base_url', 'https://api.moonshot.ai/v1')
+    monkeypatch.setattr(llm_env, 'llm_thinking', 'server')
+    server.answers.append(completion('{}'))
+    await llm.chat_provider().complete(model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}])
+    assert 'thinking' not in server.bodies[0]
