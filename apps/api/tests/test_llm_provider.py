@@ -124,6 +124,7 @@ def server(monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_chat_models', 'test-model-a, test-model-b,test-model-a,')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr(llm_env, 'llm_thinking', None)
+    monkeypatch.setattr(llm_env, 'llm_max_tokens_field', None)
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
     # A turn schedules preference extraction in the background; it has its own tests below.
     monkeypatch.setattr('api.preferences.extraction.schedule', Mock())
@@ -2267,10 +2268,62 @@ def test_mistral_tool_ids_keep_valid_ids_and_the_callers_messages():
     assert messages[0]['tool_calls'][1]['id'] == 'call_x'  # the caller's list is left alone
 
 
-@pytest.mark.parametrize('base_url, field', [('https://api.openai.com/v1', 'max_completion_tokens'), (BASE_URL, 'max_tokens')])
-async def test_the_token_limit_uses_the_field_the_server_takes(server, base_url, field):
+@pytest.mark.parametrize('base_url, setting, field', [
+    ('https://api.openai.com/v1', None, 'max_completion_tokens'),
+    ('https://x.openai.azure.com/openai/v1', None, 'max_completion_tokens'),
+    (BASE_URL, None, 'max_tokens'),
+    (BASE_URL, 'max_completion_tokens', 'max_completion_tokens'),
+    ('https://x.openai.azure.com/openai/v1', 'max_tokens', 'max_tokens'),
+])
+async def test_the_token_limit_uses_the_field_the_server_takes(server, monkeypatch, base_url, setting, field):
+    monkeypatch.setattr(llm_env, 'llm_base_url', base_url)
+    monkeypatch.setattr(llm_env, 'llm_max_tokens_field', setting)
     server.answers.append(completion('{}'))
-    await OpenAICompatibleProvider(base_url=base_url, api_key=API_KEY).complete(
+    await llm.chat_provider().complete(
         model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}], max_tokens=1800)
     body = server.bodies[0]
     assert body[field] == 1800 and set(body) & {'max_tokens', 'max_completion_tokens'} == {field}
+
+
+# --- Review round 28 -----------------------------------------------------------------------------
+
+async def test_an_anonymous_name_never_moves_a_filter_to_another_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'function': {'arguments': '{"query": "invoice"}'}}, {'id': 'b'}],
+        [{'function': {'name': 'search_messages'}}],
+        [{'id': 'b', 'function': {'arguments': '{}'}}],
+        [{'function': {'name': 'list_accounts'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_an_anonymous_repeat_of_a_complete_calls_name_adds_no_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'function': {'name': 'search_messages'}}]))
+    assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
+
+
+def filter_annotation():
+    return {'choices': [{'index': 0, 'finish_reason': None,
+                         'content_filter_results': {'hate': {'filtered': False, 'severity': 'safe'}},
+                         'content_filter_offsets': {'check_offset': 0, 'start_offset': 0, 'end_offset': 7}}]}
+
+
+async def test_a_filter_annotation_after_the_finish_keeps_the_answer(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([filter_annotation()] + text_chunks('Antwort') + [filter_annotation()])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'
+
+
+async def test_an_explicit_content_filter_finish_still_fails(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append(text_chunks('Ant', finished=False) + [finish('content_filter'), filter_annotation()])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error'

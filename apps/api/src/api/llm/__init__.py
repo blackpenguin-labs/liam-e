@@ -176,6 +176,14 @@ def _thinking_off(url: str) -> dict | None:
     return THINKING_OFF.get(setting) if setting else None
 
 
+def _token_limit_field(url: str) -> str:
+    """The request field for a token limit (``LLM_MAX_TOKENS_FIELD``; see ``env.llm``)."""
+    if llm_env.llm_max_tokens_field is not None:
+        return llm_env.llm_max_tokens_field
+    host = urlsplit(url).hostname or ""
+    return "max_completion_tokens" if host == "api.openai.com" or host.endswith(".openai.azure.com") else "max_tokens"
+
+
 def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatProvider:
     """The configured provider; raises LLMConfigurationError before any request when it is unusable.
 
@@ -187,7 +195,7 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
         # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
         # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
         return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=_is_loopback(url),
-                                        thinking_off=_thinking_off(url))
+                                        thinking_off=_thinking_off(url), token_limit_field=_token_limit_field(url))
     if mistral_factory is None:
         from api.mail.chat_client import mistral_client as mistral_factory
     return MistralChatProvider(mistral_factory())

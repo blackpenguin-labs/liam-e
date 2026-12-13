@@ -22,6 +22,10 @@ whose chat template reads it, such as Qwen3), and ``server`` sends neither and l
 default. Unset, ``disabled`` applies only to DeepSeek's own API (``api.deepseek.com``), whose default
 thinking mode refuses a request with tools (HTTP 400) unless every earlier assistant message carries
 its ``reasoning_content``, which the app does not keep.
+``LLM_MAX_TOKENS_FIELD`` names the request field for a token limit (preference extraction asks for
+one): ``max_tokens`` or ``max_completion_tokens``. Unset, OpenAI's API (``api.openai.com``) and Azure
+OpenAI (``*.openai.azure.com``) get ``max_completion_tokens``, which their reasoning models require,
+and every other server ``max_tokens``.
 """
 
 import asyncio
@@ -40,6 +44,7 @@ class Env(BaseEnv):
     llm_chat_models: str = ""
     llm_allow_insecure_http: bool = False
     llm_thinking: Literal["disabled", "template", "server"] | None = None
+    llm_max_tokens_field: Literal["max_tokens", "max_completion_tokens"] | None = None
 
 
 class KeyEnv(BaseEnv):

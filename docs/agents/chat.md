@@ -114,8 +114,9 @@ counts only when sent, since the Mistral SDK fills a missing one with 0). A know
 open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
 server reusing index 0). A new id or index attaches to the one call from an earlier delta that lacks
 every identifier it brings, when no other call is open, or starts a new call once every call is
-complete. A fragment with neither continues the only open call, gives its name to the one complete
-nameless call (several fail), or starts a new call once every call is complete. A server that interleaves parallel calls is
+complete. A fragment with neither continues the only open call or starts a new call once every call
+is complete; a name alone goes to the one call that could take it (one without a name, one with this
+very name, or an open one whose name may still be streaming), and several fail. A server that interleaves parallel calls is
 therefore refused. Any argument value, `{}` included, counts as supplied. Before any tool
 runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
 (two joined names) or arguments that are not empty or one JSON object. A server that streams
@@ -131,8 +132,11 @@ than one choice or a choice other than index 0 (the request asks for one); a com
 `stop` or `tool_calls` raises instead of returning its content (no insight or extraction is stored).
 Tool call ids Mistral refuses (anything but nine ASCII letters or digits, such as a stored `call_...`
 from an OpenAI-compatible server) are mapped to stable nine-character ids in each Mistral request,
-the same in the call and its result. A token limit goes to OpenAI's own API (`api.openai.com`) as
-`max_completion_tokens`, which its reasoning models require, and to other servers as `max_tokens`.
+the same in the call and its result. A token limit goes out as `LLM_MAX_TOKENS_FIELD`; unset,
+`api.openai.com` and `*.openai.azure.com` get `max_completion_tokens` (their reasoning models
+require it) and other servers `max_tokens`. A stream choice that only carries Azure's content filter
+annotations (no delta, no finish reason) is skipped and keeps the earlier finish reason; an explicit
+`content_filter` finish still fails.
 A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
 `content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail
 the call like a cut-off stream, so no truncated text is

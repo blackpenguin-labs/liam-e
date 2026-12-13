@@ -542,8 +542,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        new call once every call is complete, so a server that interleaves parallel calls is
        refused.
     4. A fragment with neither continues the only open call (never one this delta already opened
-       or matched), gives its name to the one complete call that still has none (several fail),
-       or starts a new call once every call is complete.
+       or matched) or starts a new call once every call is complete. A name alone goes to the one
+       call that could take it: one without a name, one with this very name (a repeat) or an open
+       one whose name may still be streaming; several fail.
 
     ``calls_by_index`` maps each sent index to its call and keeps each call's index under
     ``('index', id(call))``. ``check_tool_round`` validates the assembled round."""
@@ -599,6 +600,15 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 item = neither[0]
             elif open_calls:
                 fail()
+        elif has_name and not has_args:  # 4, a name alone
+            # Every call that could take it counts: a call without a name, a call with this very
+            # name (a repeat), and an open call whose name may still be streaming.
+            owners = [known for known in calls if id(known) not in used
+                      and (not known['function']['name'] or known['function']['name'] == name
+                           or known in open_calls)]
+            if len(owners) > 1 or (not owners and open_calls):
+                fail()
+            item = owners[0] if owners else None
         else:  # 4
             if len(open_calls) > 1:
                 fail()
@@ -606,12 +616,6 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 if id(open_calls[0]) in used:
                     fail()
                 item = open_calls[0]
-            elif has_name and not has_args:
-                # A name for a complete call that still has none: only if exactly one can take it.
-                nameless = [known for known in calls if not known['function']['name'] and id(known) not in used]
-                if len(nameless) > 1:
-                    fail()
-                item = nameless[0] if nameless else None
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)

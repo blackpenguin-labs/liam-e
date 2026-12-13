@@ -38,13 +38,11 @@ import ssl
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
 from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
 
-COMPLETION_TOKEN_HOSTS = frozenset({"api.openai.com"})
 # The request fields that turn thinking off, by ``LLM_THINKING`` value.
 THINKING_OFF = {
     "disabled": {"thinking": {"type": "disabled"}},
@@ -101,13 +99,17 @@ class OpenAICompatibleProvider:
     transport: httpx.AsyncBaseTransport | None = None
 
     def __init__(self, *, base_url: str, api_key: str | Callable[[], Awaitable[str | None]] | None = None,
-                 direct: bool = False, thinking_off: dict[str, Any] | None = None):
+                 direct: bool = False, thinking_off: dict[str, Any] | None = None,
+                 token_limit_field: str = "max_tokens"):
         """``api_key`` is the key itself or an async callable that resolves it before each request
         (``env.llm.api_key``, which may ask the workspace secrets service)."""
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or None
         self.direct = direct
         self.thinking_off = dict(thinking_off or {})
+        # OpenAI's and Azure OpenAI's reasoning models refuse ``max_tokens`` and take
+        # ``max_completion_tokens``; other servers keep the older field (``LLM_MAX_TOKENS_FIELD``).
+        self.token_limit_field = token_limit_field
         self._prepared: dict[str, str] | None = None
 
     async def prepare(self) -> None:
@@ -177,7 +179,7 @@ class OpenAICompatibleProvider:
                             raise ChatProviderResponseError("Stream ended without a finish reason")
                         return
                     choice = _stream_choice(data)
-                    if choice is None:
+                    if choice is None or _annotation_only(choice):
                         continue
                     # Only the last choice counts: a chunk after a finish reason reopens the answer.
                     finish_reason = choice.get("finish_reason") or None
@@ -202,10 +204,7 @@ class OpenAICompatibleProvider:
         before it leaves a second time. Without it, the 400 is raised."""
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
-            # OpenAI's own API refuses ``max_tokens`` for its reasoning models and takes
-            # ``max_completion_tokens`` for all of them; other servers keep the older field.
-            field = "max_completion_tokens" if urlsplit(self.url).hostname in COMPLETION_TOKEN_HOSTS else "max_tokens"
-            body[field] = max_tokens
+            body[self.token_limit_field] = max_tokens
         body.update(self.thinking_off)
         headers = await self._headers()
         with _quiet_transport():
@@ -330,6 +329,14 @@ def _stream_choice(data: str) -> dict[str, Any] | None:
     if len(choices) != 1 or choices[0].get("index", 0) not in (0, None):
         raise ChatProviderResponseError("Unexpected stream choice")
     return choices[0]
+
+
+def _annotation_only(choice: dict[str, Any]) -> bool:
+    """A choice that only annotates the answer (Azure's asynchronous content filter sends one with
+    ``content_filter_results`` and no delta, possibly after the finish reason): it changes neither
+    the answer nor its completion state. An explicit ``content_filter`` finish still fails."""
+    return ("delta" not in choice and choice.get("finish_reason") is None
+            and ("content_filter_results" in choice or "content_filter_offsets" in choice))
 
 
 def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
