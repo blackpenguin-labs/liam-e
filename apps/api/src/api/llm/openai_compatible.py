@@ -19,10 +19,14 @@ proxy. It still honours ``SSL_CERT_FILE`` and ``SSL_CERT_DIR`` (which httpx read
 ``trust_env``), so a local server behind a private CA keeps working over https.
 
 Nothing here logs: errors carry the HTTP status or a fixed text, never the answer's body, the prompt
-or the key.
+or the key. The transport's own debug records (httpx and httpcore, which log request and response
+headers such as a gateway's session cookie) are dropped while a model request runs.
 """
+import contextlib
+import contextvars
 import functools
 import json
+import logging
 import os
 import re
 import ssl
@@ -51,6 +55,33 @@ JSON_SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "json_objec
 _JSON_SCHEMA_ONLY: set[tuple[str, str]] = set()
 
 
+# Loggers of the HTTP stack whose records can carry headers. A filter on a parent logger does not
+# see its children's records, so each one gets its own.
+_TRANSPORT_LOGGERS = ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy",
+                      "httpcore.socks", "httpcore.connection_pool")
+_IN_MODEL_REQUEST: contextvars.ContextVar[bool] = contextvars.ContextVar("in_model_request", default=False)
+
+
+class _DropModelTransportRecords(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _IN_MODEL_REQUEST.get()
+
+
+_TRANSPORT_FILTER = _DropModelTransportRecords()
+for _name in _TRANSPORT_LOGGERS:
+    logging.getLogger(_name).addFilter(_TRANSPORT_FILTER)
+
+
+@contextlib.contextmanager
+def _quiet_transport():
+    token = _IN_MODEL_REQUEST.set(True)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(ValueError):  # a stream finalized in another context
+            _IN_MODEL_REQUEST.reset(token)
+
+
 class OpenAICompatibleProvider:
     name = "openai_compatible"
     capabilities = CAPABILITIES
@@ -64,8 +95,17 @@ class OpenAICompatibleProvider:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or None
         self.direct = direct
+        self._prepared: dict[str, str] | None = None
+
+    async def prepare(self) -> None:
+        """Resolve the credentials now, so a caller can check its grant after this possibly slow step
+        and right before the request; ``stream()`` and ``complete()`` then reuse them."""
+        self._prepared = await self._resolve_headers()
 
     async def _headers(self) -> dict[str, str]:
+        return self._prepared if self._prepared is not None else await self._resolve_headers()
+
+    async def _resolve_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         key = await self._api_key() if callable(self._api_key) else self._api_key
         if key:
@@ -88,6 +128,12 @@ class OpenAICompatibleProvider:
         body["stream"] = True
         finish_reason = None
         headers = await self._headers()
+        with _quiet_transport():
+            async for delta in self._stream(body, headers):
+                yield delta
+
+    async def _stream(self, body: dict[str, Any], headers: dict[str, str]):
+        finish_reason = None
         async with self._client() as client:
             async with client.stream("POST", self.url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
@@ -123,22 +169,8 @@ class OpenAICompatibleProvider:
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         headers = await self._headers()
-        async with self._client() as client:
-            if not json_object:
-                response = await client.post(self.url, json=body, headers=headers)
-            else:
-                key = (self.url, model)
-                schema_first = key in _JSON_SCHEMA_ONLY
-                body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
-                response = await client.post(self.url, json=body, headers=headers)
-                if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
-                    body["response_format"] = JSON_OBJECT_FORMAT if schema_first else JSON_SCHEMA_FORMAT
-                    response = await client.post(self.url, json=body, headers=headers)
-                    if response.status_code < 400:
-                        if schema_first:
-                            _JSON_SCHEMA_ONLY.discard(key)
-                        else:
-                            _JSON_SCHEMA_ONLY.add(key)
+        with _quiet_transport():
+            response = await self._post(body, headers, model, json_object, resend_allowed)
         if response.status_code >= 400:
             raise ChatProviderHTTPError(response.status_code)
         try:
@@ -149,6 +181,25 @@ class OpenAICompatibleProvider:
         if finish_reason not in SUCCESSFUL_FINISH_REASONS:
             raise ChatProviderResponseError("Completion finished unsuccessfully")
         return content
+
+    async def _post(self, body: dict[str, Any], headers: dict[str, str], model: str, json_object: bool,
+                    resend_allowed: Callable[[], Awaitable[bool]] | None) -> httpx.Response:
+        async with self._client() as client:
+            if not json_object:
+                return await client.post(self.url, json=body, headers=headers)
+            key = (self.url, model)
+            schema_first = key in _JSON_SCHEMA_ONLY
+            body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
+            response = await client.post(self.url, json=body, headers=headers)
+            if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
+                body["response_format"] = JSON_OBJECT_FORMAT if schema_first else JSON_SCHEMA_FORMAT
+                response = await client.post(self.url, json=body, headers=headers)
+                if response.status_code < 400:
+                    if schema_first:
+                        _JSON_SCHEMA_ONLY.discard(key)
+                    else:
+                        _JSON_SCHEMA_ONLY.add(key)
+            return response
 
 
 _LINE_END = re.compile(r"\r\n|\r|\n")
@@ -205,7 +256,9 @@ at the start of the stream is dropped, as the event-stream format requires."""
 
 
 def _stream_choice(data: str) -> dict[str, Any] | None:
-    """The first choice of one ``data:`` line of the stream, or None for a chunk without choices (usage)."""
+    """The first choice of one ``data:`` line of the stream, or None for a metadata-only chunk (no
+    ``choices``, ``null`` or an empty list, as a usage chunk). Malformed choices fail the stream, so a
+    partial answer is never taken as complete."""
     try:
         chunk = json.loads(data)
     except ValueError:
@@ -216,8 +269,10 @@ def _stream_choice(data: str) -> dict[str, Any] | None:
         # Some servers report a failure inside the stream; its text may quote the prompt.
         raise ChatProviderResponseError("Model server reported an error in the stream")
     choices = chunk.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+    if choices is None or choices == []:
         return None
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise ChatProviderResponseError("Unreadable stream chunk")
     return choices[0]
 
 

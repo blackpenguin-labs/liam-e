@@ -105,14 +105,33 @@ test('an invalid model server address gets its own notice naming LLM_BASE_URL', 
   expect(screen.queryByText(/Der Modellanbieter hat sich geändert, deshalb/)).toBeNull()
 })
 
-test('an invalid Mistral endpoint names MISTRAL_BASE_URL instead', async () => {
+test('the notice names the setting the server reports, not the cached provider', async () => {
+  // Cached as Mistral, but the deployment now runs an OpenAI-compatible server with an invalid URL.
   setup('/settings/preferences', async req => {
-    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', message: 'x' } }, { status: 409 })
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'LLM_BASE_URL', message: 'x' } }, { status: 409 })
+    return undefined
+  }, MISTRAL)
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
+})
+
+test('an invalid Mistral endpoint names MISTRAL_BASE_URL', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'MISTRAL_BASE_URL', message: 'x' } }, { status: 409 })
     return undefined
   }, { recipient: { id: 'mistral:', provider: 'mistral', origin: null } })
   fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
   expect(await screen.findByText(/Die Adresse des Modellservers in MISTRAL_BASE_URL ist ungültig/)).toBeTruthy()
+})
+
+test('a grant for a former recipient can be withdrawn without consenting to the new one', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_needs_consent: true })
+  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung zurücknehmen' }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')).toBeTruthy())
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: false, suggest_preferences: false } })
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {

@@ -112,6 +112,10 @@ def _base_url() -> str:
     url = llm_env.llm_base_url.strip()
     if not url:
         raise LLMConfigurationError("LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
+    if any(char.isspace() or not char.isprintable() for char in url):
+        # urlsplit() silently drops tabs and newlines that httpx refuses: the recipient would name a
+        # URL no request can use.
+        raise LLMConfigurationError("LLM_BASE_URL must not contain whitespace or control characters")
     try:
         parts = urlsplit(url)
     except ValueError:

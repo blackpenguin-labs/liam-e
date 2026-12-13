@@ -329,6 +329,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if turn_tools and (not last or capabilities.tool_choice):
                 kwargs['tools'] = turn_tools
             if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
+            # Credentials first (a secrets lookup can take seconds), then the grant: nothing slow may
+            # sit between the last check and the request. A configuration error fails as `internal`.
+            await provider.prepare()
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
                 yield ErrorEvent(code='context_revoked')

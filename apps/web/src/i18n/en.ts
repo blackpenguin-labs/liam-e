@@ -84,6 +84,7 @@ export const en = {
     recipientChangedSuggest: to => `The model provider changed. Suggestions stay off until you turn them on again for ${to}.`,
     recipientMoved: 'The model provider changed, so nothing was turned on. Load the current version and check where the data goes.',
     recipientUnknown: setting => `Nothing was turned on: the model server address in ${setting} is not valid, so liam-e can’t say where the data would go. Correct ${setting}, restart the app and load the current version.`,
+    withdrawStale: 'Withdraw earlier consent',
     useSwitch: 'Use preferences',
     suggestionsSwitch: 'Suggest preferences from my messages',
     suggestionsExplanation: to => `When this is on, liam-e sends selected new messages you write to ${to} to suggest preferences, so they don’t stay only in the app database. Earlier messages are excluded.`,

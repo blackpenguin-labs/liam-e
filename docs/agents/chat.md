@@ -47,7 +47,12 @@ exactly the SDK requests from before the seam. `openai_compatible` posts to
 worker thread before each request (never under Mistral, never blocking the event loop); a found key
 is kept, a missing one is looked up again, since a failed secrets lookup looks like an absent key.
 Surrounding whitespace is dropped; a key with spaces, control or non-ASCII characters fails with a
-fixed `LLMConfigurationError` before any request, so the transport never logs it. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
+fixed `LLMConfigurationError` before any request, so the transport never logs it. Callers gate a
+request on a grant only after `provider.prepare()` has resolved the credentials: the agent and
+insights call it before their last `chat_context.is_live()` check, extraction re-checks its claim
+after it, so no slow lookup sits between the check and the request. httpx and httpcore records
+(request and response headers) are dropped while a model request runs. The Mistral chat client
+follows no redirects: a 307 or 308 would resend the body to another origin. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
 loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
 `LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
 `LLM_BASE_URL` (missing, not http or https, plaintext to another host without the opt-in, or with
@@ -74,7 +79,8 @@ so the pickers show it as a disabled, checked row and no request accepts it. A c
 to a model not in `LLM_CHAT_MODELS` (removed since, or any model while the list is empty), other
 than that operator default, ends its turn with `model_unknown` before any request. The stream parser
 joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF and drops one leading
-byte order mark. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+byte order mark. A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
+any other malformed `choices` fails the stream. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)

@@ -41,6 +41,12 @@ class ChatProvider(Protocol):
     name: str
     capabilities: ProviderCapabilities
 
+    async def prepare(self) -> None:
+        """Resolve anything slow the next request needs (credentials). Callers that gate a request on
+        a grant call this first and check the grant afterwards, so no slow step sits between the
+        check and the request."""
+        ...
+
     def stream(self, request: dict[str, Any]) -> AsyncIterator[Any]:
         """Stream a chat completion and yield each chunk's delta.
 

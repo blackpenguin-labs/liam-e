@@ -24,4 +24,10 @@ def mistral_client():
     logger.addHandler(logging.NullHandler())
     logger.propagate = False
     client.sdk_configuration.debug_logger = logger
+    # The SDK's own HTTP clients follow redirects; a 307 or 308 would resend the request body (mail
+    # text, preferences) to whatever origin the redirect names, outside the recipient the owner was
+    # shown. A redirect answer is an error instead.
+    for http in (client.sdk_configuration.client, client.sdk_configuration.async_client):
+        if http is not None:
+            http.follow_redirects = False
     return client

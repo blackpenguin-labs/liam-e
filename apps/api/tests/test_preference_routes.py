@@ -115,6 +115,7 @@ def test_enabling_is_refused_while_the_recipient_is_unknown(monkeypatch):
     response = client.patch('/api/v1/settings', json={'personalization': {'expected_version': 2, 'use_preferences': True, 'recipient': 'openai_compatible:'}})
     assert response.status_code == 409 and response.json()['detail']['code'] == 'preference_recipient_unknown'
     assert 'LLM_BASE_URL' in response.json()['detail']['message']
+    assert response.json()['detail']['setting'] == 'LLM_BASE_URL'
     update.assert_awaited_once()  # only the turn-off
 
 
@@ -127,3 +128,4 @@ def test_an_invalid_mistral_endpoint_names_its_own_setting(monkeypatch):
     response = client.patch('/api/v1/settings', json={'personalization': {'expected_version': 1, 'use_preferences': True, 'recipient': 'mistral:'}})
     assert response.status_code == 409 and response.json()['detail']['code'] == 'preference_recipient_unknown'
     assert 'MISTRAL_BASE_URL' in response.json()['detail']['message'] and 'LLM_BASE_URL' not in response.json()['detail']['message']
+    assert response.json()['detail']['setting'] == 'MISTRAL_BASE_URL'

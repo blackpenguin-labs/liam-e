@@ -163,10 +163,15 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
     model = insight_model()
     for _ in range(2):
+        try:
+            provider = chat_provider(mistral_client)
+            # Credentials before the grant check, so no slow lookup sits between check and request.
+            await provider.prepare()
+        except Exception as error:
+            raise InsightError("Model call failed") from error
         if context_id is not None and not await chat_context.is_live(context_id):
             raise InsightContextRevoked
         try:
-            provider = chat_provider(mistral_client)
             content = await provider.complete(
                 model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],

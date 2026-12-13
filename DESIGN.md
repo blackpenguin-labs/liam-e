@@ -979,7 +979,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   an opt-in, both switches show off with „Der Modellanbieter hat sich geändert. Präferenzen und
   Vorschläge bleiben aus, bis du sie für … wieder einschaltest.“ An invalid model server address turns
   nothing on and says so in its own notice, naming the setting to correct (`LLM_BASE_URL` or
-  `MISTRAL_BASE_URL`).
+  `MISTRAL_BASE_URL`). The recipient-change notice offers „Frühere Einwilligung zurücknehmen“.
 - The explicitly agreed action is called „Präferenz hinzufügen“; this is not an exception for
   connecting accounts. Empty lists do not name percentages. Source of manual values: „Von dir
   eingetragen“. Field and scope are chips with visible labels above. Confirmed chat values carry

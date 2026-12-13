@@ -14,6 +14,9 @@ class MistralChatProvider:
         # A trace-free client from api.mail.chat_client.mistral_client.
         self.client = client
 
+    async def prepare(self) -> None:
+        """Nothing to resolve ahead: the SDK client already holds its credential."""
+
     async def stream(self, request: dict[str, Any]):
         stream = await self.client.chat.stream_async(**request)
         async with stream:

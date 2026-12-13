@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { preferenceCreate, preferenceUpdate, preferenceDelete, settingsUpdate } from '../api/generated/sdk.gen'
 import type { PreferenceOut, PreferenceCreate } from '../api/generated/types.gen'
 import { summaryQuery } from '../api/queries'
-import { errorCode, unwrap } from '../api/unwrap'
+import { errorCode, errorSetting, unwrap } from '../api/unwrap'
 import { Button, Chip, Menu, Notice, Switch, TextField } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
@@ -15,6 +15,7 @@ import { PreferenceCandidates } from './PreferenceCandidates'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 
 const codeOf = (cause: unknown) => errorCode(cause instanceof Error ? cause.cause : cause)
+const settingOf = (cause: unknown) => errorSetting(cause instanceof Error ? cause.cause : cause)
 function useRefresh() {
   const client = useQueryClient()
   return () => { for (const key of ['preferences', 'personalization', 'preference-context', 'preference-candidates', 'history']) void client.invalidateQueries({ queryKey: [key] }) }
@@ -28,8 +29,12 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   const [confirm, setConfirm] = useState<string | false>(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
   // Why the last change failed: the recipient moved, the server names no valid recipient, or a conflict.
   const [reason, setReason] = useState<'moved' | 'unknown' | 'conflict'>('conflict')
+  // The setting the server named for an unknown recipient: it knows the active provider, the cached
+  // configuration may not.
+  const [unknownSetting, setUnknownSetting] = useState('LLM_BASE_URL') // i18n-exempt
   const failed = (cause: unknown) => {
     const code = codeOf(cause)
+    setUnknownSetting(settingOf(cause) ?? 'LLM_BASE_URL') // i18n-exempt
     setReason(code === 'preference_recipient_changed' ? 'moved' : code === 'preference_recipient_unknown' ? 'unknown' : 'conflict')
     setError(true)
   }
@@ -86,6 +91,19 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     } catch (cause) { failed(cause) } finally { lock.current = false; setBusy(false) }
   }
 
+  // Turning off needs no recipient: a grant stored for a former recipient can be withdrawn without
+  // consenting to the current one first, so a rollback cannot revive it.
+  const withdrawStale = async () => {
+    if (!config || lock.current) return
+    lock.current = true; setBusy(true); setError(false)
+    try {
+      await unwrap(settingsUpdate({ body: { personalization: { expected_version: config.version,
+        ...(config.use_needs_consent ? { use_preferences: false } : {}),
+        ...(config.suggest_needs_consent ? { suggest_preferences: false } : {}) } }, throwOnError: true }))
+      setDraft(undefined); refresh()
+    } catch (cause) { failed(cause) } finally { lock.current = false; setBusy(false) }
+  }
+
   const hasChange = !saved && Boolean(
     draft && (!config || draft.version !== config.version || draft.use_preferences !== draft.base_use || draft.suggest_preferences !== draft.base_suggest),
   )
@@ -134,8 +152,6 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   // A Mistral endpoint other than the public API is named by its origin, like any model server.
   const to = config.recipient.origin ? t.recipientServer(config.recipient.origin)
     : config.recipient.provider === 'mistral' && config.recipient.id === 'mistral' ? t.recipientMistral : t.recipientServerUnknown
-  // The setting that names the model server of the active provider.
-  const urlSetting = config.recipient.provider === 'mistral' ? 'MISTRAL_BASE_URL' : 'LLM_BASE_URL' // i18n-exempt
   // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
   // list shows both choices as switches for the save bar. Turning usage on always asks first, and the
   // suggestions switch keeps its transmission note visible before it is turned on.
@@ -151,14 +167,14 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
           if (next) setConfirm(config.recipient.id)
           else stageChange(false, shownSuggest)
         }} />}
-    {(config.use_needs_consent || config.suggest_needs_consent) && <Notice tone="info">{
+    {(config.use_needs_consent || config.suggest_needs_consent) && <Notice tone="info" action={{ label: t.withdrawStale, onClick: () => { if (!busy) void withdrawStale() } }}>{
       config.use_needs_consent && config.suggest_needs_consent ? t.recipientChangedBoth(to)
         : config.use_needs_consent ? t.recipientChangedUse(to) : t.recipientChangedSuggest(to)}</Notice>}
     <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation(to)} disabled={busy} onChange={next => {
       if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(urlSetting) : t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(unknownSetting) : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true, 'use_preferences', confirm)
       else { stageChange(true, shownSuggest, confirm); setConfirm(false) }

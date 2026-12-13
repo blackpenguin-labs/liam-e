@@ -1,7 +1,7 @@
 """Sectioned settings contract; UI swipe settings remain on their existing route."""
 from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from db.accessors import user_preference
 from api.errors import refuse
@@ -83,7 +83,9 @@ async def update_settings(body: SettingsUpdate) -> SettingsOut:
         # Consent covers only the recipient the owner was shown, and only a named one.
         if current.endswith(':'):
             setting = 'MISTRAL_BASE_URL' if current.startswith('mistral') else 'LLM_BASE_URL'
-            raise refuse(409, 'preference_recipient_unknown', f'Der Modellserver ist nicht richtig eingestellt. Prüfe {setting} und lade die Seite neu.')
+            raise HTTPException(status_code=409, detail={
+                'code': 'preference_recipient_unknown', 'setting': setting,
+                'message': f'Der Modellserver ist nicht richtig eingestellt. Prüfe {setting} und lade die Seite neu.'})
         if shown != current:
             raise refuse(409, 'preference_recipient_changed', 'Der Modellanbieter hat sich geändert. Lade die Seite neu und prüfe, wohin die Daten gehen.')
     return output(await user_preference.update_settings(recipient=current, **changes))

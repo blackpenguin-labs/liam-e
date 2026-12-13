@@ -1020,3 +1020,105 @@ async def test_without_a_model_list_new_conversations_get_the_app_default(server
     assert (state.default_model, state.effective_default_model, state.status) == ('saved-model', llm.app_chat_model(), 'unlisted')
     same = await catalog.default_model_state(llm.app_chat_model())
     assert same.effective_default_model == llm.app_chat_model()
+
+
+# --- Review round 6: grant after credentials, redirects, transport logs, URL and chunk checks --------
+
+def revoking_key(revoked):
+    async def key():
+        revoked.append(True)  # the grant ends while the secrets lookup runs
+        return API_KEY
+    return key
+
+
+async def test_a_turn_revoked_during_the_key_lookup_sends_nothing(store, server, monkeypatch):  # noqa: F811
+    revoked = []
+    monkeypatch.setattr('env.llm.api_key', revoking_key(revoked))
+    monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(side_effect=lambda _id: not revoked))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'context_revoked'
+    assert revoked and server.requests == []
+
+
+async def test_an_insight_revoked_during_the_key_lookup_sends_nothing(server, stored_insights, monkeypatch):
+    revoked = []
+    monkeypatch.setattr('env.llm.api_key', revoking_key(revoked))
+    monkeypatch.setattr(insights.chat_context, 'is_live', AsyncMock(side_effect=lambda _id: not revoked))
+    with pytest.raises(insights.InsightContextRevoked):
+        await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert revoked and server.requests == []
+
+
+async def test_an_extraction_revoked_during_the_key_lookup_sends_nothing(server, monkeypatch):
+    revoked = []
+    monkeypatch.setattr('env.llm.api_key', revoking_key(revoked))
+    with pytest.raises(ex.NoLongerAllowed):
+        await ex.extract('Bitte antworte künftig kurz.', 'test-model-a', resend_allowed=AsyncMock(side_effect=lambda: not revoked))
+    assert revoked and server.requests == []
+
+
+def test_the_mistral_chat_client_follows_no_redirects():
+    from api.mail.chat_client import mistral_client
+    client = mistral_client()
+    assert client.sdk_configuration.async_client.follow_redirects is False
+    assert client.sdk_configuration.client.follow_redirects is False
+
+
+async def test_model_requests_drop_transport_debug_records(monkeypatch):
+    from api.llm import openai_compatible
+    seen = []
+    class Keep(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+    handler = Keep(level=logging.DEBUG)
+    loggers = [logging.getLogger(name) for name in ('httpcore.http11', 'httpx')]
+    for logger in loggers:
+        monkeypatch.setattr(logger, 'level', logging.DEBUG)
+        logger.addHandler(handler)
+    try:
+        with openai_compatible._quiet_transport():
+            loggers[0].debug('receive_response_headers set-cookie=synthetic-session')
+            loggers[1].info('HTTP Request: POST https://llm.test/v1/chat/completions')
+        loggers[0].debug('outside a model request')
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
+    assert seen == ['outside a model request']
+
+
+async def test_a_stream_keeps_transport_records_quiet_until_it_ends(server):
+    from api.llm import openai_compatible
+    server.answers.append(text_chunks('Antwort'))
+    states = []
+    async for _ in provider().stream({'model': 'test-model-a', 'messages': []}):
+        states.append(openai_compatible._IN_MODEL_REQUEST.get())
+    assert states and all(states) and openai_compatible._IN_MODEL_REQUEST.get() is False
+
+
+@pytest.mark.parametrize('url', ['https://model.exa\nmple.net/v1', 'https://model.example.net/v\t1', 'https://model.example.net/v1\x7f'])
+def test_a_url_with_whitespace_or_control_characters_names_no_recipient(monkeypatch, url):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
+    monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    assert llm.model_recipient() == 'openai_compatible:'
+    with pytest.raises(LLMConfigurationError):
+        llm.chat_provider(Mock())
+
+
+@pytest.mark.parametrize('choices', [{'index': 0}, 'x', [None], ['x']])
+async def test_malformed_choices_fail_the_stream(monkeypatch, choices):
+    body = (f'data: {json.dumps(text_chunks("Anfang", finished=False)[0])}\n\n'
+            f'data: {json.dumps({"choices": choices})}\n\n'
+            f'data: {json.dumps(finish())}\n\ndata: [DONE]\n\n')
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
+    with pytest.raises(ChatProviderResponseError):
+        await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+
+
+async def test_metadata_only_chunks_are_skipped(monkeypatch):
+    body = (f'data: {json.dumps(text_chunks("Antwort", finished=False)[0])}\n\n'
+            'data: {"choices": null, "usage": {"prompt_tokens": 1}}\n\n'
+            'data: {"usage": {"prompt_tokens": 1}}\n\n'
+            f'data: {json.dumps(finish())}\n\ndata: [DONE]\n\n')
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'Antwort'

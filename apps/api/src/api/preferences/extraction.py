@@ -76,13 +76,22 @@ def extraction_model(conversation_model: str | None = None) -> str:
     return conversation_model or app_chat_model()
 
 
+class NoLongerAllowed(Exception):
+    """The opt-in ended while the provider resolved its credentials; nothing was sent."""
+
+
 async def extract(text, model, resend_allowed=None):
-    """``resend_allowed`` re-checks the opt-in before the provider sends ``text`` a second time
-    (JSON-format fallback); without it, that fallback is not used."""
+    """``resend_allowed`` re-checks the opt-in after the provider's credentials are resolved (a lookup
+    that can take seconds) and before it sends ``text`` a second time (JSON-format fallback); without
+    it, that fallback is not used. A refused first check raises :class:`NoLongerAllowed`."""
     if not 0 < len(text) <= 2000:
         return []
     async with asyncio.timeout(TIMEOUT_SECONDS):
-        content = await chat_provider(mistral_client).complete(
+        provider = chat_provider(mistral_client)
+        await provider.prepare()
+        if resend_allowed is not None and not await resend_allowed():
+            raise NoLongerAllowed
+        content = await provider.complete(
             model=model,
             messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': text}],
             json_object=True,
@@ -102,6 +111,8 @@ async def run(conversation_id, message_id, model):
         items = await extract(text, model, resend_allowed=lambda: records.still_eligible(
             conversation_id, message_id, VERSION, activation, recipient=model_recipient()))
         await records.store(conversation_id, message_id, VERSION, activation, items)
+    except NoLongerAllowed:
+        return
     except TimeoutError:
         logger.warning('preference_extraction_timeout')
     except Exception:
