@@ -537,7 +537,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     fragment brings nothing, or when it brings only the name of a call that still has none. While
     more than one call is open, it needs the full name of exactly one of them, otherwise the round
     fails. Any argument value, ``{}`` included, counts as supplied.
-    Implicit matching never picks a call this delta already opened or matched.
+    An index-only fragment for an index that more than one open call has held (a server reusing
+    index 0) fails the round. Implicit matching never picks a call this delta already opened or
+    matched.
     ``check_tool_round`` validates the assembled round before any tool runs."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
     for call in fragments:
@@ -557,6 +559,12 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             raise ChatProviderResponseError("Tool call id and index name different calls")
         if by_id is None and by_index is not None and call_id and by_index['id'] and by_index['id'] != call_id:
             by_index = None  # a server that reuses an index for a new call id
+        if by_id is None and by_index is not None and not call_id:
+            # An index-only continuation: every open call ever bound to this index could own it.
+            owners = [known for known in calls_by_index.get(('all', index), [])
+                      if id(known) not in used and _incomplete(known['function']['arguments'])]
+            if len(owners) > 1:
+                raise ChatProviderResponseError("Ambiguous tool call fragment")
         item = by_id or by_index
         if item is None and (call_id or explicit):
             # A newly supplied id or index may belong to an open call that does not have one yet
@@ -590,6 +598,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         used.append(id(item))
         if explicit:
             calls_by_index[index] = item
+            holders = calls_by_index.setdefault(('all', index), [])
+            if all(known is not item for known in holders):
+                holders.append(item)
         calls_by_index[LAST] = item
         if call_id:
             item['id'] = call_id

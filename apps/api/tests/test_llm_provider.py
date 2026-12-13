@@ -2006,3 +2006,30 @@ def test_an_id_and_an_index_naming_different_calls_fail_the_round():
 def ToolCallFragment(index, call_id, name, arguments):
     from types import SimpleNamespace
     return SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))
+
+
+# --- Review round 21 -----------------------------------------------------------------------------
+
+async def test_an_index_only_fragment_for_a_reused_index_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert tool.call_count == 0
+
+
+async def test_a_reused_index_after_finished_calls_still_works(store, server, monkeypatch):  # noqa: F811
+    """A server that sends index 0 for every call, each complete before the next."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'search_messages', 'arguments': '{"query": '}}],
+        [{'index': 0, 'function': {'arguments': '"Rechnung"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'Rechnung'}), ('list_accounts', {})]
