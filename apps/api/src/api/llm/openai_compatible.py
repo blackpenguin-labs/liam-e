@@ -320,6 +320,10 @@ def _stream_choice(data: str) -> dict[str, Any] | None:
         return None
     if not isinstance(choices, list) or not isinstance(choices[0], dict):
         raise ChatProviderResponseError("Unreadable stream chunk")
+    # The request asks for one choice: another choice's text, tool calls or finish reason must never
+    # be read as this one's.
+    if len(choices) != 1 or choices[0].get("index", 0) not in (0, None):
+        raise ChatProviderResponseError("Unexpected stream choice")
     return choices[0]
 
 

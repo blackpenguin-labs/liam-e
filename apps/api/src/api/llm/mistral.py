@@ -4,7 +4,8 @@ A streamed choice that finishes with anything but ``stop`` or ``tool_calls`` (``
 ``model_length``, ``error``) raises ``ChatProviderResponseError`` after passing on that choice's text
 without its tool calls, as the OpenAI-compatible provider does: the answer was cut off, so its text
 is kept only as stopped and no half-streamed tool call runs. So does a stream that ends without a
-finish reason on its last choice, and a completion whose choice did not finish successfully (its
+finish reason on its last choice, a chunk with more than one choice or another choice than index 0,
+and a completion whose choice did not finish successfully (its
 content is never returned, so no insight or extraction is stored from it).
 """
 from types import SimpleNamespace
@@ -33,7 +34,12 @@ class MistralChatProvider:
         async with stream:
             finished = False
             async for event in stream:
-                choice = event.data.choices[0]
+                choices = event.data.choices
+                # The request asks for one choice: another choice's deltas or finish reason must never
+                # be read as this one's.
+                if len(choices) != 1 or getattr(choices[0], "index", 0) not in (0, None):
+                    raise ChatProviderResponseError("Unexpected stream choice")
+                choice = choices[0]
                 reason = getattr(choice, "finish_reason", None)
                 finished = reason is not None
                 if finished and _reason(reason) not in SUCCESSFUL_FINISH_REASONS:

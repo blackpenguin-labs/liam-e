@@ -532,8 +532,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     that brings something (an id, a name or arguments) fails while two or more calls are still open
     (arguments that are not yet one JSON object). Otherwise an explicit index names its call (an
     index counts only when the provider sent it: the Mistral SDK fills a missing ``index`` with 0,
-    which ``model_fields_set`` tells apart); a new id or index binds to the open call that lacks it,
-    or starts a new call; and a fragment with neither continues the call matched most recently
+    which ``model_fields_set`` tells apart); a new id without arguments binds to the one call without
+    an id (complete or not), a new id or index otherwise to the open call that lacks it, or starts a
+    new call; and a fragment with neither continues the call matched most recently
     (kept under the non-integer key ``LAST``) while its arguments are incomplete, when the fragment
     brings nothing, or when it brings only the name of a call that still has none. Any argument
     value, ``{}`` included, counts as supplied. Implicit matching never picks a call this delta
@@ -581,6 +582,14 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             if rivals and _incomplete(by_index['function']['arguments']):
                 raise ChatProviderResponseError("Ambiguous tool call fragment")
         item = by_id or by_index
+        if item is None and call_id and not has_args:
+            # A new id without arguments may be the late id of a call streamed without one, even a
+            # call whose arguments are complete; with several such calls the round fails.
+            idless = [known for known in calls if not known['id'] and id(known) not in used
+                      and (not has_name or known['function']['name'] in ('', name))]
+            if len(idless) > 1:
+                raise ChatProviderResponseError("Ambiguous tool call fragment")
+            item = idless[0] if idless else None
         if item is None and (call_id or explicit):
             # A newly supplied id or index may belong to an open call that does not have one yet
             # (a name streamed first, its identifiers later); with several such calls it is

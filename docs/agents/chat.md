@@ -112,8 +112,9 @@ names its call (an id and an index naming different calls fail). Any other fragm
 id, a name or arguments fails while two or more calls are still open (arguments not yet one JSON
 object), because it could belong to either or to a call whose id or index has not arrived yet.
 Otherwise an explicit index names its call (an index counts only when sent: the Mistral SDK fills a
-missing one with 0; `model_fields_set` tells them apart), a new id or index binds to the open call
-that lacks it or starts a new call, and a fragment with neither continues the call matched most
+missing one with 0; `model_fields_set` tells them apart), a new id without arguments binds to the one
+call without an id (even a complete one; several fail), a new id or index otherwise binds to the open
+call that lacks it or starts a new call, and a fragment with neither continues the call matched most
 recently while its arguments are incomplete, when it brings nothing, or when it brings only the name
 of a call that still has none. Any argument value, `{}` included, counts as supplied. Before any tool
 runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
@@ -125,7 +126,8 @@ conversation gets (`resolve_default_chat_model()`, the saved default or the app 
 
 The Mistral provider checks each streamed choice the same way: `length`, `model_length` or `error`
 passes on that choice's text without its tool calls and fails the turn as `model_unavailable`, and
-so does a stream whose last choice carries no finish reason; a completion that did not finish with
+so does a stream whose last choice carries no finish reason; both providers refuse a chunk with more
+than one choice or a choice other than index 0 (the request asks for one); a completion that did not finish with
 `stop` or `tool_calls` raises instead of returning its content (no insight or extraction is stored).
 A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
 `content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail

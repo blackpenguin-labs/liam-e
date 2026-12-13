@@ -2144,3 +2144,57 @@ async def test_an_unsuccessful_mistral_completion_stores_no_insight(studio, monk
     with pytest.raises(insights.InsightError):
         await insights.compute_insight(mail(), today=date(2026, 2, 1))
     assert stored.call_count == 0
+
+
+# --- Review round 25 -----------------------------------------------------------------------------
+
+async def test_a_late_id_for_a_complete_search_adds_no_second_search(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice'})]
+
+
+async def test_a_late_id_with_two_idless_calls_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "offer"}'}}],
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_another_choice_in_the_stream_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}]}}]},
+        {'choices': [{'index': 1, 'delta': {}, 'finish_reason': 'stop'},
+                     {'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '{"query": "x"}'}}]},
+                      'finish_reason': 'length'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_another_mistral_choice_runs_no_tool(store, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace as NS
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    call = NS(id='call_a', index=0, function=NS(name='search_messages', arguments=''), type='function')
+    query = NS(id='call_a', index=0, function=NS(name='', arguments='{"query": "x"}'), type='function')
+    fake = FakeMistral(streams=[[
+        NS(data=NS(choices=[NS(index=0, delta=NS(content=None, tool_calls=[call]), finish_reason=None)])),
+        NS(data=NS(choices=[NS(index=1, delta=NS(content=None, tool_calls=None), finish_reason='stop'),
+                            NS(index=0, delta=NS(content=None, tool_calls=[query]), finish_reason='length')])),
+    ]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
