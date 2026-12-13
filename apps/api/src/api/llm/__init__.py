@@ -10,6 +10,8 @@ from collections.abc import Callable
 from typing import Literal
 from urllib.parse import urlsplit
 
+import httpx
+
 import env.llm as llm_settings
 from env.deployment import env as deployment_env
 from env.llm import env as llm_env
@@ -100,6 +102,10 @@ def model_recipient() -> str:
         if any(char.isspace() or not char.isprintable() for char in override):
             # urlsplit() would drop the tab or newline the SDK refuses: name no recipient.
             return "mistral:"
+        try:
+            httpx.URL(override)
+        except httpx.InvalidURL:
+            return "mistral:"
         origin = _origin(override)
         return "mistral" if origin == MISTRAL_PUBLIC_ORIGIN else f"mistral:{origin or ''}"
     # Only a URL model calls accept names a recipient: consent saved for one they refuse (a query
@@ -142,6 +148,13 @@ def _base_url() -> str:
         raise LLMConfigurationError(
             "LLM_BASE_URL must use https unless its host is loopback; set LLM_ALLOW_INSECURE_HTTP=true to allow http"
         )
+    # The URL the requests go to must also parse for httpx, which refuses hosts urlsplit() accepts
+    # (e.g. an IPv4 address with an octet over 255): otherwise a recipient would name a server no
+    # request can reach.
+    try:
+        httpx.URL(url.rstrip("/") + "/chat/completions")
+    except httpx.InvalidURL:
+        raise LLMConfigurationError("LLM_BASE_URL must name a valid host and port") from None
     return url
 
 

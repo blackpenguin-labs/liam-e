@@ -771,7 +771,7 @@ export const de = {
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
     model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',
-    model_unknown: 'Dieses Modell gibt es nicht mehr. Wähle ein anderes.',
+    model_unknown: 'Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes und versuch es noch mal.',
     model_catalog_unavailable: 'Die Modellliste konnte nicht geladen werden. Versuch es noch einmal.',
     aborted: 'Die Antwort ist abgebrochen.',
     internal: 'Die Antwort konnte nicht erstellt werden. Versuch es gleich noch mal.',

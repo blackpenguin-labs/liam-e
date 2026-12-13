@@ -29,8 +29,9 @@ import { buildSlashOptions, detectSlashQuery, isSkillCreator, skillName, stripSl
 import { SKILL_REFUSALS } from './transport'
 
 type Accounts = AccountSummaryOut[]
-// A retry would send the same request and be refused again.
-const NEEDS_NEW_CONVERSATION = new Set(['conversation_not_found', 'conversation_scope_change_requires_new', 'context_unavailable', 'context_revoked', 'chat_account_not_granted', 'chat_settings_changed', 'model_unknown'])
+// A retry would send the same request and be refused again. A removed model (`model_unknown`) is not
+// here: choosing another one in the model menu changes this conversation, and a retry then works.
+const NEEDS_NEW_CONVERSATION = new Set(['conversation_not_found', 'conversation_scope_change_requires_new', 'context_unavailable', 'context_revoked', 'chat_account_not_granted', 'chat_settings_changed'])
 
 export function ChatComposer({ conversationId, contextMail, contextOccurrenceId, model, promptRevisionId, onPromptRevisionChange, onSend, autoFocus, onRecordingStart, onVoiceActiveChange }: { conversationId?: string; contextMail?: ComposerMail; contextOccurrenceId?: string; model?: string; promptRevisionId?: string | null; onPromptRevisionChange?: (id: string | null) => void; onSend?: () => void; autoFocus?: boolean; onRecordingStart?: () => void; onVoiceActiveChange?: (active: boolean) => void }) {
   const { texts } = useI18n()

@@ -129,6 +129,9 @@ test.each([
   ['en', 'model_server_access', false],
   ['de', 'model_unavailable', true],
   ['en', 'model_unavailable', true],
+  // A removed model: choosing another in the model menu changes this conversation, so a retry helps.
+  ['de', 'model_unknown', true],
+  ['en', 'model_unknown', true],
 ] as const)('a %s %s error names its cause and offers a retry only when one can help', async (locale, code, retry) => {
   const texts = locale === 'de' ? de : en
   setup('/chat/c', false, null, false, locale)
@@ -602,9 +605,9 @@ test('model selection errors do not follow a conversation switch', async () => {
   act(() => { client.setQueryData(['models'], [{ id: 'm1', label: 'Modell Eins', group: 'general', is_default: true }, { id: 'm2', label: 'Modell Zwei', group: 'general', is_default: false }]) })
   fireEvent.click(await screen.findByRole('button', { name: /Modell Eins/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Modell Zwei/ }))
-  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeTruthy()
+  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes und versuch es noch mal.')).toBeTruthy()
   await act(async () => { await router.navigate({ to: '/chat/$conversationId', params: { conversationId: 'b' } }) })
-  expect(screen.queryByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeNull()
+  expect(screen.queryByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes und versuch es noch mal.')).toBeNull()
 })
 
 test('template selection errors do not follow a conversation switch', async () => {
@@ -683,7 +686,7 @@ test('unknown model refusal renders its explanation', async () => {
   act(() => { client.setQueryData(['models'], [{ id: 'm1', label: 'Modell Eins', group: 'general', is_default: true }, { id: 'm2', label: 'Modell Zwei', group: 'general', is_default: false }]) })
   fireEvent.click(await screen.findByRole('button', { name: /Modell Eins/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Modell Zwei/ }))
-  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeTruthy()
+  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes und versuch es noch mal.')).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Modell Eins' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Modell Eins' }))
   expect(screen.queryByRole('menuitemradio', { name: /Modell Zwei/ })).toBeNull()

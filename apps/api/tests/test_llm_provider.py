@@ -1205,3 +1205,53 @@ async def test_metadata_only_chunks_are_skipped(monkeypatch):
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
     deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
     assert ''.join(d.content or '' for d in deltas) == 'Antwort'
+
+
+# --- Review round 8 ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('arguments', [['{"query": "x"}'], 5, True])
+async def test_tool_arguments_of_another_shape_fail_the_turn_without_running_the_tool(store, server, monkeypatch, arguments):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'tool_calls': [
+        {'index': 0, 'id': 'call_a', 'type': 'function', 'function': {'name': 'suggest_followups', 'arguments': arguments}}]}}]},
+        finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert not any(e.event == 'suggestions' for e in events) and len(server.requests) == 1
+
+
+@pytest.mark.parametrize('chunks', [
+    [{'choices': [{'index': 0, 'delta': {'content': 'Die ganze Antwort'}, 'finish_reason': 'length'}]}],
+    text_chunks('Die ganze ', finished=False) + [{'choices': [{'index': 0, 'delta': {'content': 'Antwort'}, 'finish_reason': 'length'}]}],
+])
+async def test_text_in_a_failing_choice_is_kept_as_stopped(store, server, chunks):  # noqa: F811
+    server.answers.append(chunks)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert store.rows[-1].content == 'Die ganze Antwort' and store.rows[-1].stopped
+
+
+async def test_tool_calls_in_a_failing_choice_never_reach_the_agent(server):
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'content': 'Teil', 'tool_calls': [
+        {'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{}'}}]}, 'finish_reason': 'length'}]}])
+    deltas = []
+    with pytest.raises(ChatProviderResponseError):
+        async for delta in provider().stream({'model': 'test-model-a', 'messages': []}):
+            deltas.append(delta)
+    assert [(d.content, d.tool_calls) for d in deltas] == [('Teil', None)]
+
+
+@pytest.mark.parametrize('url', ['https://192.0.2.999/v1', 'https://198.51.100.256:8443/v1'])
+def test_a_host_httpx_refuses_names_no_recipient(monkeypatch, url):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
+    monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    assert llm.model_recipient() == 'openai_compatible:'
+    with pytest.raises(LLMConfigurationError) as caught:
+        llm.chat_provider(Mock())
+    assert '192.0.2' not in str(caught.value) and '198.51' not in str(caught.value)
+
+
+def test_a_mistral_endpoint_httpx_refuses_names_no_recipient(monkeypatch):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', 'https://192.0.2.999/v1')
+    assert llm.model_recipient() == 'mistral:'

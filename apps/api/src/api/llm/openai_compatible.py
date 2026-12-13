@@ -164,6 +164,11 @@ class OpenAICompatibleProvider:
                     # Only the last choice counts: a chunk after a finish reason reopens the answer.
                     finish_reason = choice.get("finish_reason") or None
                     if finish_reason is not None and finish_reason not in SUCCESSFUL_FINISH_REASONS:
+                        # Text in the failing choice itself still reaches the agent, which keeps
+                        # it only as stopped; its tool calls never do.
+                        last = _delta(choice, finished=True)
+                        if last is not None and last.content:
+                            yield SimpleNamespace(content=last.content, tool_calls=None)
                         raise ChatProviderResponseError("Stream finished unsuccessfully")
                     delta = _delta(choice, finished=finish_reason is not None)
                     if delta is not None:
@@ -311,6 +316,11 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
             if not isinstance(call, dict):
                 continue
             function = call.get("function") if isinstance(call.get("function"), dict) else {}
+            arguments = function.get("arguments")
+            if arguments is not None and not isinstance(arguments, (str, dict)):
+                # The agent accumulates only text or an object; any other shape would run the tool
+                # with empty arguments (an unfiltered search, say).
+                raise ChatProviderResponseError("Unreadable tool call")
             tool_calls.append(SimpleNamespace(
                 index=call.get("index"),
                 id=call.get("id"),

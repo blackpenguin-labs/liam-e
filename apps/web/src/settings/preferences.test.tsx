@@ -134,6 +134,17 @@ test('a grant for a former recipient can be withdrawn without consenting to the 
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
+test('withdrawing a former grant keeps a staged change of the other switch', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_preferences: true })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(1))
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: false } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl speichern' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(2))
+  expect(requests.filter(r => r.method === 'PATCH')[1]?.body).toEqual({ personalization: { expected_version: 2, suggest_preferences: false } })
+})
+
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
   expect(await screen.findByText('test-only')).toBeTruthy()

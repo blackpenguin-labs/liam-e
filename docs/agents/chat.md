@@ -79,12 +79,15 @@ outside the list (`MAIL_CHAT_MODEL` set to another model) is listed as `unlisted
 so the pickers show it as a disabled, checked row and no request accepts it. A conversation pinned
 to a model not in `LLM_CHAT_MODELS` (removed since, or any model while the list is empty), other
 than that operator default, ends its turn with `model_unknown` before any request; a voice turn is
-checked on its final model, after its own voice model choice. The stream parser
+checked on its final model, after its own voice model choice. The chat offers a retry for
+`model_unknown`: choosing another model in the model menu changes the conversation. The stream parser
 joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF and drops one leading
 byte order mark. A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
 any other malformed `choices` fails the stream, and so does a choice without an object `delta`
 before the finish reason. A streamed `delta.refusal` is shown as answer text, never saved as an
-empty completed answer. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+empty completed answer. Text that arrives in the same choice as an unsuccessful finish reason is kept
+(only as stopped); that choice's tool calls are dropped. Tool-call `arguments` must be text or an
+object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)

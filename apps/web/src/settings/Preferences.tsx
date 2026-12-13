@@ -97,10 +97,18 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     if (!config || lock.current) return
     lock.current = true; setBusy(true); setError(false)
     try {
-      await unwrap(settingsUpdate({ body: { personalization: { expected_version: config.version,
+      const result = await unwrap(settingsUpdate({ body: { personalization: { expected_version: config.version,
         ...(config.use_needs_consent ? { use_preferences: false } : {}),
         ...(config.suggest_needs_consent ? { suggest_preferences: false } : {}) } }, throwOnError: true }))
-      setDraft(undefined); refresh()
+      // Keep a staged edit of the other switch: rebase it onto the returned version instead of
+      // dropping it, so the save bar still offers it.
+      const next = result.personalization
+      setDraft(current => {
+        if (!current) return current
+        if (current.use_preferences === next.use_preferences && current.suggest_preferences === next.suggest_preferences) return undefined
+        return { ...current, base_use: next.use_preferences, base_suggest: next.suggest_preferences, version: next.version }
+      })
+      refresh()
     } catch (cause) { failed(cause) } finally { lock.current = false; setBusy(false) }
   }
 

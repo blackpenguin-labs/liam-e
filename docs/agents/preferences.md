@@ -100,7 +100,7 @@ app database.
 **Recipient-bound consent.** `api.llm.model_recipient()` names who receives model requests:
 `mistral`, `mistral:<origin>` when `MISTRAL_BASE_URL` points anywhere but `https://api.mistral.ai` (`mistral:`
 when it holds whitespace or control characters),
-or `openai_compatible:<origin>` (`openai_compatible:` for any `LLM_BASE_URL` model calls refuse, including one with whitespace or control characters), with origin `<scheme>://<host>[:<port>]` (path left out, the scheme's default port 80 or 443 dropped). Whether
+or `openai_compatible:<origin>` (`openai_compatible:` for any `LLM_BASE_URL` model calls refuse, including one with whitespace or control characters or a host httpx refuses, such as an IPv4 octet over 255), with origin `<scheme>://<host>[:<port>]` (path left out, the scheme's default port 80 or 443 dropped). Whether
 Studio itself sets `MISTRAL_BASE_URL` is not verified; if it set another origin, existing opt-ins
 would ask for consent again (fail-safe). The preference
 settings show it (`recipient`: Mistral, or the model server's origin) in the transfer, suggestion
@@ -113,7 +113,8 @@ sends the `recipient.id` the browser showed; a different current recipient answe
 `preference_recipient_changed`, and an unparsable `LLM_BASE_URL` (no named recipient) 409
 `preference_recipient_unknown` (its own notice, naming the `setting` the refusal reports: `LLM_BASE_URL`, or `MISTRAL_BASE_URL` for `mistral:`). A
 switch reported off because its recipient changed offers „Frühere Einwilligung widerrufen“, which
-turns the stored grant off without consenting to the new recipient, so a rollback cannot revive it, before anything is saved. Turning off needs no recipient and works
+turns the stored grant off without consenting to the new recipient, so a rollback cannot revive it;
+a staged edit of the other switch is rebased onto the returned version, not dropped, before anything is saved. Turning off needs no recipient and works
 even with a malformed URL. The browser records the recipient at the moment a switch is turned on
 (or the usage dialog opens) and sends that one; a refetch that reports another recipient drops the
 draft or dialog and says why. Rebinding preference use to another recipient revokes turns that

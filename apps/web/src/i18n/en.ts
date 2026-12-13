@@ -781,7 +781,7 @@ export const en = {
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
     model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
-    model_unknown: 'This model is no longer available. Choose another.',
+    model_unknown: 'This model is no longer available. Choose another in the model menu and try again.',
     model_catalog_unavailable: 'The model list couldn’t be loaded. Try again in a moment.',
     aborted: 'The answer was interrupted.',
     internal: 'An answer couldn’t be generated. Try again in a moment.',
