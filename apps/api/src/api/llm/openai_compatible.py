@@ -141,9 +141,7 @@ class OpenAICompatibleProvider:
     async def stream(self, request: dict[str, Any]):
         body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
         if isinstance(body.get("messages"), list):
-            # A tool result names its call by ``tool_call_id``; the Mistral-only ``name`` field is
-            # refused by strict OpenAI-compatible servers.
-            body["messages"] = [_without_tool_name(message) for message in body["messages"]]
+            body["messages"] = [_wire_message(message) for message in body["messages"]]
         body["stream"] = True
         body.update(self.thinking_off)
         finish_reason = None
@@ -253,9 +251,15 @@ def _checked_key(key: str) -> str:
     return key
 
 
-def _without_tool_name(message: Any) -> Any:
+def _wire_message(message: Any) -> Any:
+    """A message as strict OpenAI-compatible servers take it. A tool result names its call by
+    ``tool_call_id`` (the Mistral-only ``name`` field is refused); an assistant tool round without
+    text sends ``content: null``, since some (Bedrock Nova through OpenRouter) refuse a blank text."""
     if isinstance(message, dict) and message.get("role") == "tool" and "name" in message:
         return {key: value for key, value in message.items() if key != "name"}
+    if isinstance(message, dict) and message.get("role") == "assistant" and message.get("tool_calls") \
+            and message.get("content") == "":
+        return {**message, "content": None}
     return message
 
 

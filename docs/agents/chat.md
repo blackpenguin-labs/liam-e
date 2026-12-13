@@ -112,7 +112,7 @@ id, an index, a name or arguments must belong to exactly one call, or the round 
 counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
 (an index naming another call fails). A known index names its holder, which must then be the only
 open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
-server reusing index 0). A new id or index attaches to the one call from an earlier delta that holds no index and
+server reusing index 0) when the holder got its id and index from one fragment; JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
 lacks every identifier it brings (a call holding an index is reached only through it; a new id without an index or arguments fails while such a call without an id could take it), when no other call is open, or starts a new call once every call is
 complete. A fragment with neither continues the only open call or starts a new call once every call
 is complete; a name alone goes to the one call that could take it (one without a name, one with this
@@ -121,7 +121,7 @@ therefore refused. Any argument value, `{}` included, counts as supplied. Before
 runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
 (two joined names) or arguments that are not empty or one JSON object. A server that streams
 parallel calls interleaved without repeating each call's id is therefore refused. A call's opaque `extra_content` (Gemini 3's `google.thought_signature`) goes back with that call in
-the turn's later rounds, which Gemini requires; it is not stored, so a later turn sends the call without it. OpenRouter's `delta.reasoning_details` blocks (which carry that signature there) are collected in order and sent back unchanged on the round's assistant message in the same turn, and are not stored either. Preference extraction uses the chat turn's model
+the turn's later rounds, which Gemini requires; it is not stored, so a later turn sends the call without it. OpenRouter's `delta.reasoning_details` blocks (which carry that signature there) are collected in order (a block with another `id` stays separate) and sent back unchanged, an empty list included, on the round's assistant message in the same turn, and are not stored either. An assistant tool round without text goes out with `content: null`. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

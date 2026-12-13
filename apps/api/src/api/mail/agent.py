@@ -346,7 +346,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             calls = []
             calls_by_index = {}
             round_text = ''
-            reasoning_details: list[dict] = []
+            reasoning_details: list[dict] | None = None  # set once a delta sends the field, even empty
             # This turn's own steps: an error here reaches the outer handler as `internal`.
             turn_tools = tools_for_context(ctx)
             if provider is None:
@@ -390,7 +390,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             all_text += content
                             round_text += content
                             yield DeltaEvent(text=content)
-                        add_reasoning_details(reasoning_details, getattr(delta, 'reasoning_details', None))
+                        details = getattr(delta, 'reasoning_details', None)
+                        if isinstance(details, list):
+                            reasoning_details = reasoning_details or []
+                            add_reasoning_details(reasoning_details, details)
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
                             try:
@@ -466,8 +469,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     entry['function']['arguments'] = '{}'
             await message_access.add_message(conversation_id=conversation.id, role='assistant', content='', tool_payload_json=json.dumps(persisted_payload), context_id=snapshot.id)
             sent_round = {'role':'assistant', 'content':round_text, 'tool_calls':payload}
-            if reasoning_details:
-                # OpenRouter's reasoning blocks (Gemini 3's signature) go back unchanged this turn only.
+            if reasoning_details is not None:
+                # OpenRouter's reasoning blocks (Gemini 3's signature) go back unchanged this turn only;
+                # an empty list too (DeepSeek through OpenRouter requires it).
                 sent_round['reasoning_details'] = reasoning_details
             messages.append(sent_round)
             for call in payload:
@@ -533,8 +537,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 
 def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
     """Collect a delta's ``reasoning_details`` (OpenRouter's reasoning blocks, which carry Gemini 3's
-    encrypted signature) in order. A fragment with the same ``index`` and ``type`` as the last block
-    continues it: its text fields are appended, its other fields set."""
+    encrypted signature) in order. A fragment with the same ``index`` and ``type`` as the last block,
+    and no other ``id``, continues it: its text fields are appended, its other fields set."""
     if not isinstance(fragments, list):
         return
     for fragment in fragments:
@@ -542,7 +546,8 @@ def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
             continue
         last = blocks[-1] if blocks else None
         if (last is not None and 'index' in fragment and fragment.get('index') == last.get('index')
-                and fragment.get('type') == last.get('type')):
+                and fragment.get('type') == last.get('type')
+                and fragment.get('id') in (None, last.get('id'))):
             for key, value in fragment.items():
                 if key in ('text', 'summary', 'data', 'signature') and isinstance(value, str) and isinstance(last.get(key), str):
                     last[key] += value
@@ -564,7 +569,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     1. A known id names its call; an index that names another call fails.
     2. A known index names the call holding it. Without an id, that call must be the only open call
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
-       other call is open, or (a server reusing index 0) a new call once every call is complete.
+       other call is open, or (a server reusing index 0) a new call once every call is complete and
+       the holder got its id and index from one fragment. JSON whitespace after the holder's end is
+       kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
        it (its late id or a new call). A new id or index attaches to the one call, from an earlier
        delta, that holds no index and lacks every identifier the fragment brings (a name or arguments streamed before their identifiers) when
@@ -576,8 +583,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        call that could take it: one without a name, one with this very name (a repeat) or an open
        one whose name may still be streaming; several fail.
 
-    ``calls_by_index`` maps each sent index to its call and keeps each call's index under
-    ``('index', id(call))``. ``check_tool_round`` validates the assembled round."""
+    ``calls_by_index`` maps each sent index to its call, keeps each call's index under
+    ``('index', id(call))`` and marks under ``('inferred', id(call))`` a call whose id or index
+    joined it in a later fragment. ``check_tool_round`` validates the assembled round."""
     used = []  # calls this delta already opened or matched
 
     def index_of(item):
@@ -613,10 +621,14 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             others_open = [known for known in open_calls if known is not by_index]
             if not call_id or not by_index['id']:
                 # A continuation, or the late id of a call that has none.
-                if others_open or (has_args and by_index not in open_calls):
+                # JSON whitespace after a complete call's end (Kimi K2.6 sends one) changes nothing.
+                late_args = has_args and not (isinstance(args, str) and args.strip() == '')
+                if others_open or (late_args and by_index not in open_calls):
                     fail()
                 item = by_index
-            elif open_calls:
+            elif open_calls or calls_by_index.get(('inferred', id(by_index))):
+                # A reused index is only told apart from a contradiction when the holder got its id
+                # and index from one fragment.
                 fail()
         elif call_id or explicit:  # 3
             if call_id and not explicit and not has_args and any(
@@ -655,6 +667,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
+        elif (explicit and index_of(item) is None) or (call_id and not item['id']):
+            # An id or index joined to a call from an earlier fragment is inferred, not sent together.
+            calls_by_index[('inferred', id(item))] = True
         used.append(id(item))
         if explicit:
             calls_by_index[index] = item

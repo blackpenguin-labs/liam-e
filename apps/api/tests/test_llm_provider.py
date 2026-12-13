@@ -2403,3 +2403,68 @@ async def test_openrouter_reasoning_blocks_go_back_with_the_tool_round(store, se
         finish('tool_calls')])
     assert events[-1].event == 'done' and ran == [('list_accounts', {})] and len(gateway.requests) == 2
     assert not any('synthetic' in (row.tool_payload_json or '') + (row.content or '') for row in store.rows)
+
+
+# --- Review round 31 -----------------------------------------------------------------------------
+
+async def test_a_contradicting_id_on_an_inferred_index_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_trailing_json_whitespace_keeps_a_complete_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'callA1234', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'function': {'arguments': ' '}}]))
+    assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
+
+
+def sent_round(server):
+    (message,) = [m for m in server.bodies[1]['messages'] if m['role'] == 'assistant' and m.get('tool_calls')]
+    return message
+
+
+def list_accounts_round(**delta):
+    return [{'choices': [{'index': 0, 'delta': {**delta, 'tool_calls': [{'index': 0, 'id': 'callA1234', 'type': 'function',
+             'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]}, finish('tool_calls')]
+
+
+async def test_an_empty_reasoning_details_list_goes_back(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, _ = await dispatched(monkeypatch, server, list_accounts_round(reasoning_details=[]))
+    assert events[-1].event == 'done' and sent_round(server)['reasoning_details'] == []
+
+
+async def test_no_reasoning_details_field_is_invented(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, _ = await dispatched(monkeypatch, server, list_accounts_round())
+    assert events[-1].event == 'done' and 'reasoning_details' not in sent_round(server)
+
+
+async def test_separately_identified_reasoning_blocks_stay_separate(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    blocks = [{'type': 'reasoning.encrypted', 'index': 0, 'id': 'rs_1', 'data': 'A'},
+              {'type': 'reasoning.encrypted', 'index': 0, 'id': 'rs_2', 'data': 'B'}]
+    events, _ = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'reasoning_details': [blocks[0]]}}]},
+        *list_accounts_round(reasoning_details=[blocks[1]])])
+    assert events[-1].event == 'done' and sent_round(server)['reasoning_details'] == blocks
+
+
+async def test_a_tool_round_without_text_sends_null_content(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, _ = await dispatched(monkeypatch, server, list_accounts_round())
+    assert events[-1].event == 'done' and sent_round(server)['content'] is None
+    server.answers.append(text_chunks('Gern'))
+    again = [e async for e in agent.run_turn_events(conversation_id=events[-1].conversation_id, text='Danke')]
+    assert again[-1].event == 'done'
+    replayed = [m for m in server.bodies[-1]['messages'] if m['role'] == 'assistant' and m.get('tool_calls')]
+    assert replayed and all(m['content'] is None for m in replayed)
