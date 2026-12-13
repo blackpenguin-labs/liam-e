@@ -91,6 +91,10 @@ class InsightPayload(BaseModel):
         return value
 
 
+# The answer holds at most three points and two follow-ups of about 200 characters each.
+INSIGHT_MAX_TOKENS = 1200
+
+
 class InsightError(RuntimeError):
     """The model did not produce a valid insight."""
 
@@ -176,6 +180,9 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 json_object=True,
+                # A degenerate answer (a small local model repeating one string) ends as a "length"
+                # failure within seconds instead of running into the read timeout.
+                max_tokens=INSIGHT_MAX_TOKENS,
                 # A provider that sends the mail a second time (JSON-format fallback) asks first.
                 resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
             )

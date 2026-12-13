@@ -678,7 +678,8 @@ async def test_studio_insight_and_extraction_send_the_unchanged_sdk_requests(stu
     assert row.model == mail_env.mail_insight_model
     await ex.extract(case['text'], ex.extraction_model())
     insight_request, extraction_request = fake.requests
-    assert set(insight_request) == {'model', 'messages', 'response_format'}
+    assert set(insight_request) == {'model', 'messages', 'response_format', 'max_tokens'}
+    assert insight_request['max_tokens'] == insights.INSIGHT_MAX_TOKENS
     assert insight_request['model'] == mail_env.mail_insight_model
     assert insight_request['response_format'] == {'type': 'json_object'}
     assert extraction_request == {'model': mail_env.mail_chat_model, 'max_tokens': 1800,
@@ -710,7 +711,8 @@ async def test_mail_summary_against_an_openai_compatible_server(server, stored_i
     assert row.model == 'test-model-a'
     (body,) = server.bodies
     assert body['model'] == 'test-model-a' and body['response_format'] == {'type': 'json_object'}
-    assert 'stream' not in body and 'max_tokens' not in body and 'tools' not in body
+    assert body['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert 'stream' not in body and 'tools' not in body
 
 
 async def test_explicit_insight_model_wins_over_the_configured_list(server, stored_insights, monkeypatch):
