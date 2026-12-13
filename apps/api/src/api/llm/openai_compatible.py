@@ -384,9 +384,13 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
                 # The agent accumulates only text or an object; any other shape would run the tool
                 # with empty arguments (an unfiltered search, say).
                 raise ChatProviderResponseError("Unreadable tool call")
+            # Gemini 3 sends an opaque ``extra_content.google.thought_signature`` with a call and
+            # refuses the tool follow-up (HTTP 400) unless the call goes back with it.
+            extra = call.get("extra_content")
             tool_calls.append(SimpleNamespace(
                 index=call.get("index"),
                 id=call.get("id"),
                 function=SimpleNamespace(name=function.get("name"), arguments=function.get("arguments")),
+                extra_content=extra if isinstance(extra, dict) else None,
             ))
     return SimpleNamespace(content=content if isinstance(content, str) else None, tool_calls=tool_calls)

@@ -112,15 +112,16 @@ id, an index, a name or arguments must belong to exactly one call, or the round 
 counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
 (an index naming another call fails). A known index names its holder, which must then be the only
 open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
-server reusing index 0). A new id or index attaches to the one call from an earlier delta that lacks
-every identifier it brings, when no other call is open, or starts a new call once every call is
+server reusing index 0). A new id or index attaches to the one call from an earlier delta that holds no index and
+lacks every identifier it brings (a call holding an index is reached only through it), when no other call is open, or starts a new call once every call is
 complete. A fragment with neither continues the only open call or starts a new call once every call
 is complete; a name alone goes to the one call that could take it (one without a name, one with this
 very name, or an open one whose name may still be streaming), and several fail. A server that interleaves parallel calls is
 therefore refused. Any argument value, `{}` included, counts as supplied. Before any tool
 runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
 (two joined names) or arguments that are not empty or one JSON object. A server that streams
-parallel calls interleaved without repeating each call's id is therefore refused. Preference extraction uses the chat turn's model
+parallel calls interleaved without repeating each call's id is therefore refused. A call's opaque `extra_content` (Gemini 3's `google.thought_signature`) goes back with that call in
+the turn's later rounds, which Gemini requires; it is not stored, so a later turn sends the call without it. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

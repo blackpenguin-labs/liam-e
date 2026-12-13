@@ -2327,3 +2327,36 @@ async def test_an_explicit_content_filter_finish_still_fails(store, server, monk
     server.answers.append(text_chunks('Ant', finished=False) + [finish('content_filter'), filter_annotation()])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error'
+
+
+# --- Review round 29 -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('entries', [
+    [{'id': 'b', 'function': {'name': 'list_accounts'}},
+     {'index': 0, 'id': 'a', 'function': {'name': 'search_messages'}}],
+    [{'index': 0, 'id': 'a', 'function': {'name': 'search_messages'}},
+     {'id': 'b', 'function': {'name': 'list_accounts'}}],
+])
+async def test_a_late_id_never_takes_a_call_that_holds_an_index(store, server, monkeypatch, entries):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}], entries))
+    assert ('search_messages', {}) not in ran
+    if events[-1].event == 'done':
+        assert sorted(ran) == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+    else:
+        assert events[-1].code == 'model_unavailable' and ran == []
+
+
+async def test_a_thought_signature_goes_back_with_its_call_in_the_same_turn(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    signature = {'google': {'thought_signature': 'synthetic-signature'}}
+    events, ran = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'callA1234', 'type': 'function',
+            'function': {'name': 'list_accounts', 'arguments': '{}'}, 'extra_content': signature}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done' and ran == [('list_accounts', {})]
+    (sent,) = [c for m in server.bodies[1]['messages'] if m['role'] == 'assistant' for c in m.get('tool_calls') or []]
+    assert sent['extra_content'] == signature
+    stored = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
+    assert 'extra_content' not in json.loads(stored[0].tool_payload_json)[0]

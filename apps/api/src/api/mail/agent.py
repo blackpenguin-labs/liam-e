@@ -458,6 +458,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             # historical tool arguments. Runtime calls retain their original input.
             persisted_payload = json.loads(json.dumps(payload))
             for entry in persisted_payload:
+                # A thought signature only serves this turn's follow-ups to the same provider.
+                entry.pop('extra_content', None)
                 if entry.get('function', {}).get('name') == 'propose_preference':
                     entry['function']['arguments'] = '{}'
             await message_access.add_message(conversation_id=conversation.id, role='assistant', content='', tool_payload_json=json.dumps(persisted_payload), context_id=snapshot.id)
@@ -536,8 +538,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     2. A known index names the call holding it. Without an id, that call must be the only open call
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete.
-    3. A new id or index attaches to the one call, from an earlier delta, that lacks every
-       identifier the fragment brings (a name or arguments streamed before their identifiers) when
+    3. A new id or index attaches to the one call, from an earlier delta, that holds no index and
+       lacks every identifier the fragment brings (a name or arguments streamed before their identifiers) when
        no other call is open; with arguments that call must still be open. Otherwise it starts a
        new call once every call is complete, so a server that interleaves parallel calls is
        refused.
@@ -589,8 +591,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             elif open_calls:
                 fail()
         elif call_id or explicit:  # 3
+            # A call that holds an index is reached only through that index, never by a late id.
             neither = [known for known in calls if id(known) not in used
-                       and (not call_id or not known['id']) and (not explicit or index_of(known) is None)
+                       and (not call_id or not known['id']) and index_of(known) is None
                        and (not has_name or known['function']['name'] in ('', name))]
             if len(neither) > 1:
                 fail()
@@ -633,6 +636,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             args = json.dumps(args)
         if isinstance(args, str):
             item['function']['arguments'] += args
+        extra = getattr(call, 'extra_content', None)
+        if isinstance(extra, dict):
+            # Opaque provider data (Gemini's thought signature) goes back with the call this turn.
+            item['extra_content'] = {**item.get('extra_content', {}), **extra}
 
 
 def check_tool_round(calls: list[dict], known=None) -> None:
