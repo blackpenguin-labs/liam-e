@@ -2606,6 +2606,10 @@ async def test_xiaomi_gets_thinking_off_so_the_tool_follow_up_is_accepted(store,
     [[{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
      [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
      [{'id': 'b', 'function': {'name': 'search_messages'}}]],
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+     [{'function': {'arguments': '{"query": "invoice"}'}}],
+     [{'function': {'arguments': '{}'}}],
+     [{'index': 1, 'id': 'b', 'function': {'name': 'search_messages'}}]],
 ])
 async def test_unattributed_arguments_never_leave_a_later_search_unfiltered(store, server, monkeypatch, deltas):  # noqa: F811
     forbid_mistral(monkeypatch)

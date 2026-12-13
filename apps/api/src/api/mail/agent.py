@@ -686,7 +686,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is None:
             # Arguments that came earlier without an id or name (by index, or anonymously) could be
             # this call's; it must bring its own before the round ends (``check_merged_round``).
-            claimable = not has_args and bool(calls_by_index.get(('unattributed',)))
+            claimable = bool(calls_by_index.get(('unattributed',)))
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         elif (explicit and index_of(item) is None) or (call_id and not item['id']):
