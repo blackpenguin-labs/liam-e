@@ -7,6 +7,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import re
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -2219,3 +2220,57 @@ async def test_a_late_index_for_a_complete_search_adds_no_second_search(store, s
         [{'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}],
         [{'index': 0, 'function': {'name': 'search_messages'}}]))
     assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
+
+
+# --- Review round 27 -----------------------------------------------------------------------------
+
+async def test_an_anonymous_name_with_two_nameless_calls_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'function': {'arguments': '{"query": "invoice"}'}}, {'function': {'arguments': '{}'}}],
+        [{'function': {'name': 'search_messages'}}],
+        [{'id': 'a'}],
+        [{'function': {'name': 'list_accounts'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_stored_tool_ids_from_another_provider_reach_mistral_in_its_format(store, studio, monkeypatch):  # noqa: F811
+    """A tool exchange stored with an OpenAI-style id is replayed to Mistral with a valid id."""
+    fake = FakeMistral(streams=[[sdk_tool_chunk('list_accounts', {}, id='call_0123456789abcdef')], ['Keine Konten'], ['Gern']])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    first = [e async for e in agent.run_turn_events(conversation_id=None, text='Konten?')]
+    assert first[-1].event == 'done'
+    stored = [row for row in store.rows if row.tool_payload_json and row.role == 'assistant']
+    assert json.loads(stored[0].tool_payload_json)[0]['id'] == 'call_0123456789abcdef'
+    second = [e async for e in agent.run_turn_events(conversation_id=first[-1].conversation_id, text='Danke')]
+    assert second[-1].event == 'done'
+    for request in fake.requests[1:]:
+        messages = request['messages']
+        (sent,) = [c['id'] for m in messages for c in m.get('tool_calls', [])]
+        (result,) = [m['tool_call_id'] for m in messages if m['role'] == 'tool']
+        assert sent == result and re.fullmatch('[A-Za-z0-9]{9}', sent)
+
+
+def test_mistral_tool_ids_keep_valid_ids_and_the_callers_messages():
+    from api.llm.mistral import mistral_tool_ids
+    messages = [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'abcDEF123'}, {'id': 'call_x'}, {'id': 'call_y'}]},
+                {'role': 'tool', 'tool_call_id': 'abcDEF123', 'content': '{}'},
+                {'role': 'tool', 'tool_call_id': 'call_x', 'content': '{}'},
+                {'role': 'tool', 'tool_call_id': 'call_y', 'content': '{}'}]
+    mapped = mistral_tool_ids(messages)
+    ids = [c['id'] for c in mapped[0]['tool_calls']]
+    assert ids[0] == 'abcDEF123' and len(set(ids)) == 3
+    assert [m['tool_call_id'] for m in mapped[1:]] == ids
+    assert messages[0]['tool_calls'][1]['id'] == 'call_x'  # the caller's list is left alone
+
+
+@pytest.mark.parametrize('base_url, field', [('https://api.openai.com/v1', 'max_completion_tokens'), (BASE_URL, 'max_tokens')])
+async def test_the_token_limit_uses_the_field_the_server_takes(server, base_url, field):
+    server.answers.append(completion('{}'))
+    await OpenAICompatibleProvider(base_url=base_url, api_key=API_KEY).complete(
+        model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}], max_tokens=1800)
+    body = server.bodies[0]
+    assert body[field] == 1800 and set(body) & {'max_tokens', 'max_completion_tokens'} == {field}

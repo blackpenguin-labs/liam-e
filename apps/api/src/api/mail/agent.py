@@ -542,8 +542,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        new call once every call is complete, so a server that interleaves parallel calls is
        refused.
     4. A fragment with neither continues the only open call (never one this delta already opened
-       or matched), joins its name to a complete call that still has none, or starts a new call
-       once every call is complete.
+       or matched), gives its name to the one complete call that still has none (several fail),
+       or starts a new call once every call is complete.
 
     ``calls_by_index`` maps each sent index to its call and keeps each call's index under
     ``('index', id(call))``. ``check_tool_round`` validates the assembled round."""
@@ -600,16 +600,18 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             elif open_calls:
                 fail()
         else:  # 4
-            last = calls_by_index.get(LAST)
             if len(open_calls) > 1:
                 fail()
             if open_calls:
                 if id(open_calls[0]) in used:
                     fail()
                 item = open_calls[0]
-            elif (has_name and not has_args and last is not None and not last['function']['name']
-                    and id(last) not in used):
-                item = last
+            elif has_name and not has_args:
+                # A name for a complete call that still has none: only if exactly one can take it.
+                nameless = [known for known in calls if not known['function']['name'] and id(known) not in used]
+                if len(nameless) > 1:
+                    fail()
+                item = nameless[0] if nameless else None
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
@@ -617,7 +619,6 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if explicit:
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
-        calls_by_index[LAST] = item
         if call_id:
             item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
@@ -628,9 +629,6 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             args = json.dumps(args)
         if isinstance(args, str):
             item['function']['arguments'] += args
-
-
-LAST = 'last'  # key in ``calls_by_index`` for the call matched most recently
 
 
 def check_tool_round(calls: list[dict], known=None) -> None:

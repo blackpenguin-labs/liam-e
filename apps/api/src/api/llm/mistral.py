@@ -3,17 +3,59 @@
 A streamed choice that finishes with anything but ``stop`` or ``tool_calls`` (``length``,
 ``model_length``, ``error``) raises ``ChatProviderResponseError`` after passing on that choice's text
 without its tool calls, as the OpenAI-compatible provider does: the answer was cut off, so its text
-is kept only as stopped and no half-streamed tool call runs. So does a stream that ends without a
+is kept only as stopped and no half-streamed tool call runs. Tool call ids that Mistral refuses
+(stored from another provider) are mapped to nine-character ids in each request. So does a stream that ends without a
 finish reason on its last choice, a chunk with more than one choice or another choice than index 0,
 and a completion whose choice did not finish successfully (its
 content is never returned, so no insight or extraction is stored from it).
 """
+import hashlib
+import re
 from types import SimpleNamespace
 from typing import Any
 
 from api.llm.base import ChatProviderResponseError, ProviderCapabilities
 
 SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls"})
+# Mistral models refuse tool call ids that are not nine ASCII letters or digits.
+MISTRAL_TOOL_ID = re.compile(r"[A-Za-z0-9]{9}")
+_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def mistral_tool_ids(messages: Any) -> Any:
+    """``messages`` with every tool call id Mistral would refuse (one stored from another provider,
+    such as ``call_...``) replaced by a stable nine-character id, the same in the assistant call and
+    its result. The caller's list and messages are left alone."""
+    if not isinstance(messages, list):
+        return messages
+    taken = {call.get("id") for m in messages if isinstance(m, dict) for call in m.get("tool_calls") or []
+             if isinstance(call, dict)}
+    mapping: dict[str, str] = {}
+
+    def mapped(value):
+        if not isinstance(value, str) or MISTRAL_TOOL_ID.fullmatch(value):
+            return value
+        if value not in mapping:
+            seed = value
+            while True:
+                number = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big")
+                candidate = "".join(_ALPHABET[(number // 62 ** i) % 62] for i in range(9))
+                if candidate not in taken and candidate not in mapping.values():
+                    break
+                seed += "+"
+            mapping[value] = candidate
+        return mapping[value]
+
+    result = []
+    for message in messages:
+        if isinstance(message, dict) and message.get("tool_calls"):
+            calls = [{**call, "id": mapped(call.get("id"))} if isinstance(call, dict) else call
+                     for call in message["tool_calls"]]
+            message = {**message, "tool_calls": calls}
+        if isinstance(message, dict) and "tool_call_id" in message:
+            message = {**message, "tool_call_id": mapped(message["tool_call_id"])}
+        result.append(message)
+    return result
 
 CAPABILITIES = ProviderCapabilities(tool_choice=True, reasoning_effort=True)
 
@@ -30,6 +72,8 @@ class MistralChatProvider:
         """Nothing to resolve ahead: the SDK client already holds its credential."""
 
     async def stream(self, request: dict[str, Any]):
+        if "messages" in request:
+            request = {**request, "messages": mistral_tool_ids(request["messages"])}
         stream = await self.client.chat.stream_async(**request)
         async with stream:
             finished = False

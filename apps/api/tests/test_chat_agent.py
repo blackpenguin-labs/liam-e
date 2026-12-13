@@ -502,29 +502,29 @@ def sdk_delta(*calls):
 
 
 async def test_stream_assembles_fragmented_calls(store, monkeypatch):
-    first = ToolCall(id='call', function=FunctionCall(name='suggest_followups', arguments='{"texts":'))
+    first = ToolCall(id='callA1234', function=FunctionCall(name='suggest_followups', arguments='{"texts":'))
     second = ToolCall(function=FunctionCall(name='suggest_followups', arguments='["Mehr"]}'))
     events, fake = await run(store, monkeypatch, [[sdk_delta(first), sdk_delta(second)], ['Fertig']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Mehr']
-    assert [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool'] == ['call']
+    assert [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool'] == ['callA1234']
     assert json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments'] == '{"texts":["Mehr"]}'
 
 
 async def test_parallel_sdk_calls_with_default_indexes(store, monkeypatch):
-    calls = [ToolCall(id=id, function=FunctionCall(name=name, arguments='{}')) for id, name in [('one', 'list_accounts'), ('two', 'find_newsletters')]]
+    calls = [ToolCall(id=id, function=FunctionCall(name=name, arguments='{}')) for id, name in [('callOne01', 'list_accounts'), ('callTwo02', 'find_newsletters')]]
     _, fake = await run(store, monkeypatch, [[sdk_delta(*calls)], ['Fertig']])
     messages = fake.requests[1]['messages']
-    assert [c['id'] for m in messages for c in m.get('tool_calls', [])] == ['one', 'two']
-    assert [m['tool_call_id'] for m in messages if m['role'] == 'tool'] == ['one', 'two']
+    assert [c['id'] for m in messages for c in m.get('tool_calls', [])] == ['callOne01', 'callTwo02']
+    assert [m['tool_call_id'] for m in messages if m['role'] == 'tool'] == ['callOne01', 'callTwo02']
     assert [r.tool_name for r in store.rows if r.role == 'tool'] == ['list_accounts', 'find_newsletters']
 
 
 async def test_missing_sdk_call_ids_are_generated_uniquely(store, monkeypatch):
-    calls = [ToolCall(function=FunctionCall(name='list_accounts', arguments='{}')), ToolCall(index=1, id='real', function=FunctionCall(name='list_accounts', arguments='{}'))]
+    calls = [ToolCall(function=FunctionCall(name='list_accounts', arguments='{}')), ToolCall(index=1, id='realId001', function=FunctionCall(name='list_accounts', arguments='{}'))]
     _, fake = await run(store, monkeypatch, [[sdk_delta(*calls)], ['Fertig']])
     ids = [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool']
     assert len(ids) == len(set(ids)) == 2 and all(id not in ('', 'null') for id in ids)
-    assert ids[1] == 'real' and ids[0] != 'real'
+    assert ids[1] == 'realId001' and ids[0] != 'realId001'
 
 
 async def test_idless_calls_stay_unique_across_turns(store, monkeypatch):

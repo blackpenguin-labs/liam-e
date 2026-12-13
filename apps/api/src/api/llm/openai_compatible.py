@@ -38,11 +38,13 @@ import ssl
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
 
+COMPLETION_TOKEN_HOSTS = frozenset({"api.openai.com"})
 # The request fields that turn thinking off, by ``LLM_THINKING`` value.
 THINKING_OFF = {
     "disabled": {"thinking": {"type": "disabled"}},
@@ -200,7 +202,10 @@ class OpenAICompatibleProvider:
         before it leaves a second time. Without it, the 400 is raised."""
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            # OpenAI's own API refuses ``max_tokens`` for its reasoning models and takes
+            # ``max_completion_tokens`` for all of them; other servers keep the older field.
+            field = "max_completion_tokens" if urlsplit(self.url).hostname in COMPLETION_TOKEN_HOSTS else "max_tokens"
+            body[field] = max_tokens
         body.update(self.thinking_off)
         headers = await self._headers()
         with _quiet_transport():
