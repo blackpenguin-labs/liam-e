@@ -570,6 +570,13 @@ def _brings_something(call) -> bool:
                 or (isinstance(name, str) and name) or (args is not None and args != ''))
 
 
+def _closable_empty(call: dict, calls_by_index: dict) -> bool:
+    """Whether ``call`` got its id, name and index from the provider and no argument text at all."""
+    return (call['function']['arguments'] == '' and bool(call['id']) and bool(call['function']['name'])
+            and calls_by_index.get(('index', id(call))) is not None
+            and not calls_by_index.get(('inferred', id(call))))
+
+
 def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
     """Fail a round in which a call opened after unattributed arguments (a fragment without id or
     name brought them) never got arguments of its own, from a fragment carrying its id, name or
@@ -595,7 +602,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
        the fragment as its late identity. Once a fragment with no id, index or name, or one joined
-       to an existing call by inference, brought arguments, no new call opens in the round. Once any fragment without id or name brought arguments,
+       to an existing call by inference, brought arguments, no new call opens in the round.
+       A call with its id, name and index and no argument text at all closes as ``{}`` when a new
+       call brings its own id, index and name; afterwards a fragment without id or index fails. Once any fragment without id or name brought arguments,
        every new call must get arguments from a fragment carrying its id, name or index before the
        round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
@@ -681,6 +690,13 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 fail()
             if neither and (not has_args or neither[0] in open_calls):
                 item = neither[0]
+            elif (not neither and call_id and explicit and has_name and len(open_calls) == 1
+                  and _closable_empty(open_calls[0], calls_by_index)):
+                # A parameterless call sent with ``arguments: ""`` and nothing after it (Claude
+                # through some gateways) ends when the next fully identified call starts: it closes
+                # as ``{}``, a later fragment for its index fails, and so does any anonymous one.
+                open_calls[0]['function']['arguments'] = '{}'
+                calls_by_index[('closed_empty',)] = True
             elif open_calls:
                 fail()
         elif has_name and not has_args:  # 4, a name alone
@@ -693,7 +709,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 fail()
             item = owners[0] if owners else None
         else:  # 4
-            if len(open_calls) > 1:
+            if len(open_calls) > 1 or calls_by_index.get(('closed_empty',)):
                 fail()
             if open_calls:
                 if id(open_calls[0]) in used:

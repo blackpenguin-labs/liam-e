@@ -2875,6 +2875,44 @@ async def test_stream_end_eof_still_fails_a_close_before_a_finish_reason(store, 
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
+async def test_a_parameterless_call_with_empty_arguments_closes_when_the_next_call_starts(store, server, monkeypatch):  # noqa: F811
+    """Claude through some gateways sends ``arguments: ""`` for a parameterless tool and nothing after it."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 1, 'function': {'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+@pytest.mark.parametrize('late', [
+    [{'index': 0, 'function': {'arguments': '{"query": "x"}'}}],  # the closed call's index
+    [{'function': {'arguments': '{"query": "x"}'}}],  # anonymous: could have been the closed call's
+])
+async def test_a_closed_empty_call_takes_no_later_arguments(store, server, monkeypatch, late):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        late))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_an_empty_call_without_its_own_id_stays_open(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': '{"query": "x"}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
 async def test_a_null_completion_id_fails_the_stream(store, server, monkeypatch):  # noqa: F811
     forbid_mistral(monkeypatch)
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
