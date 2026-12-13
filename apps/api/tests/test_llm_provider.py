@@ -2590,3 +2590,37 @@ async def test_xiaomi_gets_thinking_off_so_the_tool_follow_up_is_accepted(store,
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done' and len(fake.bodies) == 2
     assert all(body['thinking'] == {'type': 'disabled'} for body in fake.bodies)
+
+
+# --- Review round 36 -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('deltas', [
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+     [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+     [{'index': 0, 'id': 'b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+     [{'index': 0, 'id': 'c', 'function': {'name': 'search_messages'}}]],
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+     [{'function': {'arguments': '{"query": "invoice"}'}}],
+     [{'index': 1, 'id': 'b', 'function': {'name': 'search_messages'}}],
+     [{'function': {'arguments': '{}'}}]],
+    [[{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+     [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+     [{'id': 'b', 'function': {'name': 'search_messages'}}]],
+])
+async def test_unattributed_arguments_never_leave_a_later_search_unfiltered(store, server, monkeypatch, deltas):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(*deltas))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_streamed_parallel_calls_with_index_continuations_still_run(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{}'}}],
+        [{'index': 1, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 1, 'function': {'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done' and ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]

@@ -559,10 +559,12 @@ def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
 
 
 def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
-    """Fail a round in which a call that reused an index never brought arguments of its own: the
-    arguments an index-only fragment gave the index's earlier holder may have been its own."""
+    """Fail a round in which a call opened after unattributed arguments (a fragment without id or
+    name brought them) never got arguments of its own, from a fragment carrying its id, name or
+    index: the unattributed arguments may have been its own, and another unattributed fragment
+    cannot settle that."""
     for call in calls:
-        if calls_by_index.get(('claimable', id(call))) and not call['function']['arguments'].strip():
+        if calls_by_index.get(('claimable', id(call))) and not calls_by_index.get(('own_args', id(call))):
             raise ChatProviderResponseError("Ambiguous tool call fragment")
 
 
@@ -580,9 +582,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
-       the fragment as its late identity. If a fragment without id or name gave the holder arguments, the
-       new call must bring its own before the round ends (``check_merged_round``). So must every
-       new call once any call got arguments from a fragment without id, index or name. JSON whitespace after the holder's end is
+       the fragment as its late identity. Once any fragment without id or name brought arguments,
+       every new call must get arguments from a fragment carrying its id, name or index before the
+       round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
        it (its late id or a new call). A new id or index attaches to the one call, from an earlier
@@ -623,7 +625,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
         by_index = calls_by_index.get(index) if explicit else None
         item = None
-        claimable = False  # a new call that may own an earlier index-only fragment's arguments
+        claimable = False  # a new call that may own earlier unattributed arguments
         if by_id is not None:  # 1
             if explicit and by_index is not None and by_index is not by_id:
                 fail()
@@ -647,9 +649,6 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 # and index from one fragment, and from a late identity when no call without either
                 # could take the fragment.
                 fail()
-            # Arguments an index-only fragment gave the holder could be this call's; it must bring
-            # its own before the round ends (``check_merged_round``).
-            claimable = not has_args and bool(calls_by_index.get(('index_args', id(by_index))))
         elif call_id or explicit:  # 3
             if call_id and not explicit and not has_args and any(
                     id(known) not in used and not known['id'] and index_of(known) is not None
@@ -685,10 +684,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                     fail()
                 item = open_calls[0]
         if item is None:
-            # Arguments that came without any id, index or name could be this call's (streamed
-            # before its identity); it must bring its own before the round ends.
-            claimable = claimable or (not has_args and any(
-                calls_by_index.get(('anonymous_args', id(known))) for known in calls))
+            # Arguments that came earlier without an id or name (by index, or anonymously) could be
+            # this call's; it must bring its own before the round ends (``check_merged_round``).
+            claimable = not has_args and bool(calls_by_index.get(('unattributed',)))
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         elif (explicit and index_of(item) is None) or (call_id and not item['id']):
@@ -700,12 +698,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if explicit:
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
-        if has_args and not call_id and not has_name and not explicit:
-            calls_by_index[('anonymous_args', id(item))] = True
-        if has_args and not call_id and not has_name and index_of(item) is not None:
-            # Arguments that reached an indexed call without its id or name (by its index, or as
-            # the only open call) could belong to a later call that reuses the index.
-            calls_by_index[('index_args', id(item))] = True
+        if has_args and not call_id and not has_name:
+            # For the whole round: any later call could own these arguments.
+            calls_by_index[('unattributed',)] = True
+        if has_args and (call_id or has_name or explicit) and not (isinstance(args, str) and not args.strip()):
+            calls_by_index[('own_args', id(item))] = True
         if call_id:
             item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
