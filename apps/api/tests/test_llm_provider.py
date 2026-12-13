@@ -2794,3 +2794,31 @@ async def test_a_completion_id_that_is_not_a_string_fails_the_stream(store, serv
         {'id': 42, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Review round 47 -----------------------------------------------------------------------------
+
+async def test_mistral_never_joins_tool_arguments_from_two_messages(store, studio, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    first = SimpleNamespace(index=0, content=None, tool_calls=[SimpleNamespace(
+        index=0, id='searchAAA', function=SimpleNamespace(name='search_messages', arguments='{'))])
+    second = SimpleNamespace(index=1, content=None, tool_calls=[SimpleNamespace(
+        index=0, id=None, function=SimpleNamespace(name=None, arguments='}'))])
+    fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', first), mistral_chunk('cmpl-a', second, 'tool_calls')]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_null_completion_id_fails_the_stream(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 's', 'function': {'name': 'search_messages', 'arguments': ''}}]}}]},
+        {'id': None, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0

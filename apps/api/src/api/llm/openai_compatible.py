@@ -335,8 +335,8 @@ def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
     choices = chunk.get("choices")
     if choices is None or choices == []:
         return chunk_id, None
-    if raw_id is not None and not isinstance(raw_id, str):
-        # A completion id is a string; any other value could hide another completion.
+    if "id" in chunk and not isinstance(raw_id, str):
+        # A completion id is a string; any other value (null included) could hide another completion.
         raise ChatProviderResponseError("Unreadable stream chunk")
     if not isinstance(choices, list) or not isinstance(choices[0], dict):
         raise ChatProviderResponseError("Unreadable stream chunk")

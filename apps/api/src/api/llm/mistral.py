@@ -78,6 +78,7 @@ class MistralChatProvider:
         async with stream:
             finished = False
             completion_id = None  # one stream is one completion: every chunk carries the same id
+            message_index = None  # ... and one message
             async for event in stream:
                 chunk_id = getattr(event.data, "id", None)
                 if chunk_id is not None and not isinstance(chunk_id, str):
@@ -93,6 +94,13 @@ class MistralChatProvider:
                 if len(choices) != 1 or getattr(choices[0], "index", 0) not in (0, None):
                     raise ChatProviderResponseError("Unexpected stream choice")
                 choice = choices[0]
+                # The delta's message index names the message it belongs to; a delta of another
+                # message must never complete this one's tool calls.
+                message = getattr(getattr(choice, "delta", None), "index", None)
+                if isinstance(message, int) and not isinstance(message, bool):
+                    if message_index is not None and message != message_index:
+                        raise ChatProviderResponseError("Stream mixed messages")
+                    message_index = message
                 reason = getattr(choice, "finish_reason", None)
                 finished = reason is not None
                 if finished and _reason(reason) not in SUCCESSFUL_FINISH_REASONS:
