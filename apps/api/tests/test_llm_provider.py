@@ -2761,3 +2761,36 @@ async def test_chunks_with_one_completion_id_and_empty_ids_still_stream(store, s
         {'id': 'chatcmpl-other', 'choices': [], 'usage': {'total_tokens': 3}}])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done' and ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'
+
+
+# --- Review round 46 -----------------------------------------------------------------------------
+
+def mistral_chunk(completion_id, delta, finish_reason=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(data=SimpleNamespace(id=completion_id, choices=[
+        SimpleNamespace(index=0, delta=delta, finish_reason=finish_reason)]))
+
+
+async def test_mistral_never_lets_another_completion_finish_pending_calls(store, studio, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    pending = SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
+        index=0, id='searchAAA', function=SimpleNamespace(name='search_messages', arguments=''))])
+    finish = SimpleNamespace(content='Fertig', tool_calls=None)
+    fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', pending), mistral_chunk('cmpl-b', finish, 'stop')]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_completion_id_that_is_not_a_string_fails_the_stream(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 's', 'function': {'name': 'search_messages', 'arguments': ''}}]}}]},
+        {'id': 42, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0

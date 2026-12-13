@@ -330,10 +330,14 @@ def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
     if "error" in chunk:
         # Some servers report a failure inside the stream; its text may quote the prompt.
         raise ChatProviderResponseError("Model server reported an error in the stream")
-    chunk_id = chunk.get("id") if isinstance(chunk.get("id"), str) and chunk.get("id") else None
+    raw_id = chunk.get("id")
+    chunk_id = raw_id if isinstance(raw_id, str) and raw_id else None
     choices = chunk.get("choices")
     if choices is None or choices == []:
         return chunk_id, None
+    if raw_id is not None and not isinstance(raw_id, str):
+        # A completion id is a string; any other value could hide another completion.
+        raise ChatProviderResponseError("Unreadable stream chunk")
     if not isinstance(choices, list) or not isinstance(choices[0], dict):
         raise ChatProviderResponseError("Unreadable stream chunk")
     # The request asks for one choice: another choice's text, tool calls or finish reason must never

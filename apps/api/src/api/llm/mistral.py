@@ -77,7 +77,16 @@ class MistralChatProvider:
         stream = await self.client.chat.stream_async(**request)
         async with stream:
             finished = False
+            completion_id = None  # one stream is one completion: every chunk carries the same id
             async for event in stream:
+                chunk_id = getattr(event.data, "id", None)
+                if chunk_id is not None and not isinstance(chunk_id, str):
+                    raise ChatProviderResponseError("Unreadable stream chunk")
+                if chunk_id:
+                    # Another completion's finish must never release this one's tool calls.
+                    if completion_id is not None and chunk_id != completion_id:
+                        raise ChatProviderResponseError("Stream mixed completions")
+                    completion_id = chunk_id
                 choices = event.data.choices
                 # The request asks for one choice: another choice's deltas or finish reason must never
                 # be read as this one's.
