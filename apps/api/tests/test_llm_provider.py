@@ -2039,3 +2039,56 @@ async def test_a_reused_index_after_finished_calls_still_works(store, server, mo
         [{'index': 0, 'function': {'arguments': '{}'}}]))
     assert events[-1].event == 'done'
     assert ran == [('search_messages', {'query': 'Rechnung'}), ('list_accounts', {})]
+
+
+# --- Review round 23 -----------------------------------------------------------------------------
+
+async def test_late_ids_on_a_reused_index_with_another_open_call_run_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'function': {'name': 'list_accounts', 'arguments': ''}},
+         {'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'id': 'call_x', 'function': {'arguments': '{"query": "invoice"}'}},
+         {'index': 0, 'id': 'call_y', 'function': {'arguments': '{}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert tool.call_count == 0
+
+
+async def test_a_late_id_on_the_only_open_call_still_works(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'id': 'call_x', 'function': {'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
+
+
+@pytest.mark.parametrize('reason', ['length', 'model_length', 'error'])
+async def test_a_mistral_stream_cut_off_runs_no_pending_tool(store, monkeypatch, reason):  # noqa: F811
+    from types import SimpleNamespace as NS
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+
+    def event(name, finish=None):
+        call = NS(id='call_a', index=0, function=NS(name=name, arguments=''), type='function')
+        return NS(data=NS(choices=[NS(delta=NS(content=None, tool_calls=[call]), finish_reason=finish)]))
+
+    fake = FakeMistral(streams=[[event('search_'), event('messages', reason)]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert tool.call_count == 0
+
+
+async def test_mistral_keeps_the_text_of_a_cut_off_choice_as_stopped(store, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace as NS
+    fake = FakeMistral(streams=[[NS(data=NS(choices=[NS(delta=NS(content='Anfang', tool_calls=None), finish_reason='length')]))]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Anfang'
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped

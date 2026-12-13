@@ -1,7 +1,16 @@
-"""The Mistral SDK as a chat provider: the requests are exactly the SDK calls liam-e made before."""
+"""The Mistral SDK as a chat provider: the requests are exactly the SDK calls liam-e made before.
+
+A streamed choice that finishes with anything but ``stop`` or ``tool_calls`` (``length``,
+``model_length``, ``error``) raises ``ChatProviderResponseError`` after passing on that choice's text
+without its tool calls, as the OpenAI-compatible provider does: the answer was cut off, so its text
+is kept only as stopped and no half-streamed tool call runs.
+"""
+from types import SimpleNamespace
 from typing import Any
 
-from api.llm.base import ProviderCapabilities
+from api.llm.base import ChatProviderResponseError, ProviderCapabilities
+
+SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls"})
 
 CAPABILITIES = ProviderCapabilities(tool_choice=True, reasoning_effort=True)
 
@@ -21,7 +30,14 @@ class MistralChatProvider:
         stream = await self.client.chat.stream_async(**request)
         async with stream:
             async for event in stream:
-                yield event.data.choices[0].delta
+                choice = event.data.choices[0]
+                reason = getattr(choice, "finish_reason", None)
+                if reason is not None and str(getattr(reason, "value", reason)) not in SUCCESSFUL_FINISH_REASONS:
+                    content = getattr(choice.delta, "content", None)
+                    if content:
+                        yield SimpleNamespace(content=content, tool_calls=None)
+                    raise ChatProviderResponseError("Stream finished unsuccessfully")
+                yield choice.delta
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None, resend_allowed=None) -> Any:

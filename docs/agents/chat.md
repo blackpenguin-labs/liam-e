@@ -111,7 +111,8 @@ known id or an explicit index names the call (an id and an index naming differen
 round); a new id or index first binds to the one open call that lacks it and has no other name (a
 name streamed before its identifiers), and several such calls fail the round, as does an
 index-only fragment for an index that more than one open call has held (a server reusing index 0),
-even when one of them opened in the same delta. Only a fragment with neither continues the call matched
+even when one of them opened in the same delta, and a new id on an index whose open call has no id
+while another open call without id or index exists. Only a fragment with neither continues the call matched
 most recently across deltas (not merely the last one created), and a new id or a new index starts a
 new call. Any argument value, `{}` included, counts as supplied; an anonymous name fragment still
 joins a call that has arguments but no name yet. While more than one call is open, an anonymous
@@ -129,6 +130,8 @@ so a leftover fragment never leaves a call running without its filter. Preferenc
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
 
+The Mistral provider checks each streamed choice the same way: `length`, `model_length` or `error`
+passes on that choice's text without its tool calls and fails the turn as `model_unavailable`.
 A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
 `content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail
 the call like a cut-off stream, so no truncated text is

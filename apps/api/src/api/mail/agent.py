@@ -538,7 +538,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     more than one call is open, it needs the full name of exactly one of them, otherwise the round
     fails. Any argument value, ``{}`` included, counts as supplied.
     An index-only fragment for an index that more than one open call has held (a server reusing
-    index 0) fails the round, even when one of them opened in the same delta. Implicit matching never picks a call this delta already opened or
+    index 0) fails the round, even when one of them opened in the same delta, and so does a new id
+    on an index whose open call has no id while another open call without id or index exists. Implicit matching never picks a call this delta already opened or
     matched.
     ``check_tool_round`` validates the assembled round before any tool runs."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
@@ -565,6 +566,16 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             owners = [known for known in calls_by_index.get(('all', index), [])
                       if _incomplete(known['function']['arguments'])]
             if len(owners) > 1:
+                raise ChatProviderResponseError("Ambiguous tool call fragment")
+        if by_id is None and by_index is not None and call_id and not by_index['id']:
+            # A new id on an index whose call has none yet: any other open call without an id or an
+            # index could be the one the id names as well.
+            bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
+            rivals = [known for known in calls if known is not by_index and id(known) not in used
+                      and not known['id'] and id(known) not in bound
+                      and _incomplete(known['function']['arguments'])
+                      and (not has_name or known['function']['name'] in ('', name))]
+            if rivals and _incomplete(by_index['function']['arguments']):
                 raise ChatProviderResponseError("Ambiguous tool call fragment")
         item = by_id or by_index
         if item is None and (call_id or explicit):
