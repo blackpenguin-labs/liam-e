@@ -1576,13 +1576,14 @@ export type DoneEvent = {
  *
  * `model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until
  * access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
- * an OpenAI-compatible model server, fixed on that server. `model_unavailable`: any other model failure.
+ * an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is
+ * no longer configured (LLM_CHAT_MODELS). `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
     /**
      * Event
      */
@@ -2781,7 +2782,8 @@ export type MessagePageOut = {
 /**
  * ModelRecipientOut
  *
- * Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``. ``id``
+ * Who receives preference data: Mistral (``origin`` set when ``MISTRAL_BASE_URL`` points
+ * elsewhere than the public API), or the OpenAI-compatible server at ``origin``. ``id``
  * is the opaque value an enable request sends back to say which recipient the owner was shown.
  */
 export type ModelRecipientOut = {

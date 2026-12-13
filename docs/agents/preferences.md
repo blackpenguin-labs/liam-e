@@ -98,7 +98,10 @@ the UI explains that selected new messages go to the model recipient and do not 
 app database.
 
 **Recipient-bound consent.** `api.llm.model_recipient()` names who receives model requests:
-`mistral`, or `openai_compatible:<scheme>://<host>[:<port>]` (path left out). The preference
+`mistral`, `mistral:<origin>` when `MISTRAL_BASE_URL` points anywhere but `https://api.mistral.ai`,
+or `openai_compatible:<origin>`, with origin `<scheme>://<host>[:<port>]` (path left out). Whether
+Studio itself sets `MISTRAL_BASE_URL` is not verified; if it set another origin, existing opt-ins
+would ask for consent again (fail-safe). The preference
 settings show it (`recipient`: Mistral, or the model server's origin) in the transfer, suggestion
 and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
 (`preferences_recipient`, `suggestion_recipient`). An opt-in counts only while its recipient is still
@@ -108,7 +111,11 @@ preferences as off, extraction claims nothing, and `settings_get` reports that s
 sends the `recipient.id` the browser showed; a different current recipient answers 409
 `preference_recipient_changed`, and an unparsable `LLM_BASE_URL` (no named recipient) 409
 `preference_recipient_unknown`, before anything is saved. Turning off needs no recipient and works
-even with a malformed URL. Turning a switch on again binds it to the new recipient; suggestions get a
+even with a malformed URL. The browser records the recipient at the moment a switch is turned on
+(or the usage dialog opens) and sends that one; a refetch that reports another recipient drops the
+draft or dialog and says why. Rebinding preference use to another recipient revokes turns that
+loaded preferences, like turning it off. The migration's downgrade turns off opt-ins bound to
+anything but `mistral` (and revokes such turns) before it drops the columns. Turning a switch on again binds it to the new recipient; suggestions get a
 new activation, so messages from before that consent never qualify. Before the provider's JSON-format
 fallback sends a message a second time, extraction re-checks that the claim is still eligible for the
 recipient (`preference_extraction.still_eligible`). The migration binds opt-ins

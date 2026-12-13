@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import { Preferences, PreferenceEditor } from './Preferences'
 import { PreferenceContext } from '../chat/PreferenceContext'
@@ -11,6 +11,7 @@ import type { ContextOut } from '../api/generated/types.gen'
 const original = globalThis.fetch, config = api.getConfig()
 const row = { id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', version: 1, revision_id: 'r1', source: 'manual', confirmed_at: '2026-01-01T00:00:00Z' }
 let requests: { method: string; path: string; body: any }[]
+let queryClient: QueryClient | undefined
 const MISTRAL = { recipient: { id: 'mistral', provider: 'mistral', origin: null }, use_needs_consent: false, suggest_needs_consent: false }
 function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>, initial: Record<string, unknown> = {}) {
   requests = []
@@ -34,6 +35,7 @@ function setup(path: string, respond?: (request: Request) => Promise<Response | 
     return Response.json([current])
   }) as typeof fetch
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  queryClient = query
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
   const list = createRoute({ getParentRoute: () => root, path: '/settings/preferences', component: Preferences })
   const fresh = createRoute({ getParentRoute: () => root, path: '/settings/preferences/new', component: PreferenceEditor })
@@ -55,6 +57,24 @@ test('texts name the model server the opt-ins are bound to, and a changed recipi
   expect(usage.getAttribute('aria-checked')).toBe('false')
   fireEvent.click(usage)
   expect(within(screen.getByRole('dialog')).getByText('Passende Präferenzen werden für Antworten an den Modellserver https://model.example.test:8443 übermittelt.')).toBeTruthy()
+})
+
+test('a refetch that reports another recipient drops the draft instead of saving it for that one', async () => {
+  let recipient: Record<string, unknown> = MISTRAL.recipient
+  setup('/settings/preferences', async req => {
+    if (new URL(req.url).pathname.endsWith('/settings') && req.method === 'GET')
+      return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, recipient } })
+    return undefined
+  })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
+  recipient = SERVER
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert, deshalb wurde nichts eingeschaltet. Lade den aktuellen Stand und prüf, wohin die Daten gehen.')).toBeTruthy()
+  const save = screen.queryByRole('button', { name: 'Auswahl speichern' }) as HTMLButtonElement | null
+  expect(save === null || save.disabled).toBe(true)
+  expect(screen.getByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }).getAttribute('aria-checked')).toBe('false')
+  expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
 })
 
 test('the notice names only the switch that still needs consent', async () => {

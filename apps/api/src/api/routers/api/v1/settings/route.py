@@ -12,7 +12,8 @@ router = APIRouter(route_class=PrivatePreferenceRoute)
 
 
 class ModelRecipientOut(BaseModel):
-    """Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``. ``id``
+    """Who receives preference data: Mistral (``origin`` set when ``MISTRAL_BASE_URL`` points
+    elsewhere than the public API), or the OpenAI-compatible server at ``origin``. ``id``
     is the opaque value an enable request sends back to say which recipient the owner was shown."""
     id: str
     provider: Literal['mistral', 'openai_compatible']
@@ -80,7 +81,7 @@ async def update_settings(body: SettingsUpdate) -> SettingsOut:
     current = model_recipient()
     if True in (changes.get('use_preferences'), changes.get('suggest_preferences')):
         # Consent covers only the recipient the owner was shown, and only a named one.
-        if current == 'openai_compatible:':
+        if current.endswith(':'):
             raise refuse(409, 'preference_recipient_unknown', 'Der Modellserver ist nicht richtig eingestellt. Prüfe LLM_BASE_URL und lade die Seite neu.')
         if shown != current:
             raise refuse(409, 'preference_recipient_changed', 'Der Modellanbieter hat sich geändert. Lade die Seite neu und prüfe, wohin die Daten gehen.')

@@ -36,7 +36,9 @@ async def update_settings(expected_version, *, recipient=None, **changes):
         row = await settings_in_session(session)
         if row.version != expected_version:
             raise StaleVersion
-        if changes.get('use_preferences') is False:
+        if changes.get('use_preferences') is False or (
+                changes.get('use_preferences') is True and row.use_preferences and row.preferences_recipient != recipient):
+            # Off, or rebound to another recipient: turns that loaded preferences for the old one end.
             await revoke(session)
         if changes.get('suggest_preferences') is True and (not row.suggest_preferences or row.suggestion_recipient != recipient):
             row.suggestion_activation = new_id()

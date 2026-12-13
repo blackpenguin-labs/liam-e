@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from env.deployment import env as deployment_env
 from env.llm import env as llm_env
 from env.mail import env as mail_env
+from env.mistral import env as mistral_env
 
 from api.llm.base import (
     ChatProvider,
@@ -27,6 +28,8 @@ from api.llm.openai_compatible import OpenAICompatibleProvider
 ProviderName = Literal["mistral", "openai_compatible"]
 # Hosts that never leave the machine: plain http to them sends nothing over a network.
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Where the Mistral SDK goes without MISTRAL_BASE_URL; the same origin set explicitly is still Mistral.
+MISTRAL_PUBLIC_ORIGIN = "https://api.mistral.ai"
 
 __all__ = [
     "ChatProvider",
@@ -55,8 +58,25 @@ def configured_chat_models() -> list[str]:
     return list(dict.fromkeys(name for name in names if name))
 
 
+def _origin(url: str) -> str | None:
+    """``<scheme>://<host>[:<port>]`` of an http(s) URL, lowercased, or None when it names no valid
+    host and port (an unclosed IPv6 bracket, a non-numeric or out-of-range port, no host)."""
+    try:
+        parts = urlsplit(url.strip())
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "")
+
+
 def model_recipient() -> str:
-    """Who receives model requests: ``mistral``, or ``openai_compatible:<scheme>://<host>[:<port>]``.
+    """Who receives model requests: ``mistral``, ``mistral:<origin>`` for a ``MISTRAL_BASE_URL``
+    other than the public API, or ``openai_compatible:<origin>`` (``openai_compatible:`` when
+    ``LLM_BASE_URL`` names no valid origin). An origin is ``<scheme>://<host>[:<port>]``.
 
     Preference opt-ins are bound to this value (``personalization_settings``): the UI names it before
     the owner turns an opt-in on, and a different value needs the opt-in turned on again. The path is
@@ -64,17 +84,12 @@ def model_recipient() -> str:
     because switching to plaintext changes who can read the requests.
     """
     if provider_name() != "openai_compatible":
-        return "mistral"
-    try:
-        parts = urlsplit(llm_env.llm_base_url.strip())
-        host, port = parts.hostname or "", parts.port
-    except ValueError:
-        # A malformed URL (e.g. an unclosed IPv6 bracket) names no recipient; turns fail on it anyway.
-        return "openai_compatible:"
-    if ":" in host:
-        host = f"[{host}]"
-    origin = f"{parts.scheme.lower()}://{host}" + (f":{port}" if port else "") if host else ""
-    return f"openai_compatible:{origin}"
+        override = (mistral_env.mistral_base_url or "").strip()
+        if not override:
+            return "mistral"
+        origin = _origin(override)
+        return "mistral" if origin == MISTRAL_PUBLIC_ORIGIN else f"mistral:{origin or ''}"
+    return f"openai_compatible:{_origin(llm_env.llm_base_url) or ''}"
 
 
 def _base_url() -> str:
@@ -94,9 +109,9 @@ def _base_url() -> str:
         # The provider appends /chat/completions to the path; a query or fragment would swallow it.
         raise LLMConfigurationError("LLM_BASE_URL must not contain a query string or fragment")
     try:
-        host = parts.hostname
+        host, _port = parts.hostname, parts.port
     except ValueError:
-        host = None
+        raise LLMConfigurationError("LLM_BASE_URL must name a valid host and port") from None
     if not host:
         raise LLMConfigurationError("LLM_BASE_URL must name a host")
     if parts.scheme == "http" and host not in LOOPBACK_HOSTS and not llm_env.llm_allow_insecure_http:

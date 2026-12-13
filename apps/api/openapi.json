@@ -2852,13 +2852,14 @@
         "type": "object"
       },
       "ErrorEvent": {
-        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\naccess or credit is restored in the Mistral account. `model_server_access`: the same refusal from\nan OpenAI-compatible model server, fixed on that server. `model_unavailable`: any other model failure.",
+        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\n    access or credit is restored in the Mistral account. `model_server_access`: the same refusal from\n    an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is\nno longer configured (LLM_CHAT_MODELS). `model_unavailable`: any other model failure.",
         "properties": {
           "code": {
             "enum": [
               "model_unavailable",
               "model_access",
               "model_server_access",
+              "model_unknown",
               "aborted",
               "internal",
               "context_revoked",
@@ -4915,7 +4916,7 @@
         "type": "object"
       },
       "ModelRecipientOut": {
-        "description": "Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``. ``id``\nis the opaque value an enable request sends back to say which recipient the owner was shown.",
+        "description": "Who receives preference data: Mistral (``origin`` set when ``MISTRAL_BASE_URL`` points\nelsewhere than the public API), or the OpenAI-compatible server at ``origin``. ``id``\nis the opaque value an enable request sends back to say which recipient the owner was shown.",
         "properties": {
           "id": {
             "title": "Id",
