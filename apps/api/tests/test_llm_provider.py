@@ -2947,9 +2947,35 @@ async def test_a_filter_wrapped_once_more_runs_no_tool(store, server, monkeypatc
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
+@pytest.mark.parametrize('arguments', [
+    '{"query": null}',  # SGLang's Qwen3-Coder parser turns a literal NULL into null
+    '{"query": "invoice", "query": "receipt"}',  # a repeated parameter
+    '{"query": 7}',
+    '{"unread_only": "yes"}',
+])
+async def test_a_mistyped_or_repeated_argument_runs_no_tool(store, server, monkeypatch, arguments):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': arguments}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_well_typed_arguments_still_run(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"query": "invoice", "unread_only": true, "limit": 5}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice', 'unread_only': True, 'limit': 5})]
+
+
 def test_declared_parameters_follow_the_tool_schema():
-    assert {'query', 'account_id'} <= agent.declared_parameters('search_messages')
-    assert agent.declared_parameters('list_accounts') == set()
+    assert {'query', 'account_id'} <= set(agent.declared_parameters('search_messages'))
+    assert agent.declared_parameters('list_accounts') == {}
     assert agent.declared_parameters('no_such_tool') is None
 
 

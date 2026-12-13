@@ -794,11 +794,47 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             item['extra_content'] = {**item.get('extra_content', {}), **extra}
 
 
-def declared_parameters(name: str) -> set[str] | None:
-    """The top-level argument names a registered tool declares (``None`` when unknown)."""
+def declared_parameters(name: str) -> dict[str, dict] | None:
+    """The top-level argument schemas a registered tool declares, by name (``None`` when unknown)."""
     tool = TOOL_REGISTRY.get(name)
-    properties = tool.parameters.get('properties') if tool is not None else None
-    return set(properties) if isinstance(properties, dict) else (set() if tool is not None else None)
+    if tool is None:
+        return None
+    properties = tool.parameters.get('properties')
+    return {key: value if isinstance(value, dict) else {} for key, value in properties.items()} \
+        if isinstance(properties, dict) else {}
+
+
+_JSON_TYPES = {
+    'string': lambda value: isinstance(value, str),
+    'integer': lambda value: isinstance(value, int) and not isinstance(value, bool),
+    'number': lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    'boolean': lambda value: isinstance(value, bool),
+    'array': lambda value: isinstance(value, list),
+    'object': lambda value: isinstance(value, dict),
+    'null': lambda value: value is None,
+}
+
+
+def _matches(value, schema: dict) -> bool:
+    """Whether ``value`` has the schema's declared type (and enum, and item type), one level deep."""
+    declared = schema.get('type')
+    types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
+    if types is not None and not any(_JSON_TYPES.get(kind, lambda _: False)(value) for kind in types):
+        return False
+    if 'enum' in schema and value not in schema['enum']:
+        return False
+    items = schema.get('items')
+    if isinstance(value, list) and isinstance(items, dict):
+        return all(_matches(item, items) for item in value)
+    return True
+
+
+def _unique_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        # Two copies of one argument (Qwen may repeat a parameter): json.loads would keep the last.
+        raise ValueError('duplicate key')
+    return dict(pairs)
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
@@ -807,16 +843,25 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
     Every call needs a name (a registered tool's, when ``known`` is given), and its arguments must be
     empty or one JSON object. A leftover fragment (a nameless call, two names or two objects joined
     in one call) means the stream could not be assembled unambiguously, so no call of the round may
-    run with a filter missing. With ``declared``, an argument the tool does not declare fails the
-    round too: a filter wrapped once more (Ollama has sent ``{"name": ..., "arguments": {...}}``)
-    would otherwise run the tool without it."""
+    run with a filter missing. With ``declared``, an argument the tool does not declare, a value of
+    another type than declared (``null`` included, unless declared) and a repeated key fail the
+    round too: a filter wrapped once more (Ollama has sent ``{"name": ..., "arguments": {...}}``),
+    a ``null`` filter or one of two copies would otherwise run the tool without the filter meant."""
     for call in calls:
         arguments, name = call['function']['arguments'], call['function']['name']
         if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
             raise ChatProviderResponseError("Malformed tool call round")
         if declared is not None and arguments:
             allowed = declared(name)
-            if allowed is not None and not set(json.loads(arguments)) <= allowed:
+            if allowed is None:
+                continue
+            try:
+                values = json.loads(arguments, object_pairs_hook=_unique_keys)
+            except ValueError:
+                raise ChatProviderResponseError("Malformed tool call round") from None
+            # Every supplied value must have its declared type: ``"query": null`` would run an
+            # unfiltered search. An omitted argument keeps the tool's default.
+            if any(key not in allowed or not _matches(value, allowed[key]) for key, value in values.items()):
                 raise ChatProviderResponseError("Malformed tool call round")
 
 
