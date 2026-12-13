@@ -165,6 +165,7 @@ class OpenAICompatibleProvider:
     async def _stream(self, body: dict[str, Any], headers: dict[str, str]):
         finish_reason = None
         completion_id = None  # one stream is one completion: every chunk carries the same id
+        message_index = None  # ... and one message (Mistral-style servers send ``delta.index``)
         async with self._client() as client:
             async with client.stream("POST", self.url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
@@ -185,6 +186,13 @@ class OpenAICompatibleProvider:
                         if completion_id is not None and chunk_id != completion_id:
                             raise ChatProviderResponseError("Stream mixed completions")
                         completion_id = chunk_id
+                    # A delta of another message must never complete this one's tool calls.
+                    raw_delta = choice.get("delta")
+                    message = raw_delta.get("index") if isinstance(raw_delta, dict) else None
+                    if isinstance(message, int) and not isinstance(message, bool):
+                        if message_index is not None and message != message_index:
+                            raise ChatProviderResponseError("Stream mixed messages")
+                        message_index = message
                     # Only the last choice counts: a chunk after a finish reason reopens the answer.
                     finish_reason = choice.get("finish_reason") or None
                     if finish_reason is not None and finish_reason not in SUCCESSFUL_FINISH_REASONS:

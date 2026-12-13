@@ -2812,6 +2812,19 @@ async def test_mistral_never_joins_tool_arguments_from_two_messages(store, studi
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
+async def test_openai_compatible_never_joins_tool_arguments_from_two_messages(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {'index': 0, 'tool_calls': [
+            {'index': 0, 'id': 'searchAAA', 'function': {'name': 'search_messages', 'arguments': '{'}}]}}]},
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {'index': 1, 'tool_calls': [
+            {'index': 0, 'function': {'arguments': '}'}}]}, 'finish_reason': 'tool_calls'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
 async def test_a_null_completion_id_fails_the_stream(store, server, monkeypatch):  # noqa: F811
     forbid_mistral(monkeypatch)
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
