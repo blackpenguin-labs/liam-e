@@ -582,7 +582,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
-       the fragment as its late identity. Once any fragment without id or name brought arguments,
+       the fragment as its late identity. Once a fragment with no id, index or name brought
+       arguments, no new call opens in the round. Once any fragment without id or name brought arguments,
        every new call must get arguments from a fragment carrying its id, name or index before the
        round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
@@ -686,6 +687,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is None:
             # Arguments that came earlier without an id or name (by index, or anonymously) could be
             # this call's; it must bring its own before the round ends (``check_merged_round``).
+            if calls_by_index.get(('anonymous',)):
+                # After arguments with no id, index or name, any later identity could have been
+                # theirs: no new call is opened in that round.
+                fail()
             claimable = bool(calls_by_index.get(('unattributed',)))
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
@@ -701,6 +706,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if has_args and not call_id and not has_name:
             # For the whole round: any later call could own these arguments.
             calls_by_index[('unattributed',)] = True
+            if not explicit:
+                calls_by_index[('anonymous',)] = True
         if has_args and (call_id or has_name or explicit) and not (isinstance(args, str) and not args.strip()):
             calls_by_index[('own_args', id(item))] = True
         if call_id:
