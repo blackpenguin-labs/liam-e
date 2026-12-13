@@ -558,6 +558,18 @@ def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
             blocks.append(dict(fragment))
 
 
+def _brings_something(call) -> bool:
+    index = getattr(call, 'index', None)
+    sent = getattr(call, 'model_fields_set', None)
+    call_id = getattr(call, 'id', None)
+    function = getattr(call, 'function', None)
+    name = getattr(function, 'name', None)
+    args = getattr(function, 'arguments', None)
+    return bool((isinstance(index, int) and (sent is None or 'index' in sent))
+                or (isinstance(call_id, str) and call_id not in ('', 'null'))
+                or (isinstance(name, str) and name) or (args is not None and args != ''))
+
+
 def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
     """Fail a round in which a call opened after unattributed arguments (a fragment without id or
     name brought them) never got arguments of its own, from a fragment carrying its id, name or
@@ -571,7 +583,7 @@ def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    One rule (and no two entries of one delta share a call): every fragment that brings something (an id, an index, a name or arguments) must
+    One rule (no two entries of one delta share a call, and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
     belong to exactly one call, or the round fails (``ChatProviderResponseError``, so the turn ends
     as ``model_unavailable`` before any tool runs). "Open" means arguments that are not yet one JSON
     object. An index counts only when the provider sent it: the Mistral SDK fills a missing
@@ -602,6 +614,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     ``('index', id(call))`` and marks under ``('inferred', id(call))`` a call whose id or index
     joined it in a later fragment. ``check_tool_round`` validates the assembled round."""
     used = []  # calls this delta already opened or matched
+    # A delta with several entries never joins one to an existing call by inference (a late id,
+    # index or name, or an anonymous continuation): another entry could have been its owner.
+    several = sum(1 for call in fragments if _brings_something(call)) > 1
 
     def index_of(item):
         return calls_by_index.get(('index', id(item)))
@@ -699,7 +714,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             calls.append(item)
         elif (explicit and index_of(item) is None) or (call_id and not item['id']):
             # An id or index joined to a call from an earlier fragment is inferred, not sent together.
+            if several:
+                fail()
             calls_by_index[('inferred', id(item))] = True
+        elif several and by_id is None and by_index is None:
+            fail()  # a name or arguments joined to an existing call without its id or index
         used.append(id(item))
         if claimable:
             calls_by_index[('claimable', id(item))] = True

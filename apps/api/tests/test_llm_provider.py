@@ -2646,3 +2646,26 @@ async def test_two_entries_of_one_delta_never_share_a_call(store, server, monkey
         [{'id': 'b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}, {'function': {'name': 'search_messages'}}]))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Review round 40 -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('entries', [
+    [{'index': 0, 'function': {'name': 'list_accounts'}}, {'index': 1, 'function': {'name': 'search_messages'}}],
+    [{'index': 1, 'function': {'name': 'search_messages'}}, {'index': 0, 'function': {'name': 'list_accounts'}}],
+])
+async def test_a_delta_with_several_entries_never_completes_an_earlier_call_by_inference(store, server, monkeypatch, entries):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer([{'id': 'b', 'function': {'arguments': '{"query": "invoice"}'}}], entries))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_parallel_calls_in_one_delta_still_run(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': '{}'}},
+         {'index': 1, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done' and sorted(ran) == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]

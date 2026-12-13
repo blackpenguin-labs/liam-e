@@ -107,7 +107,7 @@ any other shape fails the stream. Text that arrives in the same choice as an uns
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()` under one rule: every fragment that brings an
-id, an index, a name or arguments must belong to exactly one call, never one another entry of the same delta took, or the round fails as
+id, an index, a name or arguments must belong to exactly one call, never one another entry of the same delta took (and a delta with several entries joins none of them to an existing call by a late id, index or name or as an anonymous continuation), or the round fails as
 `model_unavailable` before any tool runs ("open" means arguments not yet one JSON object; an index
 counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
 (an index naming another call fails). A known index names its holder, which must then be the only
