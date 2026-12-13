@@ -1,6 +1,7 @@
 """Shared fixtures for the generated API tests."""
 
 import pytest
+from unittest.mock import AsyncMock
 from api.routers.api.internal.health import draining
 from env.telemetry import env as telemetry_env
 from fastapi import FastAPI
@@ -49,7 +50,7 @@ def mistral_chat_provider(monkeypatch):
 
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
-    monkeypatch.setattr('env.llm.api_key', lambda: None)
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=None))
     from env.mistral import env as mistral_env
 
     monkeypatch.setattr(mistral_env, 'mistral_base_url', None)

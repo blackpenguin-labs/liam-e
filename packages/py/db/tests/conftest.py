@@ -7,6 +7,7 @@ from pathlib import Path
 import db.engine
 import env.db
 import pytest
+from unittest.mock import AsyncMock
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
@@ -53,5 +54,5 @@ def mistral_chat_provider(monkeypatch):
 
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
-    monkeypatch.setattr('env.llm.api_key', lambda: None)
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=None))
     monkeypatch.setattr(mistral_env, 'mistral_base_url', None)

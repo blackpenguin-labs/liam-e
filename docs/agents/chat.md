@@ -43,8 +43,11 @@ the Mistral SDK directly. `LLM_PROVIDER` picks `mistral` or `openai_compatible`;
 `selfhosted`. The `mistral` provider wraps the trace-free client from `api.mail.chat_client` and sends
 exactly the SDK requests from before the seam. `openai_compatible` posts to
 `<LLM_BASE_URL>/chat/completions` (base URL including `/v1`, local or remote) with an optional
-`LLM_API_KEY` bearer token (its own settings class, read only when this provider is built, so a
-Mistral deployment never reads an `llm_api_key` workspace secret). `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
+`LLM_API_KEY` bearer token. The key has its own settings class, resolved by `env.llm.api_key()` in a
+worker thread before each request (never under Mistral, never blocking the event loop); a found key
+is kept, a missing one is looked up again, since a failed secrets lookup looks like an absent key.
+Surrounding whitespace is dropped; a key with spaces, control or non-ASCII characters fails with a
+fixed `LLMConfigurationError` before any request, so the transport never logs it. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
 loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
 `LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
 `LLM_BASE_URL` (missing, not http or https, plaintext to another host without the opt-in, or with
@@ -61,7 +64,8 @@ with `model_unavailable`, keeps partial text only as stopped and runs none of th
 calls. The provider logs nothing; errors never carry the answer's body, the prompt or the key.
 
 With `openai_compatible` the model catalogue lists exactly `LLM_CHAT_MODELS`, without prices and
-without asking Mistral; an empty list answers like an unreachable catalogue (`unverified`). The
+without asking Mistral; an empty list answers like an unreachable catalogue (`unverified`), and a saved default other
+than the app default is then `unlisted`: shown, but new conversations get the app default. The
 first listed model is the chat and insight default unless `MAIL_CHAT_MODEL` or `MAIL_INSIGHT_MODEL`
 is set; a set value wins even when it equals the schema default (`model_fields_set`). The configured
 models are ordinary selectable choices (group `general`) in the chat and settings pickers. A default
@@ -81,7 +85,8 @@ A stream or completion counts only when it finishes with `stop` or `tool_calls`;
 the call like a cut-off stream, so no truncated text is
 saved as complete and no tool call runs. `LLM_BASE_URL` may not carry credentials, a query string or
 a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`); it still
-trusts the CA named by `SSL_CERT_FILE` / `SSL_CERT_DIR`, which httpx reads only with `trust_env`. JSON mode
+trusts the CA named by `SSL_CERT_FILE` (or, when that is unset, `SSL_CERT_DIR`), as httpx does with
+`trust_env`. JSON mode
 (insights, preference extraction) sends `response_format: json_object`; a server that answers 400
 (LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format,
 and the process remembers the schema per URL and model (dropped again when the schema is refused).

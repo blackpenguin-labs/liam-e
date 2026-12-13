@@ -105,6 +105,16 @@ test('an invalid model server address gets its own notice naming LLM_BASE_URL', 
   expect(screen.queryByText(/Der Modellanbieter hat sich geändert, deshalb/)).toBeNull()
 })
 
+test('an invalid Mistral endpoint names MISTRAL_BASE_URL instead', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: { id: 'mistral:', provider: 'mistral', origin: null } })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in MISTRAL_BASE_URL ist ungültig/)).toBeTruthy()
+})
+
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
   expect(await screen.findByText('test-only')).toBeTruthy()

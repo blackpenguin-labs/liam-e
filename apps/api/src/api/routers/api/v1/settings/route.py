@@ -82,7 +82,8 @@ async def update_settings(body: SettingsUpdate) -> SettingsOut:
     if True in (changes.get('use_preferences'), changes.get('suggest_preferences')):
         # Consent covers only the recipient the owner was shown, and only a named one.
         if current.endswith(':'):
-            raise refuse(409, 'preference_recipient_unknown', 'Der Modellserver ist nicht richtig eingestellt. Prüfe LLM_BASE_URL und lade die Seite neu.')
+            setting = 'MISTRAL_BASE_URL' if current.startswith('mistral') else 'LLM_BASE_URL'
+            raise refuse(409, 'preference_recipient_unknown', f'Der Modellserver ist nicht richtig eingestellt. Prüfe {setting} und lade die Seite neu.')
         if shown != current:
             raise refuse(409, 'preference_recipient_changed', 'Der Modellanbieter hat sich geändert. Lade die Seite neu und prüfe, wohin die Daten gehen.')
     return output(await user_preference.update_settings(recipient=current, **changes))

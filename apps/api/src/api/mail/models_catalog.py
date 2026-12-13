@@ -304,6 +304,17 @@ async def default_model_state(stored: str | None, *, include_models: bool = True
             models=models,
         )
     candidate = await list_chat_models(stored, app_default=app_default)
+    if provider_name() != 'mistral' and not configured_chat_models() and stored != app_default:
+        # No LLM_CHAT_MODELS: the chat refuses every model but the app default (model_unknown), so a
+        # saved choice stays visible but new conversations get the app default.
+        fallback = await list_chat_models(app_default, app_default=app_default) if include_models else None
+        return DefaultModelState(
+            default_model=stored,
+            effective_default_model=app_default,
+            app_default_model=app_default,
+            status='unlisted',
+            models=fallback,
+        )
     if any(model.availability == 'unverified' for model in candidate):
         return DefaultModelState(
             default_model=stored,

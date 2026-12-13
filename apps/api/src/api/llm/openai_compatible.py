@@ -32,7 +32,7 @@ from typing import Any
 
 import httpx
 
-from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, ProviderCapabilities
+from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
 
 CAPABILITIES = ProviderCapabilities(tool_choice=False, reasoning_effort=False)
 # Local models can take a while before their first token; connecting must not.
@@ -57,21 +57,27 @@ class OpenAICompatibleProvider:
     # Tests replace this with an httpx.MockTransport that plays the fake server.
     transport: httpx.AsyncBaseTransport | None = None
 
-    def __init__(self, *, base_url: str, api_key: str | None = None, direct: bool = False):
+    def __init__(self, *, base_url: str, api_key: str | Callable[[], Awaitable[str | None]] | None = None,
+                 direct: bool = False):
+        """``api_key`` is the key itself or an async callable that resolves it before each request
+        (``env.llm.api_key``, which may ask the workspace secrets service)."""
         self.url = base_url.rstrip("/") + "/chat/completions"
         self._api_key = api_key or None
         self.direct = direct
 
-    def _headers(self) -> dict[str, str]:
+    async def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        key = await self._api_key() if callable(self._api_key) else self._api_key
+        if key:
+            headers["Authorization"] = f"Bearer {_checked_key(key)}"
         return headers
 
     def _client(self) -> httpx.AsyncClient:
         verify: ssl.SSLContext | bool = True
         if self.direct:
-            cafile, capath = os.environ.get("SSL_CERT_FILE") or None, os.environ.get("SSL_CERT_DIR") or None
+            # As httpx: SSL_CERT_FILE alone when it is set, otherwise SSL_CERT_DIR.
+            cafile = os.environ.get("SSL_CERT_FILE") or None
+            capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
             if cafile or capath:
                 verify = _ssl_context(cafile, capath)
         return httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport, follow_redirects=False,
@@ -81,8 +87,9 @@ class OpenAICompatibleProvider:
         body = {key: value for key, value in request.items() if key not in ("tool_choice", "reasoning_effort")}
         body["stream"] = True
         finish_reason = None
+        headers = await self._headers()
         async with self._client() as client:
-            async with client.stream("POST", self.url, json=body, headers=self._headers()) as response:
+            async with client.stream("POST", self.url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
                     raise ChatProviderHTTPError(response.status_code)
                 async for event in _sse_data(response):
@@ -115,17 +122,18 @@ class OpenAICompatibleProvider:
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
+        headers = await self._headers()
         async with self._client() as client:
             if not json_object:
-                response = await client.post(self.url, json=body, headers=self._headers())
+                response = await client.post(self.url, json=body, headers=headers)
             else:
                 key = (self.url, model)
                 schema_first = key in _JSON_SCHEMA_ONLY
                 body["response_format"] = JSON_SCHEMA_FORMAT if schema_first else JSON_OBJECT_FORMAT
-                response = await client.post(self.url, json=body, headers=self._headers())
+                response = await client.post(self.url, json=body, headers=headers)
                 if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
                     body["response_format"] = JSON_OBJECT_FORMAT if schema_first else JSON_SCHEMA_FORMAT
-                    response = await client.post(self.url, json=body, headers=self._headers())
+                    response = await client.post(self.url, json=body, headers=headers)
                     if response.status_code < 400:
                         if schema_first:
                             _JSON_SCHEMA_ONLY.discard(key)
@@ -144,6 +152,16 @@ class OpenAICompatibleProvider:
 
 
 _LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+def _checked_key(key: str) -> str:
+    """The key without surrounding whitespace (a secret saved with a trailing newline), or a fixed
+    configuration error that never quotes it: a control or non-ASCII character would make the HTTP
+    transport fail, and its debug log would carry the header value."""
+    key = key.strip()
+    if not key or any(not "!" <= char <= "~" for char in key):
+        raise LLMConfigurationError("LLM_API_KEY must be printable ASCII without spaces")
+    return key
 
 
 @functools.lru_cache(maxsize=4)

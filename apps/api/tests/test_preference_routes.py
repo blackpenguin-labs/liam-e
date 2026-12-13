@@ -7,6 +7,7 @@ from conftest import build_app
 from db.accessors import user_preference as p
 from db.models.personalization_settings import PersonalizationSettings
 from env.llm import env as llm_env
+from env.mistral import env as mistral_env
 
 
 @pytest.mark.parametrize('body', [
@@ -113,3 +114,16 @@ def test_enabling_is_refused_while_the_recipient_is_unknown(monkeypatch):
     assert client.patch('/api/v1/settings', json={'personalization': {'expected_version': 1, 'use_preferences': False}}).status_code == 200
     response = client.patch('/api/v1/settings', json={'personalization': {'expected_version': 2, 'use_preferences': True, 'recipient': 'openai_compatible:'}})
     assert response.status_code == 409 and response.json()['detail']['code'] == 'preference_recipient_unknown'
+    assert 'LLM_BASE_URL' in response.json()['detail']['message']
+    update.assert_awaited_once()  # only the turn-off
+
+
+def test_an_invalid_mistral_endpoint_names_its_own_setting(monkeypatch):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(mistral_env, 'mistral_base_url', 'https://[::1')
+    client = TestClient(build_app())
+    monkeypatch.setattr(p, 'settings', AsyncMock(return_value=PersonalizationSettings()))
+    monkeypatch.setattr(p, 'update_settings', AsyncMock())
+    response = client.patch('/api/v1/settings', json={'personalization': {'expected_version': 1, 'use_preferences': True, 'recipient': 'mistral:'}})
+    assert response.status_code == 409 and response.json()['detail']['code'] == 'preference_recipient_unknown'
+    assert 'MISTRAL_BASE_URL' in response.json()['detail']['message'] and 'LLM_BASE_URL' not in response.json()['detail']['message']

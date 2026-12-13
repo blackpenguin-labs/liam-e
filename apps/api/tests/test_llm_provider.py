@@ -15,7 +15,7 @@ import pytest
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
 from env.deployment import env as deployment_env
-from env.llm import env as llm_env
+from env.llm import api_key as REAL_API_KEY, env as llm_env
 from env.mail import Env as MailEnv, env as mail_env
 from support.fake_mistral import FakeMistral
 from test_chat_agent import chunk as sdk_tool_chunk, store  # noqa: F401  (fixture)
@@ -107,7 +107,7 @@ def studio(monkeypatch):
     monkeypatch.setattr(deployment_env, 'deployment_profile', 'studio')
     monkeypatch.setattr(llm_env, 'llm_provider', None)
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
-    monkeypatch.setattr('env.llm.api_key', lambda: None)
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=None))
     monkeypatch.setattr(llm_env, 'llm_chat_models', '')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr('api.preferences.extraction.schedule', Mock())
@@ -118,7 +118,7 @@ def server(monkeypatch):
     fake = FakeServer()
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', BASE_URL)
-    monkeypatch.setattr('env.llm.api_key', lambda: API_KEY)
+    monkeypatch.setattr('env.llm.api_key', AsyncMock(return_value=API_KEY))
     monkeypatch.setattr(llm_env, 'llm_chat_models', 'test-model-a, test-model-b,test-model-a,')
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
@@ -164,18 +164,53 @@ def test_default_provider_wraps_the_given_mistral_client(studio, monkeypatch):
     assert provider.capabilities.tool_choice and provider.capabilities.reasoning_effort
 
 
-def test_the_key_is_read_only_for_the_openai_compatible_provider(studio, monkeypatch):
+async def test_the_key_is_read_only_for_the_openai_compatible_provider(studio, monkeypatch):
     import env.llm
     # The key's settings class is separate, so building the provider settings reads no secret.
     assert 'llm_api_key' not in type(llm_env).model_fields
     assert 'llm_api_key' in env.llm.KeyEnv.model_fields
-    reads = []
-    monkeypatch.setattr('env.llm.api_key', lambda: reads.append(1) or API_KEY)
+    key = AsyncMock(return_value=API_KEY)
+    monkeypatch.setattr('env.llm.api_key', key)
     llm.chat_provider(Mock())
-    assert reads == []
+    key.assert_not_called()
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', BASE_URL)
-    assert llm.chat_provider(Mock())._api_key == API_KEY and reads == [1]
+    provider = llm.chat_provider(Mock())
+    key.assert_not_called()  # resolved per request, never while building the provider
+    assert await provider._headers() == {'Content-Type': 'application/json', 'Authorization': f'Bearer {API_KEY}'}
+    key.assert_awaited_once()
+
+
+async def test_a_found_key_is_kept_and_a_missing_one_is_looked_up_again(monkeypatch):
+    import env.llm
+    values = iter([None, 'test-only-key', 'other'])
+    reads = []
+    class Fake:
+        def __init__(self):
+            reads.append(1)
+            self.llm_api_key = next(values)
+    monkeypatch.setattr(env.llm, 'KeyEnv', Fake)
+    monkeypatch.setattr(env.llm, '_found_key', None)
+    real = REAL_API_KEY  # the conftest replaces env.llm.api_key in every test
+    assert await real() is None
+    assert await real() == 'test-only-key'
+    assert await real() == 'test-only-key'
+    assert reads == [1, 1]
+
+
+@pytest.mark.parametrize('raw, sent', [('test-only-key\n', 'test-only-key'), ('  test-only-key ', 'test-only-key')])
+async def test_surrounding_whitespace_of_the_key_is_dropped(raw, sent):
+    provider = OpenAICompatibleProvider(base_url=BASE_URL, api_key=raw)
+    assert (await provider._headers())['Authorization'] == f'Bearer {sent}'
+
+
+@pytest.mark.parametrize('raw', ['test-only\nkey', 'test only', 'test-only-\u00e9', 'test-\x00'])
+async def test_an_unsendable_key_is_a_configuration_error_without_its_value(server, raw):
+    provider = OpenAICompatibleProvider(base_url=BASE_URL, api_key=raw)
+    with pytest.raises(llm.LLMConfigurationError) as caught:
+        await provider.complete(model='test-model-a', messages=[])
+    assert raw.strip() not in str(caught.value) and 'test-only' not in str(caught.value)
+    assert server.requests == []
 
 
 async def test_mistral_provider_sends_todays_sdk_parameters():
@@ -282,6 +317,25 @@ async def test_a_direct_client_still_honours_the_ca_settings(monkeypatch, tmp_pa
     assert built == []  # a remote client leaves the CA settings to httpx
 
 
+@pytest.mark.parametrize('file, directory, expected', [
+    ('ca.pem', 'certs', ('ca.pem', None)),  # both set: the file alone, as httpx does
+    (None, 'certs', (None, 'certs')),
+    (None, None, None),
+])
+async def test_a_direct_client_picks_the_ca_setting_like_httpx(monkeypatch, file, directory, expected):
+    from api.llm import openai_compatible
+    built = []
+    monkeypatch.setattr(openai_compatible, '_ssl_context', lambda cafile, capath: built.append((cafile, capath)) or True)
+    for name, value in (('SSL_CERT_FILE', file), ('SSL_CERT_DIR', directory)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    async with OpenAICompatibleProvider(base_url='https://localhost/v1', direct=True)._client():
+        pass
+    assert built == ([expected] if expected else [])
+
+
 @pytest.mark.parametrize('provider_setting, url, recipient', [
     ('mistral', '', 'mistral'),
     ('openai_compatible', 'https://Model.Example.net/v1', 'openai_compatible:https://model.example.net'),
@@ -298,8 +352,22 @@ async def test_a_direct_client_still_honours_the_ca_settings(monkeypatch, tmp_pa
 def test_model_recipient_names_provider_scheme_host_and_port(monkeypatch, provider_setting, url, recipient):
     monkeypatch.setattr(llm_env, 'llm_provider', provider_setting)
     monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', True)
     monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', None)
     assert llm.model_recipient() == recipient
+
+
+@pytest.mark.parametrize('url', ['https://model.example.net/v1?x=1', 'https://model.example.net/v1#top',
+                                 'https://user@model.example.net/v1', 'http://model.example.net/v1'])
+def test_a_url_model_calls_refuse_names_no_recipient(monkeypatch, url):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
+    monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
+    assert llm.model_recipient() == 'openai_compatible:'
+    if url.startswith('http://'):
+        # Once model calls accept it, it names its origin.
+        monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', True)
+        assert llm.model_recipient() == 'openai_compatible:http://model.example.net'
 
 
 @pytest.mark.parametrize('override, recipient', [
@@ -944,3 +1012,11 @@ async def test_catalogue_without_configured_models_is_unverified(server, monkeyp
     monkeypatch.setattr(llm_env, 'llm_chat_models', '')
     models = await catalog.list_chat_models()
     assert [m.availability for m in models] == ['unverified']
+
+
+async def test_without_a_model_list_new_conversations_get_the_app_default(server, monkeypatch):
+    monkeypatch.setattr(llm_env, 'llm_chat_models', '')
+    state = await catalog.default_model_state('saved-model')
+    assert (state.default_model, state.effective_default_model, state.status) == ('saved-model', llm.app_chat_model(), 'unlisted')
+    same = await catalog.default_model_state(llm.app_chat_model())
+    assert same.effective_default_model == llm.app_chat_model()

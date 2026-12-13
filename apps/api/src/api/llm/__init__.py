@@ -85,7 +85,8 @@ def _origin(url: str) -> str | None:
 def model_recipient() -> str:
     """Who receives model requests: ``mistral``, ``mistral:<origin>`` for a ``MISTRAL_BASE_URL``
     other than the public API, or ``openai_compatible:<origin>`` (``openai_compatible:`` when
-    ``LLM_BASE_URL`` names no valid origin). An origin is ``<scheme>://<host>[:<port>]``.
+    model calls would refuse ``LLM_BASE_URL``, see ``_base_url()``). An origin is
+    ``<scheme>://<host>[:<port>]``.
 
     Preference opt-ins are bound to this value (``personalization_settings``): the UI names it before
     the owner turns an opt-in on, and a different value needs the opt-in turned on again. The path is
@@ -98,7 +99,13 @@ def model_recipient() -> str:
             return "mistral"
         origin = _origin(override)
         return "mistral" if origin == MISTRAL_PUBLIC_ORIGIN else f"mistral:{origin or ''}"
-    return f"openai_compatible:{_origin(llm_env.llm_base_url) or ''}"
+    # Only a URL model calls accept names a recipient: consent saved for one they refuse (a query
+    # string, plaintext without the opt-in) would turn active without a prompt once it is fixed.
+    try:
+        url = _base_url()
+    except LLMConfigurationError:
+        return "openai_compatible:"
+    return f"openai_compatible:{_origin(url) or ''}"
 
 
 def _base_url() -> str:
@@ -146,7 +153,7 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
         url = _base_url()
         # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
         # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
-        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key(), direct=_is_loopback(url))
+        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=_is_loopback(url))
     if mistral_factory is None:
         from api.mail.chat_client import mistral_client as mistral_factory
     return MistralChatProvider(mistral_factory())

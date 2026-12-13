@@ -134,6 +134,8 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   // A Mistral endpoint other than the public API is named by its origin, like any model server.
   const to = config.recipient.origin ? t.recipientServer(config.recipient.origin)
     : config.recipient.provider === 'mistral' && config.recipient.id === 'mistral' ? t.recipientMistral : t.recipientServerUnknown
+  // The setting that names the model server of the active provider.
+  const urlSetting = config.recipient.provider === 'mistral' ? 'MISTRAL_BASE_URL' : 'LLM_BASE_URL' // i18n-exempt
   // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
   // list shows both choices as switches for the save bar. Turning usage on always asks first, and the
   // suggestions switch keeps its transmission note visible before it is turned on.
@@ -156,7 +158,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown : t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(urlSetting) : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true, 'use_preferences', confirm)
       else { stageChange(true, shownSuggest, confirm); setConfirm(false) }

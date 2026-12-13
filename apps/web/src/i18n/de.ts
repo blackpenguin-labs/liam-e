@@ -76,7 +76,7 @@ export const de = {
     recipientChangedUse: (to: string) => `Der Modellanbieter hat sich geändert. Präferenzen bleiben aus, bis du sie für ${to} wieder einschaltest.`,
     recipientChangedSuggest: (to: string) => `Der Modellanbieter hat sich geändert. Vorschläge bleiben aus, bis du sie für ${to} wieder einschaltest.`,
     recipientMoved: 'Der Modellanbieter hat sich geändert, deshalb wurde nichts eingeschaltet. Lade den aktuellen Stand und prüf, wohin die Daten gehen.',
-    recipientUnknown: 'Es wurde nichts eingeschaltet: Die Adresse des Modellservers in LLM_BASE_URL ist ungültig, deshalb kann liam-e nicht sagen, wohin die Daten gehen. Korrigiere LLM_BASE_URL, starte die App neu und lade den aktuellen Stand.',
+    recipientUnknown: (setting: string) => `Es wurde nichts eingeschaltet: Die Adresse des Modellservers in ${setting} ist ungültig, deshalb kann liam-e nicht sagen, wohin die Daten gehen. Korrigiere ${setting}, starte die App neu und lade den aktuellen Stand.`,
     useSwitch: 'Präferenzen verwenden',
     suggestionsSwitch: 'Aus meinen Nachrichten Vorschläge machen',
     suggestionsExplanation: (to: string) => `Wenn du das einschaltest, werden ausgewählte neue Nachrichten von dir an ${to} übermittelt, um Präferenzen vorzuschlagen. Sie bleiben also nicht nur in der App-Datenbank. Frühere Nachrichten werden nicht ausgewertet.`,
