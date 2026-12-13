@@ -17,7 +17,7 @@ from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
-from api.llm import app_chat_model, chat_provider, provider_name
+from api.llm import app_chat_model, chat_provider, configured_chat_models, provider_name
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
 from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
@@ -173,6 +173,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='context_revoked')
             return
     model = conversation.model or app_chat_model()
+    if provider_name() == 'openai_compatible':
+        configured = configured_chat_models()
+        # A conversation pinned to a model since removed from LLM_CHAT_MODELS sends nothing; the
+        # operator's own default (MAIL_CHAT_MODEL) stays usable even outside the list.
+        if configured and model not in configured and model != app_chat_model():
+            logger.warning('Chat model not configured')
+            yield ErrorEvent(code='model_unknown')
+            return
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model

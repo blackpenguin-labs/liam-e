@@ -247,3 +247,19 @@ def test_a_claim_stays_eligible_only_while_its_consent_holds(pg_db):
         await settings.update_settings(on.version, suggest_preferences=False)
         assert not await ex.still_eligible(*ids, 1, activation, recipient='mistral')
     asyncio.run(run())
+
+
+def test_rebinding_preference_use_ends_turns_that_loaded_them(pg_db):
+    async def run():
+        from db.accessors import chat_context
+        from db.models.chat_context import ChatContext
+        row = await settings.settings()
+        on = await settings.update_settings(row.version, recipient='mistral', use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, context, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                   account_id=None, app_prompt_version='test', preference_recipient='mistral')
+        assert context.preferences_enabled and context.preference_revision_ids_json != '[]'
+        await settings.update_settings(on.version, recipient='openai_compatible:https://model.example.net', use_preferences=True)
+        async with get_session_maker()() as session:
+            assert (await session.get(ChatContext, context.id)).revoked
+    asyncio.run(run())

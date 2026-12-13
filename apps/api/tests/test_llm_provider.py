@@ -147,7 +147,7 @@ def fresh_mail_env(monkeypatch, **variables):
 
 # --- Provider selection -------------------------------------------------------------------------
 
-def test_unset_provider_is_mistral_in_studio_and_openai_compatible_when_selfhosted(monkeypatch):
+def test_unset_provider_is_mistral_in_studio_and_openai_compatible_when_selfhosted(studio, monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_provider', None)
     assert llm.provider_name() == 'mistral'
     monkeypatch.setattr(deployment_env, 'deployment_profile', 'selfhosted')
@@ -156,7 +156,7 @@ def test_unset_provider_is_mistral_in_studio_and_openai_compatible_when_selfhost
     assert llm.provider_name() == 'mistral'
 
 
-def test_default_provider_wraps_the_given_mistral_client(monkeypatch):
+def test_default_provider_wraps_the_given_mistral_client(studio, monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_provider', None)
     client = FakeMistral()
     provider = llm.chat_provider(lambda: client)
@@ -179,7 +179,8 @@ async def test_mistral_provider_sends_todays_sdk_parameters():
 @pytest.mark.parametrize('url', ['', '   ', 'llm.test/v1', 'ftp://llm.test/v1', 'http://name@llm.test/v1',
                                  'https://name@llm.test/v1', 'https://:8080/v1', 'https://llm.test/v1?key=x',
                                  'https://llm.test/v1?', 'https://llm.test/v1#frag', 'https://llm.test/v1#',
-                                 'http://[::1/v1', 'https://[fe80::1/v1'])
+                                 'http://[::1/v1', 'https://[fe80::1/v1', 'https://llm.test:abc/v1',
+                                 'https://llm.test:65536/v1'])
 def test_openai_compatible_without_a_usable_base_url_is_a_configuration_error(monkeypatch, url):
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', url)
@@ -244,10 +245,23 @@ async def test_a_loopback_server_is_reached_without_proxy_variables(monkeypatch,
     ('openai_compatible', 'http://[::1]:8080/v1', 'openai_compatible:http://[::1]:8080'),
     ('openai_compatible', '', 'openai_compatible:'),
     ('openai_compatible', 'http://[::1/v1', 'openai_compatible:'),
+    ('openai_compatible', 'https://llm.test:65536/v1', 'openai_compatible:'),
 ])
 def test_model_recipient_names_provider_scheme_host_and_port(monkeypatch, provider_setting, url, recipient):
     monkeypatch.setattr(llm_env, 'llm_provider', provider_setting)
     monkeypatch.setattr(llm_env, 'llm_base_url', url)
+    monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', None)
+    assert llm.model_recipient() == recipient
+
+
+@pytest.mark.parametrize('override, recipient', [
+    (None, 'mistral'), ('', 'mistral'), ('https://api.mistral.ai', 'mistral'), ('https://API.mistral.ai/v1/', 'mistral'),
+    ('https://gateway.example.net/v1', 'mistral:https://gateway.example.net'),
+    ('http://api.mistral.ai', 'mistral:http://api.mistral.ai'), ('https://[::1', 'mistral:'),
+])
+def test_a_mistral_endpoint_override_is_its_own_recipient(monkeypatch, override, recipient):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', override)
     assert llm.model_recipient() == recipient
 
 
@@ -387,6 +401,7 @@ async def test_voice_reasoning_effort_never_reaches_an_openai_compatible_server(
     from api.mail.models_catalog import ChatModelOut
     models = [ChatModelOut(id='mistral-small-2603', label='x', description='', is_default=True, resolved_id='mistral-small-2603')]
     monkeypatch.setattr(agent.models_catalog, 'list_chat_models', Mock(side_effect=lambda *a, **k: _value(models)))
+    monkeypatch.setattr(llm_env, 'llm_chat_models', 'mistral-small-2603')
     conversation = await store.create(model='mistral-small-2603')
     server.answers.append(text_chunks('Antwort'))
     snapshot = store.snapshot('voice-context')
@@ -424,6 +439,40 @@ async def test_an_unsuccessful_finish_keeps_text_only_as_stopped(store, server, 
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
     assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
+
+
+async def test_a_conversation_on_a_model_no_longer_configured_sends_nothing(store, server, caplog):  # noqa: F811
+    conversation = await store.create(model='removed-model')
+    with caplog.at_level(logging.WARNING):
+        events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unknown'
+    assert server.requests == [] and 'removed-model' not in caplog.text
+
+
+async def test_the_operators_default_outside_the_list_still_works(store, server, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_model', 'operator-model')
+    monkeypatch.setattr(mail_env, '__pydantic_fields_set__', set(mail_env.model_fields_set) | {'mail_chat_model'})
+    conversation = await store.create(model='operator-model')
+    server.answers.append(text_chunks('Antwort'))
+    events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Hallo')]
+    assert events[-1].event == 'done' and server.bodies[0]['model'] == 'operator-model'
+
+
+def sse(body):
+    return httpx.MockTransport(lambda request: httpx.Response(200, content=body.encode(), headers={'content-type': 'text/event-stream'}))
+
+
+async def test_sse_events_join_data_lines_and_split_only_on_cr_lf(monkeypatch):
+    chunk = {'choices': [{'index': 0, 'delta': {'content': 'a\u2028b\u0085c'}}]}
+    text = json.dumps(chunk, ensure_ascii=False)
+    split = text.index('"delta"')
+    body = (f'data: {text[:split]}\r\ndata: {text[split:]}\r\n\r\n'      # one event over two data lines
+            ': a comment\n'
+            f'data: {json.dumps(finish())}\r\r'
+            'data: [DONE]\n\n')
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', sse(body))
+    deltas = await collect(provider().stream({'model': 'test-model-a', 'messages': []}))
+    assert ''.join(d.content or '' for d in deltas) == 'a\u2028b\u0085c'
 
 
 async def test_an_error_inside_the_stream_is_a_model_failure(store, server):  # noqa: F811

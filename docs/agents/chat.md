@@ -65,7 +65,10 @@ first listed model is the chat and insight default unless `MAIL_CHAT_MODEL` or `
 is set; a set value wins even when it equals the schema default (`model_fields_set`). The configured
 models are ordinary selectable choices (group `general`) in the chat and settings pickers. A default
 outside the list (`MAIL_CHAT_MODEL` set to another model) is listed as `unlisted` with `is_default`,
-so the pickers show it as a disabled, checked row and no request accepts it. Preference extraction uses the chat turn's model
+so the pickers show it as a disabled, checked row and no request accepts it. A conversation pinned
+to a model no longer in `LLM_CHAT_MODELS` (other than that operator default) ends its turn with
+`model_unknown` before any request. The stream parser joins multi-line `data:` fields per event and
+splits lines only at CR, LF or CRLF. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).

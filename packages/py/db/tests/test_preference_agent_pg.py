@@ -8,12 +8,7 @@ from db.accessors import chat_settings
 
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 
-
-@pytest.fixture(autouse=True)
-def mistral_recipient(monkeypatch):
-    """Turns run on the Mistral provider; preference use below is turned on for that recipient."""
-    from env.llm import env as llm_env
-    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+# The shared conftest pins the Mistral provider; preference use below is turned on for that recipient.
 
 
 def delta(content=None, calls=None):

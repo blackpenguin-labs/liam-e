@@ -53,6 +53,8 @@ async def chat_turn(body: ChatTurnRequest) -> schemas.ChatTurnResponse:
                     raise refuse(503, 'model_access', 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.')
                 if event.code == 'model_server_access':
                     raise refuse(503, 'model_server_access', 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.')
+                if event.code == 'model_unknown':
+                    raise refuse(422, 'model_unknown', 'Dieses Modell gibt es nicht mehr. Starte eine neue Unterhaltung.')
                 if event.code == 'model_unavailable':
                     raise refuse(503, 'model_unavailable', 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.')
                 raise refuse(500, 'internal', 'Die Antwort konnte nicht erstellt werden. Versuch es gleich noch mal.')

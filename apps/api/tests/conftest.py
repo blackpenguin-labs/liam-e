@@ -50,6 +50,9 @@ def mistral_chat_provider(monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm_env, 'llm_base_url', '')
     monkeypatch.setattr(llm_env, 'llm_api_key', None)
+    from env.mistral import env as mistral_env
+
+    monkeypatch.setattr(mistral_env, 'mistral_base_url', None)
 
 
 @pytest.fixture(autouse=True)

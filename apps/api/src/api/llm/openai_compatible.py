@@ -21,6 +21,7 @@ Nothing here logs: errors carry the HTTP status or a fixed text, never the answe
 or the key.
 """
 import json
+import re
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -75,10 +76,8 @@ class OpenAICompatibleProvider:
             async with client.stream("POST", self.url, json=body, headers=self._headers()) as response:
                 if response.status_code >= 400:
                     raise ChatProviderHTTPError(response.status_code)
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
+                async for event in _sse_data(response):
+                    data = event.strip()
                     if not data:
                         continue
                     if data == "[DONE]":
@@ -133,6 +132,36 @@ class OpenAICompatibleProvider:
         if finish_reason not in SUCCESSFUL_FINISH_REASONS:
             raise ChatProviderResponseError("Completion finished unsuccessfully")
         return content
+
+
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+async def _sse_data(response: httpx.Response):
+    """The data of each server-sent event: its ``data:`` lines joined with newlines, dispatched at
+    the blank line that ends the event. Lines end only at CR, LF or CRLF (never at the Unicode line
+    separators ``aiter_lines()`` also splits on, which are valid inside JSON strings). Other fields
+    and comments are ignored. A last event without its closing blank line still counts, because
+    completeness is decided by ``[DONE]`` and the finish reason, not by framing."""
+    buffer, data = "", []
+    async for text in response.aiter_text():
+        buffer += text
+        while (match := _LINE_END.search(buffer)) is not None:
+            if match.group() == "\r" and match.end() == len(buffer):
+                break  # maybe the first half of a CRLF split across chunks
+            line, buffer = buffer[:match.start()], buffer[match.end():]
+            if not line:
+                if data:
+                    yield "\n".join(data)
+                    data = []
+            elif line.startswith("data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(" ") else value)
+    if buffer.startswith("data:"):
+        value = buffer[5:]
+        data.append(value[1:] if value.startswith(" ") else value)
+    if data:
+        yield "\n".join(data)
 
 
 def _stream_choice(data: str) -> dict[str, Any] | None:
