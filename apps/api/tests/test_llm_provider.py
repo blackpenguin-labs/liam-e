@@ -2506,3 +2506,27 @@ async def test_moonshot_keeps_the_operators_thinking_setting(store, server, monk
     server.answers.append(completion('{}'))
     await llm.chat_provider().complete(model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}])
     assert 'thinking' not in server.bodies[0]
+
+
+# --- Review round 33 -----------------------------------------------------------------------------
+
+async def test_a_reused_index_without_arguments_never_leaves_a_filter_on_another_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_server_reusing_index_zero_still_streams_two_calls(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done' and ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]

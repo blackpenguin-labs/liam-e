@@ -401,6 +401,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
                     try:
+                        check_merged_round(calls, calls_by_index)
                         check_tool_round(calls, TOOL_REGISTRY.has)
                     except ChatProviderResponseError as error:
                         raise _ModelCallFailed() from error
@@ -557,6 +558,14 @@ def add_reasoning_details(blocks: list[dict], fragments: object) -> None:
             blocks.append(dict(fragment))
 
 
+def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
+    """Fail a round in which a call that reused an index never brought arguments of its own: the
+    arguments an index-only fragment gave the index's earlier holder may have been its own."""
+    for call in calls:
+        if calls_by_index.get(('claimable', id(call))) and not call['function']['arguments'].strip():
+            raise ChatProviderResponseError("Ambiguous tool call fragment")
+
+
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
@@ -571,7 +580,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
-       the fragment as its late identity. JSON whitespace after the holder's end is
+       the fragment as its late identity. If an index-only fragment gave the holder arguments, the
+       new call must bring its own before the round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
        it (its late id or a new call). A new id or index attaches to the one call, from an earlier
@@ -612,6 +622,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
         by_index = calls_by_index.get(index) if explicit else None
         item = None
+        claimable = False  # a new call that may own an earlier index-only fragment's arguments
         if by_id is not None:  # 1
             if explicit and by_index is not None and by_index is not by_id:
                 fail()
@@ -635,6 +646,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 # and index from one fragment, and from a late identity when no call without either
                 # could take the fragment.
                 fail()
+            # Arguments an index-only fragment gave the holder could be this call's; it must bring
+            # its own before the round ends (``check_merged_round``).
+            claimable = not has_args and bool(calls_by_index.get(('index_args', id(by_index))))
         elif call_id or explicit:  # 3
             if call_id and not explicit and not has_args and any(
                     id(known) not in used and not known['id'] and index_of(known) is not None
@@ -676,6 +690,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             # An id or index joined to a call from an earlier fragment is inferred, not sent together.
             calls_by_index[('inferred', id(item))] = True
         used.append(id(item))
+        if claimable:
+            calls_by_index[('claimable', id(item))] = True
+        if explicit and has_args and not call_id and not has_name:
+            calls_by_index[('index_args', id(item))] = True
         if explicit:
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
