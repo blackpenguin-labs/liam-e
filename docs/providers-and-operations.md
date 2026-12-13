@@ -162,6 +162,16 @@ fails. Before deploying such a release, strip the prefix in the app's database:
 The account then continues from its Graph delta link without the check.
 [Graph sync](../apps/api/src/api/mail/sync_graph.py), [Worker and sync](agents/worker-and-sync.md).
 
+**Upgrading or rolling back across the preference recipient binding.** Revisions `41d0babf1b41`,
+`38dd36890196` and `5d8865caf72b` bind preference opt-ins and turns that loaded preferences to a model
+recipient. Code from before them cannot tell recipients apart, so do not run old and new replicas
+side by side: stop (drain) every older API and worker before the new release serves chat. The
+database still guards a mixed window: the legacy flags stay false, and any settings write by older
+code ends every grant. Rolling back below `41d0babf1b41` turns both opt-ins off, revokes the turns
+that loaded preferences and makes their conversations impossible to continue (their history may
+carry preferences granted for another recipient); the owner opts in again and starts new
+conversations. [Preferences](agents/preferences.md).
+
 Studio provides the app and its API. Releasing operations as MCP tools is a separate step.
 The full OpenAPI also includes operations that perform actions. For HTTP connectors follow
 the read-only allowlist in the [agent rules](../AGENTS.md#security) and the

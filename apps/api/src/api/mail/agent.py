@@ -17,7 +17,8 @@ from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
-from api.llm import app_chat_model, chat_provider, configured_chat_models, provider_name
+from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
+from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
 from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
@@ -272,6 +273,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     or json.loads(previous.task_scope_json) != ctx.task_scope):
                 yield ErrorEvent(code='context_revoked')
                 return
+        # Preferences loaded by any earlier turn (even one another replica appended after this turn
+        # resolved its context) may sit in its text, a signed draft say: that history goes only to
+        # the recipient those preferences were granted for.
+        recipient = model_recipient()
+        for previous in contexts.values():
+            if json.loads(previous.preference_revision_ids_json or '[]') and previous.preference_recipient != recipient:
+                yield ErrorEvent(code='conversation_recipient_change_requires_new')
+                return
         # The creator drafts from the owner's own words: it runs only in a conversation that
         # never left creator mode, so no earlier mail, calendar or task text is in its history.
         if active_skill is not None and active_skill.origin == 'builtin' and active_skill.slug == SKILL_CREATOR_SLUG:
@@ -361,7 +370,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             yield DeltaEvent(text=content)
                         tool_calls = getattr(delta, 'tool_calls', None)
                         if not last and isinstance(tool_calls, list):
-                            merge_tool_call_fragments(calls, calls_by_index, tool_calls)
+                            try:
+                                merge_tool_call_fragments(calls, calls_by_index, tool_calls)
+                            except ChatProviderResponseError as error:
+                                raise _ModelCallFailed() from error
             except _ModelCallFailed as failure:
                 error = failure.__cause__
                 # Class and status only: the error text may quote the provider's answer.
@@ -487,22 +499,30 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    A known id or an explicit index names the call; only a fragment with neither continues the last
-    one, and a new id or a new index starts a new call. An index counts as explicit only when the
-    provider sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set``
-    tells apart."""
+    A known id or an explicit index names the call, and a new id or a new index starts a new call. A
+    fragment with neither continues the last call. An index counts as explicit only when the provider
+    sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set`` tells apart.
+    A first explicit index without an id binds to the one call that has no index yet; with several
+    such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
+    land on the wrong call."""
     for call in fragments:
         index = getattr(call, 'index', None)
         sent = getattr(call, 'model_fields_set', None)
         explicit = isinstance(index, int) and (sent is None or 'index' in sent)
-        id = getattr(call, 'id', None)
-        id = id if isinstance(id, str) and id not in ('', 'null') else ''
-        item = next((known for known in calls if id and known['id'] == id), None)
+        call_id = getattr(call, 'id', None)
+        call_id = call_id if isinstance(call_id, str) and call_id not in ('', 'null') else ''
+        item = next((known for known in calls if call_id and known['id'] == call_id), None)
         if item is None and explicit:
             item = calls_by_index.get(index)
-            if item is not None and id and item['id'] and item['id'] != id:
+            if item is not None and call_id and item['id'] and item['id'] != call_id:
                 item = None
-        if item is None and not id and not explicit and calls:
+            elif item is None and not call_id:
+                bound = [id(known) for known in calls_by_index.values()]
+                pending = [known for known in calls if id(known) not in bound]
+                if len(pending) > 1:
+                    raise ChatProviderResponseError("Ambiguous tool call fragment")
+                item = pending[0] if pending else None
+        if item is None and not call_id and not explicit and calls:
             item = calls[-1]
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
@@ -512,8 +532,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         function = getattr(call, 'function', None)
         name = getattr(function, 'name', None)
         args = getattr(function, 'arguments', None)
-        if id:
-            item['id'] = id
+        if call_id:
+            item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole
         # name with each delta must not double it.
         if isinstance(name, str) and name and name != item['function']['name']:

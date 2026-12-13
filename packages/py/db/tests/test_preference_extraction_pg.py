@@ -297,8 +297,10 @@ def test_downgrading_the_recipient_binding_turns_every_opt_in_off(pg_db):
             row = (await session.execute(text(
                 'SELECT use_preferences, suggest_preferences, suggestion_activation, version FROM personalization_settings'))).one()
             assert tuple(row) == (False, False, None, version + 1)
-            revoked = (await session.execute(text('SELECT revoked FROM chat_context WHERE id = :id'), {'id': context_id})).scalar_one()
-            assert revoked
+            revoked, scope = (await session.execute(text('SELECT revoked, mail_scope_version FROM chat_context WHERE id = :id'),
+                                                    {'id': context_id})).one()
+            # Revoked, and with no mail scope version the older resolver refuses to continue it.
+            assert revoked and scope is None
 
     asyncio.run(verify())
     asyncio.run(engine.dispose_engine())
@@ -429,3 +431,52 @@ def test_the_downgrade_waits_for_a_turn_holding_the_preference_lock(pg_db):
     assert done.is_set()
     asyncio.run(engine.dispose_engine())
     command.upgrade(config, 'heads')
+
+
+def test_a_database_stamped_by_an_earlier_draft_reaches_the_same_state(pg_db):
+    """An earlier draft of 41d0babf1b41 installed `personalization_legacy_opt_out` and labelled turns
+    `mistral`; the successor revision removes both and installs the writer trigger."""
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from db import engine
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '38dd36890196')
+
+    async def stamp_draft():
+        async with engine.get_session_maker()() as session:
+            await session.execute(text("CREATE FUNCTION personalization_legacy_opt_out() RETURNS trigger LANGUAGE plpgsql "
+                                       "AS $$ BEGIN RETURN NEW; END $$"))
+            await session.execute(text("CREATE TRIGGER personalization_legacy_opt_out BEFORE UPDATE ON personalization_settings "
+                                       "FOR EACH ROW EXECUTE FUNCTION personalization_legacy_opt_out()"))
+            await session.execute(text("INSERT INTO personalization_settings (owner_scope, use_preferences, suggest_preferences, version) "
+                                       "VALUES ('installation', true, true, 1) ON CONFLICT (owner_scope) DO UPDATE "
+                                       "SET use_preferences = true, suggest_preferences = true"))
+            await session.commit()
+        _, context, _ = await __import__('db.accessors.chat_context', fromlist=['resolve']).resolve(
+            conversation_id=None, title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        async with engine.get_session_maker()() as session:
+            await session.execute(text("UPDATE chat_context SET preference_recipient = 'mistral', "
+                                       "preference_revision_ids_json = '[\"r1\"]' WHERE id = :id"), {'id': context.id})
+            await session.commit()
+        return context.id
+
+    context_id = asyncio.run(stamp_draft())
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')
+
+    async def verify():
+        async with engine.get_session_maker()() as session:
+            triggers = set((await session.execute(text(
+                "SELECT tgname FROM pg_trigger WHERE tgrelid = 'personalization_settings'::regclass AND NOT tgisinternal"))).scalars())
+            assert triggers == {'personalization_legacy_writer'}
+            flags = (await session.execute(text('SELECT use_preferences, suggest_preferences FROM personalization_settings'))).one()
+            assert tuple(flags) == (False, False)
+            label = (await session.execute(text('SELECT preference_recipient FROM chat_context WHERE id = :id'), {'id': context_id})).scalar_one()
+            assert label is None
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())

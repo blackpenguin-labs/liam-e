@@ -1577,13 +1577,14 @@ export type DoneEvent = {
  * `model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until
  * access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
  * an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is
- * no longer configured (LLM_CHAT_MODELS). `model_unavailable`: any other model failure.
+ * no longer configured (LLM_CHAT_MODELS). `conversation_recipient_change_requires_new`: an earlier turn
+ * loaded preferences for another model recipient, so its history needs a new conversation. `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable';
     /**
      * Event
      */

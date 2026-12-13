@@ -141,6 +141,28 @@ async def test_task_scope_boundary_blocks_all_old_roles_before_model_payload(sto
     assert 'Neue Bitte' in payload
 
 
+@pytest.mark.parametrize('recipient', [None, 'openai_compatible:https://model.example.net', 'mistral:https://gateway.example.net'])
+async def test_history_with_preferences_for_another_recipient_never_reaches_the_model(store, monkeypatch, recipient):
+    """Another replica may append a preference-derived answer after this turn resolved its context:
+    the history check before the request also compares the recipient."""
+    scope = json.dumps({'account_ids': [store.account.id], 'selection': None})
+    common = dict(account_scope_json=scope, task_scope_json='{"source":"none"}', calendar_scope_json='[]', revoked=False)
+    earlier = store.snapshot('earlier-context', preference_revision_ids_json='["r1"]', preference_recipient=recipient, **common)
+    current = store.snapshot('current-context', **common)
+    conversation = await store.create()
+    store.rows.append(ChatMessage(conversation_id=conversation.id, role='assistant', context_id=earlier.id, content='Gruß, Test'))
+    fake = FakeMistral(streams=[['Antwort']])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [event async for event in agent.run_turn_events(conversation_id=conversation.id, text='Weiter',
+        resolved_context=(conversation, current, None))]
+    assert events[-1].event == 'error' and events[-1].code == 'conversation_recipient_change_requires_new'
+    assert fake.requests == []
+    earlier.preference_recipient = 'mistral'  # the recipient they were granted for continues
+    events = [event async for event in agent.run_turn_events(conversation_id=conversation.id, text='Weiter',
+        resolved_context=(conversation, current, None))]
+    assert events[-1].event == 'done' and fake.requests
+
+
 async def test_account_and_personal_tasks_reach_model_but_other_accounts_do_not(store, monkeypatch):
     from api.tasks import chat as task_chat
     scope = {'source': 'account_and_unlinked', 'account_id': store.account.id}

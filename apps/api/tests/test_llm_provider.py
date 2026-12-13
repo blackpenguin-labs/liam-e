@@ -1475,3 +1475,41 @@ def test_mistral_sdk_calls_with_their_own_ids_stay_apart():
         ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': {'texts': ['B']}}}),
     ])
     assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+
+
+
+# --- Review round 13 -----------------------------------------------------------------------------
+
+def test_a_first_explicit_index_binds_to_the_one_pending_call():
+    """Mistral SDK: a call with an id and no sent index, then its arguments at an explicit index 0."""
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    for fragment in [{'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}},
+                     {'index': 0, 'function': {'name': '', 'arguments': '{"query": "Rechnung"}'}}]:
+        agent.merge_tool_call_fragments(calls, by_index, [ToolCall.model_validate(fragment)])
+    assert [(call['id'], call['function']['name'], json.loads(call['function']['arguments'])) for call in calls] == [
+        ('call_a', 'search_messages', {'query': 'Rechnung'})]
+
+
+def test_an_explicit_index_with_several_pending_calls_fails_the_round():
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}),
+        ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': ''}})])
+    with pytest.raises(ChatProviderResponseError):
+        agent.merge_tool_call_fragments(calls, by_index, [
+            ToolCall.model_validate({'index': 0, 'function': {'name': '', 'arguments': '{"query": "x"}'}})])
+
+
+async def test_an_ambiguous_tool_fragment_fails_the_turn(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': ''}},
+            {'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': ''}}]}}]},
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '{"texts": ["A"]}'}}]}}]},
+        finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert not any(e.event == 'suggestions' for e in events) and len(server.requests) == 1

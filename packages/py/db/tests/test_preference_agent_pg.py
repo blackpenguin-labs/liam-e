@@ -42,7 +42,8 @@ def test_real_model_payload_scope_and_history(pg_db, monkeypatch, caplog):
         monkeypatch.setattr(agent, 'mistral_client', lambda: NS(chat=NS(stream_async=stream_async)))
         async def turn(account=None, skip=False):
             resolved = await c.resolve(conversation_id=None, title='', model='', revision_id=template.revision_id,
-                                       account_id=account, app_prompt_version='test', without_preferences=skip)
+                                       account_id=account, app_prompt_version='test', without_preferences=skip,
+                                       preference_recipient='mistral')
             events = [e async for e in agent.run_turn_events(conversation_id=None, text='Bitte lang antworten',
                 account_id=account, resolved_context=resolved)]
             assert events[-1].event == 'done'

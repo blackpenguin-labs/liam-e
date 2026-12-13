@@ -1,0 +1,61 @@
+"""keep the legacy preference flags off
+
+Revision ID: 5d8865caf72b
+Revises: 38dd36890196
+Create Date: 2026-12-13 10:03:47.645235
+
+"""
+from collections.abc import Sequence
+
+from alembic import op
+
+
+revision: str = '5d8865caf72b'
+down_revision: str | Sequence[str] | None = '38dd36890196'
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.execute("SELECT pg_advisory_xact_lock(380038)")
+    # Earlier drafts of 41d0babf1b41 installed a trigger and labelled turns; a database stamped with
+    # them is brought to the same state as a fresh one.
+    op.execute("DROP TRIGGER IF EXISTS personalization_legacy_opt_out ON personalization_settings")
+    op.execute("DROP FUNCTION IF EXISTS personalization_legacy_opt_out()")
+    op.execute("DROP TRIGGER IF EXISTS personalization_legacy_writer ON personalization_settings")
+    op.execute("UPDATE chat_context SET preference_recipient = NULL WHERE preference_recipient IS NOT NULL")
+    # The code before the recipient binding reads only the legacy flags, with whatever endpoint it is
+    # configured for, so they stay false from here on and no grant shows there.
+    op.execute("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false")
+    # During a rolling upgrade an older API may still write the row. Its intent cannot be read from
+    # the legacy flags (they are always false here), so any write without the recipient-writer marker
+    # (`set_config('liam.preference_writer', 'recipient', true)`, set by the newer accessor) ends
+    # every grant and the turns that loaded preferences: an opt-out made there is honoured, an opt-in
+    # made there asks again.
+    op.execute("""
+        CREATE OR REPLACE FUNCTION personalization_legacy_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP = 'UPDATE' AND coalesce(current_setting('liam.preference_writer', true), '') <> 'recipient' THEN
+                IF OLD.preferences_recipient IS NOT NULL THEN
+                    UPDATE chat_context SET revoked = true
+                        WHERE preferences_enabled AND NOT revoked AND preference_revision_ids_json <> '[]';
+                END IF;
+                NEW.preferences_recipient := NULL;
+                NEW.suggestion_recipient := NULL;
+                NEW.suggestion_activation := NULL;
+                NEW.suggestion_activated_at := NULL;
+            END IF;
+            NEW.use_preferences := false;
+            NEW.suggest_preferences := false;
+            RETURN NEW;
+        END
+        $$
+    """)
+    op.execute("CREATE TRIGGER personalization_legacy_writer BEFORE INSERT OR UPDATE ON personalization_settings "
+               "FOR EACH ROW EXECUTE FUNCTION personalization_legacy_writer()")
+
+
+def downgrade() -> None:
+    op.execute("SELECT pg_advisory_xact_lock(380038)")
+    op.execute("DROP TRIGGER IF EXISTS personalization_legacy_writer ON personalization_settings")
+    op.execute("DROP FUNCTION IF EXISTS personalization_legacy_writer()")

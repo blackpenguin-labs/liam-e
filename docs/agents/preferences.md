@@ -109,15 +109,21 @@ and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores
 and turning a switch off clears its recipient. The older booleans `use_preferences` and
 `suggest_preferences` stay false: code from before the recipient columns reads only them, with
 whatever endpoint it is configured for, so no grant shows there. A database trigger
-(`personalization_legacy_writer`) keeps them false and treats any write without the recipient-writer
+(`personalization_legacy_writer`, revision `5d8865caf72b`) keeps them false and treats any write without the recipient-writer
 marker (`set_config('liam.preference_writer', 'recipient', true)`, set by `update_settings`) as an
 older writer whose intent cannot be told: it ends every grant and revokes the turns that loaded
 preferences, so an opt-out sent to an older replica during a rolling upgrade is honoured and an
 opt-in there asks again. A turn that loaded preferences records their recipient
-(`chat_context.preference_recipient`); a later turn of that conversation for another recipient
-answers 409 `conversation_recipient_change_requires_new`, even without preferences, because the
-history may carry them (a signed draft). The downgrade takes the preference lock `380038` before it
-revokes, so a turn resolving its context finishes first and is revoked too; an extraction claim ends
+(`chat_context.preference_recipient`, unknown for turns from before revision `38dd36890196`); a later
+turn of that conversation for another (or an unknown) recipient answers 409
+`conversation_recipient_change_requires_new`, even without preferences, because the history may
+carry them (a signed draft). The agent repeats that check on the history it actually sends (an
+answer another replica appended meanwhile) and then ends the turn with the same code. Do not run
+older replicas next to newer ones; see the upgrade note in
+[providers and operations](../providers-and-operations.md). The downgrade takes the preference lock `380038` before it
+revokes (each preference revision's downgrade takes it before any table lock), so a turn
+resolving its context finishes first and is revoked too, and the conversations that loaded
+preferences get no mail scope version, which the older resolver refuses to continue; an extraction claim ends
 its unlocked read before it waits for that lock. An opt-in counts only while its recipient is still the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
 preferences as off, extraction claims nothing, and `settings_get` reports that switch off with
 `use_needs_consent` / `suggest_needs_consent`, which the UI names one by one. Turning a switch on

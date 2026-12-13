@@ -2852,7 +2852,7 @@
         "type": "object"
       },
       "ErrorEvent": {
-        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\n    access or credit is restored in the Mistral account. `model_server_access`: the same refusal from\n    an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is\nno longer configured (LLM_CHAT_MODELS). `model_unavailable`: any other model failure.",
+        "description": "`model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until\n    access or credit is restored in the Mistral account. `model_server_access`: the same refusal from\n    an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is\nno longer configured (LLM_CHAT_MODELS). `conversation_recipient_change_requires_new`: an earlier turn\nloaded preferences for another model recipient, so its history needs a new conversation. `model_unavailable`: any other model failure.",
         "properties": {
           "code": {
             "enum": [
@@ -2863,6 +2863,7 @@
               "aborted",
               "internal",
               "context_revoked",
+              "conversation_recipient_change_requires_new",
               "calendar_reference_unavailable",
               "preferences_unavailable"
             ],
