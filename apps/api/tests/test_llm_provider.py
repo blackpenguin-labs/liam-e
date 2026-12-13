@@ -2909,6 +2909,32 @@ async def test_a_new_call_reusing_an_index_with_index_only_arguments_needs_its_o
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
+async def test_a_header_and_its_first_arguments_in_one_delta_run_once(store, server, monkeypatch):  # noqa: F811
+    """vLLM with speculative decoding batches a call's header and the start of its arguments."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}},
+         {'index': 0, 'function': {'arguments': '{"query": '}}],
+        [{'index': 0, 'function': {'arguments': '"invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice'})]
+
+
+@pytest.mark.parametrize('second', [
+    {'function': {'arguments': '{"query": "x"}'}},  # no index: an anonymous continuation
+    {'index': 0, 'id': 'call_b', 'function': {'arguments': '{"query": "x"}'}},  # another id
+    {'index': 0, 'function': {'name': 'list_accounts', 'arguments': '{}'}},  # a name
+])
+async def test_a_batched_second_entry_needs_the_same_index_and_nothing_else(store, server, monkeypatch, second):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}, second]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
 @pytest.mark.parametrize('late', [
     [{'index': 0, 'function': {'arguments': '{"query": "x"}'}}],  # the closed call's index
     [{'function': {'arguments': '{"query": "x"}'}}],  # anonymous: could have been the closed call's

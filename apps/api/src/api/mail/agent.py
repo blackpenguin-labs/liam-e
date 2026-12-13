@@ -590,7 +590,7 @@ def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    One rule (no new call opens while a call has no name, no two entries of one delta share a call, and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
+    One rule (no new call opens while a call has no name, no two entries of one delta share a call (except arguments alone, sent with the index of the call the previous entry went to), and a delta with several entries joins none to an existing call by inference): every fragment that brings something (an id, an index, a name or arguments) must
     belong to exactly one call, or the round fails (``ChatProviderResponseError``, so the turn ends
     as ``model_unavailable`` before any tool runs). "Open" means arguments that are not yet one JSON
     object. An index counts only when the provider sent it: the Mistral SDK fills a missing
@@ -623,6 +623,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     ``('index', id(call))`` and marks under ``('inferred', id(call))`` a call whose id or index
     joined it in a later fragment. ``check_tool_round`` validates the assembled round."""
     used = []  # calls this delta already opened or matched
+    last = None  # the call the previous entry of this delta went to
     # A delta with several entries never joins one to an existing call by inference (a late id,
     # index or name, or an anonymous continuation): another entry could have been its owner.
     several = sum(1 for call in fragments if _brings_something(call)) > 1
@@ -715,7 +716,12 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 if id(open_calls[0]) in used:
                     fail()
                 item = open_calls[0]
-        if item is not None and id(item) in used:
+        if item is not None and id(item) in used and not (
+                # vLLM (speculative decoding) may batch a call's header and the start of its
+                # arguments as two adjacent entries at the same index: arguments alone, sent with
+                # that very index, continue the call the previous entry opened or matched.
+                last == id(item) and by_index is item and explicit and not call_id and not has_name
+                and has_args and not calls_by_index.get(('inferred', id(item)))):
             # Two entries of one delta never belong to the same call.
             fail()
         # A fragment joined to an existing call by inference (a late id or index, no id or index at
@@ -753,6 +759,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         elif several and by_id is None and by_index is None:
             fail()  # a name or arguments joined to an existing call without its id or index
         used.append(id(item))
+        last = id(item)
         if claimable:
             calls_by_index[('claimable', id(item))] = True
         if explicit:
