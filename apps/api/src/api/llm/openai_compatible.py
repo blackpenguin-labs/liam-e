@@ -100,7 +100,7 @@ class OpenAICompatibleProvider:
 
     def __init__(self, *, base_url: str, api_key: str | Callable[[], Awaitable[str | None]] | None = None,
                  direct: bool = False, thinking_off: dict[str, Any] | None = None,
-                 token_limit_field: str = "max_tokens"):
+                 token_limit_field: str = "max_tokens", eof_ends_stream: bool = False):
         """``api_key`` is the key itself or an async callable that resolves it before each request
         (``env.llm.api_key``, which may ask the workspace secrets service)."""
         self.url = base_url.rstrip("/") + "/chat/completions"
@@ -110,6 +110,9 @@ class OpenAICompatibleProvider:
         # OpenAI's and Azure OpenAI's reasoning models refuse ``max_tokens`` and take
         # ``max_completion_tokens``; other servers keep the older field (``LLM_MAX_TOKENS_FIELD``).
         self.token_limit_field = token_limit_field
+        # Some servers (Transformers Serve) close the response after the finish chunk and never send
+        # ``[DONE]``; only an explicit ``LLM_STREAM_END=eof`` accepts that close as the end.
+        self.eof_ends_stream = eof_ends_stream
         self._prepared: dict[str, str] | None = None
 
     async def prepare(self) -> None:
@@ -209,6 +212,8 @@ class OpenAICompatibleProvider:
                     delta = _delta(choice, finished=finish_reason is not None)
                     if delta is not None:
                         yield delta
+        if self.eof_ends_stream and finish_reason is not None:
+            return  # a clean close after a successful finish reason (a broken one raises in httpx)
         raise ChatProviderResponseError("Stream ended before [DONE]")
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,

@@ -125,6 +125,7 @@ def server(monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_allow_insecure_http', False)
     monkeypatch.setattr(llm_env, 'llm_thinking', None)
     monkeypatch.setattr(llm_env, 'llm_max_tokens_field', None)
+    monkeypatch.setattr(llm_env, 'llm_stream_end', None)
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
     # A turn schedules preference extraction in the background; it has its own tests below.
     monkeypatch.setattr('api.preferences.extraction.schedule', Mock())
@@ -2835,6 +2836,41 @@ async def test_an_odd_message_index_never_joins_tool_arguments(store, server, mo
             {'index': 0, 'id': 'searchAAA', 'function': {'name': 'search_messages', 'arguments': '{'}}]}}]},
         {'id': 'A', 'choices': [{'index': 0, 'delta': {'index': second_index, 'tool_calls': [
             {'index': 0, 'function': {'arguments': '}'}}]}, 'finish_reason': 'tool_calls'}]}])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_stream_end_eof_accepts_a_clean_close_after_stop(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    monkeypatch.setattr(llm_env, 'llm_stream_end', 'eof')
+    server.answers.append(Cut(text_chunks('Antwort')))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'
+
+
+async def test_stream_end_eof_runs_a_tool_round_closed_without_done(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    monkeypatch.setattr(llm_env, 'llm_stream_end', 'eof')
+    tool = AsyncMock(return_value={'accounts': []})
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(Cut([
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {'tool_calls': [
+            {'index': 0, 'id': 'r_tool_call_0', 'type': 'function',
+             'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        {'id': 'A', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]}]))
+    server.answers.append(Cut(text_chunks('Fertig')))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done' and tool.call_count == 1
+
+
+@pytest.mark.parametrize('answer', [Cut(text_chunks('Anfang', finished=False)), Cut([])])
+async def test_stream_end_eof_still_fails_a_close_before_a_finish_reason(store, server, monkeypatch, answer):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    monkeypatch.setattr(llm_env, 'llm_stream_end', 'eof')
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(answer)
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 

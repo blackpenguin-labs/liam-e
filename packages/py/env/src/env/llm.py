@@ -26,6 +26,10 @@ its ``reasoning_content``, which the app does not keep.
 one): ``max_tokens`` or ``max_completion_tokens``. Unset, OpenAI's API (``api.openai.com``) and Azure
 OpenAI (``*.openai.azure.com``) get ``max_completion_tokens``, which their reasoning models require,
 and every other server ``max_tokens``.
+``LLM_STREAM_END`` says how a streamed answer ends: ``done`` (the default) requires the
+``data: [DONE]`` line, ``eof`` also accepts a clean close of the response after a successful finish
+reason, for servers that never send ``[DONE]`` (Hugging Face Transformers Serve). A stream that
+closes before a finish reason still fails either way.
 """
 
 import asyncio
@@ -45,6 +49,7 @@ class Env(BaseEnv):
     llm_allow_insecure_http: bool = False
     llm_thinking: Literal["disabled", "template", "server"] | None = None
     llm_max_tokens_field: Literal["max_tokens", "max_completion_tokens"] | None = None
+    llm_stream_end: Literal["done", "eof"] | None = None
 
 
 class KeyEnv(BaseEnv):
