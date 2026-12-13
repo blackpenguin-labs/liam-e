@@ -42,6 +42,17 @@ def fake_store(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def mistral_chat_provider(monkeypatch):
+    """Every test starts on the Mistral provider, whose client the tests replace: a local LLM_PROVIDER
+    or LLM_BASE_URL must never send test data to a real model server. Provider tests switch it."""
+    from env.llm import env as llm_env
+
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm_env, 'llm_base_url', '')
+    monkeypatch.setattr(llm_env, 'llm_api_key', None)
+
+
+@pytest.fixture(autouse=True)
 def forget_reread_waits():
     """The re-read backoff lives in the process (api.mail.sync); no test inherits another's waits."""
     from api.mail import sync

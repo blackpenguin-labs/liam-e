@@ -268,6 +268,13 @@ def _configured_models(default: str, app_model: str) -> list[ChatModelOut]:
     models = [ChatModelOut(id=name, label=name, description='', is_default=name == default,
                            is_app_default=name == app_model, availability='available', group='general',
                            resolved_id=name) for name in names]
+    # A default outside the list (MAIL_CHAT_MODEL set to another model) stays visible as the
+    # effective default, but `unlisted` keeps it out of every choice and every accepted request.
+    for name in dict.fromkeys((default, app_model)):
+        if name not in names:
+            models.append(ChatModelOut(id=name, label=name, description='', is_default=name == default,
+                                       is_app_default=name == app_model, availability='unlisted',
+                                       group='general', resolved_id=name))
     return sorted(models, key=lambda m: not m.is_default)
 
 

@@ -178,7 +178,8 @@ async def test_mistral_provider_sends_todays_sdk_parameters():
 
 @pytest.mark.parametrize('url', ['', '   ', 'llm.test/v1', 'ftp://llm.test/v1', 'http://name@llm.test/v1',
                                  'https://name@llm.test/v1', 'https://:8080/v1', 'https://llm.test/v1?key=x',
-                                 'https://llm.test/v1?', 'https://llm.test/v1#frag', 'https://llm.test/v1#'])
+                                 'https://llm.test/v1?', 'https://llm.test/v1#frag', 'https://llm.test/v1#',
+                                 'http://[::1/v1', 'https://[fe80::1/v1'])
 def test_openai_compatible_without_a_usable_base_url_is_a_configuration_error(monkeypatch, url):
     monkeypatch.setattr(llm_env, 'llm_provider', 'openai_compatible')
     monkeypatch.setattr(llm_env, 'llm_base_url', url)
@@ -242,6 +243,7 @@ async def test_a_loopback_server_is_reached_without_proxy_variables(monkeypatch,
     ('openai_compatible', 'http://localhost:11434/v1', 'openai_compatible:http://localhost:11434'),
     ('openai_compatible', 'http://[::1]:8080/v1', 'openai_compatible:http://[::1]:8080'),
     ('openai_compatible', '', 'openai_compatible:'),
+    ('openai_compatible', 'http://[::1/v1', 'openai_compatible:'),
 ])
 def test_model_recipient_names_provider_scheme_host_and_port(monkeypatch, provider_setting, url, recipient):
     monkeypatch.setattr(llm_env, 'llm_provider', provider_setting)
@@ -571,7 +573,7 @@ async def evaluated_models(monkeypatch):
     tool = load_eval_tool()
     models = []
 
-    async def extract(text, model):
+    async def extract(text, model, **_):
         models.append(model)
         return []
     monkeypatch.setattr(tool, 'extract', extract)
@@ -641,7 +643,7 @@ async def test_complete_errors_carry_only_the_status(server, status):
     assert caught.value.status_code == status and PROVIDER_TEXT not in str(caught.value)
 
 
-@pytest.mark.parametrize('reason', ['length', 'content_filter', None])
+@pytest.mark.parametrize('reason', ['length', 'content_filter', 'function_call', None])
 async def test_an_unsuccessful_completion_is_a_response_error(server, reason):
     answer = completion('{"candidates": []}')
     answer['choices'][0]['finish_reason'] = reason
@@ -663,21 +665,48 @@ def fresh_json_mode(monkeypatch):
     monkeypatch.setattr(openai_compatible, '_JSON_SCHEMA_ONLY', set())
 
 
-async def test_json_mode_falls_back_to_an_object_schema_once_per_server(server, fresh_json_mode):
-    server.answers += [400, completion('{"ok": true}'), completion('{"ok": true}')]
-    assert await provider().complete(model='test-model-a', messages=[], json_object=True) == '{"ok": true}'
+async def allowed():
+    return True
+
+
+async def test_json_mode_falls_back_to_an_object_schema_once_per_server_and_model(server, fresh_json_mode):
+    server.answers += [400, completion('{"ok": true}'), completion('{"ok": true}'), completion('{"ok": true}')]
+    guard = AsyncMock(return_value=True)
+    assert await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=guard) == '{"ok": true}'
     assert [b['response_format']['type'] for b in server.bodies] == ['json_object', 'json_schema']
     assert server.bodies[1]['response_format']['json_schema']['schema'] == {'type': 'object'}
-    # The server's answer is remembered: the next call asks with the schema directly.
-    await provider().complete(model='test-model-a', messages=[], json_object=True)
-    assert server.bodies[2]['response_format']['type'] == 'json_schema' and len(server.requests) == 3
+    guard.assert_awaited_once()
+    # Remembered for this model on this server: the next call asks with the schema directly.
+    await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=guard)
+    assert server.bodies[2]['response_format']['type'] == 'json_schema'
+    # Another model behind the same gateway starts with json_object again.
+    await provider().complete(model='test-model-b', messages=[], json_object=True, resend_allowed=guard)
+    assert server.bodies[3]['response_format']['type'] == 'json_object' and guard.await_count == 1
+
+
+async def test_a_refused_remembered_schema_falls_back_to_json_object_and_is_forgotten(server, fresh_json_mode):
+    from api.llm import openai_compatible
+    openai_compatible._JSON_SCHEMA_ONLY.add((provider().url, 'test-model-a'))
+    server.answers += [400, completion('{}'), completion('{}')]
+    await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=allowed)
+    await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=allowed)
+    assert [b['response_format']['type'] for b in server.bodies] == ['json_schema', 'json_object', 'json_object']
+
+
+@pytest.mark.parametrize('guard', [None, AsyncMock(return_value=False)])
+async def test_json_mode_never_resends_without_a_live_grant(server, fresh_json_mode, guard):
+    """The caller's data (a mail, a message) leaves a second time only after its grant is re-checked."""
+    server.answers.append(400)
+    with pytest.raises(ChatProviderHTTPError) as caught:
+        await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=guard)
+    assert caught.value.status_code == 400 and len(server.requests) == 1
 
 
 @pytest.mark.parametrize('second', [400, 500])
 async def test_json_mode_fallback_failures_carry_only_the_status(server, fresh_json_mode, second):
     server.answers += [400, second]
     with pytest.raises(ChatProviderHTTPError) as caught:
-        await provider().complete(model='test-model-a', messages=[], json_object=True)
+        await provider().complete(model='test-model-a', messages=[], json_object=True, resend_allowed=allowed)
     assert caught.value.status_code == second and PROVIDER_TEXT not in str(caught.value)
     assert len(server.requests) == 2
 
@@ -685,8 +714,18 @@ async def test_json_mode_fallback_failures_carry_only_the_status(server, fresh_j
 async def test_plain_completion_never_retries_a_400(server, fresh_json_mode):
     server.answers.append(400)
     with pytest.raises(ChatProviderHTTPError):
-        await provider().complete(model='test-model-a', messages=[])
+        await provider().complete(model='test-model-a', messages=[], resend_allowed=allowed)
     assert len(server.requests) == 1 and 'response_format' not in server.bodies[0]
+
+
+async def test_insight_resend_rechecks_the_chat_grant(server, stored_insights, monkeypatch, fresh_json_mode):
+    """A grant revoked while the first request ran stops the JSON-format fallback from resending the mail."""
+    live = AsyncMock(side_effect=[True, False])
+    monkeypatch.setattr(insights.chat_context, 'is_live', live)
+    server.answers.append(400)
+    with pytest.raises(insights.InsightError):
+        await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert len(server.requests) == 1 and live.await_count == 2
 
 
 async def test_unreadable_completion_is_a_response_error(server):
@@ -718,6 +757,7 @@ async def test_a_complete_stream_may_end_with_a_usage_chunk(server):
     ([], 'without a finish reason'),
     (text_chunks('Anfang', finished=False) + [finish('length')], 'finished unsuccessfully'),
     (text_chunks('Anfang', finished=False) + [finish('content_filter')], 'finished unsuccessfully'),
+    (text_chunks('Anfang', finished=False) + [finish('function_call')], 'finished unsuccessfully'),
 ])
 async def test_an_incomplete_stream_is_a_response_error(server, answer, message):
     server.answers.append(answer)
@@ -756,6 +796,16 @@ async def test_explicit_chat_model_is_the_app_default(server, monkeypatch):
     monkeypatch.setattr(catalog.mail_env, 'mail_chat_model', 'test-model-b')
     models = await catalog.list_chat_models()
     assert [m.id for m in models if m.is_app_default] == ['test-model-b']
+
+
+async def test_a_default_outside_the_list_is_shown_but_never_selectable(server, monkeypatch):
+    monkeypatch.setattr(catalog.mail_env, 'mail_chat_model', 'other-model')
+    models = await catalog.list_chat_models()
+    assert [(m.id, m.availability, m.is_default) for m in models] == [
+        ('other-model', 'unlisted', True), ('test-model-a', 'available', False), ('test-model-b', 'available', False)]
+    with pytest.raises(Exception) as caught:
+        catalog.require_available_model('other-model', models)
+    assert caught.value.status_code == 422
 
 
 async def test_catalogue_without_configured_models_is_unverified(server, monkeypatch):
