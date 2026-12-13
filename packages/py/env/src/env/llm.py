@@ -20,7 +20,7 @@ drops: ``disabled`` sends DeepSeek's ``"thinking": {"type": "disabled"}``, ``tem
 ``"chat_template_kwargs": {"enable_thinking": false}`` (vLLM, SGLang or llama.cpp serving a model
 whose chat template reads it, such as Qwen3), and ``server`` sends neither and leaves the server's
 default. Unset, ``disabled`` applies only to DeepSeek's own API (``api.deepseek.com``) and Moonshot's
-(``api.moonshot.ai``, ``api.moonshot.cn``; Kimi K2.6), whose default thinking mode refuses a request with tools (HTTP 400) unless every earlier assistant message carries
+(``api.moonshot.ai``, ``api.moonshot.cn``; Kimi K2.6) and Xiaomi's (``api.xiaomimimo.com``; MiMo), whose default thinking mode refuses a request with tools (HTTP 400) unless every earlier assistant message carries
 its ``reasoning_content``, which the app does not keep.
 ``LLM_MAX_TOKENS_FIELD`` names the request field for a token limit (preference extraction asks for
 one): ``max_tokens`` or ``max_completion_tokens``. Unset, OpenAI's API (``api.openai.com``) and Azure

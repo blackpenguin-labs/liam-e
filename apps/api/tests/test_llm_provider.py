@@ -2560,3 +2560,33 @@ async def test_mistral_thinking_parts_are_left_out_of_the_answer(store, server, 
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
     assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'
+
+
+# --- Review round 35 -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('identity', [{'index': 1, 'id': 'b'}, {'id': 'b'}])
+async def test_anonymous_arguments_never_stay_on_one_tool_when_another_call_follows(store, server, monkeypatch, identity):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'function': {'arguments': '{"query": "invoice"}'}}],
+        [{**identity, 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_xiaomi_gets_thinking_off_so_the_tool_follow_up_is_accepted(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    fake = ReplayingServer()
+    monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(fake.handler))
+    monkeypatch.setattr(llm_env, 'llm_base_url', 'https://api.xiaomimimo.com/v1')
+    fake.answers += [
+        [{'choices': [{'index': 0, 'delta': {'reasoning_content': 'synthetic-hidden-reasoning'}}]}]
+        + tool_call_chunks() + [finish('tool_calls')],
+        text_chunks('Antwort'),
+    ]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done' and len(fake.bodies) == 2
+    assert all(body['thinking'] == {'type': 'disabled'} for body in fake.bodies)

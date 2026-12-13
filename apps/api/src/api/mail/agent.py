@@ -581,7 +581,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
        the fragment as its late identity. If a fragment without id or name gave the holder arguments, the
-       new call must bring its own before the round ends (``check_merged_round``). JSON whitespace after the holder's end is
+       new call must bring its own before the round ends (``check_merged_round``). So must every
+       new call once any call got arguments from a fragment without id, index or name. JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
        it (its late id or a new call). A new id or index attaches to the one call, from an earlier
@@ -684,6 +685,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                     fail()
                 item = open_calls[0]
         if item is None:
+            # Arguments that came without any id, index or name could be this call's (streamed
+            # before its identity); it must bring its own before the round ends.
+            claimable = claimable or (not has_args and any(
+                calls_by_index.get(('anonymous_args', id(known))) for known in calls))
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
         elif (explicit and index_of(item) is None) or (call_id and not item['id']):
@@ -695,6 +700,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if explicit:
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
+        if has_args and not call_id and not has_name and not explicit:
+            calls_by_index[('anonymous_args', id(item))] = True
         if has_args and not call_id and not has_name and index_of(item) is not None:
             # Arguments that reached an indexed call without its id or name (by its index, or as
             # the only open call) could belong to a later call that reuses the index.
