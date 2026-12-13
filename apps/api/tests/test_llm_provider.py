@@ -1797,15 +1797,17 @@ def test_stored_history_with_a_card_between_call_and_result_is_reordered():
         ('assistant', 'Karte A'), ('assistant', 'Karte B'), ('assistant', 'Fertig')]
 
 
-async def test_a_repeated_full_name_picks_its_open_call_and_no_empty_search_runs(store, server, monkeypatch):  # noqa: F811
+async def test_a_repeated_full_name_with_two_open_calls_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    """Two open calls: even a repeated full name cannot prove which one a fragment belongs to."""
     forbid_mistral(monkeypatch)
-    events, ran = await dispatched(monkeypatch, server, stream_answer(
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
         [{'function': {'name': 'search_messages', 'arguments': ''}},
          {'function': {'name': 'list_accounts', 'arguments': ''}}],
         [{'function': {'name': 'search_messages', 'arguments': '{"query": "Rechnung"}'}}]))
-    assert events[-1].event == 'done'
-    assert ('search_messages', {}) not in ran
-    assert sorted(ran, key=lambda call: call[0]) == [('list_accounts', {}), ('search_messages', {'query': 'Rechnung'})]
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
 @pytest.mark.parametrize('continuation', [
@@ -2092,3 +2094,53 @@ async def test_mistral_keeps_the_text_of_a_cut_off_choice_as_stopped(store, monk
     assert ''.join(e.text for e in events if e.event == 'delta') == 'Anfang'
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
     assert store.rows[-1].content == 'Anfang' and store.rows[-1].stopped
+
+
+# --- Review round 24 -----------------------------------------------------------------------------
+
+async def test_an_index_only_filter_before_the_other_call_gets_its_index_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts', 'arguments': ''}},
+         {'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_mistral_stream_ending_without_a_finish_reason_runs_no_tool(store, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace as NS
+
+    from support.fake_mistral import Unfinished
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    call = NS(id='call_a', index=0, function=NS(name='search_messages', arguments=''), type='function')
+    fake = FakeMistral(streams=[Unfinished([NS(data=NS(choices=[NS(delta=NS(content=None, tool_calls=[call]), finish_reason=None)]))])])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+@pytest.mark.parametrize('reason', ['error', 'length', None])
+async def test_an_unsuccessful_mistral_completion_returns_no_content(reason):
+    from types import SimpleNamespace as NS
+    insight = '{"summary": "synthetic", "needs_reply": false}'
+    fake = FakeMistral(responses=[NS(choices=[NS(message=NS(content=insight, tool_calls=None), finish_reason=reason)])])
+    with pytest.raises(ChatProviderResponseError):
+        await MistralChatProvider(fake).complete(model='mistral-small-latest', messages=[], json_object=True)
+
+
+async def test_an_unsuccessful_mistral_completion_stores_no_insight(studio, monkeypatch):
+    from types import SimpleNamespace as NS
+    payload = json.dumps({'points': [], 'deadline': None, 'needs_reply': False, 'followups': []})
+    fake = FakeMistral(responses=[NS(choices=[NS(message=NS(content=payload, tool_calls=None), finish_reason='error')])])
+    monkeypatch.setattr(insights, 'mistral_client', lambda: fake)
+    stored = AsyncMock(side_effect=AssertionError('no insight may be stored'))
+    monkeypatch.setattr(insights.mail_insight, 'store_if_missing', stored)
+    with pytest.raises(insights.InsightError):
+        await insights.compute_insight(mail(), today=date(2026, 2, 1))
+    assert stored.call_count == 0

@@ -526,22 +526,19 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    A known id or an explicit index names the call; an id and an index naming different calls fail
-    the round. An index counts as explicit only when the provider sent it: the Mistral SDK fills a
-    missing ``index`` with 0, which ``model_fields_set`` tells apart. A new id or index first binds
-    to the one open call (incomplete arguments) that lacks that identifier and has no other name,
-    so a call whose name came first keeps its later arguments; with several such calls the round
-    fails (``ChatProviderResponseError``), otherwise it starts a new call.
-    A fragment with neither continues the call matched most recently, across deltas (kept under the
-    non-integer key ``LAST`` in ``calls_by_index``): while its arguments are incomplete, when the
-    fragment brings nothing, or when it brings only the name of a call that still has none. While
-    more than one call is open, it needs the full name of exactly one of them, otherwise the round
-    fails. Any argument value, ``{}`` included, counts as supplied.
-    An index-only fragment for an index that more than one open call has held (a server reusing
-    index 0) fails the round, even when one of them opened in the same delta, and so does a new id
-    on an index whose open call has no id while another open call without id or index exists. Implicit matching never picks a call this delta already opened or
-    matched.
-    ``check_tool_round`` validates the assembled round before any tool runs."""
+    The rule: a fragment that cannot be assigned to exactly one call fails the round
+    (``ChatProviderResponseError``, so the turn ends as ``model_unavailable`` before any tool runs).
+    A known id names its call; an id and an index naming different calls fail. Any other fragment
+    that brings something (an id, a name or arguments) fails while two or more calls are still open
+    (arguments that are not yet one JSON object). Otherwise an explicit index names its call (an
+    index counts only when the provider sent it: the Mistral SDK fills a missing ``index`` with 0,
+    which ``model_fields_set`` tells apart); a new id or index binds to the open call that lacks it,
+    or starts a new call; and a fragment with neither continues the call matched most recently
+    (kept under the non-integer key ``LAST``) while its arguments are incomplete, when the fragment
+    brings nothing, or when it brings only the name of a call that still has none. Any argument
+    value, ``{}`` included, counts as supplied. Implicit matching never picks a call this delta
+    already opened or matched. ``check_tool_round`` validates the assembled round before any tool
+    runs."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
     for call in fragments:
         index = getattr(call, 'index', None)
@@ -558,6 +555,12 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         by_index = calls_by_index.get(index) if explicit else None
         if by_id is not None and by_index is not None and by_id is not by_index:
             raise ChatProviderResponseError("Tool call id and index name different calls")
+        # Only a known id names a call for certain. While two or more calls are still open, any other
+        # fragment could belong to either of them (or to a call whose id or index has not arrived
+        # yet), so the round fails before any tool runs.
+        if (by_id is None and (has_name or has_args or call_id)
+                and sum(_incomplete(known['function']['arguments']) for known in calls) > 1):
+            raise ChatProviderResponseError("Ambiguous tool call fragment")
         if by_id is None and by_index is not None and call_id and by_index['id'] and by_index['id'] != call_id:
             by_index = None  # a server that reuses an index for a new call id
         if by_id is None and by_index is not None and not call_id:

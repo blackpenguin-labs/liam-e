@@ -106,32 +106,27 @@ empty completed answer. `delta.content` is text, `null` or a list of `{"type": "
 any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
-repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()`: a
-known id or an explicit index names the call (an id and an index naming different calls fail the
-round); a new id or index first binds to the one open call that lacks it and has no other name (a
-name streamed before its identifiers), and several such calls fail the round, as does an
-index-only fragment for an index that more than one open call has held (a server reusing index 0),
-even when one of them opened in the same delta, and a new id on an index whose open call has no id
-while another open call without id or index exists. Only a fragment with neither continues the call matched
-most recently across deltas (not merely the last one created), and a new id or a new index starts a
-new call. Any argument value, `{}` included, counts as supplied; an anonymous name fragment still
-joins a call that has arguments but no name yet. While more than one call is open, an anonymous
-fragment needs the full name of exactly one of them (which also wins over the last call), otherwise
-the round fails. An index counts only when sent (the Mistral SDK fills
-a missing one with 0; `model_fields_set` tells them apart). A first explicit index without an id
-binds to the one call from an earlier delta that has none yet and whose arguments are incomplete
-(implicit matching never picks a call the same delta already opened or matched, and an anonymous
-named or argument-bearing entry after a finished call starts a new call); with several such calls the round fails as
-`model_unavailable` instead of guessing. Before any tool runs, `agent.check_tool_round()` refuses a
-round with a nameless call, a name no registered tool has (two joined names) or arguments that are
-not empty or one JSON object (`model_unavailable`),
-so a leftover fragment never leaves a call running without its filter. Preference extraction uses the chat turn's model
+repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()` under one rule: a fragment that cannot be
+assigned to exactly one call fails the round as `model_unavailable` before any tool runs. A known id
+names its call (an id and an index naming different calls fail). Any other fragment that brings an
+id, a name or arguments fails while two or more calls are still open (arguments not yet one JSON
+object), because it could belong to either or to a call whose id or index has not arrived yet.
+Otherwise an explicit index names its call (an index counts only when sent: the Mistral SDK fills a
+missing one with 0; `model_fields_set` tells them apart), a new id or index binds to the open call
+that lacks it or starts a new call, and a fragment with neither continues the call matched most
+recently while its arguments are incomplete, when it brings nothing, or when it brings only the name
+of a call that still has none. Any argument value, `{}` included, counts as supplied. Before any tool
+runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
+(two joined names) or arguments that are not empty or one JSON object. A server that streams
+parallel calls interleaved without repeating each call's id is therefore refused. Preference extraction uses the chat turn's model
 (`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
 conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
 ([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
 
 The Mistral provider checks each streamed choice the same way: `length`, `model_length` or `error`
-passes on that choice's text without its tool calls and fails the turn as `model_unavailable`.
+passes on that choice's text without its tool calls and fails the turn as `model_unavailable`, and
+so does a stream whose last choice carries no finish reason; a completion that did not finish with
+`stop` or `tool_calls` raises instead of returning its content (no insight or extraction is stored).
 A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
 `content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail
 the call like a cut-off stream, so no truncated text is

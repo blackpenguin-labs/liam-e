@@ -14,7 +14,7 @@ CASES = json.loads((Path(__file__).parent / 'fixtures/preference_extraction.json
 
 
 def client(monkeypatch, output):
-    complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=output))]))
+    complete = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=output), finish_reason="stop")]))
     monkeypatch.setattr(ex, 'mistral_client', lambda: SimpleNamespace(chat=SimpleNamespace(complete_async=complete)))
     return complete
 

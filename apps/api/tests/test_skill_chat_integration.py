@@ -901,6 +901,7 @@ async def test_mid_stream_skill_disable_stops_round_with_context_revoked(skill_r
             entered.set()
             await release.wait()
             yield chunk("collect_daily_briefing", {})
+            yield NS(data=NS(choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason="tool_calls")]))
 
     monkeypatch.setattr(agent, "mistral_client", lambda: NS(chat=NS(stream_async=AsyncMock(return_value=PausedSkillStream()))))
 
