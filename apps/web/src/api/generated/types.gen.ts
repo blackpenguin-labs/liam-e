@@ -2781,9 +2781,14 @@ export type MessagePageOut = {
 /**
  * ModelRecipientOut
  *
- * Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``.
+ * Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``. ``id``
+ * is the opaque value an enable request sends back to say which recipient the owner was shown.
  */
 export type ModelRecipientOut = {
+    /**
+     * Id
+     */
+    id: string;
     /**
      * Origin
      */
@@ -2812,19 +2817,23 @@ export type OAuthAuthorizeOut = {
  * PersonalizationOut
  *
  * ``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for
- * ``recipient``; ``recipient_changed`` says an opt-in is stored for another recipient and needs to
- * be turned on again before anything goes to ``recipient``.
+ * ``recipient``. ``use_needs_consent`` / ``suggest_needs_consent`` say that switch is stored on for
+ * another recipient and must be turned on again before anything goes to ``recipient``.
  */
 export type PersonalizationOut = {
     recipient: ModelRecipientOut;
     /**
-     * Recipient Changed
+     * Suggest Needs Consent
      */
-    recipient_changed: boolean;
+    suggest_needs_consent: boolean;
     /**
      * Suggest Preferences
      */
     suggest_preferences: boolean;
+    /**
+     * Use Needs Consent
+     */
+    use_needs_consent: boolean;
     /**
      * Use Preferences
      */
@@ -2837,12 +2846,18 @@ export type PersonalizationOut = {
 
 /**
  * PersonalizationUpdate
+ *
+ * Turning a switch on needs ``recipient``: the ``recipient.id`` the browser showed.
  */
 export type PersonalizationUpdate = {
     /**
      * Expected Version
      */
     expected_version: number;
+    /**
+     * Recipient
+     */
+    recipient?: string | null;
     /**
      * Suggest Preferences
      */

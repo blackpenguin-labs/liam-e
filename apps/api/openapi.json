@@ -4915,8 +4915,12 @@
         "type": "object"
       },
       "ModelRecipientOut": {
-        "description": "Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``.",
+        "description": "Who receives preference data: Mistral, or the OpenAI-compatible server at ``origin``. ``id``\nis the opaque value an enable request sends back to say which recipient the owner was shown.",
         "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
           "origin": {
             "anyOf": [
               {
@@ -4938,6 +4942,7 @@
           }
         },
         "required": [
+          "id",
           "provider"
         ],
         "title": "ModelRecipientOut",
@@ -4962,17 +4967,21 @@
         "type": "object"
       },
       "PersonalizationOut": {
-        "description": "``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for\n``recipient``; ``recipient_changed`` says an opt-in is stored for another recipient and needs to\nbe turned on again before anything goes to ``recipient``.",
+        "description": "``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for\n``recipient``. ``use_needs_consent`` / ``suggest_needs_consent`` say that switch is stored on for\nanother recipient and must be turned on again before anything goes to ``recipient``.",
         "properties": {
           "recipient": {
             "$ref": "#/components/schemas/ModelRecipientOut"
           },
-          "recipient_changed": {
-            "title": "Recipient Changed",
+          "suggest_needs_consent": {
+            "title": "Suggest Needs Consent",
             "type": "boolean"
           },
           "suggest_preferences": {
             "title": "Suggest Preferences",
+            "type": "boolean"
+          },
+          "use_needs_consent": {
+            "title": "Use Needs Consent",
             "type": "boolean"
           },
           "use_preferences": {
@@ -4989,18 +4998,32 @@
           "suggest_preferences",
           "version",
           "recipient",
-          "recipient_changed"
+          "use_needs_consent",
+          "suggest_needs_consent"
         ],
         "title": "PersonalizationOut",
         "type": "object"
       },
       "PersonalizationUpdate": {
         "additionalProperties": false,
+        "description": "Turning a switch on needs ``recipient``: the ``recipient.id`` the browser showed.",
         "properties": {
           "expected_version": {
             "minimum": 1.0,
             "title": "Expected Version",
             "type": "integer"
+          },
+          "recipient": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recipient"
           },
           "suggest_preferences": {
             "anyOf": [

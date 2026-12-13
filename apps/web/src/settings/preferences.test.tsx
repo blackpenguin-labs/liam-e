@@ -11,7 +11,7 @@ import type { ContextOut } from '../api/generated/types.gen'
 const original = globalThis.fetch, config = api.getConfig()
 const row = { id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', version: 1, revision_id: 'r1', source: 'manual', confirmed_at: '2026-01-01T00:00:00Z' }
 let requests: { method: string; path: string; body: any }[]
-const MISTRAL = { recipient: { provider: 'mistral', origin: null }, recipient_changed: false }
+const MISTRAL = { recipient: { id: 'mistral', provider: 'mistral', origin: null }, use_needs_consent: false, suggest_needs_consent: false }
 function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>, initial: Record<string, unknown> = {}) {
   requests = []
   let current = { ...row }, personalization: Record<string, unknown> = { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, ...initial }
@@ -44,9 +44,10 @@ function setup(path: string, respond?: (request: Request) => Promise<Response | 
 }
 afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config) })
 
+const SERVER = { id: 'openai_compatible:https://model.example.test:8443', provider: 'openai_compatible', origin: 'https://model.example.test:8443' }
+
 test('texts name the model server the opt-ins are bound to, and a changed recipient asks again', async () => {
-  const server = { provider: 'openai_compatible', origin: 'https://model.example.test:8443' }
-  setup('/settings/preferences', undefined, { recipient: server, recipient_changed: true })
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_needs_consent: true })
   expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen und Vorschläge bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()
   expect(screen.getByText(/ausgewählte neue Nachrichten von dir an den Modellserver https:\/\/model\.example\.test:8443 übermittelt/)).toBeTruthy()
   expect(screen.queryByText(/Mistral/)).toBeNull()
@@ -54,6 +55,23 @@ test('texts name the model server the opt-ins are bound to, and a changed recipi
   expect(usage.getAttribute('aria-checked')).toBe('false')
   fireEvent.click(usage)
   expect(within(screen.getByRole('dialog')).getByText('Passende Präferenzen werden für Antworten an den Modellserver https://model.example.test:8443 übermittelt.')).toBeTruthy()
+})
+
+test('the notice names only the switch that still needs consent', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, suggest_preferences: true, use_needs_consent: true })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()
+  expect(screen.queryByText(/Vorschläge bleiben aus/)).toBeNull()
+})
+
+test('enabling sends the shown recipient and explains a recipient change instead of saving', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_changed', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: SERVER })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert, deshalb wurde nichts eingeschaltet. Lade den aktuellen Stand und prüf, wohin die Daten gehen.')).toBeTruthy()
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: SERVER.id } })
 })
 
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
@@ -78,7 +96,7 @@ test('list names scope, source and status, with explicit opt-in confirmation and
   expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
   expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: true } }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: true, recipient: 'mistral' } }))
   await waitFor(() => expect(screen.queryByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeNull())
 })
 
@@ -164,7 +182,7 @@ test('suggestions switch explains transmission and patches only its own opt-in v
   expect(toggle.getAttribute('aria-checked')).toBe('true')
   expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true } }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: 'mistral' } }))
   expect(screen.getByText('Präferenzen aus')).toBeTruthy()
   expect(await screen.findByText('Keine offenen Vorschläge. Du kannst im Chat mit „Merke dir:“ um eine Präferenz bitten.')).toBeTruthy()
 })
@@ -197,8 +215,8 @@ test('suggestion version conflicts offer a reload or discard that restores the c
   fireEvent.click(toggle)
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
   await waitFor(() => expect(requests.filter(r => r.method === 'PATCH').map(r => r.body)).toEqual([
-    { personalization: { expected_version: 1, suggest_preferences: true } },
-    { personalization: { expected_version: 2, suggest_preferences: true } },
+    { personalization: { expected_version: 1, suggest_preferences: true, recipient: 'mistral' } },
+    { personalization: { expected_version: 2, suggest_preferences: true, recipient: 'mistral' } },
   ]))
 })
 

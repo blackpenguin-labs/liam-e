@@ -25,6 +25,12 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   const t = texts.preferences
   const query = useQuery(personalizationQuery()), refresh = useRefresh()
   const [confirm, setConfirm] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
+  const [moved, setMoved] = useState(false)
+  const failed = (cause: unknown) => {
+    const code = codeOf(cause)
+    setMoved(code === 'preference_recipient_changed' || code === 'preference_recipient_unknown')
+    setError(true)
+  }
   const [draft, setDraft] = useState<{
     use_preferences: boolean
     suggest_preferences: boolean
@@ -55,9 +61,10 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     if (!config || lock.current) return
     lock.current = true; setBusy(true); setError(false)
     try {
-      await unwrap(settingsUpdate({ body: { personalization: { expected_version: config.version, [field]: use } }, throwOnError: true }))
+      // Turning a switch on names the recipient shown; the server refuses it if that changed.
+      await unwrap(settingsUpdate({ body: { personalization: { expected_version: config.version, [field]: use, ...(use ? { recipient: config.recipient.id } : {}) } }, throwOnError: true }))
       setConfirm(false); refresh()
-    } catch { setError(true) } finally { lock.current = false; setBusy(false) }
+    } catch (cause) { failed(cause) } finally { lock.current = false; setBusy(false) }
   }
 
   const hasChange = !saved && Boolean(
@@ -70,16 +77,17 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     if (!draft || !config || !hasChange || lock.current) return
     lock.current = true; setBusy(true); setError(false)
     try {
-      const patch: { expected_version: number; use_preferences?: boolean; suggest_preferences?: boolean } = {
+      const patch: { expected_version: number; use_preferences?: boolean; suggest_preferences?: boolean; recipient?: string } = {
         expected_version: draft.version,
       }
       if (draft.use_preferences !== draft.base_use) patch.use_preferences = draft.use_preferences
       if (draft.suggest_preferences !== draft.base_suggest) patch.suggest_preferences = draft.suggest_preferences
+      if (patch.use_preferences || patch.suggest_preferences) patch.recipient = config.recipient.id
       await unwrap(settingsUpdate({ body: { personalization: patch }, throwOnError: true }))
       setDraft(undefined)
       refresh()
-    } catch {
-      setError(true)
+    } catch (cause) {
+      failed(cause)
     } finally {
       lock.current = false; setBusy(false)
     }
@@ -103,7 +111,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   })
 
   if (!config) return query.isPending ? <p role="status">{t.loading}</p> : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{t.error}</Notice>
-  // Name the recipient the opt-ins are bound to; the server reports both off after it changed.
+  // Name the recipient the opt-ins are bound to; a switch stored for another one reads off.
   const to = config.recipient.provider === 'mistral' ? t.recipientMistral
     : config.recipient.origin ? t.recipientServer(config.recipient.origin) : t.recipientServerUnknown
   // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
@@ -121,12 +129,14 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
           if (next) setConfirm(true)
           else stageChange(false, shownSuggest)
         }} />}
-    {config.recipient_changed && <Notice tone="info">{t.recipientChanged(to)}</Notice>}
+    {(config.use_needs_consent || config.suggest_needs_consent) && <Notice tone="info">{
+      config.use_needs_consent && config.suggest_needs_consent ? t.recipientChangedBoth(to)
+        : config.use_needs_consent ? t.recipientChangedUse(to) : t.recipientChangedSuggest(to)}</Notice>}
     <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation(to)} disabled={busy} onChange={next => {
       if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{moved ? t.recipientMoved : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true)
       else { stageChange(true, shownSuggest); setConfirm(false) }

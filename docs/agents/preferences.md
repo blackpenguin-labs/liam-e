@@ -103,9 +103,15 @@ settings show it (`recipient`: Mistral, or the model server's origin) in the tra
 and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
 (`preferences_recipient`, `suggestion_recipient`). An opt-in counts only while its recipient is still
 the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
-preferences as off, extraction claims nothing, and `settings_get` reports both switches off with
-`recipient_changed: true`. Turning a switch on again binds it to the new recipient; suggestions get a
-new activation, so messages from before that consent never qualify. The migration binds opt-ins
+preferences as off, extraction claims nothing, and `settings_get` reports that switch off with
+`use_needs_consent` / `suggest_needs_consent`, which the UI names one by one. Turning a switch on
+sends the `recipient.id` the browser showed; a different current recipient answers 409
+`preference_recipient_changed`, and an unparsable `LLM_BASE_URL` (no named recipient) 409
+`preference_recipient_unknown`, before anything is saved. Turning off needs no recipient and works
+even with a malformed URL. Turning a switch on again binds it to the new recipient; suggestions get a
+new activation, so messages from before that consent never qualify. Before the provider's JSON-format
+fallback sends a message a second time, extraction re-checks that the claim is still eligible for the
+recipient (`preference_extraction.still_eligible`). The migration binds opt-ins
 given before this to `mistral`, the only recipient the UI named then.
 
 `api/preferences/extraction.py` starts an unawaited task in the agent once the own message is
