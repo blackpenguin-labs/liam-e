@@ -2722,3 +2722,17 @@ async def test_a_single_call_whose_id_arrives_late_still_runs(store, server, mon
         [{'id': 'call_b'}],
         [{'id': 'call_b', 'function': {'arguments': '{"query": "invoice"}'}}]))
     assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
+
+
+# --- Review round 44 -----------------------------------------------------------------------------
+
+async def test_a_delta_with_several_entries_never_uses_an_inferred_index(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 's', 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0}],
+        [{'index': 0, 'function': {'name': 'list_accounts'}}, {'index': 1, 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0

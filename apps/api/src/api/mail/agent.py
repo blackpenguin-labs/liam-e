@@ -710,6 +710,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             or (by_id is None and by_index is None)
             # matched only through an id or index that joined it by inference earlier
             or bool(calls_by_index.get(('inferred', id(item)))))
+        if several and guessed:
+            fail()  # another entry of this delta could have been the call's owner
         if item is None:
             # Arguments that came earlier without an id or name (by index, or anonymously) could be
             # this call's; it must bring its own before the round ends (``check_merged_round``).
