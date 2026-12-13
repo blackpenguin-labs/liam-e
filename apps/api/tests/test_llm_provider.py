@@ -678,7 +678,8 @@ async def test_studio_insight_and_extraction_send_the_unchanged_sdk_requests(stu
     assert row.model == mail_env.mail_insight_model
     await ex.extract(case['text'], ex.extraction_model())
     insight_request, extraction_request = fake.requests
-    assert set(insight_request) == {'model', 'messages', 'response_format'}
+    assert set(insight_request) == {'model', 'messages', 'response_format', 'max_tokens'}
+    assert insight_request['max_tokens'] == insights.INSIGHT_MAX_TOKENS
     assert insight_request['model'] == mail_env.mail_insight_model
     assert insight_request['response_format'] == {'type': 'json_object'}
     assert extraction_request == {'model': mail_env.mail_chat_model, 'max_tokens': 1800,
@@ -710,7 +711,21 @@ async def test_mail_summary_against_an_openai_compatible_server(server, stored_i
     assert row.model == 'test-model-a'
     (body,) = server.bodies
     assert body['model'] == 'test-model-a' and body['response_format'] == {'type': 'json_object'}
-    assert 'stream' not in body and 'max_tokens' not in body and 'tools' not in body
+    assert body['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert 'stream' not in body and 'tools' not in body
+
+
+async def test_mail_summary_falls_back_to_its_own_schema(server, stored_insights, monkeypatch, fresh_json_mode):
+    """LM Studio refuses json_object; the schema it then gets enforces the insight's shape and caps."""
+    forbid_mistral(monkeypatch)
+    server.answers += [400, completion(json.dumps({'points': ['Wichtig'], 'deadline': None,
+                                                   'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1))
+    assert json.loads(row.points_json) == ['Wichtig']
+    schema_format = server.bodies[1]['response_format']
+    assert schema_format == {'type': 'json_schema', 'json_schema': insights.INSIGHT_SCHEMA}
+    points = schema_format['json_schema']['schema']['properties']['points']
+    assert points['maxItems'] == 3 and points['items']['maxLength'] == 200
 
 
 async def test_explicit_insight_model_wins_over_the_configured_list(server, stored_insights, monkeypatch):
@@ -749,6 +764,16 @@ async def test_preference_extraction_against_an_openai_compatible_server(server,
     (body,) = server.bodies
     assert body == {'model': 'test-model-b', 'max_tokens': 1800, 'response_format': {'type': 'json_object'},
                     'messages': [{'role': 'system', 'content': ex.SYSTEM}, {'role': 'user', 'content': case['text']}]}
+
+
+async def test_preference_extraction_falls_back_to_its_own_schema(server, monkeypatch, fresh_json_mode):
+    forbid_mistral(monkeypatch)
+    case = next(c for c in EXTRACTION_CASES if c['expected'] > 0)
+    server.answers += [400, completion(json.dumps({'candidates': case['candidates']}))]
+    result = await ex.extract(case['text'], 'test-model-b', resend_allowed=allowed)
+    assert len(result) == case['expected']
+    assert server.bodies[1]['response_format'] == {'type': 'json_schema', 'json_schema': ex.EXTRACTION_SCHEMA}
+    assert server.bodies[1]['response_format']['json_schema']['schema']['properties']['candidates']['maxItems'] == 3
 
 
 async def test_preference_extraction_without_base_url_makes_no_request(server, monkeypatch):
@@ -926,12 +951,26 @@ async def test_plain_completion_never_retries_a_400(server, fresh_json_mode):
 
 async def test_insight_resend_rechecks_the_chat_grant(server, stored_insights, monkeypatch, fresh_json_mode):
     """A grant revoked while the first request ran stops the JSON-format fallback from resending the mail."""
-    live = AsyncMock(side_effect=[True, False])
+    live = AsyncMock(side_effect=[True, False, False])
     monkeypatch.setattr(insights.chat_context, 'is_live', live)
     server.answers.append(400)
     with pytest.raises(insights.InsightError):
         await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
-    assert len(server.requests) == 1 and live.await_count == 2
+    # Neither the format fallback nor the attempt without a token limit sends the mail again.
+    assert len(server.requests) == 1 and live.await_count == 3
+
+
+async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_insights, monkeypatch, fresh_json_mode):
+    """vLLM refuses a reservation that does not fit the model's remaining context (HTTP 400)."""
+    live = AsyncMock(return_value=True)
+    monkeypatch.setattr(insights.chat_context, 'is_live', live)
+    server.answers += [400, 400, completion(json.dumps({'points': ['Kurz'], 'deadline': None,
+                                                        'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert json.loads(row.points_json) == ['Kurz']
+    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None]
+    # The grant is checked before every send of the mail.
+    assert live.await_count == 3
 
 
 async def test_unreadable_completion_is_a_response_error(server):

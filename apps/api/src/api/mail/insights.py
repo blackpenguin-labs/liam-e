@@ -91,6 +91,22 @@ class InsightPayload(BaseModel):
         return value
 
 
+def _insight_schema() -> dict:
+    """The answer's JSON schema for servers that enforce one, with the caps the validators apply."""
+    schema = InsightPayload.model_json_schema()
+    for field, count in (("points", 3), ("followups", 2)):
+        schema["properties"][field]["maxItems"] = count
+        schema["properties"][field]["items"]["maxLength"] = 200
+    return schema
+
+
+# The answer holds at most three points and two follow-ups of about 200 characters each (about 400
+# tokens). A server whose remaining context cannot hold the reservation answers 400; the next
+# attempt then asks without a limit.
+INSIGHT_MAX_TOKENS = 800
+INSIGHT_SCHEMA = {"name": "mail_insight", "schema": _insight_schema()}
+
+
 class InsightError(RuntimeError):
     """The model did not produce a valid insight."""
 
@@ -162,6 +178,7 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
     user = (f"<mail>\nBetreff: {escape_delimiters(message.subject)}\nAbsender: {escape_delimiters(message.sender)}\n"
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
     model = insight_model()
+    limit: int | None = INSIGHT_MAX_TOKENS
     for _ in range(2):
         try:
             provider = chat_provider(mistral_client)
@@ -176,10 +193,19 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 json_object=True,
+                json_schema=INSIGHT_SCHEMA,
+                # A degenerate answer (a small local model repeating one string) ends as a "length"
+                # failure instead of running on until the read timeout.
+                max_tokens=limit,
                 # A provider that sends the mail a second time (JSON-format fallback) asks first.
                 resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
             )
         except Exception as error:
+            if status_code(error) == 400 and limit is not None:
+                # vLLM refuses a reservation that does not fit the model's remaining context. The
+                # next attempt re-checks the grant (above) before the mail leaves again.
+                limit = None
+                continue
             if status_code(error) in ACCESS_ERROR_STATUSES:
                 wait = _note_access_error(datetime.now(UTC))
                 logger.warning("Insight jobs paused for %d min after a model access error", wait // timedelta(minutes=1))
