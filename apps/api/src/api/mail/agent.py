@@ -20,7 +20,7 @@ from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_c
 from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
 from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
-from api.mail.agent_tools import TurnContext, execute_tool, tool_status, tools_for_context
+from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
@@ -67,15 +67,32 @@ async def _model_deltas(provider, kwargs: dict):
 
 
 def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=None):
-    """Repair incomplete tool exchanges before sending history to the model."""
-    result = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
+    """Repair incomplete tool exchanges before sending history to the model.
+
+    Each assistant tool call is followed directly by its results: a message stored between them (the
+    proposal card a ``create_draft`` call saves before its result) is sent after the last result,
+    because strict servers refuse anything between a tool call and its results."""
+    out = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
     kept = set()
+    waiting = set()  # kept call ids whose results have not been sent yet
+    deferred = []  # messages stored between a tool call and its last result
+
+    def emit(message):
+        (deferred if waiting else out).append(message)
+
     for i, row in enumerate(history):
         if row.role == 'tool':
             try: call_id = json.loads(row.tool_payload_json).get('tool_call_id')
             except (ValueError, TypeError): continue
-            if call_id in kept:
-                result.append({'role':'tool', 'tool_call_id':call_id, 'name':row.tool_name, 'content':row.content})
+            message = {'role':'tool', 'tool_call_id':call_id, 'name':row.tool_name, 'content':row.content}
+            if call_id in waiting:
+                out.append(message)
+                waiting.discard(call_id)
+                if not waiting:
+                    out.extend(deferred)
+                    deferred.clear()
+            elif call_id in kept:
+                emit(message)
             continue
         if row.role == 'assistant' and row.tool_payload_json:
             try:
@@ -89,15 +106,17 @@ def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=Non
             except (ValueError, TypeError, AttributeError): calls = []
             if calls:
                 kept.update(c['id'] for c in calls)
-                result.append({'role':'assistant', 'content':row.content, 'tool_calls':calls})
+                emit({'role':'assistant', 'content':row.content, 'tool_calls':calls})
+                if not waiting:
+                    waiting.update(c['id'] for c in calls)
             elif row.content:
-                result.append({'role':'assistant', 'content':row.content})
+                emit({'role':'assistant', 'content':row.content})
         elif row.role in ('user', 'assistant', 'draft', 'proposal'):
             content = row.content
             if row.role == 'user' and row.id == current_user_id and locale is not None:
                 content += '\n\n[App language instruction]\n' + reply_language_instruction(locale)
-            result.append({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
-    return result
+            emit({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
+    return out + deferred
 
 
 def visible_messages(rows):
@@ -375,7 +394,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
                     try:
-                        check_tool_round(calls)
+                        check_tool_round(calls, TOOL_REGISTRY.has)
                     except ChatProviderResponseError as error:
                         raise _ModelCallFailed() from error
             except _ModelCallFailed as failure:
@@ -514,7 +533,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     index yet and whose arguments are still incomplete; with several such calls it is ambiguous and
     fails the round (``ChatProviderResponseError``), so arguments never land on the wrong call.
     An anonymous fragment continues that call while its arguments are incomplete, when it brings
-    nothing, or when it brings only the name of a call that still has none. Any argument value,
+    nothing, or when it brings only the name of a call that still has none. While more than one call
+    is still open, an anonymous fragment needs the full name of exactly one of them, and otherwise
+    fails the round; a repeated full name also picks its open call over the last one. Any argument value,
     ``{}`` included, counts as supplied. ``check_tool_round`` validates the assembled round."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
     for call in fragments:
@@ -540,12 +561,21 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                     raise ChatProviderResponseError("Ambiguous tool call fragment")
                 item = pending[0] if pending else None
         last = calls_by_index.get(LAST)
-        if item is None and not call_id and not explicit and last is not None and id(last) not in used:
-            has_name = isinstance(name, str) and name != ''
-            has_args = args is not None and args != ''
-            if (_incomplete(last['function']['arguments']) or not (has_name or has_args)
-                    or (has_name and not has_args and not last['function']['name'])):
-                item = last
+        has_name = isinstance(name, str) and name != ''
+        has_args = args is not None and args != ''
+        if item is None and not call_id and not explicit and (has_name or has_args):
+            # With more than one call still open, only a repeated full name tells which one an
+            # anonymous fragment belongs to; anything else is ambiguous and fails the round.
+            open_calls = [known for known in calls if id(known) not in used and _incomplete(known['function']['arguments'])]
+            if len(open_calls) > 1 or (has_name and any(known['function']['name'] == name for known in open_calls)):
+                owners = [known for known in open_calls if has_name and known['function']['name'] == name]
+                if len(owners) != 1:
+                    raise ChatProviderResponseError("Ambiguous tool call fragment")
+                item = owners[0]
+        if (item is None and not call_id and not explicit and last is not None and id(last) not in used
+                and (_incomplete(last['function']['arguments']) or not (has_name or has_args)
+                     or (has_name and not has_args and not last['function']['name']))):
+            item = last
         if item is None:
             item = {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}}
             calls.append(item)
@@ -568,15 +598,16 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
 LAST = 'last'  # key in ``calls_by_index`` for the call matched most recently
 
 
-def check_tool_round(calls: list[dict]) -> None:
+def check_tool_round(calls: list[dict], known=None) -> None:
     """Refuse a tool round that did not assemble cleanly before any tool runs.
 
-    Every call needs a name, and its arguments must be empty or one JSON object. A leftover fragment
-    (a nameless call, or two objects joined in one call) means the stream could not be assembled
-    unambiguously, so no call of the round may run with a filter missing."""
+    Every call needs a name (a registered tool's, when ``known`` is given), and its arguments must be
+    empty or one JSON object. A leftover fragment (a nameless call, two names or two objects joined
+    in one call) means the stream could not be assembled unambiguously, so no call of the round may
+    run with a filter missing."""
     for call in calls:
-        arguments = call['function']['arguments']
-        if not call['function']['name'] or (arguments and _incomplete(arguments)):
+        arguments, name = call['function']['arguments'], call['function']['name']
+        if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
             raise ChatProviderResponseError("Malformed tool call round")
 
 

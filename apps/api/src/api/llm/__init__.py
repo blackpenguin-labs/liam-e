@@ -26,7 +26,7 @@ from api.llm.base import (
     ProviderCapabilities,
 )
 from api.llm.mistral import MistralChatProvider
-from api.llm.openai_compatible import OpenAICompatibleProvider
+from api.llm.openai_compatible import THINKING_OFF, OpenAICompatibleProvider
 
 ProviderName = Literal["mistral", "openai_compatible"]
 # Hosts that never leave the machine: plain http to them sends nothing over a network.
@@ -168,11 +168,12 @@ def _is_loopback(url: str) -> bool:
 THINKING_REPLAY_HOSTS = frozenset({"api.deepseek.com"})
 
 
-def _thinking_off(url: str) -> bool:
-    """Whether requests ask the server to turn thinking off (``LLM_THINKING``; see ``env.llm``)."""
-    if llm_env.llm_thinking is not None:
-        return llm_env.llm_thinking == "disabled"
-    return urlsplit(url).hostname in THINKING_REPLAY_HOSTS
+def _thinking_off(url: str) -> dict | None:
+    """The request fields that turn thinking off, if any (``LLM_THINKING``; see ``env.llm``)."""
+    setting = llm_env.llm_thinking
+    if setting is None and urlsplit(url).hostname in THINKING_REPLAY_HOSTS:
+        setting = "disabled"
+    return THINKING_OFF.get(setting) if setting else None
 
 
 def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatProvider:

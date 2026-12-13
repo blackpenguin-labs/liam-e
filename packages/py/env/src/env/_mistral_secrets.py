@@ -8,7 +8,9 @@ values for a name they both use. The environment and the ``.env`` always win, so
 overrides the shared one. The source is off unless ``MISTRAL_SECRETS_ENABLED`` is true; the
 generated ``.env`` turns it on.
 
-The key's workspace and the names of its secrets are read once per process; a settings class then
+The key's workspace and the names of its secrets are read once per process, and listed again (at most
+once a minute) when a settings class asks for a name the last list did not have, so a secret added
+later is found without a restart; a settings class then
 fetches only the values of its fields that the sources above it left unset, at most 100 per request
 as the API allows. A key the API rejects, or an API out of reach, logs a warning and leaves the other
 sources to load the settings: a required setting still fails validation by name. After a failed
@@ -50,6 +52,7 @@ _REFERENCE_PREFIX = "secret:workspace:"
 _VALUES_PER_REQUEST = 100
 # How long the process stops asking after a failed request.
 _RETRY_AFTER_SECONDS = 30.0
+_NAMES_MAX_AGE_SECONDS = 60.0
 _FAILURES = (OSError, ValueError, KeyError, TypeError)
 
 
@@ -81,14 +84,18 @@ class _Workspace:
         # Listed names whose value the API would not return, so no later settings class asks again.
         self._unreadable: set[str] = set()
         self._failed_at: float | None = None
+        self._listed_at: float | None = None
 
     def _paused(self) -> bool:
         return self._failed_at is not None and time.monotonic() - self._failed_at < _RETRY_AFTER_SECONDS
 
-    def _known_names(self) -> frozenset[str]:
-        if self._names is None and not self._paused():
+    def _known_names(self, wanted: frozenset[str] = frozenset()) -> frozenset[str]:
+        stale = (self._names is not None and not wanted <= self._names and self._listed_at is not None
+                 and time.monotonic() - self._listed_at >= _NAMES_MAX_AGE_SECONDS)
+        if (self._names is None or stale) and not self._paused():
             try:
                 self._names = self._list_names()
+                self._listed_at = time.monotonic()
             except _FAILURES as error:
                 logger.warning(
                     "Could not list the workspace secrets at %s, so none are loaded for %d seconds: %s",
@@ -119,7 +126,8 @@ class _Workspace:
     def read(self, names: Iterable[str]) -> dict[str, str]:
         """The value of each of ``names`` that the workspace holds, keyed as given."""
         names = list(names)
-        unread = sorted({name.lower() for name in names} & self._known_names() - self._values.keys() - self._unreadable)
+        wanted = frozenset(name.lower() for name in names) - self._values.keys() - self._unreadable
+        unread = sorted(wanted & self._known_names(wanted))
         for batch in batched(unread, _VALUES_PER_REQUEST):
             if self._paused():
                 break

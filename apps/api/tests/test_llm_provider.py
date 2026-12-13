@@ -1706,6 +1706,7 @@ class ReplayingServer(FakeServer):
     ('https://llm.test/v1', 'disabled', True),
     ('https://llm.test/v1', None, False),
     ('https://api.deepseek.com/v1', 'server', False),
+    ('https://api.deepseek.com/v1', 'template', False),
 ])
 async def test_thinking_is_turned_off_where_a_tool_follow_up_needs_its_reasoning(store, server, monkeypatch, base_url, setting, sent):  # noqa: F811
     forbid_mistral(monkeypatch)
@@ -1729,6 +1730,151 @@ async def test_thinking_is_turned_off_where_a_tool_follow_up_needs_its_reasoning
 
 async def test_a_completion_turns_thinking_off_as_well(server):
     server.answers.append(completion('{}'))
-    await OpenAICompatibleProvider(base_url=BASE_URL, api_key=API_KEY, thinking_off=True).complete(
+    await OpenAICompatibleProvider(base_url=BASE_URL, api_key=API_KEY, thinking_off={'thinking': {'type': 'disabled'}}).complete(
         model='test-model-a', messages=[{'role': 'user', 'content': 'Hallo'}])
     assert server.bodies[0]['thinking'] == {'type': 'disabled'}
+
+
+# --- Review round 19 -----------------------------------------------------------------------------
+
+def strictly_ordered(messages):
+    """Whether every assistant tool call is followed directly by exactly its results."""
+    for i, message in enumerate(messages):
+        if message.get('tool_calls'):
+            ids = [call['id'] for call in message['tool_calls']]
+            following = messages[i + 1:i + 1 + len(ids)]
+            if sorted(m.get('tool_call_id') or '' for m in following) != sorted(ids) or any(m['role'] != 'tool' for m in following):
+                return False
+    return True
+
+
+async def test_a_turn_after_a_draft_proposal_keeps_tool_results_next_to_their_call(store, server, monkeypatch):  # noqa: F811
+    """create_draft saves its proposal card before its tool result; the next turn must still send
+    the result directly after the call."""
+    from api.mail.agent_tools import ToolOutcome
+    from db.models.chat_message import ChatMessage
+    forbid_mistral(monkeypatch)
+
+    async def execute(name, args, ctx):
+        call_row = next(row for row in store.rows if row.tool_payload_json)
+        card = ChatMessage(conversation_id=call_row.conversation_id, role='proposal', content='Entwurf an Beispiel', context_id=call_row.context_id)
+        store.rows.append(card)
+        return ToolOutcome(content='{"ok": true}')
+
+    monkeypatch.setattr(agent, 'execute_tool', execute)
+    server.answers += [
+        stream_answer([{'index': 0, 'id': 'call_d', 'function': {'name': 'create_draft', 'arguments': '{"mode": "new"}'}}]),
+        text_chunks('Entwurf liegt bereit'),
+        text_chunks('Gern'),
+    ]
+    first = [e async for e in agent.run_turn_events(conversation_id=None, text='Schreib eine Mail')]
+    assert first[-1].event == 'done'
+    # The stored order really is call, card, result.
+    roles = [row.role for row in store.rows]
+    assert roles.index('proposal') < roles.index('tool')
+    second = [e async for e in agent.run_turn_events(conversation_id=first[-1].conversation_id, text='Danke')]
+    assert second[-1].event == 'done', second[-1]
+    messages = server.bodies[2]['messages']
+    assert strictly_ordered(messages)
+    call = next(i for i, m in enumerate(messages) if m.get('tool_calls'))
+    assert messages[call + 1]['tool_call_id'] == 'call_d'
+    assert [m['content'] for m in messages[call + 2:call + 4]] == ['Entwurf an Beispiel', 'Entwurf liegt bereit']
+
+
+def test_stored_history_with_a_card_between_call_and_result_is_reordered():
+    from db.models.chat_message import ChatMessage
+    calls = [{'id': id, 'type': 'function', 'function': {'name': 'create_draft', 'arguments': '{}'}} for id in ('a', 'b')]
+    rows = [ChatMessage(conversation_id='c', role='user', content='Bitte'),
+            ChatMessage(conversation_id='c', role='assistant', tool_payload_json=json.dumps(calls), content=''),
+            ChatMessage(conversation_id='c', role='proposal', content='Karte A'),
+            ChatMessage(conversation_id='c', role='tool', tool_name='create_draft', tool_payload_json=json.dumps({'tool_call_id': 'a'}), content='{}'),
+            ChatMessage(conversation_id='c', role='proposal', content='Karte B'),
+            ChatMessage(conversation_id='c', role='tool', tool_name='create_draft', tool_payload_json=json.dumps({'tool_call_id': 'b'}), content='{}'),
+            ChatMessage(conversation_id='c', role='assistant', content='Fertig')]
+    messages = agent._to_model_messages(rows)
+    assert [(m['role'], m.get('tool_call_id') or m.get('content')) for m in messages[1:]] == [
+        ('user', 'Bitte'), ('assistant', ''), ('tool', 'a'), ('tool', 'b'),
+        ('assistant', 'Karte A'), ('assistant', 'Karte B'), ('assistant', 'Fertig')]
+
+
+async def test_a_repeated_full_name_picks_its_open_call_and_no_empty_search_runs(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': ''}},
+         {'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'function': {'name': 'search_messages', 'arguments': '{"query": "Rechnung"}'}}]))
+    assert events[-1].event == 'done'
+    assert ('search_messages', {}) not in ran
+    assert sorted(ran, key=lambda call: call[0]) == [('list_accounts', {}), ('search_messages', {'query': 'Rechnung'})]
+
+
+@pytest.mark.parametrize('continuation', [
+    {'function': {'arguments': '{"query": "Rechnung"}'}},  # two open calls, no name
+    {'function': {'name': 'get_message', 'arguments': '{"id": "x"}'}},  # a name neither open call has
+])
+async def test_an_anonymous_fragment_with_several_open_calls_runs_no_tool(store, server, monkeypatch, continuation):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'function': {'name': 'search_messages', 'arguments': ''}},
+         {'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [continuation]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and not tool.called
+
+
+async def test_a_joined_name_that_names_no_tool_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 0, 'function': {'name': 'search_messages', 'arguments': '{}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and not tool.called
+
+
+def test_a_workspace_secret_added_later_is_found_without_a_restart(monkeypatch):
+    """Through the real workspace reader: an absent llm_api_key, created later, is read once the
+    name list is older than its maximum age."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlsplit
+    from env import _mistral_secrets
+
+    secrets = {}
+
+    class Workspace(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path == '/v1/users/me':
+                body = {'workspace': {'id': 'ws-test'}}
+            elif url.path == '/v1/secrets/workspaces/ws-test':
+                body = {'items': [{'name': name} for name in secrets], 'next_cursor': None}
+            elif url.path == '/v1/secrets/values':
+                refs = parse_qs(url.query)['names'][0].split(',')
+                body = [{'name': ref, 'value': secrets[ref.removeprefix('secret:workspace:')]} for ref in refs]
+            else:
+                self.send_response(404); self.end_headers(); return
+            data = json.dumps(body).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, *args):
+            pass
+
+    origin = HTTPServer(('127.0.0.1', 0), Workspace)
+    for name in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+    thread = threading.Thread(target=origin.serve_forever, daemon=True)
+    thread.start()
+    try:
+        workspace = _mistral_secrets._Workspace(f'http://127.0.0.1:{origin.server_port}', 'test-only-sa-token')
+        assert workspace.read(['llm_api_key']) == {}
+        secrets['llm_api_key'] = 'test-only-llm-key'
+        assert workspace.read(['llm_api_key']) == {}  # the list is still fresh: no request per lookup
+        monkeypatch.setattr(_mistral_secrets, '_NAMES_MAX_AGE_SECONDS', 0.0)
+        assert workspace.read(['llm_api_key']) == {'llm_api_key': 'test-only-llm-key'}
+    finally:
+        origin.shutdown(); origin.server_close()
