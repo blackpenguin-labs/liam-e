@@ -702,11 +702,14 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         if item is not None and id(item) in used:
             # Two entries of one delta never belong to the same call.
             fail()
-        # A fragment joined to an existing call by inference (a late id or index, or no id or index
-        # at all) proves nothing about whose arguments it brings.
+        # A fragment joined to an existing call by inference (a late id or index, no id or index at
+        # all, or an id or index that itself joined by inference) proves nothing about whose
+        # arguments it brings.
         guessed = item is not None and (
             (explicit and index_of(item) is None) or (call_id and not item['id'])
-            or (by_id is None and by_index is None))
+            or (by_id is None and by_index is None)
+            # matched only through an id or index that joined it by inference earlier
+            or bool(calls_by_index.get(('inferred', id(item)))))
         if item is None:
             # Arguments that came earlier without an id or name (by index, or anonymously) could be
             # this call's; it must bring its own before the round ends (``check_merged_round``).

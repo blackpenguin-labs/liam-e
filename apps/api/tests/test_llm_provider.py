@@ -2698,3 +2698,27 @@ async def test_arguments_joined_by_inference_open_no_further_call(store, server,
         [{'index': 0, 'function': {'name': 'search_messages'}}]))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Review round 43 -----------------------------------------------------------------------------
+
+async def test_a_repeated_inferred_id_never_attributes_arguments(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'function': {'name': 'list_accounts'}}],
+        [{'id': 'call_b'}],
+        [{'id': 'call_b', 'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 1, 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_single_call_whose_id_arrives_late_still_runs(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages'}}],
+        [{'id': 'call_b'}],
+        [{'id': 'call_b', 'function': {'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done' and ran == [('search_messages', {'query': 'invoice'})]
