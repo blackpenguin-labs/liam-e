@@ -1879,3 +1879,130 @@ def test_a_workspace_secret_added_later_is_found_without_a_restart(monkeypatch):
         assert workspace.read(['llm_api_key']) == {'llm_api_key': 'test-only-llm-key'}
     finally:
         origin.shutdown(); origin.server_close()
+
+
+# --- Review round 20 -----------------------------------------------------------------------------
+
+async def test_a_late_call_id_joins_the_call_whose_name_came_first(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'function': {'name': 'search_messages'}}],
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': '{"query": "Rechnung"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'Rechnung'})]
+
+
+@pytest.mark.parametrize('second', [
+    # Two open calls without an id: a late id cannot tell which one it belongs to.
+    [{'index': 0, 'id': 'call_x', 'function': {'arguments': '{"query": "Rechnung"}'}}],
+    # An id and an index that name different calls.
+    [{'index': 1, 'id': 'call_a', 'function': {'arguments': '"Rechnung"}'}}],
+])
+async def test_ambiguous_late_identifiers_run_no_tool(store, server, monkeypatch, second):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    first = ([{'function': {'name': 'search_messages', 'arguments': ''}},
+              {'function': {'name': 'search_messages', 'arguments': ''}}] if second[0]['id'] == 'call_x' else
+             [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': '{"query": '}},
+              {'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': '{"query": '}}])
+    server.answers.append(stream_answer(first, second))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and not tool.called
+
+
+def test_overlapping_turns_keep_each_call_next_to_its_own_result():
+    """Turn B saves a draft call and its card while turn A still waits for its result."""
+    from db.models.chat_message import ChatMessage
+
+    def call_row(context, call_id):
+        payload = [{'id': call_id, 'type': 'function', 'function': {'name': 'create_draft', 'arguments': ''}}]
+        return ChatMessage(conversation_id='c', role='assistant', tool_payload_json=json.dumps(payload), content='', context_id=context)
+
+    def result_row(context, call_id):
+        return ChatMessage(conversation_id='c', role='tool', tool_name='create_draft', context_id=context,
+                           tool_payload_json=json.dumps({'tool_call_id': call_id}), content=f'{context}-ergebnis')
+
+    rows = [call_row('ctx-a', 'call_1'), call_row('ctx-b', 'call_1'),
+            ChatMessage(conversation_id='c', role='proposal', content='Karte B', context_id='ctx-b'),
+            result_row('ctx-a', 'call_1'), result_row('ctx-b', 'call_1')]
+    messages = agent._to_model_messages(rows)[1:]
+    assert strictly_ordered(messages)
+    assert [(m['role'], m.get('content')) for m in messages] == [
+        ('assistant', ''), ('tool', 'ctx-a-ergebnis'), ('assistant', ''), ('tool', 'ctx-b-ergebnis'), ('assistant', 'Karte B')]
+    # Empty stored arguments go out as an object.
+    assert all(call['function']['arguments'] == '{}' for m in messages for call in m.get('tool_calls', []))
+
+
+async def test_empty_arguments_are_sent_back_as_an_object(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_l', 'function': {'name': 'list_accounts', 'arguments': ''}}]))
+    assert events[-1].event == 'done' and ran == [('list_accounts', {})]
+    (call,) = server.bodies[1]['messages'][-2]['tool_calls']
+    assert call['function']['arguments'] == '{}'
+    # And when the stored conversation is replayed.
+    server.answers.append(text_chunks('Gern'))
+    again = [e async for e in agent.run_turn_events(conversation_id=events[-1].conversation_id, text='Danke')]
+    assert again[-1].event == 'done'
+    replayed = [c for m in server.bodies[2]['messages'] for c in m.get('tool_calls', [])]
+    assert [c['function']['arguments'] for c in replayed] == ['{}']
+
+
+def test_a_restored_workspace_secret_value_is_read_again(monkeypatch):
+    """A listed llm_api_key whose value answers 404, then is restored under the same name."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    from env import _mistral_secrets
+
+    values = {}
+
+    class Workspace(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path == '/v1/users/me':
+                body = {'workspace': {'id': 'ws-test'}}
+            elif url.path == '/v1/secrets/workspaces/ws-test':
+                body = {'items': [{'name': 'llm_api_key'}], 'next_cursor': None}
+            elif url.path == '/v1/secrets/values' and values:
+                refs = parse_qs(url.query)['names'][0].split(',')
+                body = [{'name': ref, 'value': values[ref.removeprefix('secret:workspace:')]} for ref in refs]
+            else:
+                self.send_response(404); self.end_headers(); return
+            data = json.dumps(body).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, *args):
+            pass
+
+    origin = HTTPServer(('127.0.0.1', 0), Workspace)
+    for name in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY'):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
+    thread = threading.Thread(target=origin.serve_forever, daemon=True)
+    thread.start()
+    try:
+        workspace = _mistral_secrets._Workspace(f'http://127.0.0.1:{origin.server_port}', 'test-only-sa-token')
+        assert workspace.read(['llm_api_key']) == {}
+        values['llm_api_key'] = 'test-only-llm-key'
+        assert workspace.read(['llm_api_key']) == {}  # skipped for a while: no request per lookup
+        monkeypatch.setattr(_mistral_secrets, '_NAMES_MAX_AGE_SECONDS', 0.0)
+        assert workspace.read(['llm_api_key']) == {'llm_api_key': 'test-only-llm-key'}
+    finally:
+        origin.shutdown(); origin.server_close()
+
+
+def test_an_id_and_an_index_naming_different_calls_fail_the_round():
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCallFragment(0, 'call_a', 'search_messages', '{"query": '),
+        ToolCallFragment(1, 'call_b', 'search_messages', '{"query": ')])
+    with pytest.raises(ChatProviderResponseError):
+        agent.merge_tool_call_fragments(calls, by_index, [ToolCallFragment(1, 'call_a', None, '"A"}')])
+
+
+def ToolCallFragment(index, call_id, name, arguments):
+    from types import SimpleNamespace
+    return SimpleNamespace(index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments))

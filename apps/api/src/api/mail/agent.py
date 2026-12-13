@@ -69,54 +69,56 @@ async def _model_deltas(provider, kwargs: dict):
 def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=None):
     """Repair incomplete tool exchanges before sending history to the model.
 
-    Each assistant tool call is followed directly by its results: a message stored between them (the
-    proposal card a ``create_draft`` call saves before its result) is sent after the last result,
-    because strict servers refuse anything between a tool call and its results."""
-    out = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
-    kept = set()
-    waiting = set()  # kept call ids whose results have not been sent yet
-    deferred = []  # messages stored between a tool call and its last result
-
-    def emit(message):
-        (deferred if waiting else out).append(message)
-
+    Each assistant tool call is sent as one group with its results, in call order: a result is the
+    first unclaimed tool row after the call with its id and from the same turn context. Anything
+    stored in between (the proposal card a ``create_draft`` call saves before its result, or rows of
+    an overlapping turn) follows the group, because strict servers refuse anything between a tool
+    call and its results. Calls without a result and results without a call are dropped. Empty
+    arguments are sent as ``{}``, the way the call ran (Ollama refuses an empty string)."""
+    result = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
+    claimed = set()
     for i, row in enumerate(history):
         if row.role == 'tool':
-            try: call_id = json.loads(row.tool_payload_json).get('tool_call_id')
-            except (ValueError, TypeError): continue
-            message = {'role':'tool', 'tool_call_id':call_id, 'name':row.tool_name, 'content':row.content}
-            if call_id in waiting:
-                out.append(message)
-                waiting.discard(call_id)
-                if not waiting:
-                    out.extend(deferred)
-                    deferred.clear()
-            elif call_id in kept:
-                emit(message)
-            continue
+            continue  # sent with its call
         if row.role == 'assistant' and row.tool_payload_json:
             try:
-                calls = json.loads(row.tool_payload_json)
-                later = set()
-                for other in history[i + 1:]:
-                    if other.role == 'tool':
-                        try: later.add(json.loads(other.tool_payload_json).get('tool_call_id'))
-                        except (ValueError, TypeError): pass
-                calls = [c for c in calls if c.get('id') in later]
-            except (ValueError, TypeError, AttributeError): calls = []
-            if calls:
-                kept.update(c['id'] for c in calls)
-                emit({'role':'assistant', 'content':row.content, 'tool_calls':calls})
-                if not waiting:
-                    waiting.update(c['id'] for c in calls)
+                calls = [c for c in json.loads(row.tool_payload_json) if isinstance(c, dict)]
+            except (ValueError, TypeError):
+                calls = []
+            kept, results = [], []
+            for call in calls:
+                j = next((j for j in range(i + 1, len(history)) if j not in claimed
+                          and _result_of(history[j], call.get('id'), row.context_id)), None)
+                if j is None:
+                    continue
+                claimed.add(j)
+                function = dict(call.get('function') or {})
+                function['arguments'] = function.get('arguments') or '{}'
+                kept.append({**call, 'function': function})
+                results.append({'role':'tool', 'tool_call_id':call['id'], 'name':history[j].tool_name, 'content':history[j].content})
+            if kept:
+                result.append({'role':'assistant', 'content':row.content, 'tool_calls':kept})
+                result.extend(results)
             elif row.content:
-                emit({'role':'assistant', 'content':row.content})
+                result.append({'role':'assistant', 'content':row.content})
         elif row.role in ('user', 'assistant', 'draft', 'proposal'):
             content = row.content
             if row.role == 'user' and row.id == current_user_id and locale is not None:
                 content += '\n\n[App language instruction]\n' + reply_language_instruction(locale)
-            emit({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
-    return out + deferred
+            result.append({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
+    return result
+
+
+def _result_of(row, call_id, context_id) -> bool:
+    """Whether ``row`` is the tool result for ``call_id`` from the call's own turn context."""
+    if row.role != 'tool' or not call_id:
+        return False
+    if context_id and row.context_id and row.context_id != context_id:
+        return False
+    try:
+        return json.loads(row.tool_payload_json).get('tool_call_id') == call_id
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def visible_messages(rows):
@@ -450,6 +452,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     while id in used_ids: id = f'call_{uuid.uuid4().hex}'
                     call['id'] = id
                     used_ids.add(id)
+                # Empty arguments run as {} and are sent back that way (Ollama refuses an empty string).
+                call['function']['arguments'] = call['function']['arguments'] or '{}'
             # Candidate values live only in the deletable candidate row, not in
             # historical tool arguments. Runtime calls retain their original input.
             persisted_payload = json.loads(json.dumps(payload))
@@ -522,21 +526,19 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments: list) -> None:
     """Merge one delta's tool-call fragments into ``calls``.
 
-    A known id or an explicit index names the call, and a new id or a new index starts a new call. A
-    fragment with neither continues the call matched most recently, across deltas (kept under the
-    non-integer key ``LAST`` in ``calls_by_index``), not merely the last call created. An index counts
-    as explicit only when the provider sent it: the Mistral SDK fills a missing ``index`` with 0,
-    which ``model_fields_set`` tells apart.
-    Implicit matching (no id, or a first explicit index) never picks a call this delta already
-    opened or matched.
-    A first explicit index without an id binds to the one call from an earlier delta that has no
-    index yet and whose arguments are still incomplete; with several such calls it is ambiguous and
-    fails the round (``ChatProviderResponseError``), so arguments never land on the wrong call.
-    An anonymous fragment continues that call while its arguments are incomplete, when it brings
-    nothing, or when it brings only the name of a call that still has none. While more than one call
-    is still open, an anonymous fragment needs the full name of exactly one of them, and otherwise
-    fails the round; a repeated full name also picks its open call over the last one. Any argument value,
-    ``{}`` included, counts as supplied. ``check_tool_round`` validates the assembled round."""
+    A known id or an explicit index names the call; an id and an index naming different calls fail
+    the round. An index counts as explicit only when the provider sent it: the Mistral SDK fills a
+    missing ``index`` with 0, which ``model_fields_set`` tells apart. A new id or index first binds
+    to the one open call (incomplete arguments) that lacks that identifier and has no other name,
+    so a call whose name came first keeps its later arguments; with several such calls the round
+    fails (``ChatProviderResponseError``), otherwise it starts a new call.
+    A fragment with neither continues the call matched most recently, across deltas (kept under the
+    non-integer key ``LAST`` in ``calls_by_index``): while its arguments are incomplete, when the
+    fragment brings nothing, or when it brings only the name of a call that still has none. While
+    more than one call is open, it needs the full name of exactly one of them, otherwise the round
+    fails. Any argument value, ``{}`` included, counts as supplied.
+    Implicit matching never picks a call this delta already opened or matched.
+    ``check_tool_round`` validates the assembled round before any tool runs."""
     used = []  # calls this delta already opened or matched: separate entries of one delta never merge
     for call in fragments:
         index = getattr(call, 'index', None)
@@ -547,22 +549,28 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         function = getattr(call, 'function', None)
         name = getattr(function, 'name', None)
         args = getattr(function, 'arguments', None)
-        item = next((known for known in calls if call_id and known['id'] == call_id), None)
-        if item is None and explicit:
-            item = calls_by_index.get(index)
-            if item is not None and call_id and item['id'] and item['id'] != call_id:
-                item = None
-            elif item is None and not call_id:
-                # Only a call without an index whose arguments are still incomplete can continue.
-                bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
-                pending = [known for known in calls if id(known) not in bound and id(known) not in used
-                           and _incomplete(known['function']['arguments'])]
-                if len(pending) > 1:
-                    raise ChatProviderResponseError("Ambiguous tool call fragment")
-                item = pending[0] if pending else None
-        last = calls_by_index.get(LAST)
         has_name = isinstance(name, str) and name != ''
         has_args = args is not None and args != ''
+        by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
+        by_index = calls_by_index.get(index) if explicit else None
+        if by_id is not None and by_index is not None and by_id is not by_index:
+            raise ChatProviderResponseError("Tool call id and index name different calls")
+        if by_id is None and by_index is not None and call_id and by_index['id'] and by_index['id'] != call_id:
+            by_index = None  # a server that reuses an index for a new call id
+        item = by_id or by_index
+        if item is None and (call_id or explicit):
+            # A newly supplied id or index may belong to an open call that does not have one yet
+            # (a name streamed first, its identifiers later); with several such calls it is
+            # ambiguous and fails the round.
+            bound = [id(known) for key, known in calls_by_index.items() if isinstance(key, int)]
+            pending = [known for known in calls if id(known) not in used
+                       and _incomplete(known['function']['arguments'])
+                       and (not call_id or not known['id']) and (not explicit or id(known) not in bound)
+                       and (not has_name or known['function']['name'] in ('', name))]
+            if len(pending) > 1:
+                raise ChatProviderResponseError("Ambiguous tool call fragment")
+            item = pending[0] if pending else None
+        last = calls_by_index.get(LAST)
         if item is None and not call_id and not explicit and (has_name or has_args):
             # With more than one call still open, only a repeated full name tells which one an
             # anonymous fragment belongs to; anything else is ambiguous and fails the round.

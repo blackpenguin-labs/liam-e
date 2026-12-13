@@ -16,7 +16,7 @@ as the API allows. A key the API rejects, or an API out of reach, logs a warning
 sources to load the settings: a required setting still fails validation by name. After a failed
 request the process stops asking for 30 seconds, so the settings classes built at startup do not each
 wait out their own timeout, then asks again. A secret listed but not readable, such as one whose
-latest version was deleted, is skipped. A key that can list the secrets but not read their values
+latest version was deleted, is skipped for a minute and then asked again. A key that can list the secrets but not read their values
 raises :class:`WorkspaceSecretsForbiddenError`, since the settings it would fill silently fall back.
 
 The bootstrap reads ``os.environ`` directly rather than ``env.mistral``, which is itself a settings
@@ -81,8 +81,9 @@ class _Workspace:
         self._api_key = api_key
         self._names: frozenset[str] | None = None
         self._values: dict[str, str] = {}
-        # Listed names whose value the API would not return, so no later settings class asks again.
-        self._unreadable: set[str] = set()
+        # Listed names whose value the API would not return, by when: not asked again for
+        # _NAMES_MAX_AGE_SECONDS, so a value restored under the same name is read without a restart.
+        self._unreadable: dict[str, float] = {}
         self._failed_at: float | None = None
         self._listed_at: float | None = None
 
@@ -126,7 +127,9 @@ class _Workspace:
     def read(self, names: Iterable[str]) -> dict[str, str]:
         """The value of each of ``names`` that the workspace holds, keyed as given."""
         names = list(names)
-        wanted = frozenset(name.lower() for name in names) - self._values.keys() - self._unreadable
+        now = time.monotonic()
+        skipped = {name for name, at in self._unreadable.items() if now - at < _NAMES_MAX_AGE_SECONDS}
+        wanted = frozenset(name.lower() for name in names) - self._values.keys() - skipped
         unread = sorted(wanted & self._known_names(wanted))
         for batch in batched(unread, _VALUES_PER_REQUEST):
             if self._paused():
@@ -157,7 +160,7 @@ class _Workspace:
             # One unreadable name fails the whole request, so halve the batch until it is isolated.
             if len(batch) == 1:
                 logger.warning("The workspace secret %s is listed but cannot be read, so it is skipped", batch[0])
-                self._unreadable.add(batch[0])
+                self._unreadable[batch[0]] = time.monotonic()
                 return {}
             middle = len(batch) // 2
             return self._read_values(batch[:middle]) | self._read_values(batch[middle:])

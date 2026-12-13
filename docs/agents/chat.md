@@ -72,9 +72,11 @@ DeepSeek's `"thinking": {"type": "disabled"}` (unset, only `api.deepseek.com` ge
 default thinking mode refuses a request with tools, HTTP 400, unless every earlier assistant message
 carries its `reasoning_content`), `template` sends `"chat_template_kwargs": {"enable_thinking": false}`
 (vLLM, SGLang or llama.cpp with a template such as Qwen3's), and `server` sends neither. History
-sends each assistant tool call directly followed by its results; a message stored between them (the
-proposal card `create_draft` saves before its result) follows the last result, because strict
-servers refuse anything in between. An
+sends each assistant tool call as one group with its results (the first unclaimed result with its
+id from the same turn context); anything stored in between (the proposal card `create_draft` saves
+before its result, rows of an overlapping turn) follows the group, because strict servers refuse
+anything in between. Empty tool arguments run as `{}` and are sent back as `"{}"`, in the follow-up
+and in replayed history (Ollama refuses an empty string). An
 HTTP error raises `ChatProviderHTTPError` with the status only, so 401, 402 and 403 still map to
 `model_access`, and 429 and 5xx to `model_unavailable`. A stream that ends without `data: [DONE]`,
 or whose last choice carries no `finish_reason`, raises `ChatProviderResponseError`: the turn ends
@@ -105,7 +107,9 @@ any other shape fails the stream. Text that arrives in the same choice as an uns
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
 repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()`: a
-known id or an explicit index names the call; only a fragment with neither continues the call matched
+known id or an explicit index names the call (an id and an index naming different calls fail the
+round); a new id or index first binds to the one open call that lacks it and has no other name (a
+name streamed before its identifiers), and several such calls fail the round. Only a fragment with neither continues the call matched
 most recently across deltas (not merely the last one created), and a new id or a new index starts a
 new call. Any argument value, `{}` included, counts as supplied; an anonymous name fragment still
 joins a call that has arguments but no name yet. While more than one call is open, an anonymous
