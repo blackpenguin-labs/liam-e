@@ -259,7 +259,7 @@ test('a model that is gone is named, the chip falls back to the default and ther
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Großmodell/ }))
   fireEvent.change(await screen.findByPlaceholderText(de.chat.placeholder), { target: { value: 'Was steht drin?' } })
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
-  expect((await screen.findByRole('alert')).textContent).toBe('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes und versuch es noch mal.')
+  expect((await screen.findByRole('alert')).textContent).toBe('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.')
   expect(screen.queryByRole('button', { name: 'Noch mal versuchen' })).toBeNull()
   expect(await screen.findByRole('button', { name: 'Standardmodell' })).toBeTruthy()
 })

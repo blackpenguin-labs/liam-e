@@ -1255,3 +1255,21 @@ def test_a_mistral_endpoint_httpx_refuses_names_no_recipient(monkeypatch):
     monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
     monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', 'https://192.0.2.999/v1')
     assert llm.model_recipient() == 'mistral:'
+
+
+# --- Review round 9 ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('calls', [{'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '{}'}}, 'x', ['x'], [None]])
+async def test_a_malformed_tool_call_container_fails_the_turn(store, server, monkeypatch, calls):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([{'choices': [{'index': 0, 'delta': {'tool_calls': calls}}]}, finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
+    assert not any(e.event == 'suggestions' for e in events) and len(server.requests) == 1
+
+
+@pytest.mark.parametrize('override', ['https://gateway.example.net/v1\n', ' https://gateway.example.net/v1', 'https://gateway.example.net/v1\t'])
+def test_a_mistral_endpoint_is_checked_unstripped(monkeypatch, override):
+    monkeypatch.setattr(llm_env, 'llm_provider', 'mistral')
+    monkeypatch.setattr(llm.mistral_env, 'mistral_base_url', override)
+    assert llm.model_recipient() == 'mistral:'

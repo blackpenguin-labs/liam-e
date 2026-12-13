@@ -4,7 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { preferenceCreate, preferenceUpdate, preferenceDelete, settingsUpdate } from '../api/generated/sdk.gen'
-import type { PreferenceOut, PreferenceCreate } from '../api/generated/types.gen'
+import type { ModelRecipientOut, PreferenceOut, PreferenceCreate } from '../api/generated/types.gen'
 import { summaryQuery } from '../api/queries'
 import { errorCode, errorSetting, unwrap } from '../api/unwrap'
 import { Button, Chip, Menu, Notice, Switch, TextField } from '../ds'
@@ -28,7 +28,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   // The recipient shown when the usage dialog opened; consent from it is consent for that one only.
   const [confirm, setConfirm] = useState<string | false>(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
   // Why the last change failed: the recipient moved, the server names no valid recipient, or a conflict.
-  const [reason, setReason] = useState<'moved' | 'unknown' | 'conflict'>('conflict')
+  const [reason, setReason] = useState<'moved' | 'unknown' | 'missing' | 'conflict'>('conflict')
   // The setting the server named for an unknown recipient: it knows the active provider, the cached
   // configuration may not.
   const [unknownSetting, setUnknownSetting] = useState('LLM_BASE_URL') // i18n-exempt
@@ -52,7 +52,10 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
 
   // A refetch that reports another recipient voids consent given for the old one: drop that draft
   // or dialog and say why, instead of saving it for the new recipient.
-  const currentRecipient = config?.recipient.id
+  // An older server (mixed-version rollout or rollback) sends no recipient: turning off still works,
+  // turning on waits for a reload.
+  const recipient: ModelRecipientOut | undefined = config?.recipient
+  const currentRecipient = recipient?.id
   useEffect(() => {
     if (!currentRecipient) return
     const staleDraft = draft?.recipient !== undefined && draft.recipient !== currentRecipient
@@ -66,7 +69,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   const shownUse = saved ? (config?.use_preferences ?? false) : (draft?.use_preferences ?? config?.use_preferences ?? false)
   const shownSuggest = saved ? (config?.suggest_preferences ?? false) : (draft?.suggest_preferences ?? config?.suggest_preferences ?? false)
 
-  const stageChange = (nextUse: boolean, nextSuggest: boolean, shown: string = config?.recipient.id ?? '') => {
+  const stageChange = (nextUse: boolean, nextSuggest: boolean, shown: string = recipient?.id ?? '') => {
     if (!config) return
     setError(false)
     const baseUse = draft?.base_use ?? config.use_preferences
@@ -81,8 +84,9 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
     }
   }
 
-  const changeImmediate = async (use: boolean, field: 'use_preferences' | 'suggest_preferences' = 'use_preferences', shown: string = config?.recipient.id ?? '') => {
+  const changeImmediate = async (use: boolean, field: 'use_preferences' | 'suggest_preferences' = 'use_preferences', shown: string = recipient?.id ?? '') => {
     if (!config || lock.current) return
+    if (use && !shown) { setReason('missing'); setError(true); return }
     lock.current = true; setBusy(true); setError(false)
     try {
       // Turning a switch on names the recipient shown; the server refuses it if that changed.
@@ -103,10 +107,16 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       // Keep a staged edit of the other switch: rebase it onto the returned version instead of
       // dropping it, so the save bar still offers it.
       const next = result.personalization
+      // Only a switch the owner changed stays staged; an unchanged one follows the server, so a
+      // carried-over value can never become an enable nobody confirmed.
       setDraft(current => {
         if (!current) return current
-        if (current.use_preferences === next.use_preferences && current.suggest_preferences === next.suggest_preferences) return undefined
-        return { ...current, base_use: next.use_preferences, base_suggest: next.suggest_preferences, version: next.version }
+        const use = current.use_preferences !== current.base_use ? current.use_preferences : next.use_preferences
+        const suggest = current.suggest_preferences !== current.base_suggest ? current.suggest_preferences : next.suggest_preferences
+        if (use === next.use_preferences && suggest === next.suggest_preferences) return undefined
+        const enabling = (use && !next.use_preferences) || (suggest && !next.suggest_preferences)
+        return { use_preferences: use, suggest_preferences: suggest, base_use: next.use_preferences, base_suggest: next.suggest_preferences,
+          version: next.version, recipient: enabling ? current.recipient : undefined }
       })
       refresh()
     } catch (cause) { failed(cause) } finally { lock.current = false; setBusy(false) }
@@ -127,7 +137,11 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       }
       if (draft.use_preferences !== draft.base_use) patch.use_preferences = draft.use_preferences
       if (draft.suggest_preferences !== draft.base_suggest) patch.suggest_preferences = draft.suggest_preferences
-      if (patch.use_preferences || patch.suggest_preferences) patch.recipient = draft.recipient ?? config.recipient.id
+      if (patch.use_preferences || patch.suggest_preferences) {
+        // Every staged enable carries the recipient the owner saw when turning it on.
+        if (!draft.recipient) { setReason(recipient ? 'moved' : 'missing'); setError(true); return }
+        patch.recipient = draft.recipient
+      }
       await unwrap(settingsUpdate({ body: { personalization: patch }, throwOnError: true }))
       setDraft(undefined)
       refresh()
@@ -158,8 +172,8 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   if (!config) return query.isPending ? <p role="status">{t.loading}</p> : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{t.error}</Notice>
   // Name the recipient the opt-ins are bound to; a switch stored for another one reads off.
   // A Mistral endpoint other than the public API is named by its origin, like any model server.
-  const to = config.recipient.origin ? t.recipientServer(config.recipient.origin)
-    : config.recipient.provider === 'mistral' && config.recipient.id === 'mistral' ? t.recipientMistral : t.recipientServerUnknown
+  const to = !recipient ? t.recipientServerUnknown : recipient.origin ? t.recipientServer(recipient.origin)
+    : recipient.provider === 'mistral' && recipient.id === 'mistral' ? t.recipientMistral : t.recipientServerUnknown
   // After a manual save the editor confirms the value and offers the usage as a notice (§9.8); the
   // list shows both choices as switches for the save bar. Turning usage on always asks first, and the
   // suggestions switch keeps its transmission note visible before it is turned on.
@@ -168,21 +182,24 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       ? <Notice tone="info" action={{ label: shownUse ? t.disable : t.enable, onClick: () => {
           if (busy) return
           if (shownUse) void changeImmediate(false)
-          else setConfirm(config.recipient.id)
+          else if (recipient) setConfirm(recipient.id)
+          else { setReason('missing'); setError(true) }
         } }}>{shownUse ? t.saved : t.savedOff}</Notice>
       : <Switch checked={shownUse} label={t.useSwitch} description={shownUse ? t.on : t.off} disabled={busy} onChange={next => {
           if (busy) return
-          if (next) setConfirm(config.recipient.id)
+          if (next && recipient) setConfirm(recipient.id)
+          else if (next) { setReason('missing'); setError(true) }
           else stageChange(false, shownSuggest)
         }} />}
     {(config.use_needs_consent || config.suggest_needs_consent) && <Notice tone="info" action={{ label: t.withdrawStale, onClick: () => { if (!busy) void withdrawStale() } }}>{
       config.use_needs_consent && config.suggest_needs_consent ? t.recipientChangedBoth(to)
         : config.use_needs_consent ? t.recipientChangedUse(to) : t.recipientChangedSuggest(to)}</Notice>}
     <Switch checked={shownSuggest} label={t.suggestionsSwitch} description={t.suggestionsExplanation(to)} disabled={busy} onChange={next => {
-      if (saved) void changeImmediate(next, 'suggest_preferences')
+      if (next && !recipient) { setReason('missing'); setError(true) }
+      else if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(unknownSetting) : t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(unknownSetting) : reason === 'missing' ? t.recipientMissing : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true, 'use_preferences', confirm)
       else { stageChange(true, shownSuggest, confirm); setConfirm(false) }

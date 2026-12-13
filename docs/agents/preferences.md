@@ -114,7 +114,11 @@ sends the `recipient.id` the browser showed; a different current recipient answe
 `preference_recipient_unknown` (its own notice, naming the `setting` the refusal reports: `LLM_BASE_URL`, or `MISTRAL_BASE_URL` for `mistral:`). A
 switch reported off because its recipient changed offers „Frühere Einwilligung widerrufen“, which
 turns the stored grant off without consenting to the new recipient, so a rollback cannot revive it;
-a staged edit of the other switch is rebased onto the returned version, not dropped, before anything is saved. Turning off needs no recipient and works
+a staged edit of the other switch is rebased onto the returned version, not dropped, while an
+unchanged switch follows the server. Every staged enable must carry the recipient captured when it
+was turned on. A settings answer without `recipient` (an older server during a rollout or rollback)
+still allows turning off; turning on asks for a reload. `MISTRAL_BASE_URL` is checked unstripped,
+as the SDK receives it, before anything is saved. Turning off needs no recipient and works
 even with a malformed URL. The browser records the recipient at the moment a switch is turned on
 (or the usage dialog opens) and sends that one; a refetch that reports another recipient drops the
 draft or dialog and says why. Rebinding preference use to another recipient revokes turns that

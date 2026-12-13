@@ -310,11 +310,14 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
         content = (content if isinstance(content, str) else "") + refusal
     calls = delta.get("tool_calls")
     tool_calls = None
+    if calls is not None and not isinstance(calls, list):
+        # Dropping a malformed container would run the round's tools with empty arguments.
+        raise ChatProviderResponseError("Unreadable tool call")
     if isinstance(calls, list):
         tool_calls = []
         for call in calls:
             if not isinstance(call, dict):
-                continue
+                raise ChatProviderResponseError("Unreadable tool call")
             function = call.get("function") if isinstance(call.get("function"), dict) else {}
             arguments = function.get("arguments")
             if arguments is not None and not isinstance(arguments, (str, dict)):

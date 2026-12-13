@@ -96,8 +96,10 @@ def model_recipient() -> str:
     because switching to plaintext changes who can read the requests.
     """
     if provider_name() != "openai_compatible":
-        override = (mistral_env.mistral_base_url or "").strip()
-        if not override:
+        # The SDK gets the setting unchanged (utils.mistral), so it is checked unchanged: a trailing
+        # newline it refuses must not pass here as a named recipient.
+        override = mistral_env.mistral_base_url or ""
+        if not override.strip():
             return "mistral"
         if any(char.isspace() or not char.isprintable() for char in override):
             # urlsplit() would drop the tab or newline the SDK refuses: name no recipient.

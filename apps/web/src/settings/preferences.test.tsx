@@ -145,6 +145,35 @@ test('withdrawing a former grant keeps a staged change of the other switch', asy
   expect(requests.filter(r => r.method === 'PATCH')[1]?.body).toEqual({ personalization: { expected_version: 2, suggest_preferences: false } })
 })
 
+test('withdrawing after a provider change never turns an unchanged switch on for the new server', async () => {
+  let moved = false
+  const B = { id: 'openai_compatible:https://other.example.test', provider: 'openai_compatible', origin: 'https://other.example.test' }
+  setup('/settings/preferences', async req => {
+    if (!moved || req.method !== 'GET' || !new URL(req.url).pathname.endsWith('/settings')) return undefined
+    return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, recipient: B, use_needs_consent: true, suggest_needs_consent: true } })
+  }, { recipient: SERVER, use_preferences: true, suggest_preferences: true })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Präferenzen verwenden' }))  // stage use off
+  moved = true
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(1))
+  // Nothing is left to save: the carried-over suggestions value followed the server instead.
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Auswahl speichern' })).toBeNull())
+  expect(requests.filter(r => r.method === 'PATCH').some(r => JSON.stringify(r.body).includes('true'))).toBe(false)
+})
+
+test('without a recipient from the server, turning off works and turning on asks for a reload', async () => {
+  setup('/settings/preferences', undefined, { recipient: undefined, use_needs_consent: false, suggest_needs_consent: false, suggest_preferences: true })
+  const suggest = await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' })
+  fireEvent.click(screen.getByRole('switch', { name: 'Präferenzen verwenden' }))
+  expect(await screen.findByText(/Lade den aktuellen Stand, bevor du etwas einschaltest/)).toBeTruthy()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Aktuelle Fassung laden' }))
+  fireEvent.click(suggest)  // turning suggestions off
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl speichern' }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: false } }))
+})
+
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
   expect(await screen.findByText('test-only')).toBeTruthy()
