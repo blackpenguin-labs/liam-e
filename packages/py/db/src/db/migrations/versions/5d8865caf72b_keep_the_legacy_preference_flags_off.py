@@ -23,7 +23,9 @@ def upgrade() -> None:
     op.execute("DROP TRIGGER IF EXISTS personalization_legacy_opt_out ON personalization_settings")
     op.execute("DROP FUNCTION IF EXISTS personalization_legacy_opt_out()")
     op.execute("DROP TRIGGER IF EXISTS personalization_legacy_writer ON personalization_settings")
-    op.execute("UPDATE chat_context SET preference_recipient = NULL WHERE preference_recipient IS NOT NULL")
+    # The earlier draft's backfill wrote the literal `mistral` for turns it could not prove; those
+    # labels become unknown. Recipients recorded by a turn itself name an origin and stay.
+    op.execute("UPDATE chat_context SET preference_recipient = NULL WHERE preference_recipient = 'mistral'")
     # The code before the recipient binding reads only the legacy flags, with whatever endpoint it is
     # configured for, so they stay false from here on and no grant shows there.
     op.execute("UPDATE personalization_settings SET use_preferences = false, suggest_preferences = false")

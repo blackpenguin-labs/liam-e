@@ -165,7 +165,10 @@ The account then continues from its Graph delta link without the check.
 **Upgrading or rolling back across the preference recipient binding.** Revisions `41d0babf1b41`,
 `38dd36890196` and `5d8865caf72b` bind preference opt-ins and turns that loaded preferences to a model
 recipient. Code from before them cannot tell recipients apart, so do not run old and new replicas
-side by side: stop (drain) every older API and worker before the new release serves chat. The
+side by side: stop (drain) every older API and worker before the new release's pre-start runs the
+migrations (and so before it serves chat). Each of these revisions takes the preference lock
+`380038` before its first table change, so a turn that is still finishing waits instead of
+deadlocking. The
 database still guards a mixed window: the legacy flags stay false, and any settings write by older
 code ends every grant. Rolling back below `41d0babf1b41` turns both opt-ins off, revokes the turns
 that loaded preferences and makes their conversations impossible to continue (their history may

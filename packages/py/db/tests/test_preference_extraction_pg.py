@@ -10,6 +10,7 @@ from db.models.chat_message import ChatMessage
 
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 ITEM = SimpleNamespace(key='answer_length', scope='global', value='Kurz')
+SERVER = 'openai_compatible:https://model.example.net'
 
 
 async def source(content='Bitte antworte künftig kurz.', role='user'):
@@ -459,13 +460,17 @@ def test_a_database_stamped_by_an_earlier_draft_reaches_the_same_state(pg_db):
             await session.commit()
         _, context, _ = await __import__('db.accessors.chat_context', fromlist=['resolve']).resolve(
             conversation_id=None, title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        _, recorded, _ = await __import__('db.accessors.chat_context', fromlist=['resolve']).resolve(
+            conversation_id=None, title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
         async with engine.get_session_maker()() as session:
             await session.execute(text("UPDATE chat_context SET preference_recipient = 'mistral', "
                                        "preference_revision_ids_json = '[\"r1\"]' WHERE id = :id"), {'id': context.id})
+            await session.execute(text("UPDATE chat_context SET preference_recipient = :server, "
+                                       "preference_revision_ids_json = '[\"r1\"]' WHERE id = :id"), {'id': recorded.id, 'server': SERVER})
             await session.commit()
-        return context.id
+        return context.id, recorded.id
 
-    context_id = asyncio.run(stamp_draft())
+    context_id, origin_id = asyncio.run(stamp_draft())
     asyncio.run(engine.dispose_engine())
     command.upgrade(config, 'heads')
 
@@ -476,7 +481,62 @@ def test_a_database_stamped_by_an_earlier_draft_reaches_the_same_state(pg_db):
             assert triggers == {'personalization_legacy_writer'}
             flags = (await session.execute(text('SELECT use_preferences, suggest_preferences FROM personalization_settings'))).one()
             assert tuple(flags) == (False, False)
-            label = (await session.execute(text('SELECT preference_recipient FROM chat_context WHERE id = :id'), {'id': context_id})).scalar_one()
-            assert label is None
+            labels = dict((await session.execute(text('SELECT id, preference_recipient FROM chat_context'))).all())
+            # The ambiguous `mistral` label becomes unknown; a recipient a turn recorded itself stays.
+            assert labels[context_id] is None and labels[origin_id] == SERVER
     asyncio.run(verify())
     asyncio.run(engine.dispose_engine())
+
+
+def test_a_rollback_to_the_opt_in_binding_cannot_continue_preference_history(pg_db):
+    """Stopping exactly at 41d0babf1b41 drops the per-turn recipient: those conversations must not
+    be continued by code that would replay them to any recipient."""
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from db import engine
+    from db.accessors import chat_context
+
+    async def seed():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        _, used, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                account_id=None, app_prompt_version='test', preference_recipient=SERVER)
+        _, plain, _ = await chat_context.resolve(conversation_id=None, title='Test', model=None, revision_id=None,
+                                                 account_id=None, app_prompt_version='test', preference_recipient=SERVER,
+                                                 without_preferences=True)
+        assert used.preference_revision_ids_json != '[]' and plain.preference_revision_ids_json == '[]'
+        return used.id, plain.id
+
+    used_id, plain_id = asyncio.run(seed())
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / 'alembic.ini'))
+    config.set_main_option('script_location', str(project / 'src/db/migrations'))
+    asyncio.run(engine.dispose_engine())
+    command.downgrade(config, '41d0babf1b41')
+
+    async def verify():
+        async with engine.get_session_maker()() as session:
+            scopes = dict((await session.execute(text('SELECT id, mail_scope_version FROM chat_context'))).all())
+            assert scopes[used_id] is None and scopes[plain_id] is not None
+    asyncio.run(verify())
+    asyncio.run(engine.dispose_engine())
+    command.upgrade(config, 'heads')
+
+
+def test_a_conversation_with_the_same_recipient_continues_after_the_upgrade(pg_db):
+    from db.accessors import chat_context
+    async def run():
+        row = await settings.settings()
+        await settings.update_settings(row.version, recipient=SERVER, use_preferences=True)
+        await preferences.create(key='answer_length', scope='*', value='Kurz')
+        common = dict(title='Test', model=None, revision_id=None, account_id=None, app_prompt_version='test')
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, preference_recipient=SERVER, **common)
+        async with get_session_maker()() as session:
+            session.add(ChatMessage(conversation_id=conversation.id, role='assistant', context_id=context.id, content='Gruß, Test'))
+            await session.commit()
+        _, again, _ = await chat_context.resolve(conversation_id=conversation.id, preference_recipient=SERVER, **common)
+        assert again.preference_recipient == SERVER
+    asyncio.run(run())

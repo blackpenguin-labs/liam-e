@@ -47,6 +47,8 @@ async def chat_turn(body: ChatTurnRequest) -> schemas.ChatTurnResponse:
                     raise refuse(404, event.code, 'Dieser Termin ist für den Chat nicht mehr verfügbar.')
                 if event.code == 'context_revoked':
                     raise refuse(409, 'context_revoked', 'Die Vorlage, Präferenzen oder die Auswahl von Konten, Kalendern oder Aufgaben sind nicht mehr gültig. Starte eine neue Unterhaltung.')
+                if event.code == 'conversation_recipient_change_requires_new':
+                    raise refuse(409, event.code, 'Diese Unterhaltung hat Präferenzen genutzt, die für einen anderen Modellanbieter freigegeben waren. Starte eine neue Unterhaltung; der bisherige Verlauf bleibt erhalten.')
                 if event.code == 'preferences_unavailable':
                     raise refuse(503, 'preferences_unavailable', 'Die Präferenzen konnten nicht geladen werden. Du kannst ausdrücklich ohne Präferenzen fortfahren.')
                 if event.code == 'model_access':

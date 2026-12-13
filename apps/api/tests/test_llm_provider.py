@@ -1513,3 +1513,17 @@ async def test_an_ambiguous_tool_fragment_fails_the_turn(store, server, monkeypa
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
     assert not any(e.event == 'suggestions' for e in events) and len(server.requests) == 1
+
+
+
+# --- Review round 14 -----------------------------------------------------------------------------
+
+def test_complete_calls_in_one_delta_stay_apart():
+    """A finished call without an index cannot be continued by a fragment with a new index."""
+    from mistralai.client.models import ToolCall
+    calls, by_index = [], {}
+    agent.merge_tool_call_fragments(calls, by_index, [
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}),
+        ToolCall.model_validate({'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}})])
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+    assert calls[0]['id'] == 'call_a'

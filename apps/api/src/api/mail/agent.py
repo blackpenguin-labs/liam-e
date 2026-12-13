@@ -502,8 +502,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
     A known id or an explicit index names the call, and a new id or a new index starts a new call. A
     fragment with neither continues the last call. An index counts as explicit only when the provider
     sent it: the Mistral SDK fills a missing ``index`` with 0, which ``model_fields_set`` tells apart.
-    A first explicit index without an id binds to the one call that has no index yet; with several
-    such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
+    A first explicit index without an id binds to the one call that has no index yet and whose
+    arguments are still incomplete; with several such calls it is ambiguous and fails the round (``ChatProviderResponseError``), so arguments never
     land on the wrong call."""
     for call in fragments:
         index = getattr(call, 'index', None)
@@ -517,8 +517,9 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             if item is not None and call_id and item['id'] and item['id'] != call_id:
                 item = None
             elif item is None and not call_id:
+                # Only a call without an index whose arguments are still incomplete can continue.
                 bound = [id(known) for known in calls_by_index.values()]
-                pending = [known for known in calls if id(known) not in bound]
+                pending = [known for known in calls if id(known) not in bound and _incomplete(known['function']['arguments'])]
                 if len(pending) > 1:
                     raise ChatProviderResponseError("Ambiguous tool call fragment")
                 item = pending[0] if pending else None
@@ -542,3 +543,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             args = json.dumps(args)
         if isinstance(args, str):
             item['function']['arguments'] += args
+
+
+def _incomplete(arguments: str) -> bool:
+    """Whether streamed arguments still lack the end of their JSON object."""
+    try:
+        return not isinstance(json.loads(arguments), dict)
+    except ValueError:
+        return True
