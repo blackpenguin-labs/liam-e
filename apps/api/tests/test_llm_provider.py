@@ -2530,3 +2530,33 @@ async def test_a_server_reusing_index_zero_still_streams_two_calls(store, server
         [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages', 'arguments': ''}}],
         [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]))
     assert events[-1].event == 'done' and ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+# --- Review round 34 -----------------------------------------------------------------------------
+
+async def test_arguments_without_an_index_never_stay_on_a_tool_whose_index_is_reused(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'function': {'arguments': '{"query": "invoice"}'}}],
+        [{'index': 0, 'id': 'b', 'function': {'name': 'search_messages'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def thinking_part(text):
+    return {'type': 'thinking', 'thinking': [{'type': 'text', 'text': text}]}
+
+
+async def test_mistral_thinking_parts_are_left_out_of_the_answer(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    server.answers.append([
+        {'choices': [{'index': 0, 'delta': {'content': [thinking_part('synthetic-hidden')]}}]},
+        {'choices': [{'index': 0, 'delta': {'content': [thinking_part('-reasoning'), {'type': 'text', 'text': 'Ant'}]}}]},
+        {'choices': [{'index': 0, 'delta': {'content': 'wort'}}]},
+        finish()])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort'

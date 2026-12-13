@@ -580,7 +580,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        (arguments after its end fail). A new id on it is the call's late id when it has none and no
        other call is open, or (a server reusing index 0) a new call once every call is complete and
        the holder got its id and index from one fragment and no call without either could take
-       the fragment as its late identity. If an index-only fragment gave the holder arguments, the
+       the fragment as its late identity. If a fragment without id or name gave the holder arguments, the
        new call must bring its own before the round ends (``check_merged_round``). JSON whitespace after the holder's end is
        kept.
     3. A new id without an index or arguments fails while an indexed call without an id could take
@@ -692,11 +692,13 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         used.append(id(item))
         if claimable:
             calls_by_index[('claimable', id(item))] = True
-        if explicit and has_args and not call_id and not has_name:
-            calls_by_index[('index_args', id(item))] = True
         if explicit:
             calls_by_index[index] = item
             calls_by_index[('index', id(item))] = index
+        if has_args and not call_id and not has_name and index_of(item) is not None:
+            # Arguments that reached an indexed call without its id or name (by its index, or as
+            # the only open call) could belong to a later call that reuses the index.
+            calls_by_index[('index_args', id(item))] = True
         if call_id:
             item['id'] = call_id
         # OpenAI-compatible servers may stream a name in fragments; a server that resends the whole

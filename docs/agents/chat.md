@@ -102,7 +102,7 @@ byte order mark. Tool results go out without the Mistral-only `name` field (`too
 the call). A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
 any other malformed `choices` fails the stream, and so does a choice without an object `delta`
 before the finish reason. A streamed `delta.refusal` is shown as answer text, never saved as an
-empty completed answer. `delta.content` is text, `null` or a list of `{"type": "text"}` parts (joined);
+empty completed answer. `delta.content` is text, `null` or a list of `{"type": "text"}` parts (joined; Mistral's `{"type": "thinking"}` parts are left out);
 any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
 (only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
 id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
@@ -112,7 +112,7 @@ id, an index, a name or arguments must belong to exactly one call, or the round 
 counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
 (an index naming another call fails). A known index names its holder, which must then be the only
 open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
-server reusing index 0) when the holder got its id and index from one fragment and no call without either could take it as its late identity (if an index-only fragment gave the holder arguments, the new call must bring its own before the round ends); JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
+server reusing index 0) when the holder got its id and index from one fragment and no call without either could take it as its late identity (if a fragment without id or name gave the holder arguments, the new call must bring its own before the round ends); JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
 lacks every identifier it brings (a call holding an index is reached only through it; a new id without an index or arguments fails while such a call without an id could take it), when no other call is open, or starts a new call once every call is
 complete. A fragment with neither continues the only open call or starts a new call once every call
 is complete; a name alone goes to the one call that could take it (one without a name, one with this

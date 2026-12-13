@@ -356,11 +356,13 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
         raise ChatProviderResponseError("Unreadable stream chunk")
     content = delta.get("content")
     if isinstance(content, list):
-        # Some servers send content parts; only text parts carry answer text.
-        if not all(isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-                   for part in content):
+        # Some servers send content parts; only text parts carry answer text. Mistral's reasoning
+        # models send ``thinking`` parts beside them, which are left out like ``reasoning_content``.
+        if not all(isinstance(part, dict) and (
+                (part.get("type") == "text" and isinstance(part.get("text"), str)) or part.get("type") == "thinking")
+                for part in content):
             raise ChatProviderResponseError("Unreadable stream chunk")
-        content = "".join(part["text"] for part in content)
+        content = "".join(part["text"] for part in content if part.get("type") == "text")
     elif content is not None and not isinstance(content, str):
         # Dropping it could save a partial answer as complete.
         raise ChatProviderResponseError("Unreadable stream chunk")
