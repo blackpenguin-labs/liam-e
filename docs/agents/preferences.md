@@ -111,7 +111,7 @@ preferences as off, extraction claims nothing, and `settings_get` reports that s
 sends the `recipient.id` the browser showed; a different current recipient answers 409
 `preference_recipient_changed`, and an unparsable `LLM_BASE_URL` (no named recipient) 409
 `preference_recipient_unknown` (its own notice, naming the `setting` the refusal reports: `LLM_BASE_URL`, or `MISTRAL_BASE_URL` for `mistral:`). A
-switch reported off because its recipient changed offers „Frühere Einwilligung zurücknehmen“, which
+switch reported off because its recipient changed offers „Frühere Einwilligung widerrufen“, which
 turns the stored grant off without consenting to the new recipient, so a rollback cannot revive it, before anything is saved. Turning off needs no recipient and works
 even with a malformed URL. The browser records the recipient at the moment a switch is turned on
 (or the usage dialog opens) and sends that one; a refetch that reports another recipient drops the

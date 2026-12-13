@@ -128,7 +128,7 @@ test('an invalid Mistral endpoint names MISTRAL_BASE_URL', async () => {
 
 test('a grant for a former recipient can be withdrawn without consenting to the new one', async () => {
   setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_needs_consent: true })
-  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung zurücknehmen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
   await waitFor(() => expect(requests.find(r => r.method === 'PATCH')).toBeTruthy())
   expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: false, suggest_preferences: false } })
   expect(screen.queryByRole('dialog')).toBeNull()
