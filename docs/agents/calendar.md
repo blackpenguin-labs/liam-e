@@ -87,7 +87,10 @@ sign-in locks the grant row, checks its revision, and then stops every Google so
 (`calendar_feed_sync.stop_sources` with no ref: new revision, `reconnect_required`), including
 sources bound before PR 301 to a calendar name, in the same transaction that forgets the grant; a
 stale revision stops nothing (#302, #305, #309). A new sign-in stops Google sources of every other
-identity in the transaction that stores it. Stopped sources leave chat and the sync until a manual fetch after a new sign-in. The calendar
+identity in the transaction that stores it. Removing the sign-in is refused outside the self-hosted
+profile (#311), and a calendar selection whose sign-in changed or went away while it ran stops its new
+sources and answers 409 `google_calendar_not_connected`. Every `get_event` read of a write (preflight,
+live details, reconciliation) is bound to the source's `connection_ref`, like the write itself. Stopped sources leave chat and the sync until a manual fetch after a new sign-in. The calendar
 view (`api/calendar/visibility.py`) shows a Google source only while its `connection_ref` is the
 signed-in account's; seed calendars always show. A browser write waits, like chat, until a sync has
 verified a stopped source again, and a write refused for a missing or other sign-in, also in the

@@ -198,8 +198,10 @@ async def live(occurrence_id: str) -> LiveEvent:
             timezone=row.timezone, editable=False, reason="calendar_not_writable")
     try:
         await _identity(source)
-        result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": row.external_id})
+        result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": row.external_id},
+                                         connection_ref=source.connection_ref)
         if result.kind != "event":
+            if result.reason == "reconnect_required": raise WriteError("reconnect_required")
             raise WriteError("calendar_event_gone" if result.status == 404 else "calendar_unavailable", 404 if result.status == 404 else 503)
         current_source = await _source(source.id, writable=False)
         if current_source.revision != source.revision or current_source.connection_ref != source.connection_ref:
@@ -333,7 +335,8 @@ async def execute(request: WriteRequest, *, write_id: str | None = None) -> Writ
         args = {**_arguments(request), "calendarId": source.external_id}
         if target:
             args["eventId"] = target.external_id
-            result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": target.external_id})
+            result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": target.external_id},
+                                             connection_ref=source.connection_ref)
             if result.kind != "event":
                 if result.reason == "reconnect_required": raise WriteError("reconnect_required")
                 raise WriteError("calendar_event_gone" if result.status == 404 else "calendar_unavailable")
@@ -454,7 +457,8 @@ async def check(write_id: str) -> WriteOutcome:
             # open, and so does a write that has not had time to settle at the provider.
             not_applied = not recent and datetime.now(UTC) - record.started_at >= CREATE_SETTLE
         else:
-            result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": record.target_external_id})
+            result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": record.target_external_id},
+                                             connection_ref=source.connection_ref)
             if record.operation == "delete" and result.status == 404:
                 # A 404 also answers for a calendar that was deleted or unshared: only a
                 # reachable calendar makes the missing event a completed delete.

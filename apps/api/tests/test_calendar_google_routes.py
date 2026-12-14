@@ -126,3 +126,48 @@ async def test_identity_change_during_discovery_fails(monkeypatch):
     monkeypatch.setattr(google, "live_call", call)
     with pytest.raises(google.GoogleError, match="^reconnect_required$"):
         await google.calendars()
+
+
+@pytest.mark.parametrize("current", ["google_calendar#same", "google_calendar#other", None])
+async def test_a_selection_finishing_after_a_removed_sign_in_is_stopped(monkeypatch, current):
+    """#311: sources inserted after a concurrent sign-in removal or change stop at once."""
+    from fastapi import HTTPException
+    from api.calendar import google_oauth
+    from api.routers.api.v1.calendar.connections import google as route
+    from db.accessors import calendar_feed_sync
+
+    async def discover():
+        return "google_calendar#same", [{"id": "garden@example.org", "name": "Garten", "timezone": "UTC"}]
+
+    async def connect(ref, selected, **kwargs):
+        return [CalendarSource(provider="google", connection_ref=ref, external_id="garden@example.org",
+                               name="Garten", timezone="UTC", capabilities_json='["read"]')]
+
+    async def identity():
+        if current is None:
+            raise google.GoogleError("reconnect_required")
+        return current
+
+    stopped = []
+
+    async def stop(provider, ref, *, now, code):
+        stopped.append((provider, ref, code))
+        return []
+
+    async def out(row):
+        return row
+
+    monkeypatch.setattr(route, "discover", discover)
+    monkeypatch.setattr(route, "source_out", out)
+    monkeypatch.setattr(calendar_source, "connect_google", connect)
+    monkeypatch.setattr(google_oauth, "active", lambda: True)
+    monkeypatch.setattr(google_oauth, "identity", identity)
+    monkeypatch.setattr(calendar_feed_sync, "stop_connection", stop)
+    body = route.GoogleConnectInput(calendar_ids=["garden@example.org"])
+    if current == "google_calendar#same":
+        assert len(await route.connect(body)) == 1 and stopped == []
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await route.connect(body)
+        assert refused.value.status_code == 409
+        assert stopped == [("google", "google_calendar#same", "reconnect_required")]
