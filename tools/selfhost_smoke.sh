@@ -20,7 +20,10 @@ compose=(docker compose --project-name liam-e-smoke --env-file "$env_file" -f co
 
 cleanup() {
   status=$?
-  if [ "$status" -ne 0 ]; then "${compose[@]}" logs --no-color || true; fi
+  if [ "$status" -ne 0 ]; then
+    # Print the logs without the proxy secret, even though it is synthetic.
+    "${compose[@]}" logs --no-color 2>&1 | python3 -c 'import sys; s = open(sys.argv[1]).read(); [sys.stdout.write(l.replace(s, "[redacted]")) for l in sys.stdin]' "$secrets/selfhost_proxy_secret" || true
+  fi
   if [ "${KEEP_STACK:-0}" != 1 ]; then
     "${compose[@]}" down --volumes || true
     rm -rf "$secrets"
@@ -110,9 +113,22 @@ status=$("${curl_tls[@]}" --cookie "$jar" --output /dev/null --write-out '%{http
   --data '{}' "$base/api/v1/settings/ui")
 test "$status" = 403 || { echo "expected 403 for a cross-origin write, got $status" >&2; exit 1; }
 
-echo "== no container log holds the proxy secret"
-if "${compose[@]}" logs --no-color | grep -qF "$(cat "$secrets/selfhost_proxy_secret")"; then
-  echo "the proxy secret appears in a container log" >&2; exit 1
-fi
+echo "== proxy error records hold neither the proxy secret nor query strings"
+# Stop the API so that Caddy writes a real 502 error record for a request with a query marker.
+"${compose[@]}" stop api
+status=$("${curl_tls[@]}" --cookie "$jar" --output /dev/null --write-out '%{http_code}' \
+  "$base/api/v1/mail/messages?q=smoke-query-marker")
+test "$status" = 502 || { echo "expected 502 with the API stopped, got $status" >&2; exit 1; }
+logs="$work/logs.txt"
+"${compose[@]}" logs --no-color > "$logs"
+grep -q '"status":502' "$logs" || { echo "no 502 error record in the Caddy log" >&2; exit 1; }
+for needle in smoke-query-marker "$(cat "$secrets/selfhost_proxy_secret")"; do
+  set +e; grep -qF -- "$needle" "$logs"; found=$?; set -e
+  case "$found" in
+    1) ;;
+    0) echo "a container log holds a value that must stay out of logs" >&2; exit 1 ;;
+    *) echo "could not search the container logs" >&2; exit 1 ;;
+  esac
+done
 
 echo "self-hosted smoke test passed"
