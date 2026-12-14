@@ -19,7 +19,9 @@ def outcome(value: writes.WriteOutcome, response: Response, *, created=False):
         raise HTTPException(409, detail=value.model_dump(mode="json"))
     if value.status == "failed":
         code = value.error_code or "calendar_write_rejected"
-        status = 404 if code in {"calendar_event_gone", "calendar_unavailable"} else 403 if code in {"calendar_not_writable", "calendar_write_rejected"} else 409
+        status = (404 if code in {"calendar_event_gone", "calendar_unavailable"}
+                  else 403 if code in {"calendar_not_writable", "calendar_write_rejected"}
+                  else 503 if code == "connectors_unavailable" else 409)
         raise HTTPException(status, detail=value.model_dump(mode="json"))
     response.status_code = 202 if value.status in {"unknown", "running"} else 201 if created and value.status == "done" else 200
     return value

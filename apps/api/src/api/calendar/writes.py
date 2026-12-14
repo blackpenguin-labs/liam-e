@@ -146,7 +146,14 @@ def _require_writable(source):
 
 
 async def _identity(source):
-    if await google.identity() != source.connection_ref:
+    try:
+        current = await google.identity()
+    except google.GoogleError as error:
+        if error.code == "connectors_unavailable":
+            # Nothing to connect to here (self-hosted without a Google client): not a missing calendar.
+            raise WriteError("connectors_unavailable", 503) from None
+        raise
+    if current != source.connection_ref:
         raise WriteError("reconnect_required")
 
 
@@ -326,7 +333,7 @@ async def execute(request: WriteRequest, *, write_id: str | None = None) -> Writ
             # reconciled as not applied, so sending now could contradict the stored outcome.
             return await get(identifier)
         dispatched = True
-        result = await google_write.call(f"{request.operation}_event", args)
+        result = await google_write.call(f"{request.operation}_event", args, connection_ref=source.connection_ref)
         if result.kind == "event" and (request.operation != "create" or _matches(result.event, _create_match_args(args))):
             if target and result.event["id"] != target.external_id:
                 result = google_write.ToolResult("unknown")

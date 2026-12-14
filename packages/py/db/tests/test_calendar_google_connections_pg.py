@@ -45,3 +45,28 @@ def test_idempotent_concurrent_connect_and_other_identity(pg_db):
             assert len(list((await session.execute(select(CalendarSource))).scalars())) == 3
             assert len(list((await session.execute(select(MailJob))).scalars())) == 3
     asyncio.run(run())
+
+
+def test_stopping_a_connection_fences_its_sources_and_leaves_others(pg_db):
+    async def run():
+        from db.accessors import calendar_feed_sync, calendar_source
+        from db.engine import get_session_maker
+        from db.models.calendar_sync_state import CalendarSyncState
+
+        selections = [{"id": "work@example.org", "name": "Example", "timezone": "UTC"}]
+        args = {"now": datetime.now(UTC), "interval": 5}
+        first = await calendar_source.connect_google("google_calendar#first", selections, **args)
+        other = await calendar_source.connect_google("google_calendar#second", selections, **args)
+        stopped = await calendar_feed_sync.stop_connection("google", "google_calendar#first",
+                                                          now=datetime.now(UTC), code="reconnect_required")
+        assert stopped == [first[0].id]
+        catalog = {source.id: (source, state) for source, state in await calendar_source.catalog()}
+        source, state = catalog[first[0].id]
+        assert source.revision == first[0].revision + 1
+        assert calendar_source.chat_access(source, state) == "disconnected"
+        assert state.next_attempt_at is None and state.failure_count == 3
+        assert await calendar_source.readable_ids(None) == [other[0].id]
+        assert not await calendar_feed_sync.enqueue(first[0].id, now=datetime.now(UTC), interval=5, manual=False)
+        async with get_session_maker()() as session:
+            assert (await session.get(CalendarSyncState, other[0].id)).last_error is None
+    asyncio.run(run())

@@ -67,8 +67,11 @@ then answers `google.live_call` and `google_write.call` itself, in the connector
 the Google Calendar REST API: `list_events` reads `singleEvents=true` instances, writes send
 `sendUpdates=none`, a `DELETE` answer becomes `{"id", "status": "cancelled"}` and a 410 counts as a
 missing event. A write, credential included, has one 30 s deadline: before sending it ends
-`failed`, after sending `unknown`, never retried. A listing must carry Google's collection `kind`;
-anything else is a provider error, never an empty calendar. The connection identity
+`failed`, after sending `unknown`, never retried; a 10 s connect timeout keeps an unreachable
+server "not sent", and answers over 2 MB are cut off while streaming. A write carries the
+`connection_ref` it was confirmed for and is refused under the grant lock when another account is
+signed in. A listing must carry Google's collection `kind` and an `id` on every entry; anything
+else is a provider error, never an empty calendar. The connection identity
 (`connection_ref`) is the hash of the bound OpenID subject, not the primary calendar's name, so a
 different Google account never inherits sources or proposals. Without the client settings every
 call answers `connectors_unavailable`, as before #259. Snapshots, write records, reconciliation and
@@ -77,7 +80,10 @@ OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
 `google_calendar_connection`; renewal checks the OpenID subject under the row lock, and a revoked
 grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in is local only and
 never calls Google's revoke endpoint, which would end the shared grant of the mail OAuth client. Scopes: `openid`, `calendar.calendarlist.readonly`,
-`calendar.events`. The sign-in routes are under
+`calendar.events`; a grant from before PR 301 with `calendar.readonly` still renews. Removing the
+sign-in stops all sources of that identity at once (`calendar_feed_sync.stop_connection`: new
+revision, `reconnect_required`), so they leave chat and the sync until a manual fetch after a new
+sign-in (#302). The sign-in routes are under
 `/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
 `/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the
 Google option in the web app.
