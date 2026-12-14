@@ -183,7 +183,8 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
       ALLOWED_TAGS: ['style'], ALLOWED_ATTR: [], FORCE_BODY: true,
       RETURN_DOM_FRAGMENT: true, SAFE_FOR_XML: false,
     })
-    for (const node of fragment.querySelectorAll('style')) {
+    // DOMPurify 3.5.1 types the fragment as nullable; no fragment means no stylesheets.
+    for (const node of fragment?.querySelectorAll('style') ?? []) {
       if (cssBudget <= 0 || stylesheets.length >= 32) break
       const css = (node.textContent ?? '').slice(0, cssBudget)
       stylesheets.push(css)
@@ -217,7 +218,7 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
     ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'style', 'target', 'rel', 'class', 'id'],
     ALLOW_DATA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,
-  })
+  }) ?? window.document.createDocumentFragment() // no fragment renders nothing, never the raw HTML
   let canvasBackground: RGB | null = null
   if (dark) {
     const root = clean.ownerDocument.createElement('div')
