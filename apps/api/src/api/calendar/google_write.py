@@ -34,14 +34,16 @@ def classify(text: str) -> ToolResult:
     return ToolResult("unknown")
 
 
-async def call(tool: str, arguments: dict) -> ToolResult:
+async def call(tool: str, arguments: dict, *, connection_ref: str | None = None) -> ToolResult:
+    """Call one event tool. ``connection_ref`` binds a write to the identity it was checked for;
+    the own sign-in (#259) checks it under the grant lock, the connector has no such binding."""
     if tool not in TOOLS:
         raise ValueError("calendar_tool_not_allowed")
     from api.calendar import google_oauth
 
     if google_oauth.active():
         # Self-hosted (#259): the owner's own Google sign-in, with the same result contract.
-        return await google_oauth.write(tool, arguments)
+        return await google_oauth.write(tool, arguments, connection_ref=connection_ref)
     from api.mail.connectors import ConnectorsUnavailableError, _call_tool
     try:
         # The outer deadline also bounds a slowly streaming response.

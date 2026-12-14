@@ -29,6 +29,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from db import get_session_maker
+from db.accessors import calendar_feed_sync
 from db.accessors import google_calendar_connection as store
 from env.mail import env as mail_env
 from pydantic import BaseModel
@@ -44,6 +45,8 @@ USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 API = "https://www.googleapis.com/calendar/v3"
 # Discovery needs only the calendar list; events.list and the writes are covered by calendar.events.
 READ_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+# Grants issued before PR 301 carry the broader read scope; it also covers discovery.
+LEGACY_READ_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 SCOPES = f"openid {READ_SCOPE} {EVENTS_SCOPE}"
 CALLBACK = "/api/v1/calendar/google-account/callback"
@@ -124,18 +127,24 @@ async def status() -> GoogleCalendarAccountOut:
 
 
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False, trust_env=False)
+    # A short connect timeout lets a refused or unreachable server end as "not sent" well
+    # inside the write deadline, instead of an uncertain outcome.
+    return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT, connect=10), follow_redirects=False, trust_env=False)
 
 
 async def _send(method: str, url: str, **kwargs) -> httpx.Response:
+    """Send one request and read at most ``_MAX_BODY`` bytes of its answer."""
     with _quiet_transport():
-        async with _client() as http:
-            return await http.request(method, url, **kwargs)
+        async with _client() as http, http.stream(method, url, **kwargs) as response:
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body += chunk
+                if len(body) > _MAX_BODY:
+                    raise httpx.DecodingError("response too large")
+            return httpx.Response(response.status_code, content=bytes(body), request=response.request)
 
 
 def _json(response: httpx.Response) -> Any:
-    if len(response.content) > _MAX_BODY:
-        return None
     try:
         return response.json()
     except ValueError:
@@ -165,7 +174,8 @@ async def _token(form: dict, *, previous_refresh: str | None = None) -> Grant:
         expires = datetime.now(UTC).timestamp() + seconds
     except (KeyError, TypeError, ValueError, OverflowError):
         raise GoogleError() from None
-    if scope is not None and (not isinstance(scope, str) or not {READ_SCOPE, EVENTS_SCOPE} <= set(scope.split())):
+    granted = set(scope.split()) if isinstance(scope, str) else set()
+    if scope is not None and (EVENTS_SCOPE not in granted or not granted & {READ_SCOPE, LEGACY_READ_SCOPE}):
         # Google lets the owner untick scopes on the consent screen.
         raise GoogleError("reconnect_required")
     return Grant(access, refresh, expires)
@@ -235,10 +245,15 @@ async def disconnect(revision: int) -> GoogleCalendarAccountOut:
         row = await store.get(session, lock=True)
         if row.revision != revision:
             raise StaleConnection()
+        previous = _ref(row.subject) if row.subject else None
         row.subject = row.encrypted_grant = None
         row.needs_reconnect = False
         row.revision += 1
         await session.commit()
+    if previous:
+        # Calendars of the removed sign-in leave chat and the sync at once (#302), and the new
+        # revision fences a snapshot or write still in flight.
+        await calendar_feed_sync.stop_connection("google", previous, now=datetime.now(UTC), code="reconnect_required")
     # Never revoked at Google: Google revokes the whole grant of the OAuth client, which this
     # sign-in shares with Gmail, so the owner's mail account would stop working too.
     return _out(row)
@@ -253,11 +268,14 @@ async def identity() -> str:
         await session.commit()
     if row.needs_reconnect or not row.encrypted_grant or not row.subject:
         raise GoogleError("reconnect_required")
-    digest = hashlib.sha256(("google_oauth:" + row.subject).encode()).hexdigest()[:16]
-    return f"google_calendar#{digest}"
+    return _ref(row.subject)
 
 
-async def _access(*, force_refresh: bool = False) -> str:
+def _ref(subject: str) -> str:
+    return f"google_calendar#{hashlib.sha256(('google_oauth:' + subject).encode()).hexdigest()[:16]}"
+
+
+async def _access(*, force_refresh: bool = False, expected_ref: str | None = None) -> str:
     """A live access token; renewal, its identity check and a reconnect flag are saved under the row lock."""
     if not configured():
         # Without the app's own client nothing can be connected, as with no Studio connector (#255).
@@ -265,6 +283,9 @@ async def _access(*, force_refresh: bool = False) -> str:
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         if row.needs_reconnect or not row.encrypted_grant:
+            raise GoogleError("reconnect_required")
+        if expected_ref is not None and (not row.subject or _ref(row.subject) != expected_ref):
+            # The write was confirmed for another Google account than the one signed in now.
             raise GoogleError("reconnect_required")
         try:
             grant = Grant(**_unseal(row.encrypted_grant))
@@ -351,7 +372,10 @@ async def read(tool: str, arguments: dict[str, Any]) -> dict:
     if data.get("kind") != ("calendar#calendarList" if tool == "list_calendars" else "calendar#events"):
         raise GoogleError()
     items = data.get("items", [])
-    if not isinstance(items, list):
+    # Every entry, cancellations included, needs its id: reconciliation must never read a
+    # malformed entry as an absent event.
+    if not isinstance(items, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] for item in items):
         raise GoogleError()
     page: dict[str, Any] = {"nextPageToken": data.get("nextPageToken")}
     if tool == "list_calendars":
@@ -381,7 +405,7 @@ def _body(arguments: dict, *, create: bool) -> dict:
     return body
 
 
-async def write(tool: str, arguments: dict[str, Any]) -> ToolResult:
+async def write(tool: str, arguments: dict[str, Any], *, connection_ref: str | None = None) -> ToolResult:
     """Send one event request; only a definite answer is ``event`` or ``failed``."""
     calendar = _calendar(arguments)
     event = arguments.get("eventId")
@@ -411,7 +435,7 @@ async def write(tool: str, arguments: dict[str, Any]) -> ToolResult:
             except GoogleError:
                 return ToolResult("failed", reason="unavailable")
         try:
-            token = await _access()
+            token = await _access(expected_ref=connection_ref)
         except GoogleError as error:
             # Nothing was sent, so the write certainly did not apply.
             return ToolResult("failed", reason=error.code)

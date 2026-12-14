@@ -45,8 +45,14 @@ def configured(monkeypatch, row):
     async def get(_session, *, lock=False):
         return row
 
+    async def stop_connection(provider, ref, *, now, code):
+        Session.stopped.append((provider, ref, code))
+        return []
+
+    Session.stopped = []
     monkeypatch.setattr(google_oauth, "get_session_maker", lambda: session)
     monkeypatch.setattr(google_oauth.store, "get", get)
+    monkeypatch.setattr(google_oauth.calendar_feed_sync, "stop_connection", stop_connection)
     return Session
 
 
@@ -424,3 +430,58 @@ async def test_removing_the_sign_in_stays_local_and_keeps_the_shared_mail_grant(
         out = await google_oauth.disconnect(row.revision)
     assert not google_route.called
     assert not out.connected and row.encrypted_grant is None and row.subject is None
+
+
+@respx.mock
+@pytest.mark.parametrize("items", [[{}], [{"id": ""}], ["e1"], [{"id": "e1"}, {"status": "cancelled"}]])
+async def test_entries_without_an_id_are_no_listing(row, items):
+    grant(row)
+    respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json={"kind": "calendar#events", "items": items}))
+    with pytest.raises(google.GoogleError) as error:
+        await google.live_call("list_events", {"calendarId": "c1"})
+    assert error.value.code == "provider_unavailable"
+
+
+async def test_removing_the_sign_in_stops_its_calendars(row, configured):
+    grant(row, subject="subject-1")
+    ref = await google.identity()
+    await google_oauth.disconnect(row.revision)
+    assert configured.stopped == [("google", ref, "reconnect_required")]
+    configured.stopped.clear()
+    await google_oauth.disconnect(row.revision)
+    assert configured.stopped == []
+
+
+@respx.mock
+async def test_a_write_goes_only_to_the_account_it_was_confirmed_for(row):
+    grant(row, subject="subject-1")
+    confirmed = await google.identity()
+    route = respx.post(f"{API}/calendars/c1/events").mock(return_value=httpx.Response(200, json={"id": "new"}))
+    grant(row, subject="subject-2")
+    result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"}, connection_ref=confirmed)
+    assert (result.kind, result.reason) == ("failed", "reconnect_required")
+    assert not route.called
+    grant(row, subject="subject-1")
+    result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"}, connection_ref=confirmed)
+    assert result.kind == "event"
+
+
+@respx.mock
+async def test_a_grant_with_the_earlier_read_scope_still_renews(row):
+    grant(row, expires=1)
+    token_route(scope=f"openid {google_oauth.LEGACY_READ_SCOPE} {google_oauth.EVENTS_SCOPE}")
+    respx.get(google_oauth.USERINFO).mock(return_value=httpx.Response(200, json={"sub": "subject-1"}))
+    respx.get(f"{API}/users/me/calendarList").mock(return_value=httpx.Response(200, json={"kind": "calendar#calendarList"}))
+    assert await google.live_call("list_calendars", {}) == {"calendars": [], "nextPageToken": None}
+    assert not row.needs_reconnect
+
+
+@respx.mock
+async def test_oversized_answers_are_cut_off(row, monkeypatch):
+    grant(row)
+    monkeypatch.setattr(google_oauth, "_MAX_BODY", 100)
+    respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json={"kind": "calendar#events", "items": [], "pad": "x" * 500}))
+    with pytest.raises(google.GoogleError):
+        await google.live_call("list_events", {"calendarId": "c1"})
+    respx.post(f"{API}/calendars/c1/events").mock(return_value=httpx.Response(200, json={"id": "new", "pad": "x" * 500}))
+    assert (await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})).kind == "unknown"
