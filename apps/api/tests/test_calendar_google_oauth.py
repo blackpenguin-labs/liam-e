@@ -45,14 +45,14 @@ def configured(monkeypatch, row):
     async def get(_session, *, lock=False):
         return row
 
-    async def stop_connection(provider, ref, *, now, code):
-        Session.stopped.append((provider, ref, code))
+    async def stop_sources(_session, provider, ref, *, now, code, other_than=None):
+        Session.stopped.append((provider, ref, code) if other_than is None else (provider, "other_than", other_than))
         return []
 
     Session.stopped = []
     monkeypatch.setattr(google_oauth, "get_session_maker", lambda: session)
     monkeypatch.setattr(google_oauth.store, "get", get)
-    monkeypatch.setattr(google_oauth.calendar_feed_sync, "stop_connection", stop_connection)
+    monkeypatch.setattr(google_oauth.calendar_feed_sync, "stop_sources", stop_sources)
     return Session
 
 
@@ -284,7 +284,7 @@ async def test_studio_keeps_the_connector(monkeypatch):
 
 
 @respx.mock
-async def test_sign_in_binds_one_google_account(row):
+async def test_sign_in_binds_one_google_account(row, configured):
     url, pending = await google_oauth.start(ORIGIN, 1)
     query = parse_qs(urlsplit(url).query)
     assert query["redirect_uri"] == [ORIGIN + google_oauth.CALLBACK]
@@ -300,6 +300,8 @@ async def test_sign_in_binds_one_google_account(row):
     form = parse_qs(token.calls.last.request.content.decode())
     assert form["code_verifier"] and form["redirect_uri"] == [ORIGIN + google_oauth.CALLBACK]
     assert row.subject == "subject-1" and row.revision == 3
+    # Sources of any other identity stop with the sign-in (#309).
+    assert configured.stopped == [("google", "other_than", google_oauth._ref("subject-1"))]
     assert "test-only-refresh" not in row.encrypted_grant
     status = await google_oauth.status()
     assert status.connected and not status.needs_reconnect
@@ -458,8 +460,17 @@ async def test_removing_the_sign_in_stops_its_calendars(row, configured):
     # Every Google source stops, also those bound before #301 to another identity (#305).
     assert ref and configured.stopped == [("google", None, "reconnect_required")]
     configured.stopped.clear()
+    # Removing again also stops sources an earlier removal left running (#309).
     await google_oauth.disconnect(row.revision)
-    assert configured.stopped == []
+    assert configured.stopped == [("google", None, "reconnect_required")]
+
+
+async def test_a_stale_removal_stops_nothing_and_keeps_the_grant(row, configured):
+    """#309: the revision is checked under the grant lock before any calendar is stopped."""
+    grant(row, subject="subject-1")
+    with pytest.raises(google_oauth.StaleConnection):
+        await google_oauth.disconnect(row.revision - 1)
+    assert configured.stopped == [] and row.subject == "subject-1" and row.encrypted_grant
 
 
 @respx.mock
@@ -511,3 +522,13 @@ async def test_the_bound_counts_bytes_on_the_wire_and_refuses_compressed_answers
     with pytest.raises(google.GoogleError):
         await google.live_call("list_events", {"calendarId": "c1"})
     assert route.calls.last.request.headers["accept-encoding"] == "identity"
+
+
+async def test_a_preflight_read_without_a_usable_sign_in_says_reconnect(row, monkeypatch):
+    """#309: get_event keeps reconnect_required instead of a generic unavailable."""
+    async def lost(*_args, **_kwargs):
+        raise google.GoogleError("reconnect_required")
+
+    monkeypatch.setattr(google_oauth, "_get", lost)
+    result = await google_write.call("get_event", {"calendarId": "c1", "eventId": "e1"})
+    assert (result.kind, result.reason) == ("failed", "reconnect_required")

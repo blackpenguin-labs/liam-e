@@ -250,28 +250,26 @@ async def finish(origin: str, *, code: str, state: str, pending: str) -> None:
         row.encrypted_grant = _seal(asdict(grant))
         row.needs_reconnect = False
         row.revision += 1
+        # Google sources of any other identity, such as those bound before #301 to a calendar name
+        # that an earlier removal left running, stop with this sign-in so chat never reads them (#309).
+        await calendar_feed_sync.stop_sources(session, "google", None, now=datetime.now(UTC),
+                                              code="reconnect_required", other_than=_ref(subject))
         await session.commit()
 
 
 async def disconnect(revision: int) -> GoogleCalendarAccountOut:
     """Forget the grant locally. Connected calendars stay and report a reconnect until signed in again."""
     async with get_session_maker()() as session:
-        row = await store.get(session)
-        await session.commit()
-    if row.revision != revision:
-        raise StaleConnection()
-    # Stop the calendars before the grant goes (#302, #305): should the process end in between,
-    # the sign-in is still there and removing it again finishes the job, instead of a lost grant
-    # with calendars still running. Every Google source stops, including those bound before #301
-    # to the calendar name: without a sign-in none of them can sync, and the new revision fences a
-    # snapshot or write still in flight. A stale revision below leaves them stopped, which a manual
-    # sync lifts.
-    if row.subject:
-        await calendar_feed_sync.stop_connection("google", None, now=datetime.now(UTC), code="reconnect_required")
-    async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         if row.revision != revision:
             raise StaleConnection()
+        # Removing the grant and stopping the calendars commit together (#302, #305, #309): a crash
+        # leaves either both or neither, and a stale revision stops nothing. Every Google source
+        # stops, including those bound before #301 to the calendar name and any an earlier removal
+        # left running: without a sign-in none of them can sync, and the new revision fences a
+        # snapshot or write still in flight. Grant row first, then the sources: no source-lock
+        # holder ever waits for the grant row.
+        await calendar_feed_sync.stop_sources(session, "google", None, now=datetime.now(UTC), code="reconnect_required")
         row.subject = row.encrypted_grant = None
         row.needs_reconnect = False
         row.revision += 1
@@ -453,8 +451,9 @@ async def write(tool: str, arguments: dict[str, Any], *, connection_ref: str | N
         if tool == "get_event":
             try:
                 return _result(tool, event, await _get(url, {}))
-            except GoogleError:
-                return ToolResult("failed", reason="unavailable")
+            except GoogleError as error:
+                # A lost or changed sign-in stays recognizable for the write route (#309).
+                return ToolResult("failed", reason="reconnect_required" if error.code == "reconnect_required" else "unavailable")
         try:
             token = await _access(expected_ref=connection_ref)
         except GoogleError as error:

@@ -50,9 +50,12 @@ type Props = {
   onTranscript: (text: string) => void
   submit?: SubmitRecording
   copy?: { recording: string; uploading: string; transcribed: string }
+  // False when no new recording may start, e.g. the app language is not covered by the check (#309).
+  // A capture already under way stays until it is uploaded or discarded.
+  available?: boolean
 }
 
-export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, submit = transcribe, copy }: Props) {
+export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, submit = transcribe, copy, available = true }: Props) {
   const { texts, browserLocale } = useI18n()
   const provider = useAudioCapabilities()?.provider
   const notices = copy ?? { ...texts.audio, recording: providerText(texts.audio.recording, texts.audio.recordingFor, provider) }
@@ -122,7 +125,7 @@ export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, 
   }
 
   const start = async () => {
-    if (disabled || active.current || document.hidden) return
+    if (disabled || !available || active.current || document.hidden) return
     const capture: Capture = { chunks: [], bytes: 0, sendWhenStopped: false }
     active.current = capture
     onLock(true)
@@ -200,8 +203,8 @@ export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, 
     phase === 'recording' || phase === 'uploading' ? notices[phase] : texts.audio[phase]
   return <div className="le-audio-controls">
     <span className="le-audio-status" role="status">{status}</span>
-    <IconButton size="lg" icon={action.icon} label={action.label} onClick={action.run}
-      disabled={phase === 'idle' && disabled} />
+    {(phase !== 'idle' || available) && <IconButton size="lg" icon={action.icon} label={action.label} onClick={action.run}
+      disabled={phase === 'idle' && disabled} />}
     {(phase === 'recording' || phase === 'ready') && <IconButton size="lg" icon="trash-2"
       label={texts.audio.discard} onClick={discard} />}
   </div>

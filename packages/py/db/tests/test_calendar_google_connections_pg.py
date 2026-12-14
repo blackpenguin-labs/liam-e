@@ -110,6 +110,13 @@ def test_stopping_every_source_and_scoping_the_view_to_the_signed_in_connection(
         assert await calendar_occurrence.get_visible(one.id, google_ref=None) is None
         assert (await calendar_occurrence.get_visible(one.id, google_ref="google_calendar#first")).id == one.id
 
+        async with get_session_maker()() as session:
+            others = await calendar_feed_sync.stop_sources(session, "google", None, now=datetime.now(UTC),
+                                                           code="reconnect_required", other_than="google_calendar#first")
+            await session.commit()
+        assert others == [legacy.id]
+        catalog = {source.id: (source, state) for source, state in await calendar_source.catalog()}
+        assert calendar_source.chat_access(*catalog[first.id]) != "disconnected"
         stopped = await calendar_feed_sync.stop_connection("google", None, now=datetime.now(UTC), code="reconnect_required")
         assert sorted(stopped) == sorted([first.id, legacy.id])
         catalog = {source.id: (source, state) for source, state in await calendar_source.catalog()}

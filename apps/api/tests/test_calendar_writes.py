@@ -431,3 +431,11 @@ async def test_a_write_refused_for_another_sign_in_keeps_the_reconnect_answer(st
     monkeypatch.setattr(writes.google_write, "call", AsyncMock(
         return_value=writes.google_write.ToolResult("failed", reason="reconnect_required")))
     assert (await writes.execute(request())).error_code == "reconnect_required"
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+async def test_a_lost_sign_in_in_the_preflight_keeps_the_reconnect_answer(state, monkeypatch, operation):
+    """#309: update and delete answer like create when renewal fails during the get_event preflight."""
+    monkeypatch.setattr(writes.google_write, "call", AsyncMock(
+        return_value=writes.google_write.ToolResult("failed", reason="reconnect_required")))
+    assert (await writes.execute(request(operation))).error_code == "reconnect_required"
