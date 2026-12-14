@@ -19,7 +19,7 @@ import { TaskScopeSelector } from './TaskContext'
 import { PreferenceContext } from './PreferenceContext'
 import { AudioRecorder, supportedAudioFormat } from './AudioRecorder'
 import { LiveVoice } from './LiveVoice'
-import { useAudioCapabilities } from './audio-capabilities'
+import { coversLocale, useAudioCapabilities } from './audio-capabilities'
 import { SpeechControls, useSpeechPlayback } from './SpeechPlayback'
 import { ActiveSkillBanner } from './ActiveSkillBanner'
 import { SkillFavoritesMenu } from './SkillFavoritesMenu'
@@ -34,14 +34,15 @@ type Accounts = AccountSummaryOut[]
 const NEEDS_NEW_CONVERSATION = new Set(['conversation_not_found', 'conversation_scope_change_requires_new', 'conversation_recipient_change_requires_new', 'context_unavailable', 'context_revoked', 'chat_account_not_granted', 'chat_settings_changed'])
 
 export function ChatComposer({ conversationId, contextMail, contextOccurrenceId, model, promptRevisionId, onPromptRevisionChange, onSend, autoFocus, onRecordingStart, onVoiceActiveChange }: { conversationId?: string; contextMail?: ComposerMail; contextOccurrenceId?: string; model?: string; promptRevisionId?: string | null; onPromptRevisionChange?: (id: string | null) => void; onSend?: () => void; autoFocus?: boolean; onRecordingStart?: () => void; onVoiceActiveChange?: (active: boolean) => void }) {
-  const { texts } = useI18n()
+  const { texts, locale } = useI18n()
   const navigate = useNavigate()
   const { state, send, stop, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked } = useChatSession()
   const contextMessageId = contextMail?.id
   const { scope, ready, saved } = useConversationScope(conversationId, contextMail)
   const tasks = useTaskScope(conversationId, contextMessageId)
   const stt = useAudioCapabilities()?.stt
-  const format = supportedAudioFormat(stt)
+  // The server refuses a language the device check did not cover, so the microphone is not offered for it.
+  const format = coversLocale(stt, locale) ? supportedAudioFormat(stt) : undefined
   const stopLiveVoice = useRef<(() => void) | null>(null)
   const registerVoiceStop = useCallback((stop: (() => void) | null) => { stopLiveVoice.current = stop }, [])
   const lockDraft = useCallback((locked: boolean) => {
@@ -361,7 +362,7 @@ export function turnOrder(messages: ChatMessageOut[]): ChatMessageOut[] {
 }
 
 export function Conversation({ conversationId }: { conversationId: string }) {
-  const { texts } = useI18n()
+  const { texts, locale } = useI18n()
   const history = useQuery(historyQuery(conversationId))
   const mailSummary = useQuery(summaryQuery(true))
   const summary = mailSummary.isSuccess ? mailSummary.data : undefined
@@ -411,7 +412,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     }
     return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} />
   }
-  const speechEnabled = grantVersion != null && !oldGrant && tts?.status === 'available' && tts.formats.includes('audio/mpeg') &&
+  const speechEnabled = grantVersion != null && !oldGrant && tts?.status === 'available' && tts.formats.includes('audio/mpeg') && coversLocale(tts, locale) &&
     typeof Audio !== 'undefined' && typeof URL.createObjectURL === 'function'
   const speech = useSpeechPlayback(conversationId, speechEnabled, audioDraftLocked)
   const ordered = turnOrder(messages)

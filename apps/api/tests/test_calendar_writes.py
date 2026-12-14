@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -399,3 +400,34 @@ async def test_logs_contain_no_titles(state, caplog):
     state.mode = "timeout"
     await writes.execute(request(title="Synthetic private title"))
     assert "Synthetic private title" not in caplog.text
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_selfhosted_write_waits_for_a_verified_sync_after_sign_in(state, monkeypatch, blocked):
+    """#305: same account signed in again, but the stopped source is not yet verified: nothing is sent."""
+    from db.accessors import calendar_source
+    from env.deployment import env as deployment_env
+    monkeypatch.setattr(deployment_env, "deployment_profile", "selfhosted")
+    monkeypatch.setattr(writes.google, "identity", AsyncMock(return_value=state.source.connection_ref))
+    sync = SimpleNamespace(access_blocked=blocked, last_error="reconnect_required" if blocked else None)
+    monkeypatch.setattr(calendar_source, "catalog", AsyncMock(return_value=[(state.source, sync)]))
+    monkeypatch.setattr(writes.google_write, "call", AsyncMock(return_value=writes.google_write.ToolResult("event", event=state.event)))
+    result = await writes.execute(request())
+    if blocked:
+        assert result.error_code == "reconnect_required"
+        writes.google_write.call.assert_not_awaited()
+    else:
+        writes.google_write.call.assert_awaited()
+
+
+async def test_a_missing_sign_in_keeps_the_reconnect_answer(state, monkeypatch):
+    """#305: a removed or revoked sign-in is a reconnect, not a missing calendar."""
+    monkeypatch.setattr(writes.google, "identity", AsyncMock(side_effect=writes.google.GoogleError("reconnect_required")))
+    assert (await writes.execute(request())).error_code == "reconnect_required"
+
+
+async def test_a_write_refused_for_another_sign_in_keeps_the_reconnect_answer(state, monkeypatch):
+    """#305: the provider refused before sending because another account is signed in."""
+    monkeypatch.setattr(writes.google_write, "call", AsyncMock(
+        return_value=writes.google_write.ToolResult("failed", reason="reconnect_required")))
+    assert (await writes.execute(request())).error_code == "reconnect_required"

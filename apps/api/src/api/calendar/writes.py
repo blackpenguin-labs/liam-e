@@ -22,6 +22,7 @@ from db.models.calendar_write import CalendarWrite
 
 from api.calendar import google, google_write
 from api.calendar.seed_ids import SEED_CALENDAR_IDS
+from api.owner_access import selfhosted
 from api.mail.sync_types import html_to_text
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,20 @@ async def _identity(source):
             raise WriteError("connectors_unavailable", 503) from None
         raise
     if current != source.connection_ref:
+        raise WriteError("reconnect_required")
+
+
+async def _not_stopped(source):
+    """Self-hosted, a write waits like chat for a verified sync after a removed sign-in (#305).
+
+    Signing in again with the same account restores the identity at once, but the sources stay
+    blocked until a sync has checked them; a browser write must not get ahead of that. Studio keeps
+    its earlier behaviour, where a blocked source can still be written from the browser.
+    """
+    if not selfhosted():
+        return
+    entries = await calendar_source.catalog(ids=[source.id])
+    if not entries or calendar_source.chat_access(*entries[0]) == "disconnected":
         raise WriteError("reconnect_required")
 
 
@@ -311,6 +326,7 @@ async def execute(request: WriteRequest, *, write_id: str | None = None) -> Writ
     dispatched = False
     try:
         await _identity(source)
+        await _not_stopped(source)
         current_source = await _source(source.id)
         if current_source.revision != source.revision or current_source.connection_ref != source.connection_ref:
             raise WriteError("calendar_unavailable")
@@ -342,10 +358,13 @@ async def execute(request: WriteRequest, *, write_id: str | None = None) -> Writ
         if result.kind == "failed":
             code = "calendar_write_rejected"
             if result.status == 404: code = "calendar_unavailable" if request.operation == "create" else "calendar_event_gone"
+            # Nothing was sent because the sign-in changed or is gone: keep the reconnect answer (#305).
+            if result.reason == "reconnect_required": code = "reconnect_required"
             return _out(await calendar_write.finish(identifier, status="failed", error_code=code))
     except (WriteError, google.GoogleError) as error:
         if not dispatched:
-            code = error.code if isinstance(error, WriteError) else "calendar_unavailable"
+            code = error.code if isinstance(error, WriteError) else (
+                "reconnect_required" if error.code == "reconnect_required" else "calendar_unavailable")
             return _out(await calendar_write.finish(identifier, status="failed", error_code=code))
     except Exception as error:
         # Class name only: transport/provider exceptions may contain private values.

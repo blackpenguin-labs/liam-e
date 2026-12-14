@@ -355,7 +355,9 @@ def test_device_check_passes_against_an_openai_compatible_speech_server(owner, m
     stt, tts = "Systran/faster-whisper-small", "speaches-ai/Kokoro-82M-v1.0-ONNX"
     monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
     monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/v1")
+    # Both voices explicitly, so a local AUDIO_TTS_VOICE_EN cannot change which languages are checked (#307).
     monkeypatch.setattr(server_env, "audio_tts_voice_de", "de_voice")
+    monkeypatch.setattr(server_env, "audio_tts_voice_en", "en_voice")
     monkeypatch.setattr(env, "audio_stt_model", stt)
     monkeypatch.setattr(env, "audio_tts_model", tts)
     monkeypatch.setattr(device_route, "check_recording", lambda kind, file: {"status": "accepted", "probe": kind})
@@ -370,7 +372,8 @@ def test_device_check_passes_against_an_openai_compatible_speech_server(owner, m
     body = response.json()
     assert (body["stt"]["outcome"], body["stt"]["model"], body["stt"]["matches_sample"]) == ("passed", stt, True)
     assert (body["tts"]["outcome"], body["tts"]["model"]) == ("passed", tts)
-    assert json.loads(speech.calls.last.request.content)["voice"] == "de_voice"
+    assert [json.loads(call.request.content)["voice"] for call in speech.calls] == ["de_voice", "en_voice"]
+    assert audio_store.row.tts_probe["locales"] == ["de", "en"]
     assert audio_store.row.stt_probe["model"] == stt and audio_store.row.stt_probe["outcome"] == "passed"
     assert audio_store.row.tts_probe["model"] == tts and audio_store.row.tts_probe["outcome"] == "passed"
     capabilities = owner.get("/api/v1/audio/capabilities").json()

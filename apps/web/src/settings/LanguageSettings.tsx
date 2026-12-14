@@ -160,14 +160,14 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
     }
   }
 
-  async function preview(language: 'de' | 'en', selected: string | null) {
+  async function preview(language: 'de' | 'en', voice: string) {
     setPreviewBusy(true); setPreviewError(false)
     const controller = new AbortController()
     previewRequest.current = controller
     try {
       playing.current?.pause()
       if (audioUrl.current) URL.revokeObjectURL(audioUrl.current)
-      const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice: selected ?? voices.data?.defaults?.[language] ?? '' }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
+      const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
       if (controller.signal.aborted) return
       audioUrl.current = URL.createObjectURL(audio)
       playing.current = new Audio(audioUrl.current)
@@ -231,6 +231,8 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
         const item = voices.data?.voices.find(voice => voice.id === selected)
         const defaultId = voices.data?.defaults?.[language] ?? ''
         const defaultVoice = voices.data?.voices.find(voice => voice.id === defaultId)
+        // Like reading aloud, a saved voice that left the catalogue falls back to the default (#307).
+        const previewVoice = item?.id ?? defaultId
         const defaultLabel = defaultVoice ? `${defaultVoice.name} (${texts.voiceSelection.default})` : texts.voiceSelection.default
         const ordered = [...(voices.data?.voices ?? [])].sort((a, b) => (a.languages[0] ?? '').localeCompare(b.languages[0] ?? '') || a.name.localeCompare(b.name))
         const grouped = new Map<string, typeof ordered>()
@@ -255,7 +257,7 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
           <p>{texts.voiceSelection.languages[language]}</p>
           <Menu trigger={props => <Chip {...props} quiet disabled={busy} aria-label={texts.voiceSelection.languages[language]}><span>{selected ? item?.name ?? selected : defaultLabel}</span><Icon name="chevron-down" size="sm" /></Chip>}
             groups={groups} />
-          <Button variant="secondary" disabled={previewBusy || !voices.data?.verified || !(selected || defaultId)} onClick={() => { void preview(language, selected) }}>{texts.voiceSelection.preview}</Button>
+          <Button variant="secondary" disabled={previewBusy || !voices.data?.verified || !previewVoice} onClick={() => { void preview(language, previewVoice) }}>{texts.voiceSelection.preview}</Button>
           {selected && voices.data?.verified && !item && <p>{texts.voiceSelection.unavailable}</p>}
           {item && item.languages.length > 0 && !item.languages.some(value => value.toLowerCase().startsWith(language)) && <p>{texts.voiceSelection.mismatch}</p>}
         </div>

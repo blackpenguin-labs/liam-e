@@ -72,6 +72,7 @@ def test_audio_capabilities_default_to_switched_off_without_provider_traffic(
             "formats": [],
             "app_limits": STT_LIMITS,
             "checked_at": None,
+            "locales": None,
         },
         "tts": {
             "status": "unavailable",
@@ -81,6 +82,7 @@ def test_audio_capabilities_default_to_switched_off_without_provider_traffic(
             "formats": [],
             "app_limits": None,
             "checked_at": None,
+            "locales": None,
         },
     }
 
@@ -93,11 +95,11 @@ def test_switched_on_with_passed_checks_is_available(owner_client: TestClient, m
     assert body["stt"] | {"app_limits": None} == {
         "status": "available", "reason": None, "model": "voxtral-mini-transcribe-3",
         "resolved_model": "voxtral-mini-transcribe-3-test", "checked_at": CHECKED_AT,
-        "formats": ["audio/webm;codecs=opus"], "app_limits": None,
+        "formats": ["audio/webm;codecs=opus"], "app_limits": None, "locales": None,
     }
     assert body["tts"] == {
         "status": "available", "reason": None, "model": "voxtral-mini-tts-3-0", "resolved_model": None,
-        "checked_at": CHECKED_AT, "formats": ["audio/mpeg"], "app_limits": TTS_LIMITS,
+        "checked_at": CHECKED_AT, "formats": ["audio/mpeg"], "app_limits": TTS_LIMITS, "locales": None,
     }
 
 
@@ -226,3 +228,13 @@ def test_unreadable_switches_fail_closed(owner_client: TestClient, models, audio
 
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "audio_unavailable"
+
+
+def test_available_capabilities_name_the_languages_their_checks_covered(owner_client: TestClient, models, audio_store) -> None:
+    """#307: an English-only recognizer stays available, but only for English, so the composer can hide it."""
+    audio_store.passed(stt_probe=stt_probe(locales=["en"]), tts_probe=tts_probe(locales=["de", "en"]))
+
+    body = owner_client.get(PATH).json()
+
+    assert (body["stt"]["status"], body["stt"]["locales"]) == ("available", ["en"])
+    assert (body["tts"]["status"], body["tts"]["locales"]) == ("available", ["de", "en"])

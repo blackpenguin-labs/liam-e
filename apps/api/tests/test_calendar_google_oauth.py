@@ -407,12 +407,21 @@ async def test_a_write_keeps_its_overall_deadline(row, monkeypatch):
     grant(row)
     monkeypatch.setattr(google_oauth, "_WRITE_DEADLINE", 0.05)
 
-    async def slow_send(*_args, **_kwargs):
+    async def slow_send(*_args, on_sending=None, **_kwargs):
+        on_sending()
         await asyncio.sleep(1)
 
     monkeypatch.setattr(google_oauth, "_send", slow_send)
     result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})
     assert result.kind == "unknown"
+
+    async def slow_connect(*_args, on_sending=None, **_kwargs):
+        # The deadline ends while the connection is still being set up: nothing went out (#305).
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(google_oauth, "_send", slow_connect)
+    result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})
+    assert (result.kind, result.reason) == ("failed", "timeout")
 
     async def slow_access(**_kwargs):
         await asyncio.sleep(1)
@@ -446,7 +455,8 @@ async def test_removing_the_sign_in_stops_its_calendars(row, configured):
     grant(row, subject="subject-1")
     ref = await google.identity()
     await google_oauth.disconnect(row.revision)
-    assert configured.stopped == [("google", ref, "reconnect_required")]
+    # Every Google source stops, also those bound before #301 to another identity (#305).
+    assert ref and configured.stopped == [("google", None, "reconnect_required")]
     configured.stopped.clear()
     await google_oauth.disconnect(row.revision)
     assert configured.stopped == []
@@ -485,3 +495,19 @@ async def test_oversized_answers_are_cut_off(row, monkeypatch):
         await google.live_call("list_events", {"calendarId": "c1"})
     respx.post(f"{API}/calendars/c1/events").mock(return_value=httpx.Response(200, json={"id": "new", "pad": "x" * 500}))
     assert (await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})).kind == "unknown"
+
+
+@respx.mock
+async def test_the_bound_counts_bytes_on_the_wire_and_refuses_compressed_answers(row, monkeypatch):
+    """#305: a small gzip body must not expand past the bound in memory; the answer is requested uncompressed."""
+    import gzip
+
+    grant(row)
+    monkeypatch.setattr(google_oauth, "_MAX_BODY", 1_000)
+    packed = gzip.compress(json.dumps({"kind": "calendar#events", "items": [], "pad": "x" * 50_000}).encode())
+    assert len(packed) < 1_000
+    route = respx.get(url__startswith=API).mock(return_value=httpx.Response(
+        200, content=packed, headers={"Content-Encoding": "gzip", "Content-Type": "application/json"}))
+    with pytest.raises(google.GoogleError):
+        await google.live_call("list_events", {"calendarId": "c1"})
+    assert route.calls.last.request.headers["accept-encoding"] == "identity"

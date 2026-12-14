@@ -10,3 +10,8 @@ export function useAudioCapabilities() {
     staleTime: 60_000,
   }).data
 }
+
+/** Whether an available capability's passed check covers ``locale``; none listed means every language (#307). */
+export function coversLocale(capability: { locales?: ReadonlyArray<string> | null } | undefined, locale: string): boolean {
+  return !capability?.locales || capability.locales.includes(locale)
+}

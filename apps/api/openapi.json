@@ -8330,6 +8330,24 @@
             "title": "Formats",
             "type": "array"
           },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
+          },
           "model": {
             "anyOf": [
               {
@@ -9502,6 +9520,24 @@
             },
             "title": "Formats",
             "type": "array"
+          },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
           },
           "model": {
             "anyOf": [

@@ -4675,6 +4675,10 @@ export type SpeechCapabilityOut = {
      */
     formats: Array<'audio/mpeg'>;
     /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
+    /**
      * Model
      */
     model: string | null;
@@ -5273,6 +5277,10 @@ export type TranscriptionCapabilityOut = {
      * Formats
      */
     formats: Array<'audio/webm;codecs=opus' | 'audio/mp4;codecs=mp4a.40.2'>;
+    /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
     /**
      * Model
      */

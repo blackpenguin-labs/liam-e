@@ -1126,3 +1126,21 @@ test('a persisted voice reply displays its authorized mail reference in history'
   fireEvent.click(screen.getByRole('button', { name: 'Mail öffnen' }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/mail/voice-mail'))
 })
+
+test.each([[['de'], true], [['en'], false], [null, true]] as const)('read-aloud is offered in German only when the speech check covered it (%p)', async (locales, offered) => {
+  const previousAudio = Object.getOwnPropertyDescriptor(globalThis, 'Audio')
+  Object.defineProperty(globalThis, 'Audio', { value: class extends EventTarget {}, configurable: true })
+  try {
+    spyOn(sdk, 'audioCapabilitiesGet').mockResolvedValue({ data: { tts: { status: 'available', formats: ['audio/mpeg'], locales } } } as never)
+    const { client } = setup('/chat/c')
+    await screen.findByPlaceholderText(de.chat.placeholder)
+    act(() => { client.setQueryData(['history', 'c'], [historyRow('answer', 'assistant')]) })
+    await screen.findByText('Antwort answer')
+    await waitFor(() => expect(client.getQueryData(['audio', 'capabilities'])).toBeTruthy())
+    if (offered) await screen.findByRole('button', { name: de.audio.speech })
+    else expect(screen.queryByRole('button', { name: de.audio.speech })).toBeNull()
+  } finally {
+    if (previousAudio) Object.defineProperty(globalThis, 'Audio', previousAudio)
+    else Reflect.deleteProperty(globalThis, 'Audio')
+  }
+})
