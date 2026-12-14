@@ -261,3 +261,11 @@ test('voice catalogue notice appears only after an unsuccessful load', async () 
   await act(async () => { resolve({ data: { verified: false, voices: [] } }) })
   expect(await screen.findByText('Stimmenliste derzeit nicht verfügbar.')).toBeTruthy()
 })
+
+test('the preview stays off for a language without a selected voice or a server default', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'af_example', name: 'Example', languages: ['en'] }], defaults: { de: '', en: 'af_example' } } } as never)
+  open(undefined, ['voice'])
+  await screen.findByRole('heading', { name: 'Stimmen' })
+  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Probe anhören' }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
+})

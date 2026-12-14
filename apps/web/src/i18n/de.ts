@@ -516,6 +516,10 @@ export const de = {
   audioSettings: {
     title: 'Audio',
     description: 'Hier schaltest du ein, was liam-e mit Sprache tun darf. Aufnahmen und vorgelesene Antworten gehen an den Sprachdienst (Mistral oder, selbst gehostet, deinen eigenen Sprachserver), und jede Nutzung kann etwas kosten. Ausschalten wirkt sofort für neue Anfragen.',
+    descriptionFor: {
+      mistral: 'Hier schaltest du ein, was liam-e mit Sprache tun darf. Aufnahmen und vorgelesene Antworten gehen an Mistral, und jede Nutzung kann etwas kosten. Ausschalten wirkt sofort für neue Anfragen.',
+      openai_compatible: 'Hier schaltest du ein, was liam-e mit Sprache tun darf. Aufnahmen und vorgelesene Antworten gehen an deinen eigenen Sprachserver. Ausschalten wirkt sofort für neue Anfragen.',
+    },
     loading: 'Audio-Einstellungen werden geladen …',
     voiceMode: { label: 'Sprachmodus', description: 'Sprich im Chat mit liam-e. Das Mikrofon läuft nur, solange du den Sprachmodus gestartet hast.' },
     dictation: { label: 'Diktieren', description: 'Nimm Sprache auf und übernimm sie als Text ins Eingabefeld.' },
@@ -625,6 +629,10 @@ export const de = {
     stopAndUpload: 'Beenden und übertragen', upload: 'Aufnahme übertragen', discard: 'Aufnahme verwerfen',
     permission: 'Mikrofon freigeben …',
     recording: 'Aufnahme läuft. Beim Übertragen geht sie an den Sprachdienst (Mistral oder, selbst gehostet, deinen eigenen Sprachserver).',
+    recordingFor: {
+      mistral: 'Aufnahme läuft. Beim Übertragen geht sie an Mistral.',
+      openai_compatible: 'Aufnahme läuft. Beim Übertragen geht sie an deinen eigenen Sprachserver.',
+    },
     ready: 'Aufnahme beendet. Du kannst sie übertragen oder verwerfen.',
     uploading: 'Sprache wird in Text umgewandelt …',
     transcribed: 'Text eingefügt. Du kannst ihn bearbeiten und senden.',
@@ -661,6 +669,10 @@ export const de = {
       uploadUnclear: 'Kein eindeutiges Ergebnis. Prüf, ob du in deinem eigenen Browser angemeldet bist, und versuch es noch einmal.',
       inference: 'Modellprobe',
       inferenceIntro: 'Schickt die mitgelieferte synthetische Aufnahme an die Spracherkennung und den Beispielsatz an die Sprachausgabe des Sprachdiensts (Mistral oder, selbst gehostet, deines eigenen Sprachservers), mit dem Zugang der App. Jeder Lauf kann etwas kosten. liam-e speichert nur das Ergebnis je Modell, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten.',
+      inferenceIntroFor: {
+        mistral: 'Schickt die mitgelieferte synthetische Aufnahme an die Spracherkennung und den Beispielsatz an die Sprachausgabe von Mistral, mit dem Zugang der App. Jeder Lauf kann etwas kosten. liam-e speichert nur das Ergebnis je Modell, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten.',
+        openai_compatible: 'Schickt mitgelieferte synthetische Aufnahmen auf Deutsch und Englisch an die Spracherkennung und Beispielsätze an die Sprachausgabe deines eigenen Sprachservers. liam-e speichert nur das Ergebnis je Modell und Sprache, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten, für die Sprachen, die sie bestanden haben.',
+      },
       inferenceRun: 'Modellprobe starten',
       inferenceRunning: 'Modellprobe läuft …',
       checkedAt: (time: string) => `Geprüft am ${time}.`,

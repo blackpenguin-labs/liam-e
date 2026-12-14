@@ -31,7 +31,7 @@ from pydantic import (
 
 from api.audio.containers import MAX_BYTES, MAX_SECONDS
 from api.audio.errors import audio_error
-from api.audio.server import MODEL_PATTERN, fingerprint, valid_model
+from api.audio.server import MODEL_PATTERN, AudioProviderName, fingerprint, provider_name, valid_model
 
 AudioModelId = Annotated[str, StringConstraints(pattern=MODEL_PATTERN)]
 # A fixed refusal or outcome code, never provider text.
@@ -81,6 +81,9 @@ class _StoredProbe(BaseModel):
     # The speech server it ran against (:func:`api.audio.server.fingerprint`); none means Mistral,
     # which is where every probe stored before #296 ran.
     server: Annotated[str, StringConstraints(max_length=300)] | None = None
+    # The app languages the check passed for (#298); none means every language, which is how
+    # Mistral probes and every probe stored before #298 count.
+    locales: tuple[Literal["de", "en"], ...] | None = Field(default=None, max_length=2)
 
 
 class TranscriptionProbe(_StoredProbe):
@@ -131,6 +134,8 @@ class ProbeOut(BaseModel):
     resolved_model: str | None = None
     checked_at: AwareDatetime | None = None
     code: str | None = None
+    # The app languages a passed check covers; none means every language.
+    locales: tuple[Literal["de", "en"], ...] | None = None
 
 
 class UploadLimitOut(BaseModel):
@@ -161,6 +166,8 @@ class SpeechCapabilityOut(_CapabilityState):
 
 
 class AudioCapabilitiesOut(BaseModel):
+    # The speech service recordings and texts go to, so notices can name exactly that one (#298).
+    provider: AudioProviderName
     stt: TranscriptionCapabilityOut
     tts: SpeechCapabilityOut
 
@@ -184,7 +191,7 @@ def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple
         return ProbeOut(status="not_run", model=configured), None
     details = {
         "model": configured, "probed_model": stored.model, "resolved_model": stored.resolved_model,
-        "checked_at": stored.checked_at, "code": stored.code,
+        "checked_at": stored.checked_at, "code": stored.code, "locales": stored.locales,
     }
     if stored.model != configured:
         return ProbeOut(status="model_changed", **details), None
@@ -209,6 +216,11 @@ def upload_limit(row: AudioSettings) -> UploadLimitOut:
         return UploadLimitOut(status="not_run", max_upload_bytes=MAX_BYTES)
     status = "passed" if stored.app_limits == TRANSCRIPTION_APP_LIMITS else "limits_changed"
     return UploadLimitOut(status=status, max_upload_bytes=MAX_BYTES, checked_at=stored.checked_at)
+
+
+def covers(probe: _StoredProbe, locale: str) -> bool:
+    """Whether a passed check counts for ``locale``; a check without languages counts for all."""
+    return probe.locales is None or locale in probe.locales
 
 
 def dictation_ready(row: AudioSettings) -> bool:
@@ -245,6 +257,7 @@ def capabilities_from(row: AudioSettings) -> AudioCapabilitiesOut:
     stt_state = _capability(row.dictation, stt_probe, stt, upload=upload_limit(row))
     tts_state = _capability(row.read_aloud, tts_probe, tts)
     return AudioCapabilitiesOut(
+        provider=provider_name(),
         stt=TranscriptionCapabilityOut(
             **stt_state,
             formats=stt.formats if stt and stt_state["status"] == "available" else (),

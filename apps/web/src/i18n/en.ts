@@ -526,6 +526,10 @@ export const en = {
   audioSettings: {
     title: 'Audio',
     description: 'Choose what liam-e may do with speech. Recordings and replies read aloud go to the speech service (Mistral, or your own speech server when self-hosted), and every use may cost a little. Turning something off applies at once to new requests.',
+    descriptionFor: {
+      mistral: 'Choose what liam-e may do with speech. Recordings and replies read aloud go to Mistral, and every use may cost a little. Turning something off applies at once to new requests.',
+      openai_compatible: 'Choose what liam-e may do with speech. Recordings and replies read aloud go to your own speech server. Turning something off applies at once to new requests.',
+    },
     loading: 'Loading audio settings …',
     voiceMode: { label: 'Voice mode', description: 'Talk with liam-e in the chat. The microphone runs only while you have voice mode started.' },
     dictation: { label: 'Dictation', description: 'Record speech and put it into the message field as text.' },
@@ -635,6 +639,10 @@ export const en = {
     stopAndUpload: 'Stop and upload', upload: 'Upload recording', discard: 'Discard recording',
     permission: 'Waiting for microphone permission …',
     recording: 'Recording. Uploading sends the recording to the speech service (Mistral, or your own speech server when self-hosted).',
+    recordingFor: {
+      mistral: 'Recording. Uploading sends the recording to Mistral.',
+      openai_compatible: 'Recording. Uploading sends the recording to your own speech server.',
+    },
     ready: 'Recording ended. You can upload or discard it.',
     uploading: 'Transcribing the recording …',
     transcribed: 'Text added. You can edit it before sending.',
@@ -671,6 +679,10 @@ export const en = {
       uploadUnclear: 'No clear result. Check that you’re signed in in your own browser, then try again.',
       inference: 'Model check',
       inferenceIntro: 'Sends the bundled synthetic recording to speech recognition and the sample sentence to speech synthesis at the speech service (Mistral, or your own speech server when self-hosted), using the app’s credential. Each run may cost a little. liam-e stores only the result per model, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings.',
+      inferenceIntroFor: {
+        mistral: 'Sends the bundled synthetic recording to speech recognition and the sample sentence to speech synthesis at Mistral, using the app’s credential. Each run may cost a little. liam-e stores only the result per model, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings.',
+        openai_compatible: 'Sends bundled synthetic recordings in German and English to speech recognition and sample sentences to speech synthesis on your own speech server. liam-e stores only the result per model and language, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings, for the languages that passed.',
+      },
       inferenceRun: 'Run the model check',
       inferenceRunning: 'Running the model check …',
       checkedAt: time => `Checked ${time}.`,

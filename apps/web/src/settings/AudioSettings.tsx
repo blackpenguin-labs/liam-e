@@ -7,6 +7,8 @@ import { Button, Notice, Switch, Tooltip } from '../ds'
 import { formatStamp } from '../i18n/format'
 import { useI18n } from '../i18n/I18n'
 import { useHydrated } from '../shell/useHydrated'
+import { providerText } from '../audio/provider-text'
+import { useAudioCapabilities } from '../chat/audio-capabilities'
 import {
   AUDIO_FEATURES,
   AudioSettingsError,
@@ -86,6 +88,7 @@ function mapError(cause: unknown, texts: Texts): Outcome {
  * dictation and read-aloud, needs the device check's stored results for the configured model.
  */
 export function AudioSettings() {
+  const provider = useAudioCapabilities()?.provider
   const { texts, locale } = useI18n()
   const t = texts.audioSettings
   const client = useQueryClient()
@@ -135,7 +138,7 @@ export function AudioSettings() {
   const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
   const header = <>
     <h2 id="le-audio-title" className="heading">{t.title}</h2>
-    <p className="le-access-description">{t.description}</p>
+    <p className="le-access-description">{providerText(t.description, t.descriptionFor, provider)}</p>
   </>
 
   if (!hydrated || !query.data) {

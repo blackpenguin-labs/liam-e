@@ -255,7 +255,7 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
           <p>{texts.voiceSelection.languages[language]}</p>
           <Menu trigger={props => <Chip {...props} quiet disabled={busy} aria-label={texts.voiceSelection.languages[language]}><span>{selected ? item?.name ?? selected : defaultLabel}</span><Icon name="chevron-down" size="sm" /></Chip>}
             groups={groups} />
-          <Button variant="secondary" disabled={previewBusy || !voices.data?.verified} onClick={() => { void preview(language, selected) }}>{texts.voiceSelection.preview}</Button>
+          <Button variant="secondary" disabled={previewBusy || !voices.data?.verified || !(selected || defaultId)} onClick={() => { void preview(language, selected) }}>{texts.voiceSelection.preview}</Button>
           {selected && voices.data?.verified && !item && <p>{texts.voiceSelection.unavailable}</p>}
           {item && item.languages.length > 0 && !item.languages.some(value => value.toLowerCase().startsWith(language)) && <p>{texts.voiceSelection.mismatch}</p>}
         </div>

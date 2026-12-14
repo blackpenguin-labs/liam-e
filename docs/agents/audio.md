@@ -15,10 +15,17 @@ model, so the configured one is reported. Speech returns raw MP3, checked agains
 bound and MP3 header as Mistral's. The pace goes into `speed` (0.85 slow, 1.15 fast), never as
 Mistral's pace tags. The voice catalogue is exactly `AUDIO_TTS_VOICE_DE` and `AUDIO_TTS_VOICE_EN`
 (always verified, no request); the catalogue's `defaults` name the voice per language, which the
-settings preview uses when none is selected. The speech device check probes German, or English when
-only `AUDIO_TTS_VOICE_EN` is set. A stored probe records `server`
-(`openai_compatible:<scheme>://<host>[:<port>]<path>`, never credentials; absent means Mistral) and
-counts as `server_changed` after the server changes. The OpenAI-compatible client runs under the chat
+settings preview uses when none is selected, and the preview button stays off for a language with
+neither a selection nor a default. On the own server the device check runs per language (#298):
+transcription with the German and the English synthetic recording, speech for each language with a
+configured voice. The stored probe lists the passed `locales`, and dictation, read-aloud and the
+voice preview answer 503 `audio_unavailable` for a language it does not cover (a Mistral probe
+carries no `locales` and covers both). A stored probe records `server`
+(`openai_compatible:` plus the SHA-256 of `<scheme>://<host>[:<port>]<path>`, so neither credentials
+nor a hostname are stored; absent means Mistral) and counts as `server_changed` after the server
+changes. `audio_capabilities_get` reports the active `provider`, and the web notices name exactly
+that speech service (Mistral or the own speech server), falling back to the neutral text while it
+loads. The OpenAI-compatible client runs under the chat
 provider's transport-log suppression, so httpx and httpcore log nothing about it. Live voice mode runs
 only on Mistral and never in the `selfhosted` profile (#296): with another server or profile
 `audio_settings_get` reports `voice_mode_supported: false`, turning it on answers 409

@@ -63,6 +63,7 @@ def test_audio_capabilities_default_to_switched_off_without_provider_traffic(
     assert "provider-secret-test-only" not in response.text
     assert not outbound.calls
     assert response.json() == {
+        "provider": "mistral",
         "stt": {
             "status": "unavailable",
             "reason": "switched_off",

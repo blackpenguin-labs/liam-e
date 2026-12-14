@@ -3,6 +3,7 @@ import type { DeviceInferenceOut } from '../api/generated/types.gen'
 import { apiErrorMessage, messageForCode } from '../api/unwrap'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { providerText, type AudioProvider } from './provider-text'
 import { answerKind, checkUploadLimit, runInference, type UploadAnswer, type UploadLimitResult } from './device-checks'
 
 type Run<T> = { status: 'idle' } | { status: 'running' } | { status: 'done'; result: T } | { status: 'error'; message: string }
@@ -80,7 +81,7 @@ export function UploadLimitCheck({ limit, disabled, onBusy }: Props & { limit: n
   </section>
 }
 
-export function InferenceCheck({ disabled, onBusy }: Props) {
+export function InferenceCheck({ disabled, onBusy, provider }: Props & { provider?: AudioProvider }) {
   const { texts, localeTag } = useI18n()
   const copy = texts.audio.deviceTest
   const { size, duration } = useNumbers()
@@ -107,7 +108,7 @@ export function InferenceCheck({ disabled, onBusy }: Props) {
 
   return <section className="grid gap-3" aria-labelledby="device-inference">
     <h2 className="text-lg font-semibold" id="device-inference">{copy.inference}</h2>
-    <p>{copy.inferenceIntro}</p>
+    <p>{providerText(copy.inferenceIntro, copy.inferenceIntroFor, provider)}</p>
     <Button variant="secondary" className="justify-self-start" disabled={disabled || state.status === 'running'}
       onClick={() => void start()}>{copy.inferenceRun}</Button>
     <div className="grid gap-2" aria-live="polite">

@@ -5,6 +5,8 @@ import { messageForCode, errorCode, unwrap } from '../api/unwrap'
 import { IconButton } from '../ds'
 import type { IconName } from '../ds/Icon'
 import { useI18n } from '../i18n/I18n'
+import { providerText } from '../audio/provider-text'
+import { useAudioCapabilities } from './audio-capabilities'
 
 type Phase = 'idle' | 'permission' | 'recording' | 'ready' | 'uploading'
 type Capture = {
@@ -52,7 +54,8 @@ type Props = {
 
 export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, submit = transcribe, copy }: Props) {
   const { texts, browserLocale } = useI18n()
-  const notices = copy ?? texts.audio
+  const provider = useAudioCapabilities()?.provider
+  const notices = copy ?? { ...texts.audio, recording: providerText(texts.audio.recording, texts.audio.recordingFor, provider) }
   const [phase, setPhase] = useState<Phase>('idle')
   const [notice, setNotice] = useState('')
   const active = useRef<Capture | null>(null)

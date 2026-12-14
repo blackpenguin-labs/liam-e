@@ -402,6 +402,19 @@ ffmpeg -v error -nostdin -i apps/api/src/api/audio/device-sample.mp3 -map 0:a:0 
 With FFmpeg n9.1, two runs produced the same 9,449-byte file. The production validator accepted
 it with 2.064 seconds of decoded audio.
 
+The English fixture `apps/api/src/api/audio/device-sample-en.webm` (#298) is Flite 2.2's CMU US SLT
+voice reading "A yellow duck swims in the pond." to WAV, transcoded with the same flags:
+
+```bash
+flite -voice slt -t "A yellow duck swims in the pond." /tmp/device-sample-en.wav
+ffmpeg -v error -nostdin -i /tmp/device-sample-en.wav -map 0:a:0 -ac 1 -ar 48000 \
+  -c:a libopus -b:a 32k -fflags +bitexact -flags:a +bitexact -map_metadata -1 -f webm \
+  apps/api/src/api/audio/device-sample-en.webm
+```
+
+With FFmpeg 6.1.1, two runs produced the same 9,343-byte file. Only an own speech server runs the
+English sample; Mistral's check stays German.
+
 ### Remaining owner steps before using audio
 
 1. Open `/audio-device-test` in the Studio session on the desktop and on the iPhone (Safari 18.4

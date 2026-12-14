@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from api.locales import resolve_locale
 
-from api.audio.capabilities import audio_capabilities
+from api.audio.capabilities import audio_capabilities, covers, current_settings, transcription_probe
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.recording import RECORDING_REQUEST_BODY, Slot, get_transcription_slot, validated_recording
@@ -51,6 +51,10 @@ async def transcribe(
             async with validated_recording(request, capability.formats) as (upload, kind, request_id, language):
                 audio = await upload.read()
             language = await resolve_locale(language)
+            # A speech server may pass the check in one language only (#298).
+            _, probe = transcription_probe(await current_settings())
+            if probe is None or not covers(probe, language):
+                raise audio_error("audio_unavailable")
             text, model = await provider.transcribe(audio, kind=kind, model=capability.model, language=language)
     except (SQLAlchemyError, OSError):
         raise audio_error("audio_unavailable") from None

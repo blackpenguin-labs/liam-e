@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import ClientDisconnect
 
-from api.audio.capabilities import audio_capabilities
+from api.audio.capabilities import audio_capabilities, covers, current_settings, speech_probe
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.requests import bounded_body
@@ -102,6 +102,10 @@ async def synthesize(
         raise audio_error("audio_text_too_long")
 
     locale = await resolve_locale(reference.locale)
+    # Each language is checked with its own voice; read aloud only in a checked one (#298).
+    _, probe = speech_probe(await current_settings())
+    if probe is None or not covers(probe, locale):
+        raise audio_error("audio_unavailable")
     settings = await ui_settings.get_or_create()
     selected = getattr(settings, 'voice_de' if locale == 'de' else 'voice_en', None)
     voice = await effective_voice(selected, locale)
