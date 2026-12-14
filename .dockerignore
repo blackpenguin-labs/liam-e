@@ -53,4 +53,4 @@ deploy/selfhost/.env
 deploy/selfhost/secrets
 
 # Database dumps never enter Git or an image (docs/self-hosting.md#backups).
-*.dump
+**/*.dump

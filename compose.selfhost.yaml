@@ -120,8 +120,10 @@ services:
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
       OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
       OAUTH2_PROXY_SCOPE: openid email profile
-      # Request logs would carry full URIs, such as mail search terms; errors are still logged.
+      # Request logs would carry full URIs, such as mail search terms, and authentication logs the
+      # signed-in e-mail address; errors are still logged.
       OAUTH2_PROXY_REQUEST_LOGGING: "false"
+      OAUTH2_PROXY_AUTH_LOGGING: "false"
     secrets:
       - oidc_client_secret
       - oauth2_proxy_cookie_secret
