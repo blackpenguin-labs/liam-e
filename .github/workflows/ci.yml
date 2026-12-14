@@ -14,7 +14,11 @@ name: CI
 # Actions are pinned to full commit SHAs (tag in the comment): a moved tag cannot run other code.
 
 on:
+  # Draft pull requests run no job (CI is expensive); ready_for_review starts the run. A skipped
+  # job counts as passed for a required check, so on drafts every job reports under a draft-only
+  # name, and the protected names stay outstanding until the ready run registers them.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -32,7 +36,8 @@ env:
 
 jobs:
   check:
-    name: bun run check
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'bun run check (draft, not run)' || 'bun run check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -57,7 +62,8 @@ jobs:
         run: bun run check
 
   web-test:
-    name: Web tests
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'Web tests (draft, not run)' || 'Web tests' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -76,7 +82,8 @@ jobs:
         run: bunx nx run web:test
 
   pytest:
-    name: pytest
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'pytest (draft, not run)' || 'pytest' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -95,7 +102,8 @@ jobs:
         run: bash tools/uv.sh run --no-sync pytest tests apps/api/tests packages/py -q
 
   pg-contract:
-    name: Postgres contract suite
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'Postgres contract suite (draft, not run)' || 'Postgres contract suite' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -138,7 +146,8 @@ jobs:
   # installed outside the workspace (no install scripts), so the lockfiles stay unchanged. Safari
   # and iOS are not covered here; the iPhone check stays a manual acceptance step (#98).
   pwa-matrix:
-    name: PWA matrix (Chromium)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'PWA matrix (Chromium) (draft, not run)' || 'PWA matrix (Chromium)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -172,7 +181,8 @@ jobs:
   # proxies `/api` to the API (502 once the API is stopped). No step reaches Mistral or a mail
   # provider.
   compose:
-    name: Compose local start
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'Compose local start (draft, not run)' || 'Compose local start' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -213,7 +223,8 @@ jobs:
   # .gitleaksignore must stay empty and `gitleaks:allow` comments do not count: a real finding is
   # rotated, never silenced by fingerprint or inline comment.
   secrets:
-    name: Secret scan (gitleaks)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'Secret scan (gitleaks) (draft, not run)' || 'Secret scan (gitleaks)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
