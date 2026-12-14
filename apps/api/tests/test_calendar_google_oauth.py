@@ -532,3 +532,25 @@ async def test_a_preflight_read_without_a_usable_sign_in_says_reconnect(row, mon
     monkeypatch.setattr(google_oauth, "_get", lost)
     result = await google_write.call("get_event", {"calendarId": "c1", "eventId": "e1"})
     assert (result.kind, result.reason) == ("failed", "reconnect_required")
+
+
+async def test_studio_never_stops_its_connector_calendars_through_disconnect(row, configured, monkeypatch):
+    """#311: in Studio the Google calendars belong to the connector; the own sign-in removal is refused."""
+    grant(row, subject="subject-1")
+    monkeypatch.setattr(deployment_env, "deployment_profile", "studio")
+    with pytest.raises(google_oauth.StaleConnection):
+        await google_oauth.disconnect(row.revision)
+    assert configured.stopped == [] and row.subject == "subject-1"
+
+
+@respx.mock
+async def test_a_write_preflight_reads_only_with_the_checked_account(row):
+    """#311: after an account switch the get_event preflight refuses instead of reading the other account."""
+    grant(row, subject="subject-2")
+    google_route = respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json={"id": "e1"}))
+    result = await google_write.call("get_event", {"calendarId": "c1", "eventId": "e1"},
+                                     connection_ref=google_oauth._ref("subject-1"))
+    assert (result.kind, result.reason) == ("failed", "reconnect_required")
+    assert not google_route.called
+    assert (await google_write.call("get_event", {"calendarId": "c1", "eventId": "e1"},
+                                    connection_ref=google_oauth._ref("subject-2"))).kind == "event"

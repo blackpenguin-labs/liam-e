@@ -259,6 +259,9 @@ async def finish(origin: str, *, code: str, state: str, pending: str) -> None:
 
 async def disconnect(revision: int) -> GoogleCalendarAccountOut:
     """Forget the grant locally. Connected calendars stay and report a reconnect until signed in again."""
+    if not active():
+        # Only the self-hosted sign-in may stop Google sources; in Studio they belong to the connector (#311).
+        raise StaleConnection()
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         if row.revision != revision:
@@ -337,10 +340,10 @@ def _reason(response: httpx.Response) -> str | None:
     return reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z]{1,64}", reason) else None
 
 
-async def _get(url: str, params: dict) -> httpx.Response:
-    """GET with one renewal after an access-token refusal."""
+async def _get(url: str, params: dict, *, expected_ref: str | None = None) -> httpx.Response:
+    """GET with one renewal after an access-token refusal; ``expected_ref`` binds both tries to one account."""
     for attempt in range(2):
-        token = await _access(force_refresh=attempt == 1)
+        token = await _access(force_refresh=attempt == 1, expected_ref=expected_ref)
         try:
             response = await _send("GET", url, params=params, headers={"Authorization": f"Bearer {token}"})
         except httpx.HTTPError:
@@ -450,7 +453,8 @@ async def write(tool: str, arguments: dict[str, Any], *, connection_ref: str | N
     async def dispatch() -> ToolResult:
         if tool == "get_event":
             try:
-                return _result(tool, event, await _get(url, {}))
+                # A write's preflight reads with the account it was checked for, never another one (#311).
+                return _result(tool, event, await _get(url, {}, expected_ref=connection_ref))
             except GoogleError as error:
                 # A lost or changed sign-in stays recognizable for the write route (#309).
                 return ToolResult("failed", reason="reconnect_required" if error.code == "reconnect_required" else "unavailable")

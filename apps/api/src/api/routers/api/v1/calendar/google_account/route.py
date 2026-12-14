@@ -105,4 +105,8 @@ async def callback(request: Request) -> RedirectResponse:
 
 @router.delete("", operation_id="calendar_google_account_disconnect")
 async def disconnect(body: Revision) -> account.GoogleCalendarAccountOut:
+    # Studio's Google calendars run on its connector; removing the own sign-in there would stop
+    # them all (#311).
+    if not account.active():
+        raise refuse(409, "google_calendar_unconfigured", "Set up the Google OAuth client first.")
     return await account.disconnect(body.revision)
