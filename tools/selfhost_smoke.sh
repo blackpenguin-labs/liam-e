@@ -110,4 +110,9 @@ status=$("${curl_tls[@]}" --cookie "$jar" --output /dev/null --write-out '%{http
   --data '{}' "$base/api/v1/settings/ui")
 test "$status" = 403 || { echo "expected 403 for a cross-origin write, got $status" >&2; exit 1; }
 
+echo "== no container log holds the proxy secret"
+if "${compose[@]}" logs --no-color | grep -qF "$(cat "$secrets/selfhost_proxy_secret")"; then
+  echo "the proxy secret appears in a container log" >&2; exit 1
+fi
+
 echo "self-hosted smoke test passed"

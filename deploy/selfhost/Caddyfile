@@ -2,6 +2,21 @@
 # sign-in routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
 # together with the shared proxy secret, which Caddy alone adds. Guide: docs/self-hosting.md.
 
+{
+	# Caddy logs the upstream request with all its headers when a streamed response breaks off
+	# ("aborting with incomplete response", level warn). Its own redaction covers only cookies and
+	# authorization headers, so drop the proxy secret and the signed-in subject from every log.
+	log default {
+		output stderr
+		format filter {
+			fields {
+				request>headers>X-Liam-Proxy-Secret delete
+				request>headers>X-Auth-Request-User delete
+			}
+		}
+	}
+}
+
 {$LIAM_DOMAIN} {
 	# A client must never choose the identity or the secret the API trusts.
 	request_header -X-Auth-Request-User
