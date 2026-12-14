@@ -109,9 +109,9 @@ def test_get_reports_everything_off_by_default_without_creating_a_row(client, st
         "dictation": {"enabled": False, "ready": False},
         "read_aloud": {"enabled": False, "ready": False},
         "stt": {"status": "not_run", "model": "voxtral-mini-transcribe-3", "probed_model": None, "resolved_model": None,
-                "checked_at": None, "code": None},
+                "checked_at": None, "code": None, "locales": None},
         "tts": {"status": "not_run", "model": "voxtral-mini-tts-3-0", "probed_model": None, "resolved_model": None,
-                "checked_at": None, "code": None},
+                "checked_at": None, "code": None, "locales": None},
         "upload_limit": {"status": "not_run", "max_upload_bytes": STT_LIMITS["max_upload_bytes"], "checked_at": None},
     }
     assert store.row is None
@@ -140,7 +140,7 @@ def test_get_says_when_a_changed_model_needs_a_new_probe(client, store, monkeypa
     body = client.get(PATH, headers=HEADERS).json()
     assert body["tts"] | {"checked_at": None} == {
         "status": "model_changed", "model": "voxtral-mini-tts-4", "probed_model": "voxtral-mini-tts-3-0",
-        "resolved_model": None, "checked_at": None, "code": None,
+        "resolved_model": None, "checked_at": None, "code": None, "locales": None,
     }
     # The switch stays as the owner left it; it just no longer works until the probe passes again.
     assert body["read_aloud"] == {"enabled": True, "ready": False}

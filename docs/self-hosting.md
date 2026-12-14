@@ -131,8 +131,10 @@ Without `AUDIO_BASE_URL` both stay off.
   German voice).
 - An optional key goes into a file under `secrets/optional/`, named in `AUDIO_API_KEY_FILE`.
 
-Then run the device check under „Einstellungen → Audio“: it sends a bundled sample to both models
-and stores the result. Dictation and read-aloud turn on only after it passed. The pace setting is
+Then run the device check under „Einstellungen → Audio“: it sends a German and an English
+synthetic sample to recognition and a sample sentence per configured voice to speech, and stores
+which languages passed. Dictation and read-aloud turn on only after it passed, and only work in
+the languages that passed. The pace setting is
 sent as OpenAI's `speed`. Live voice mode needs Mistral's realtime speech and stays off; the
 settings say so (#258).
 
@@ -209,6 +211,10 @@ digest in the compose file; updating them is a change to that file.
 Google calendars connected through the own sign-in before PR #301 used a different connection
 identity: after that update they show "Verbindung prüfen". Remove them under "Settings → Calendar"
 and connect them again with "Connect Google Calendar".
+
+Speech checks stored before the update for #298 recorded the speech server differently: after that
+update they count as checks for another server. Run the device check under „Einstellungen → Audio“
+again before using dictation or read-aloud.
 
 ## What you are responsible for
 

@@ -6,6 +6,7 @@ import type { AudioDeviceTestRecordData, DeviceTestOut } from '../api/generated/
 import { unwrap } from '../api/unwrap'
 import { InferenceCheck, UploadLimitCheck } from '../audio/DeviceChecks'
 import { AudioRecorder, supportedAudioFormat } from '../chat/AudioRecorder'
+import { useAudioCapabilities } from '../chat/audio-capabilities'
 import { SpeechControls, useSpeechPlayback } from '../chat/SpeechPlayback'
 import { Notice, TextField } from '../ds'
 import { I18nProvider, useI18n } from '../i18n/I18n'
@@ -17,6 +18,7 @@ const sample = (_: string, signal: AbortSignal) =>
   unwrap(audioDeviceTestSample({ signal, parseAs: 'blob', throwOnError: true }))
 
 function Check({ config }: { config: DeviceTestOut }) {
+  const provider = useAudioCapabilities()?.provider
   const { texts } = useI18n()
   const copy = texts.audio.deviceTest
   const [draft, setDraft] = useState('')
@@ -48,7 +50,7 @@ function Check({ config }: { config: DeviceTestOut }) {
       <SpeechControls messageId="sample" player={speech} disabled={recording} copy={copy} />
     </section>
     <UploadLimitCheck limit={config.app_limits.max_upload_bytes} disabled={recording || checking} onBusy={setChecking} />
-    <InferenceCheck disabled={recording || checking} onBusy={setChecking} />
+    <InferenceCheck disabled={recording || checking} onBusy={setChecking} provider={provider} />
   </>
 }
 

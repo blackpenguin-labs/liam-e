@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 
-from api.audio.capabilities import current_settings, speech_probe
+from api.audio.capabilities import covers, current_settings, speech_probe
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.recording import Slot, get_transcription_slot
@@ -52,7 +52,7 @@ async def preview(body: Annotated[PreviewRequest, Depends(_preview_request)], pr
     # The preview needs the current model's passed speech probe, not the read-aloud switch: it serves
     # voice selection, which voice mode uses too.
     _, probe = speech_probe(await current_settings())
-    if probe is None:
+    if probe is None or not covers(probe, body.locale):
         raise audio_error('audio_unavailable')
     catalogue = await list_voices()
     if not catalogue.verified:

@@ -165,11 +165,11 @@ def test_inference_smoke_sends_only_the_bundled_fixtures_and_returns_no_content(
     assert body["stt"] == {
         "outcome": "passed", "code": None, "model": "voxtral-mini-transcribe-3",
         "elapsed_ms": body["stt"]["elapsed_ms"], "reported_model": "voxtral-mini-transcribe-3-0",
-        "matches_sample": True,
+        "matches_sample": True, "locales": None,
     }
     assert body["tts"] == {
         "outcome": "passed", "code": None, "model": "voxtral-mini-tts-3-0",
-        "elapsed_ms": body["tts"]["elapsed_ms"], "audio_bytes": len(MP3),
+        "elapsed_ms": body["tts"]["elapsed_ms"], "audio_bytes": len(MP3), "locales": None,
     }
     assert body["stt"]["elapsed_ms"] >= 0 and body["tts"]["elapsed_ms"] >= 0
     assert datetime.fromisoformat(body["checked_at"]).utcoffset() is not None
@@ -247,7 +247,7 @@ def test_invalid_model_configuration_skips_only_that_provider_call(owner, smoke,
     body = run_smoke(owner).json()
     assert body["stt"] == {
         "outcome": "failed", "code": "invalid_model_configuration", "model": None, "elapsed_ms": 0,
-        "reported_model": None, "matches_sample": None,
+        "reported_model": None, "matches_sample": None, "locales": None,
     }
     assert body["tts"]["outcome"] == "passed"
     assert not audio.transcriptions and len(audio.syntheses) == 1
@@ -393,13 +393,21 @@ def test_an_english_only_speech_server_passes_the_speech_check(owner, monkeypatc
     monkeypatch.setattr(device_route, "check_recording", lambda kind, file: {"status": "accepted", "probe": kind})
     owner.app.dependency_overrides[get_audio_provider] = lambda: OpenAICompatibleAudio()
     with respx.mock(assert_all_called=True) as server:
-        server.post("https://audio.example.test/v1/audio/transcriptions").mock(
-            return_value=httpx.Response(200, json={"text": SAMPLE}))
+        # An English-only recognizer (#298): the German sample is not recognized, the English one is.
+        stt = server.post("https://audio.example.test/v1/audio/transcriptions").mock(side_effect=[
+            httpx.Response(200, json={"text": "a jello dark"}),
+            httpx.Response(200, json={"text": "A yellow duck swims in the pond."})])
         speech = server.post("https://audio.example.test/v1/audio/speech").mock(return_value=httpx.Response(200, content=MP3))
         response = owner.post(PATH + "/inference")
 
-    assert response.json()["tts"]["outcome"] == "passed"
+    body = response.json()
+    assert body["tts"]["outcome"] == "passed" and body["tts"]["locales"] == ["en"]
+    assert body["stt"]["matches_sample"] is True and body["stt"]["locales"] == ["en"]
+    assert [call.request.content.count(b'name="language"') for call in stt.calls] == [1, 1]
+    assert speech.call_count == 1
     sent = json.loads(speech.calls.last.request.content)
     assert (sent["voice"], sent["input"]) == ("en_voice", SAMPLES["en"])
-    assert audio_store.row.tts_probe["server"] == "openai_compatible:https://audio.example.test/v1"
+    assert audio_store.row.tts_probe["server"].startswith("openai_compatible:")
+    assert "example" not in audio_store.row.tts_probe["server"]
+    assert audio_store.row.tts_probe["locales"] == ["en"] and audio_store.row.stt_probe["locales"] == ["en"]
     assert owner.get("/api/v1/audio/capabilities").json()["tts"]["reason"] == "switched_off"

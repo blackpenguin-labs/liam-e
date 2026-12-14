@@ -155,7 +155,8 @@ test('turning voice mode on sends the shown revision, reads „an“ only after 
   release()
   await waitFor(() => expect(isOn(voice)).toBe(true))
   expect(await screen.findByText(de.audioSettings.turnedOn(de.audioSettings.voiceMode.label))).toBeTruthy()
-  expect(client.getQueryState(['audio', 'capabilities'])?.isInvalidated).toBe(true)
+  // The page shows the active speech service, so it observes the preset capabilities: invalidating refetches them.
+  await waitFor(() => expect(requests.some(request => request.path === '/api/v1/audio/capabilities')).toBe(true))
   expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(2)
 })
 

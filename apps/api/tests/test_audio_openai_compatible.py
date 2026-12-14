@@ -209,9 +209,20 @@ def test_live_voice_stays_off_in_the_selfhosted_profile_even_with_mistral(monkey
 
 
 def test_the_fingerprint_names_the_server_without_credentials_or_query(monkeypatch):
-    assert server.fingerprint() == "openai_compatible:https://audio.example.test/v1"
+    import hashlib
+
+    def digest(canonical: str) -> str:
+        return "openai_compatible:" + hashlib.sha256(canonical.encode()).hexdigest()
+
+    first = server.fingerprint()
+    assert first == digest("https://audio.example.test/v1") and "example" not in first
     monkeypatch.setattr(server_env, "audio_base_url", "HTTPS://user:pw@Audio.Example.test:8443/v1/?token=x")
-    assert server.fingerprint() == "openai_compatible:https://audio.example.test:8443/v1"
+    assert server.fingerprint() == digest("https://audio.example.test:8443/v1")
+    # #298: a fixed-length digest, so a long path or a routing token never reaches the stored probe.
+    monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/" + "a" * 400 + "/route-secret")
+    long_one = server.fingerprint()
+    monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/" + "a" * 400 + "/other")
+    assert len(long_one) == len(first) and long_one != server.fingerprint() and "route-secret" not in long_one
     monkeypatch.setattr(server_env, "audio_provider", "mistral")
     assert server.fingerprint() == "mistral"
 

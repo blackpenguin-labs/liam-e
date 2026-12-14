@@ -350,6 +350,10 @@ export type AttachmentOut = {
  * AudioCapabilitiesOut
  */
 export type AudioCapabilitiesOut = {
+    /**
+     * Provider
+     */
+    provider: 'mistral' | 'openai_compatible';
     stt: TranscriptionCapabilityOut;
     tts: SpeechCapabilityOut;
 };
@@ -3156,6 +3160,10 @@ export type ProbeOut = {
      */
     code?: string | null;
     /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
+    /**
      * Model
      */
     model: string | null;
@@ -4701,6 +4709,10 @@ export type SpeechCheckOut = {
      */
     elapsed_ms: number;
     /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
+    /**
      * Model
      */
     model: string | null;
@@ -5291,6 +5303,10 @@ export type TranscriptionCheckOut = {
      * Elapsed Ms
      */
     elapsed_ms: number;
+    /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
     /**
      * Matches Sample
      */

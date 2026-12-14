@@ -14,6 +14,7 @@ the ``selfhosted`` profile, even with ``AUDIO_PROVIDER=mistral`` (#296).
 for the server it ran against.
 """
 
+import hashlib
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -43,7 +44,8 @@ def live_voice_supported() -> bool:
 
 
 def fingerprint() -> str:
-    """``mistral`` or ``openai_compatible:<scheme>://<host>[:<port>]<path>``, never credentials or a query."""
+    """``mistral`` or ``openai_compatible:<digest>``: a fixed-length SHA-256 digest of the canonical
+    ``<scheme>://<host>[:<port>]<path>``, so neither a routing token in the path nor the URL is stored."""
     if provider_name() == "mistral":
         return "mistral"
     try:
@@ -54,7 +56,8 @@ def fingerprint() -> str:
         return "openai_compatible:invalid"
     if ":" in host:
         host = f"[{host}]"
-    return f"openai_compatible:{parts.scheme.lower()}://{host}{port}{parts.path.rstrip('/')}"[:300]
+    canonical = f"{parts.scheme.lower()}://{host}{port}{parts.path.rstrip('/')}"
+    return f"openai_compatible:{hashlib.sha256(canonical.encode()).hexdigest()}"
 
 
 def valid_model(model: str) -> bool:

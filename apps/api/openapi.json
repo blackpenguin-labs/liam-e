@@ -528,6 +528,14 @@
       },
       "AudioCapabilitiesOut": {
         "properties": {
+          "provider": {
+            "enum": [
+              "mistral",
+              "openai_compatible"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
           "stt": {
             "$ref": "#/components/schemas/TranscriptionCapabilityOut"
           },
@@ -536,6 +544,7 @@
           }
         },
         "required": [
+          "provider",
           "stt",
           "tts"
         ],
@@ -5534,6 +5543,24 @@
             ],
             "title": "Code"
           },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
+          },
           "model": {
             "anyOf": [
               {
@@ -8393,6 +8420,24 @@
             "title": "Elapsed Ms",
             "type": "integer"
           },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
+          },
           "model": {
             "anyOf": [
               {
@@ -9536,6 +9581,24 @@
           "elapsed_ms": {
             "title": "Elapsed Ms",
             "type": "integer"
+          },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
           },
           "matches_sample": {
             "anyOf": [

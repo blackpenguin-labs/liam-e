@@ -53,6 +53,11 @@ _SAMPLE_TEXT = "Eine gelbe Ente schwimmt im Teich."
 _SAMPLE_FILE = Path(recording.__file__).with_name("device-sample.mp3")
 # The same eSpeak NG utterance as the MP3, transcoded once to WebM/Opus with bit-exact FFmpeg flags.
 _SAMPLE_RECORDING = _SAMPLE_FILE.with_suffix(".webm")
+# The English counterpart (#298), synthesized with Flite (CMU US SLT) and transcoded the same way.
+_SAMPLE_TEXT_EN = "A yellow duck swims in the pond."
+_SAMPLE_RECORDING_EN = _SAMPLE_FILE.with_name("device-sample-en.webm")
+_RECORDINGS: dict[str, tuple[Path, str]] = {"de": (_SAMPLE_RECORDING, _SAMPLE_TEXT), "en": (_SAMPLE_RECORDING_EN, _SAMPLE_TEXT_EN)}
+Locale = Literal["de", "en"]
 
 router = APIRouter()
 
@@ -82,10 +87,14 @@ class TranscriptionCheckOut(InferenceCheckOut):
     reported_model: str | None = None
     # Whether the normalized transcript equals the sample sentence. The text itself is not returned.
     matches_sample: bool | None = None
+    # Own speech server only (#298): the languages whose sample was recognized; none for Mistral.
+    locales: list[Locale] | None = None
 
 
 class SpeechCheckOut(InferenceCheckOut):
     audio_bytes: int | None = None
+    # Own speech server only (#298): the languages whose voice produced speech; none for Mistral.
+    locales: list[Locale] | None = None
 
 
 class DeviceInferenceOut(BaseModel):
@@ -113,11 +122,13 @@ def _valid_model(model: str) -> bool:
     return valid_model(model)
 
 
-async def _check_transcription(provider: AudioProvider) -> TranscriptionCheckOut:
-    model = env.audio_stt_model
-    if not _valid_model(model):
-        return TranscriptionCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
-    with _SAMPLE_RECORDING.open("rb") as fixture:
+def _own_server() -> bool:
+    return server.provider_name() != "mistral"
+
+
+async def _transcribe_sample(provider: AudioProvider, model: str, locale: Locale) -> TranscriptionCheckOut:
+    path, expected = _RECORDINGS[locale]
+    with path.open("rb") as fixture:
         # The production validator, so the deployed image's FFmpeg tools are part of the smoke.
         report = await run_in_threadpool(check_recording, "webm", fixture)
         fixture.seek(0)
@@ -127,24 +138,36 @@ async def _check_transcription(provider: AudioProvider) -> TranscriptionCheckOut
     # Durations cover the provider call only.
     started = time.monotonic()
     try:
-        text, reported_model = await provider.transcribe(audio, kind="webm", model=model, language="de")
+        text, reported_model = await provider.transcribe(audio, kind="webm", model=model, language=locale)
     except HTTPException as exc:
         return TranscriptionCheckOut(
             outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started),
         )
     return TranscriptionCheckOut(
         outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), reported_model=reported_model,
-        matches_sample=_normalized(text) == _normalized(_SAMPLE_TEXT),
+        matches_sample=_normalized(text) == _normalized(expected),
     )
 
 
-async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
-    model = env.audio_tts_model
+async def _check_transcription(provider: AudioProvider) -> TranscriptionCheckOut:
+    model = env.audio_stt_model
     if not _valid_model(model):
-        return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
-    # A speech server may have voices for one language only (Kokoro has no German one): probe the
-    # first language with a configured voice, German if both are (#296).
-    locale = "de" if server.default_voices()["de"] or not server.default_voices()["en"] else "en"
+        return TranscriptionCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
+    if not _own_server():
+        return await _transcribe_sample(provider, model, "de")
+    # An own recognizer may know one language only, so each language has its own sample (#298).
+    checks = {locale: await _transcribe_sample(provider, model, locale) for locale in ("de", "en")}
+    matched: list[Locale] = [locale for locale, check in checks.items() if check.matches_sample]
+    passed = [check for check in checks.values() if check.outcome == "passed"]
+    first = (passed or list(checks.values()))[0]
+    return TranscriptionCheckOut(
+        outcome="passed" if passed else "failed", code=None if passed else first.code, model=model,
+        elapsed_ms=sum(check.elapsed_ms for check in checks.values()), reported_model=first.reported_model,
+        matches_sample=bool(matched) if passed else None, locales=matched,
+    )
+
+
+async def _speak_sample(provider: AudioProvider, model: str, locale: Locale) -> SpeechCheckOut:
     text = _SAMPLE_TEXT if locale == "de" else SAMPLES["en"]
     started = time.monotonic()
     try:
@@ -152,6 +175,26 @@ async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
     except HTTPException as exc:
         return SpeechCheckOut(outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started))
     return SpeechCheckOut(outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), audio_bytes=len(audio))
+
+
+async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
+    model = env.audio_tts_model
+    if not _valid_model(model):
+        return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
+    if not _own_server():
+        return await _speak_sample(provider, model, "de")
+    # Each configured language is checked with its own voice (#298); a server may have voices for
+    # one language only (Kokoro has no German one).
+    voices = server.default_voices()
+    locales: list[Locale] = [locale for locale in ("de", "en") if voices[locale]] or ["de"]
+    checks = {locale: await _speak_sample(provider, model, locale) for locale in locales}
+    spoken: list[Locale] = [locale for locale, check in checks.items() if check.outcome == "passed"]
+    first = checks[spoken[0]] if spoken else next(iter(checks.values()))
+    return SpeechCheckOut(
+        outcome="passed" if spoken else "failed", code=None if spoken else first.code, model=model,
+        elapsed_ms=sum(check.elapsed_ms for check in checks.values()), audio_bytes=first.audio_bytes,
+        locales=spoken,
+    )
 
 
 def _server() -> str | None:
@@ -174,6 +217,7 @@ def _transcription_probe(check: TranscriptionCheckOut, checked_at: datetime) -> 
         formats=(_WEBM,) if passed else (),
         app_limits=TRANSCRIPTION_APP_LIMITS,
         server=_server(),
+        locales=tuple(check.locales) if passed and check.locales is not None else None,
     )
 
 
@@ -184,15 +228,16 @@ def _speech_probe(check: SpeechCheckOut, checked_at: datetime) -> SpeechProbe | 
     return SpeechProbe(
         model=check.model, checked_at=checked_at, outcome="passed" if passed else "failed",
         code=None if passed else check.code, formats=(_MP3,) if passed else (), app_limits=SPEECH_PROBE_LIMITS,
-        server=_server(),
+        server=_server(), locales=tuple(check.locales) if passed and check.locales is not None else None,
     )
 
 
 def _stored(probe: TranscriptionProbe | SpeechProbe) -> dict:
-    """The stored form; a probe against Mistral keeps its earlier shape without ``server``."""
+    """The stored form; a probe against Mistral keeps its earlier shape without ``server`` and ``locales``."""
     stored = probe.model_dump(mode="json")
-    if stored.get("server") is None:
-        stored.pop("server", None)
+    for key in ("server", "locales"):
+        if stored.get(key) is None:
+            stored.pop(key, None)
     return stored
 
 

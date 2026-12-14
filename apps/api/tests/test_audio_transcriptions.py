@@ -133,3 +133,19 @@ def test_rate_limit_rejects_before_reading_upload(released_stt):
     response = released_stt.post(PATH, content=b"synthetic non-multipart body")
     assert response.status_code == 429
     assert response.json()["detail"]["code"] == "audio_rate_limited"
+
+
+@pytest.mark.parametrize(("locales", "allowed"), [(None, True), (["de"], True), (["en"], False)])
+def test_transcription_needs_a_probe_that_covers_the_language(released_stt, audio_store, recording, locales, allowed):
+    audio_store.passed(on=("dictation",), stt_probe=stt_probe("voxtral-mini-transcribe-3", locales=locales))
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as outbound:
+        provider = outbound.post("https://api.mistral.ai/v1/audio/transcriptions").mock(
+            return_value=Response(200, json={"model": "voxtral-mini-transcribe-3", "text": "Synthetischer Satz."}),
+        )
+        response = post_recording(released_stt, recording)
+    if allowed:
+        assert response.status_code == 200
+    else:
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "audio_unavailable"
+        assert provider.call_count == 0

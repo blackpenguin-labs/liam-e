@@ -333,3 +333,30 @@ def test_saved_speech_uses_selected_preset_or_language_default(speech_client, mo
         response = speech_client.post(PATH, json=REFERENCE)
     assert response.status_code == 200
     assert json.loads(provider.calls[0].request.content)['voice_id'] == expected
+
+
+@pytest.mark.parametrize(('locales', 'locale', 'allowed'), [
+    (None, 'en', True), (['de'], 'de', True), (['de'], 'en', False), (['en'], 'de', False),
+])
+def test_saved_speech_needs_a_probe_that_covers_the_reply_language(speech_client, monkeypatch, audio_store, locales, locale, allowed):
+    from api.routers.api.v1.audio import speech
+    audio_store.put(tts_probe=tts_probe(locales=locales))
+    monkeypatch.setattr(speech, 'resolve_locale', AsyncMock(return_value=locale))
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as outbound:
+        provider = outbound.post('https://api.mistral.ai/v1/audio/speech').mock(return_value=Response(
+            200, json={'audio_data': base64.b64encode(MP3).decode()}))
+        response = speech_client.post(PATH, json=REFERENCE)
+    if allowed:
+        assert response.status_code == 200
+    else:
+        assert response.status_code == 503
+        assert response.json()['detail']['code'] == 'audio_unavailable'
+        assert provider.call_count == 0
+
+
+@pytest.mark.parametrize(('locales', 'locale'), [(['de'], 'en'), (['en'], 'de')])
+def test_voice_preview_refuses_a_language_the_probe_did_not_cover(speech_client, audio_store, locales, locale):
+    audio_store.put(tts_probe=tts_probe(locales=locales))
+    response = speech_client.post('/api/v1/audio/voices/preview', json={'locale': locale, 'voice': 'voice_478'})
+    assert response.status_code == 503
+    assert response.json()['detail']['code'] == 'audio_unavailable'
