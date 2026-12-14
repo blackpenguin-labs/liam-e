@@ -15,6 +15,7 @@ quiet transport, and failures carry only fixed codes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -41,13 +42,18 @@ AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 API = "https://www.googleapis.com/calendar/v3"
-READ_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+# Discovery needs only the calendar list; events.list and the writes are covered by calendar.events.
+READ_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
 EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events"
 SCOPES = f"openid {READ_SCOPE} {EVENTS_SCOPE}"
 CALLBACK = "/api/v1/calendar/google-account/callback"
 COOKIE = "liam_google_calendar_oauth"
 OAUTH_TTL = 600
 _TIMEOUT = 30
+# The whole write, credential included, stays within the connector's deadline and well inside
+# the write claim, so reconciliation never runs while a request is still in flight.
+_WRITE_DEADLINE = 30
+_MAX_BODY = 2_000_000
 _RATE_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"})
 
 
@@ -128,6 +134,8 @@ async def _send(method: str, url: str, **kwargs) -> httpx.Response:
 
 
 def _json(response: httpx.Response) -> Any:
+    if len(response.content) > _MAX_BODY:
+        return None
     try:
         return response.json()
     except ValueError:
@@ -231,13 +239,29 @@ async def disconnect(revision: int) -> GoogleCalendarAccountOut:
         row.needs_reconnect = False
         row.revision += 1
         await session.commit()
-        return _out(row)
+    # Never revoked at Google: Google revokes the whole grant of the OAuth client, which this
+    # sign-in shares with Gmail, so the owner's mail account would stop working too.
+    return _out(row)
+
+
+async def identity() -> str:
+    """The connection identity is the bound OpenID subject, never a calendar display name."""
+    if not configured():
+        raise GoogleError("connectors_unavailable")
+    async with get_session_maker()() as session:
+        row = await store.get(session)
+        await session.commit()
+    if row.needs_reconnect or not row.encrypted_grant or not row.subject:
+        raise GoogleError("reconnect_required")
+    digest = hashlib.sha256(("google_oauth:" + row.subject).encode()).hexdigest()[:16]
+    return f"google_calendar#{digest}"
 
 
 async def _access(*, force_refresh: bool = False) -> str:
     """A live access token; renewal, its identity check and a reconnect flag are saved under the row lock."""
     if not configured():
-        raise GoogleError("reconnect_required")
+        # Without the app's own client nothing can be connected, as with no Studio connector (#255).
+        raise GoogleError("connectors_unavailable")
     async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         if row.needs_reconnect or not row.encrypted_grant:
@@ -323,7 +347,12 @@ async def read(tool: str, arguments: dict[str, Any]) -> dict:
     data = _json(response)
     if not response.is_success or not isinstance(data, dict):
         raise GoogleError()
+    # Google names the collection; a body without it is no listing, never an empty calendar.
+    if data.get("kind") != ("calendar#calendarList" if tool == "list_calendars" else "calendar#events"):
+        raise GoogleError()
     items = data.get("items", [])
+    if not isinstance(items, list):
+        raise GoogleError()
     page: dict[str, Any] = {"nextPageToken": data.get("nextPageToken")}
     if tool == "list_calendars":
         page["calendars"] = items
@@ -372,32 +401,43 @@ async def write(tool: str, arguments: dict[str, Any]) -> ToolResult:
         raise ValueError("calendar_tool_not_allowed")
     if tool in ("create_event", "update_event"):
         body = _body(arguments, create=tool == "create_event")
-    if tool == "get_event":
+    sent = False
+
+    async def dispatch() -> ToolResult:
+        nonlocal sent
+        if tool == "get_event":
+            try:
+                return _result(tool, event, await _get(url, {}))
+            except GoogleError:
+                return ToolResult("failed", reason="unavailable")
         try:
-            response = await _get(url, {})
-        except GoogleError:
-            return ToolResult("failed", reason="unavailable")
+            token = await _access()
+        except GoogleError as error:
+            # Nothing was sent, so the write certainly did not apply.
+            return ToolResult("failed", reason=error.code)
+        sent = True
+        try:
+            response = await _send(method, url, params=params, json=body,
+                                   headers={"Authorization": f"Bearer {token}"})
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return ToolResult("failed", reason="notsent")
+        except httpx.HTTPError:
+            return ToolResult("unknown")
         return _result(tool, event, response)
+
     try:
-        token = await _access()
-    except GoogleError as error:
-        # Nothing was sent, so the write certainly did not apply.
-        return ToolResult("failed", reason=error.code.replace("_", ""))
-    try:
-        response = await _send(method, url, params=params, json=body,
-                               headers={"Authorization": f"Bearer {token}"})
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        return ToolResult("failed", reason="notsent")
-    except httpx.HTTPError:
-        return ToolResult("unknown")
-    return _result(tool, event, response)
+        async with asyncio.timeout(_WRITE_DEADLINE):
+            return await dispatch()
+    except TimeoutError:
+        # Before dispatch nothing reached Google; afterwards the outcome is open.
+        return ToolResult("unknown") if sent else ToolResult("failed", reason="timeout")
 
 
 def _result(tool: str, event: Any, response: httpx.Response) -> ToolResult:
     status = response.status_code
     if tool == "delete_event" and status in (200, 204):
         return ToolResult("event", event={"id": event, "status": "cancelled"})
-    if tool == "delete_event" and status == 410:
+    if status == 410:
         # Already deleted: report it like a missing event, which reconciliation checks.
         return ToolResult("failed", status=404, reason="deleted")
     if 400 <= status < 500:

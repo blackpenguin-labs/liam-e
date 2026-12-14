@@ -107,14 +107,14 @@ def no_google_client(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_google_calendar_without_own_sign_in_answers_not_connected(selfhosted, no_google_client):
-    # Self-hosted, Google Calendar uses the app's own OAuth client (#259); without it nothing is connected.
+async def test_google_calendar_routes_answer_a_defined_refusal(selfhosted, no_google_client):
+    # Self-hosted, Google Calendar needs the app's own OAuth client (#259); without it, as before.
     with pytest.raises(HTTPException) as caught:
         await google_routes.calendars()
-    assert (caught.value.status_code, caught.value.detail) == (409, "google_calendar_not_connected")
+    assert (caught.value.status_code, caught.value.detail) == (503, "connectors_unavailable")
     with pytest.raises(google.GoogleError) as error:
         await google.live_call("list_calendars", {})
-    assert error.value.code == "reconnect_required"
+    assert error.value.code == "connectors_unavailable"
     options = await account_routes.account_options()
     assert options.google_calendar_oauth is False
 
@@ -122,7 +122,7 @@ async def test_google_calendar_without_own_sign_in_answers_not_connected(selfhos
 @pytest.mark.anyio
 async def test_google_calendar_write_certainly_not_applied(selfhosted, no_google_client):
     result = await google_write.call("create_event", {"calendarId": "primary"})
-    assert result.kind == "failed" and result.status is None
+    assert (result.kind, result.reason) == ("failed", "connectors_unavailable")
 
 
 @pytest.mark.parametrize("profile,setting,expected", [

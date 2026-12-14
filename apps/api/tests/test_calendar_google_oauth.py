@@ -78,7 +78,7 @@ def test_only_selfhosted_and_configured_is_available(monkeypatch):
 async def test_list_events_reads_expanded_instances_in_the_connector_shape(row):
     grant(row)
     route = respx.get(f"{API}/calendars/team%40example.org/events").mock(return_value=httpx.Response(200, json={
-        "summary": "Team", "timeZone": "Europe/Berlin", "accessRole": "owner", "nextPageToken": "n2",
+        "kind": "calendar#events", "summary": "Team", "timeZone": "Europe/Berlin", "accessRole": "owner", "nextPageToken": "n2",
         "items": [{"id": "e1", "summary": "Standup"}]}))
     page = await google.live_call("list_events", {
         "calendarId": "team@example.org", "startTime": "2026-12-01T00:00:00+00:00",
@@ -94,10 +94,8 @@ async def test_list_events_reads_expanded_instances_in_the_connector_shape(row):
 @respx.mock
 async def test_primary_listing_and_calendar_list(row):
     grant(row)
-    respx.get(f"{API}/calendars/primary/events").mock(return_value=httpx.Response(200, json={
-        "summary": "me@example.org", "items": []}))
     respx.get(f"{API}/users/me/calendarList").mock(return_value=httpx.Response(200, json={
-        "items": [{"id": "primary-id", "summary": "Me", "timeZone": "Europe/Berlin"}]}))
+        "kind": "calendar#calendarList", "items": [{"id": "primary-id", "summary": "Me", "timeZone": "Europe/Berlin"}]}))
     ref, calendars = await google.calendars()
     assert ref.startswith("google_calendar#")
     assert calendars == [{"id": "primary-id", "name": "Me", "timezone": "Europe/Berlin"}]
@@ -109,7 +107,7 @@ async def test_a_refused_access_token_is_renewed_once(row, configured):
     token_route()
     respx.get(google_oauth.USERINFO).mock(return_value=httpx.Response(200, json={"sub": "subject-1"}))
     route = respx.get(f"{API}/users/me/calendarList").mock(side_effect=[
-        httpx.Response(401), httpx.Response(200, json={"items": []})])
+        httpx.Response(401), httpx.Response(200, json={"kind": "calendar#calendarList"})])
     assert await google.live_call("list_calendars", {}) == {"calendars": [], "nextPageToken": None}
     assert route.calls[1].request.headers["Authorization"] == "Bearer test-only-renewed"
     assert google_oauth.Grant(**google_oauth._unseal(row.encrypted_grant)).access == "test-only-renewed"
@@ -316,7 +314,7 @@ async def test_sign_in_binds_one_google_account(row):
 @respx.mock
 async def test_tokens_and_calendar_ids_stay_out_of_logs(row, caplog):
     grant(row)
-    respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json={"kind": "calendar#events", "items": []}))
     with caplog.at_level(logging.DEBUG):
         await google.live_call("list_events", {"calendarId": "private@example.org"})
     assert "test-only-access" not in caplog.text
@@ -349,3 +347,80 @@ def test_unverified_callback_redirects_without_exchanging_a_code(client, monkeyp
     assert response.headers["Location"] == "/settings/calendar?google=failed"
     assert "Max-Age=0" in response.headers["Set-Cookie"]
     assert "test-only-" not in response.headers["Location"]
+
+
+async def test_without_an_own_client_nothing_is_connectable(monkeypatch):
+    monkeypatch.setattr(mail_env, "mail_oauth_google_client_id", None)
+    for call in (google.live_call("list_calendars", {}), google.identity()):
+        with pytest.raises(google.GoogleError) as error:
+            await call
+        assert error.value.code == "connectors_unavailable"
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(url__startswith=API)
+        result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})
+    assert (result.kind, result.reason) == ("failed", "connectors_unavailable")
+    assert not route.called
+
+
+@respx.mock
+@pytest.mark.parametrize("body", [{}, {"items": []}, {"kind": "calendar#events", "items": {}}])
+async def test_a_listing_without_its_collection_is_no_empty_calendar(row, body):
+    grant(row)
+    respx.get(url__startswith=API).mock(return_value=httpx.Response(200, json=body))
+    with pytest.raises(google.GoogleError) as error:
+        await google.live_call("list_events", {"calendarId": "c1"})
+    assert error.value.code == "provider_unavailable"
+
+
+async def test_identity_is_the_bound_subject_not_a_calendar_name(row):
+    with pytest.raises(google.GoogleError) as error:
+        await google.identity()
+    assert error.value.code == "reconnect_required"
+    grant(row, subject="subject-1")
+    first = await google.identity()
+    grant(row, subject="subject-2")
+    assert await google.identity() != first
+    grant(row, subject="subject-1")
+    assert await google.identity() == first
+    row.needs_reconnect = True
+    with pytest.raises(google.GoogleError):
+        await google.identity()
+
+
+@respx.mock
+async def test_get_event_reports_a_deleted_event_as_missing(row):
+    grant(row)
+    respx.get(f"{API}/calendars/c1/events/e1").mock(return_value=httpx.Response(410))
+    result = await google_write.call("get_event", {"calendarId": "c1", "eventId": "e1"})
+    assert (result.kind, result.status) == ("failed", 404)
+
+
+async def test_a_write_keeps_its_overall_deadline(row, monkeypatch):
+    import asyncio
+
+    grant(row)
+    monkeypatch.setattr(google_oauth, "_WRITE_DEADLINE", 0.05)
+
+    async def slow_send(*_args, **_kwargs):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(google_oauth, "_send", slow_send)
+    result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})
+    assert result.kind == "unknown"
+
+    async def slow_access(**_kwargs):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(google_oauth, "_access", slow_access)
+    result = await google_write.call("create_event", {"calendarId": "c1", "summary": "x"})
+    assert (result.kind, result.reason) == ("failed", "timeout")
+
+
+async def test_removing_the_sign_in_stays_local_and_keeps_the_shared_mail_grant(row):
+    # Google revokes the whole grant of the OAuth client, which Gmail shares (PR 301 review).
+    grant(row)
+    with respx.mock(assert_all_called=False) as mock:
+        google_route = mock.route(url__regex=r"https://[a-z0-9.]*google(apis)?\.com/.*")
+        out = await google_oauth.disconnect(row.revision)
+    assert not google_route.called
+    assert not out.connected and row.encrypted_grant is None and row.subject is None
