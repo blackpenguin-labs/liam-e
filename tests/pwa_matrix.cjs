@@ -704,9 +704,15 @@ async function run() {
     for (let calls = 0; v2WorkerRequests === 0; calls++) {
       const remaining = updateDeadline - Date.now();
       assert.ok(remaining > 0, `the browser requested no v2 service worker within ${SW_UPDATE_WAIT_MS} ms (${calls} update() calls)`);
+      // The check's outcome stays on the page: if the timer wins while it is still pending, the
+      // controller wait below still fails on its later rejection.
       await page.evaluate(ms => navigator.serviceWorker.getRegistration().then(reg => {
         if (!reg) throw new Error("no service worker registration");
-        return Promise.race([reg.update(), new Promise(resolve => setTimeout(resolve, ms))]);
+        window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
+        return Promise.race([
+          window.__swUpdate.then(result => { if (!result.ok) throw new Error(`update() rejected: ${result.message}`); }),
+          new Promise(resolve => setTimeout(resolve, ms)),
+        ]);
       }), remaining);
     }
     // A request counted above can come from an update check that never installs v2 (for example one
@@ -723,16 +729,21 @@ async function run() {
       // A rejected check fails the case, and no new check starts while one is still pending.
       let failUpdate;
       const updateRejected = new Promise(resolve => { failUpdate = resolve; });
+      // Every check, including one still pending from before this wait, is awaited before the next
+      // one starts, and its rejection fails the case.
       const retryLoop = async () => {
-        while (retry && !done && !window.__swCandidate && performance.now() - started < ms) {
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
-            try {
-              await reg.update();
-            } catch (error) {
-              if (!done) failUpdate(`update-rejected: ${error?.message ?? error}`);
+        while (retry && !done && performance.now() - started < ms) {
+          if (window.__swUpdate) {
+            const result = await window.__swUpdate;
+            if (!result.ok) {
+              if (!done) failUpdate(`update-rejected: ${result.message}`);
               return;
             }
+          }
+          if (done || window.__swCandidate) return;
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
+            window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
           }
           await new Promise(resolve => setTimeout(resolve, 500));
         }
