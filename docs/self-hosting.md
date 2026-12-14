@@ -136,11 +136,15 @@ The model server settings:
 
 ## Backups
 
-The database holds the mail index, chat history and encrypted credentials:
+The database holds the mail index, chat history and encrypted credentials. Write backups to a
+folder **outside the checkout**: files inside it are part of the build context, and a dump there
+would end up in the next API image (`*.dump` is excluded as a fallback, other names are not).
 
 ```bash
+mkdir -m 0700 -p ~/liam-e-backups
+umask 077
 docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml exec -T db \
-  pg_dump -U liam -d liam_e --format=custom > liam-e-$(date +%F).dump
+  pg_dump -U liam -d liam_e --format=custom > ~/liam-e-backups/liam-e-$(date +%F).dump
 ```
 
 Restore into an empty stack with `pg_restore -U liam -d liam_e --clean --if-exists` through
@@ -155,7 +159,9 @@ git pull
 docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
 ```
 
-`migrate` applies new migrations before the API starts. Take a backup first. Images are pinned by
+`migrate` applies new migrations before the API starts. Take a backup first. The stack's Compose
+project is `liam-e-selfhost`, separate from the development stack in `compose.yaml`, so commands
+for one never touch the other's containers or volumes. Images are pinned by
 digest in the compose file; updating them is a change to that file.
 
 ## What you are responsible for
