@@ -141,9 +141,10 @@ folder **outside the checkout**: files inside it are part of the build context, 
 would end up in the next API image (`*.dump` is excluded as a fallback, other names are not).
 
 ```bash
-mkdir -m 0700 -p ~/liam-e-backups
+backups=/path/outside/the/checkout   # replace with your backup folder
+mkdir -m 0700 -p "$backups"
 umask 077
-dump=~/liam-e-backups/liam-e-$(date +%Y%m%dT%H%M%S).dump
+dump="$backups"/liam-e-$(date +%Y%m%dT%H%M%S).dump
 docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml exec -T db \
   pg_dump -U liam -d liam_e --format=custom > "$dump.partial" && mv "$dump.partial" "$dump"
 ```
