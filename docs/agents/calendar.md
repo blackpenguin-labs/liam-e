@@ -68,7 +68,9 @@ the Google Calendar REST API: `list_events` reads `singleEvents=true` instances,
 `sendUpdates=none`, a `DELETE` answer becomes `{"id", "status": "cancelled"}` and a 410 counts as a
 missing event. A write, credential included, has one 30 s deadline: before sending it ends
 `failed`, after sending `unknown`, never retried; a 10 s connect timeout keeps an unreachable
-server "not sent", and answers over 2 MB are cut off while streaming. A write carries the
+server "not sent" (a write counts as sent only once its request starts going out), and answers
+are requested uncompressed and cut off past 2 MB on the wire while streaming; a compressed answer is
+a provider error. A write carries the
 `connection_ref` it was confirmed for and is refused under the grant lock when another account is
 signed in. A listing must carry Google's collection `kind` and an `id` on every entry; anything
 else is a provider error, never an empty calendar. The connection identity
@@ -81,9 +83,14 @@ OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
 grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in is local only and
 never calls Google's revoke endpoint, which would end the shared grant of the mail OAuth client. Scopes: `openid`, `calendar.calendarlist.readonly`,
 `calendar.events`; a grant from before PR 301 with `calendar.readonly` still renews. Removing the
-sign-in stops all sources of that identity at once (`calendar_feed_sync.stop_connection`: new
-revision, `reconnect_required`), so they leave chat and the sync until a manual fetch after a new
-sign-in (#302). The sign-in routes are under
+sign-in first stops every Google source (`calendar_feed_sync.stop_connection` with no ref: new
+revision, `reconnect_required`), including sources bound before PR 301 to a calendar name, and only
+then forgets the grant, so a crash in between leaves the sign-in in place for another try (#302,
+#305). Stopped sources leave chat and the sync until a manual fetch after a new sign-in. The calendar
+view (`api/calendar/visibility.py`) shows a Google source only while its `connection_ref` is the
+signed-in account's; seed calendars always show. A browser write waits, like chat, until a sync has
+verified a stopped source again, and a write refused for a missing or other sign-in keeps the
+`reconnect_required` code. Studio keeps its connector-based view and write gate. The sign-in routes are under
 `/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
 `/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the
 Google option in the web app.

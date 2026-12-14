@@ -210,7 +210,8 @@ digest in the compose file; updating them is a change to that file.
 
 Google calendars connected through the own sign-in before PR #301 used a different connection
 identity: after that update they show "Verbindung prüfen". Remove them under "Settings → Calendar"
-and connect them again with "Connect Google Calendar".
+and connect them again with "Connect Google Calendar". The calendar view no longer shows their
+events, and removing the Google sign-in stops them as well.
 
 Speech checks stored before the update for #298 recorded the speech server differently: after that
 update they count as checks for another server. Run the device check under „Einstellungen → Audio“

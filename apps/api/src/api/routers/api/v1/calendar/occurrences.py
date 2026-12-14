@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 
 from api.routers.api.v1.calendar.schemas import OccurrenceOut, OccurrencePage, EventUpdateIn, EventDeleteIn
 from api.routers.api.v1.calendar import _writes
-from api.calendar import writes
+from api.calendar import visibility, writes
 
 router = APIRouter()
 
@@ -62,6 +62,7 @@ async def occurrences(
     rows = await calendar_occurrence.page_visible(
         start=datetime.combine(from_date, time.min, tzinfo=UTC), end=datetime.combine(to_date, time.min, tzinfo=UTC),
         start_date=from_date, end_date=to_date, source_ids=wanted or None, after=after, limit=limit + 1,
+        **await visibility.google_scope(),
     )
     more = len(rows) > limit
     rows = rows[:limit]
@@ -71,7 +72,7 @@ async def occurrences(
 
 @router.get("/{occurrence_id}", operation_id="calendar_occurrence_get")
 async def occurrence(occurrence_id: str, chat_scope: bool = False) -> OccurrenceOut:
-    row = await calendar_occurrence.get_visible(occurrence_id)
+    row = await calendar_occurrence.get_visible(occurrence_id, **await visibility.google_scope())
     if row is None or (chat_scope and row.source_id not in await calendar_source.readable_ids(None, [row.source_id])):
         raise HTTPException(404, "occurrence_not_found")
     return _out(row)

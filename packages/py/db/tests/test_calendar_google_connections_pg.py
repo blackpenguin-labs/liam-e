@@ -70,3 +70,49 @@ def test_stopping_a_connection_fences_its_sources_and_leaves_others(pg_db):
         async with get_session_maker()() as session:
             assert (await session.get(CalendarSyncState, other[0].id)).last_error is None
     asyncio.run(run())
+
+
+def test_stopping_every_source_and_scoping_the_view_to_the_signed_in_connection(pg_db):
+    """#305: without a ref every Google source stops; the view shows Google only for the given connection."""
+    async def run():
+        from db.accessors import calendar_feed_sync, calendar_occurrence, calendar_source
+        from db.engine import get_session_maker
+        from db.models.calendar_event import CalendarEvent
+        from db.models.calendar_occurrence import CalendarOccurrence
+        from db.models.calendar_source import CalendarSource
+
+        selections = [{"id": "work@example.org", "name": "Example", "timezone": "UTC"}]
+        args = {"now": datetime.now(UTC), "interval": 5}
+        first = (await calendar_source.connect_google("google_calendar#first", selections, **args))[0]
+        legacy = (await calendar_source.connect_google("google_calendar#legacy", selections, **args))[0]
+        local = CalendarSource(provider="ics", connection_ref="ics#example", external_id="feed", name="Example", timezone="UTC")
+        instant = datetime(2026, 1, 1, 12, tzinfo=UTC)
+        async with get_session_maker()() as session:
+            session.add(local)
+            for source in (first, legacy, local):
+                event = CalendarEvent(source_id=source.id, external_id=f"event-{source.id}")
+                session.add_all([event, CalendarOccurrence(source_id=source.id, event_id=event.id, external_id=f"at-{source.id}",
+                                                           start_at=instant, end_at=instant, timezone="UTC")])
+            await session.commit()
+        window = dict(start=datetime(2026, 1, 1, tzinfo=UTC), end=datetime(2026, 1, 2, tzinfo=UTC),
+                      start_date=instant.date(), end_date=datetime(2026, 1, 2).date(), source_ids=None, after=None, limit=10)
+
+        def shown(rows):
+            return {row.source_id for row in rows}
+
+        assert shown(await calendar_occurrence.page_visible(**window)) == {first.id, legacy.id, local.id}
+        assert shown(await calendar_occurrence.page_visible(**window, google_ref="google_calendar#first")) == {first.id, local.id}
+        assert shown(await calendar_occurrence.page_visible(**window, google_ref=None)) == {local.id}
+        assert shown(await calendar_occurrence.page_visible(**window, google_ref=None, always=[legacy.id])) == {legacy.id, local.id}
+        hidden = await calendar_occurrence.page_visible(**window, google_ref="google_calendar#legacy")
+        assert first.id not in shown(hidden)
+        one = next(row for row in await calendar_occurrence.page_visible(**window) if row.source_id == first.id)
+        assert await calendar_occurrence.get_visible(one.id, google_ref=None) is None
+        assert (await calendar_occurrence.get_visible(one.id, google_ref="google_calendar#first")).id == one.id
+
+        stopped = await calendar_feed_sync.stop_connection("google", None, now=datetime.now(UTC), code="reconnect_required")
+        assert sorted(stopped) == sorted([first.id, legacy.id])
+        catalog = {source.id: (source, state) for source, state in await calendar_source.catalog()}
+        assert calendar_source.chat_access(*catalog[legacy.id]) == "disconnected"
+        assert calendar_source.chat_access(*catalog[first.id]) == "disconnected"
+    asyncio.run(run())

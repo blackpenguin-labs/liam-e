@@ -90,15 +90,18 @@ async def failure(source_id: str, *, revision: int, now: datetime, code: str, de
         await session.commit()
 
 
-async def stop_connection(provider: str, connection_ref: str, *, now: datetime, code: str) -> list[str]:
+async def stop_connection(provider: str, connection_ref: str | None, *, now: datetime, code: str) -> list[str]:
     """Stop every source of a removed connection at once; a running snapshot can no longer commit.
 
     The new revision fences an in-flight snapshot and write, and the stop error keeps the
-    sources out of chat until a manual sync after a new sign-in lifts it.
+    sources out of chat until a manual sync after a new sign-in lifts it. ``connection_ref=None``
+    stops every source of ``provider``, including those bound to an earlier identity scheme.
     """
     async with get_session_maker()() as session:
-        ids = sorted((await session.execute(select(CalendarSource.id).where(
-            CalendarSource.provider == provider, CalendarSource.connection_ref == connection_ref))).scalars())
+        query = select(CalendarSource.id).where(CalendarSource.provider == provider)
+        if connection_ref is not None:
+            query = query.where(CalendarSource.connection_ref == connection_ref)
+        ids = sorted((await session.execute(query)).scalars())
         for source_id in ids:
             # The same lock order as snapshots and removal.
             await lock_source(session, source_id)

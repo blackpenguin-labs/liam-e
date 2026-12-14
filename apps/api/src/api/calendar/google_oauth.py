@@ -23,6 +23,7 @@ import re
 import secrets
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -132,12 +133,25 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT, connect=10), follow_redirects=False, trust_env=False)
 
 
-async def _send(method: str, url: str, **kwargs) -> httpx.Response:
-    """Send one request and read at most ``_MAX_BODY`` bytes of its answer."""
+async def _send(method: str, url: str, *, on_sending: Callable[[], None] | None = None, **kwargs) -> httpx.Response:
+    """Send one request and read at most ``_MAX_BODY`` bytes of its answer.
+
+    The answer is requested uncompressed and counted as it arrives on the wire, so a compressed
+    body can never expand past the bound in memory (#305). ``on_sending`` runs once the connection
+    stands and the request starts going out: before that, nothing can have reached Google.
+    """
+    headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
+    if on_sending is not None:
+        async def trace(event: str, info: dict) -> None:
+            if event.endswith("send_request_headers.started"):
+                on_sending()
+        kwargs["extensions"] = {"trace": trace}
     with _quiet_transport():
-        async with _client() as http, http.stream(method, url, **kwargs) as response:
+        async with _client() as http, http.stream(method, url, headers=headers, **kwargs) as response:
+            if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+                raise httpx.DecodingError("compressed response")
             body = bytearray()
-            async for chunk in response.aiter_bytes():
+            async for chunk in response.aiter_raw():
                 body += chunk
                 if len(body) > _MAX_BODY:
                     raise httpx.DecodingError("response too large")
@@ -242,18 +256,26 @@ async def finish(origin: str, *, code: str, state: str, pending: str) -> None:
 async def disconnect(revision: int) -> GoogleCalendarAccountOut:
     """Forget the grant locally. Connected calendars stay and report a reconnect until signed in again."""
     async with get_session_maker()() as session:
+        row = await store.get(session)
+        await session.commit()
+    if row.revision != revision:
+        raise StaleConnection()
+    # Stop the calendars before the grant goes (#302, #305): should the process end in between,
+    # the sign-in is still there and removing it again finishes the job, instead of a lost grant
+    # with calendars still running. Every Google source stops, including those bound before #301
+    # to the calendar name: without a sign-in none of them can sync, and the new revision fences a
+    # snapshot or write still in flight. A stale revision below leaves them stopped, which a manual
+    # sync lifts.
+    if row.subject:
+        await calendar_feed_sync.stop_connection("google", None, now=datetime.now(UTC), code="reconnect_required")
+    async with get_session_maker()() as session:
         row = await store.get(session, lock=True)
         if row.revision != revision:
             raise StaleConnection()
-        previous = _ref(row.subject) if row.subject else None
         row.subject = row.encrypted_grant = None
         row.needs_reconnect = False
         row.revision += 1
         await session.commit()
-    if previous:
-        # Calendars of the removed sign-in leave chat and the sync at once (#302), and the new
-        # revision fences a snapshot or write still in flight.
-        await calendar_feed_sync.stop_connection("google", previous, now=datetime.now(UTC), code="reconnect_required")
     # Never revoked at Google: Google revokes the whole grant of the OAuth client, which this
     # sign-in shares with Gmail, so the owner's mail account would stop working too.
     return _out(row)
@@ -428,7 +450,6 @@ async def write(tool: str, arguments: dict[str, Any], *, connection_ref: str | N
     sent = False
 
     async def dispatch() -> ToolResult:
-        nonlocal sent
         if tool == "get_event":
             try:
                 return _result(tool, event, await _get(url, {}))
@@ -439,9 +460,12 @@ async def write(tool: str, arguments: dict[str, Any], *, connection_ref: str | N
         except GoogleError as error:
             # Nothing was sent, so the write certainly did not apply.
             return ToolResult("failed", reason=error.code)
-        sent = True
+        def sending() -> None:
+            nonlocal sent
+            sent = True
+
         try:
-            response = await _send(method, url, params=params, json=body,
+            response = await _send(method, url, params=params, json=body, on_sending=sending,
                                    headers={"Authorization": f"Bearer {token}"})
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return ToolResult("failed", reason="notsent")
