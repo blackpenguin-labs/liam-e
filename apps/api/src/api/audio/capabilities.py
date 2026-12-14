@@ -153,6 +153,8 @@ class _CapabilityState(BaseModel):
     model: str | None
     resolved_model: str | None = None
     checked_at: AwareDatetime | None = None
+    # The app languages an available capability covers; none means every language (#307).
+    locales: tuple[Literal["de", "en"], ...] | None = None
 
 
 class TranscriptionCapabilityOut(_CapabilityState):
@@ -248,7 +250,7 @@ def _capability(enabled: bool, probe: ProbeOut, stored: _StoredProbe | None, *, 
         return {"status": "unavailable" if reason == "probe_failed" else "unknown", "reason": reason, **details}
     if upload is not None and upload.status != "passed":
         return {"status": "unknown", "reason": "upload_limit_not_checked", **details}
-    return {"status": "available", "reason": None, **details}
+    return {"status": "available", "reason": None, **details, "locales": stored.locales}
 
 
 def capabilities_from(row: AudioSettings) -> AudioCapabilitiesOut:

@@ -15,12 +15,12 @@ model, so the configured one is reported. Speech returns raw MP3, checked agains
 bound and MP3 header as Mistral's. The pace goes into `speed` (0.85 slow, 1.15 fast), never as
 Mistral's pace tags. The voice catalogue is exactly `AUDIO_TTS_VOICE_DE` and `AUDIO_TTS_VOICE_EN`
 (always verified, no request); the catalogue's `defaults` name the voice per language, which the
-settings preview uses when none is selected, and the preview button stays off for a language with
-neither a selection nor a default. On the own server the device check runs per language (#298):
+settings preview uses when none is selected, and the preview uses the selected voice while it is in the catalogue,
+else the default, and stays off for a language with neither (#307). On the own server the device check runs per language (#298):
 transcription with the German and the English synthetic recording, speech for each language with a
 configured voice. The stored probe lists the passed `locales`, and dictation, read-aloud and the
 voice preview answer 503 `audio_unavailable` for a language it does not cover (a Mistral probe
-carries no `locales` and covers both). A stored probe records `server`
+carries no `locales` and covers both). `audio_capabilities_get` repeats those `locales` on an available capability, and the composer offers the microphone and read-aloud only in a covered app language (#307). A stored probe records `server`
 (`openai_compatible:` plus the SHA-256 of `<scheme>://<host>[:<port>]<path>`, so neither credentials
 nor a hostname are stored; absent means Mistral) and counts as `server_changed` after the server
 changes. `audio_capabilities_get` reports the active `provider`, and the web notices name exactly

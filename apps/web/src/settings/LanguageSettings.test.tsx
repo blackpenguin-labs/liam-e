@@ -269,3 +269,19 @@ test('the preview stays off for a language without a selected voice or a server 
   await screen.findByRole('heading', { name: 'Stimmen' })
   await waitFor(() => expect(screen.getAllByRole('button', { name: 'Probe anhören' }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
 })
+
+test('a saved voice that left the catalogue previews the default, or nothing without one', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: { ...browserDefaults, voice_de: 'voice_removed', voice_en: 'voice_removed' } } as never)
+  spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_481', name: 'Heidi', languages: ['de'] }], defaults: { de: 'voice_481', en: '' } } } as never)
+  const preview = spyOn(sdk, 'audioVoicePreview').mockImplementation((() => new Promise(() => {})) as never)
+  open(undefined, ['voice'])
+  await screen.findByRole('heading', { name: 'Stimmen' })
+  const buttons = await waitFor(() => {
+    const found = screen.getAllByRole('button', { name: 'Probe anhören' }) as HTMLButtonElement[]
+    expect(found.map(button => button.disabled)).toEqual([false, true])
+    return found
+  })
+  fireEvent.click(buttons[0]!)
+  await waitFor(() => expect(preview).toHaveBeenCalledTimes(1))
+  expect((preview.mock.calls[0]?.[0] as { body: unknown }).body).toEqual({ locale: 'de', voice: 'voice_481' })
+})
