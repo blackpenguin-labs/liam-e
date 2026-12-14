@@ -3138,7 +3138,7 @@ export type ProbeOut = {
     /**
      * Status
      */
-    status: 'not_run' | 'passed' | 'failed' | 'model_changed' | 'invalid_model_configuration';
+    status: 'not_run' | 'passed' | 'failed' | 'model_changed' | 'server_changed' | 'invalid_model_configuration';
 };
 
 /**
@@ -4641,7 +4641,7 @@ export type SpeechCapabilityOut = {
     /**
      * Reason
      */
-    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'upload_limit_not_checked' | null;
+    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'server_changed' | 'upload_limit_not_checked' | null;
     /**
      * Resolved Model
      */
@@ -5236,7 +5236,7 @@ export type TranscriptionCapabilityOut = {
     /**
      * Reason
      */
-    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'upload_limit_not_checked' | null;
+    reason: 'invalid_model_configuration' | 'switched_off' | 'probe_not_run' | 'probe_failed' | 'model_changed' | 'server_changed' | 'upload_limit_not_checked' | null;
     /**
      * Resolved Model
      */
@@ -5521,6 +5521,7 @@ export type Voice = {
  * VoiceCatalogue
  */
 export type VoiceCatalogue = {
+    defaults?: VoiceDefaults;
     /**
      * Verified
      */
@@ -5529,6 +5530,20 @@ export type VoiceCatalogue = {
      * Voices
      */
     voices: Array<Voice>;
+};
+
+/**
+ * VoiceDefaults
+ */
+export type VoiceDefaults = {
+    /**
+     * De
+     */
+    de: string;
+    /**
+     * En
+     */
+    en: string;
 };
 
 /**

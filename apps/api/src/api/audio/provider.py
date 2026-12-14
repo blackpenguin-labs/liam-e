@@ -22,7 +22,7 @@ from api.audio.capabilities import SpeechLimitsOut
 from api.audio.errors import audio_error
 from api.audio.pace import paced_text
 from api.llm import LLMConfigurationError, check_base_url, is_loopback
-from api.llm.openai_compatible import _checked_key, _ssl_context
+from api.llm.openai_compatible import _checked_key, _quiet_transport, _ssl_context
 import env.audio_server as audio_server_settings
 from env.audio_server import env as server_env
 from utils.mistral import MistralNotConfiguredError, mistral_app_token
@@ -164,12 +164,14 @@ class OpenAICompatibleAudio:
                     capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
                     if cafile or capath:
                         verify = _ssl_context(cafile, capath)
-                async with httpx.AsyncClient(
-                    base_url=url.rstrip("/") + "/", timeout=timeout, transport=self.transport,
-                    trust_env=not direct, verify=verify, follow_redirects=False,
-                ) as client:
-                    return await _post(client, path, headers=headers, timeout=timeout,
-                                       max_response_bytes=max_response_bytes, **payload)
+                # As for the chat provider, the HTTP stack logs nothing about these requests (#296).
+                with _quiet_transport():
+                    async with httpx.AsyncClient(
+                        base_url=url.rstrip("/") + "/", timeout=timeout, transport=self.transport,
+                        trust_env=not direct, verify=verify, follow_redirects=False,
+                    ) as client:
+                        return await _post(client, path, headers=headers, timeout=timeout,
+                                           max_response_bytes=max_response_bytes, **payload)
         except (TimeoutError, httpx.TimeoutException):
             raise audio_error("audio_timeout") from None
         except (LLMConfigurationError, httpx.HTTPError, ValueError, OSError):

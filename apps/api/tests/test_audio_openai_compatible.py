@@ -198,3 +198,55 @@ async def test_voice_catalogue_is_the_configured_voices(monkeypatch):
     assert [(voice.id, voice.languages) for voice in (await voices.list_voices()).voices] == [("de_voice", ["de", "en"])]
     monkeypatch.setattr(server_env, "audio_tts_voice_en", "bad voice")
     assert voices.default_voice("en") == ""
+
+
+def test_live_voice_stays_off_in_the_selfhosted_profile_even_with_mistral(monkeypatch):
+    monkeypatch.setattr(server_env, "audio_provider", "mistral")
+    monkeypatch.setattr(deployment_env, "deployment_profile", "studio")
+    assert server.live_voice_supported()
+    monkeypatch.setattr(deployment_env, "deployment_profile", "selfhosted")
+    assert not server.live_voice_supported()
+
+
+def test_the_fingerprint_names_the_server_without_credentials_or_query(monkeypatch):
+    assert server.fingerprint() == "openai_compatible:https://audio.example.test/v1"
+    monkeypatch.setattr(server_env, "audio_base_url", "HTTPS://user:pw@Audio.Example.test:8443/v1/?token=x")
+    assert server.fingerprint() == "openai_compatible:https://audio.example.test:8443/v1"
+    monkeypatch.setattr(server_env, "audio_provider", "mistral")
+    assert server.fingerprint() == "mistral"
+
+
+@pytest.mark.anyio
+async def test_the_http_stack_logs_nothing_about_speech_requests(caplog):
+    caplog.set_level(logging.DEBUG)
+    with respx.mock() as router:
+        router.post(BASE + "/audio/speech").mock(return_value=httpx.Response(200, content=MP3))
+        await provider.OpenAICompatibleAudio().synthesize("Hallo", model=TTS, limits=LIMITS, locale="de")
+    assert not [record for record in caplog.records if record.name.startswith(("httpx", "httpcore"))]
+    assert "audio.example.test" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_the_catalogue_names_the_configured_defaults(monkeypatch):
+    catalogue = await voices.list_voices()
+    assert catalogue.defaults.model_dump() == {"de": "de_voice", "en": "en_voice"}
+    monkeypatch.setattr(server_env, "audio_tts_voice_de", "")
+    assert (await voices.list_voices()).defaults.model_dump() == {"de": "", "en": "en_voice"}
+
+
+def test_a_probe_counts_only_for_the_server_it_ran_against(monkeypatch):
+    from datetime import datetime, timezone
+
+    from api.audio.capabilities import SPEECH_PROBE_LIMITS, SpeechProbe, speech_probe
+    from db.models.audio_settings import AudioSettings
+
+    stored = SpeechProbe(model=TTS, checked_at=datetime(2026, 1, 1, tzinfo=timezone.utc), outcome="passed",
+                         formats=("audio/mpeg",), app_limits=SPEECH_PROBE_LIMITS, server=server.fingerprint())
+    row = AudioSettings(tts_probe=stored.model_dump(mode="json"))
+    assert speech_probe(row)[0].status == "passed"
+    monkeypatch.setattr(server_env, "audio_base_url", "https://other.example.test/v1")
+    out, passed = speech_probe(row)
+    assert (out.status, passed) == ("server_changed", None)
+    # A probe stored before #296 carries no server and counts as Mistral's.
+    legacy = AudioSettings(tts_probe={key: value for key, value in stored.model_dump(mode="json").items() if key != "server"})
+    assert speech_probe(legacy)[0].status == "server_changed"

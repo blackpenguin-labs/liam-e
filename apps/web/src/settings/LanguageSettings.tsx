@@ -167,7 +167,7 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
     try {
       playing.current?.pause()
       if (audioUrl.current) URL.revokeObjectURL(audioUrl.current)
-      const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice: selected ?? (language === 'de' ? 'voice_481' : 'voice_478') }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
+      const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice: selected ?? voices.data?.defaults?.[language] ?? '' }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
       if (controller.signal.aborted) return
       audioUrl.current = URL.createObjectURL(audio)
       playing.current = new Audio(audioUrl.current)
@@ -229,7 +229,8 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
         const selected = language === 'de' ? voiceDe : voiceEn
         const setSelected = language === 'de' ? setVoiceDe : setVoiceEn
         const item = voices.data?.voices.find(voice => voice.id === selected)
-        const defaultVoice = voices.data?.voices.find(voice => voice.id === (language === 'de' ? 'voice_481' : 'voice_478'))
+        const defaultId = voices.data?.defaults?.[language] ?? ''
+        const defaultVoice = voices.data?.voices.find(voice => voice.id === defaultId)
         const defaultLabel = defaultVoice ? `${defaultVoice.name} (${texts.voiceSelection.default})` : texts.voiceSelection.default
         const ordered = [...(voices.data?.voices ?? [])].sort((a, b) => (a.languages[0] ?? '').localeCompare(b.languages[0] ?? '') || a.name.localeCompare(b.name))
         const grouped = new Map<string, typeof ordered>()
@@ -237,7 +238,6 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
           const code = voice.languages[0] ?? ''
           grouped.set(code, [...(grouped.get(code) ?? []), voice])
         }
-        const defaultId = language === 'de' ? 'voice_481' : 'voice_478'
         if (!defaultVoice) grouped.set(language, grouped.get(language) ?? [])
         const languageName = (code: string) => {
           try { return new Intl.DisplayNames([displayLocale], { type: 'language' }).of(code) ?? code } catch { return code || texts.voiceSelection.other }

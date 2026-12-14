@@ -5534,6 +5534,7 @@
               "passed",
               "failed",
               "model_changed",
+              "server_changed",
               "invalid_model_configuration"
             ],
             "title": "Status",
@@ -8283,6 +8284,7 @@
                   "probe_not_run",
                   "probe_failed",
                   "model_changed",
+                  "server_changed",
                   "upload_limit_not_checked"
                 ],
                 "type": "string"
@@ -9437,6 +9439,7 @@
                   "probe_not_run",
                   "probe_failed",
                   "model_changed",
+                  "server_changed",
                   "upload_limit_not_checked"
                 ],
                 "type": "string"
@@ -10009,6 +10012,13 @@
       },
       "VoiceCatalogue": {
         "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/VoiceDefaults",
+            "default": {
+              "de": "",
+              "en": ""
+            }
+          },
           "verified": {
             "title": "Verified",
             "type": "boolean"
@@ -10026,6 +10036,24 @@
           "voices"
         ],
         "title": "VoiceCatalogue",
+        "type": "object"
+      },
+      "VoiceDefaults": {
+        "properties": {
+          "de": {
+            "title": "De",
+            "type": "string"
+          },
+          "en": {
+            "title": "En",
+            "type": "string"
+          }
+        },
+        "required": [
+          "de",
+          "en"
+        ],
+        "title": "VoiceDefaults",
         "type": "object"
       },
       "WriteOutcome": {
