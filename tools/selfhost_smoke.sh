@@ -46,6 +46,9 @@ chmod 0444 "$secrets"/*_*
 
 cat > "$env_file" <<ENV
 LIAM_DOMAIN=localhost
+# CI runners may already use 80 and 443; curl maps localhost:443 to this port below.
+LIAM_HTTP_PORT=${SMOKE_HTTP_PORT:-8081}
+LIAM_HTTPS_PORT=${SMOKE_HTTPS_PORT:-8443}
 OIDC_ISSUER_URL=http://mock-oidc:8080/default
 OIDC_CLIENT_ID=liam-e-test
 SELFHOST_OWNER_SUBJECT=owner-test
@@ -58,7 +61,8 @@ ENV
 "${compose[@]}" up --build --detach --wait --wait-timeout "${WAIT_TIMEOUT:-900}"
 
 base=https://localhost
-curl_tls=(curl --silent --show-error --insecure --max-time 20)
+# Browser-visible URLs stay https://localhost (port 443); curl dials the published port instead.
+curl_tls=(curl --silent --show-error --insecure --max-time 20 --connect-to "localhost:443:127.0.0.1:${SMOKE_HTTPS_PORT:-8443}")
 jar="$work/cookies"
 
 status_and_location() { "${curl_tls[@]}" --output /dev/null --write-out '%{http_code} %{redirect_url}' "$@"; }
