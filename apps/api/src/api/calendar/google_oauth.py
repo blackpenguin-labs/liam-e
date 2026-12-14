@@ -41,7 +41,6 @@ from api.owner_access import selfhosted
 AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
-REVOKE = "https://oauth2.googleapis.com/revoke"
 API = "https://www.googleapis.com/calendar/v3"
 # Discovery needs only the calendar list; events.list and the writes are covered by calendar.events.
 READ_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
@@ -236,24 +235,13 @@ async def disconnect(revision: int) -> GoogleCalendarAccountOut:
         row = await store.get(session, lock=True)
         if row.revision != revision:
             raise StaleConnection()
-        sealed = row.encrypted_grant
         row.subject = row.encrypted_grant = None
         row.needs_reconnect = False
         row.revision += 1
         await session.commit()
-    await _revoke(sealed)
+    # Never revoked at Google: Google revokes the whole grant of the OAuth client, which this
+    # sign-in shares with Gmail, so the owner's mail account would stop working too.
     return _out(row)
-
-
-async def _revoke(sealed: str | None) -> None:
-    """Best effort: ask Google to end the grant too. The local grant is already gone."""
-    if not sealed:
-        return
-    try:
-        refresh = Grant(**_unseal(sealed)).refresh
-        await _send("POST", REVOKE, data={"token": refresh})
-    except (InvalidToken, ValueError, TypeError, httpx.HTTPError):
-        pass
 
 
 async def identity() -> str:

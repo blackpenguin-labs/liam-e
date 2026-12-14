@@ -161,8 +161,9 @@ secret file) and `MAIL_TOKEN_ENCRYPTION_KEY`. In the Google Cloud project of tha
 
 Then sign in under "Settings → Calendar → Google account for calendars" and choose the calendars
 under "Connect Google Calendar". The grant is stored Fernet-encrypted in
-`google_calendar_connection`; removing the sign-in forgets it locally and asks Google to revoke it
-(best effort; check "Third-party apps" in your Google account if in doubt). Changes to events still need your confirmation in the calendar or on a proposal card.
+`google_calendar_connection`; removing the sign-in forgets it locally only. It is not revoked at Google, because Google would
+revoke the grant of the whole OAuth client and Gmail would stop too; to end it there, remove the
+app under "Third-party apps" in your Google account (this also ends its Gmail access). Changes to events still need your confirmation in the calendar or on a proposal card.
 Without the client settings the option stays hidden.
 
 ## What is different from Studio

@@ -75,8 +75,8 @@ call answers `connectors_unavailable`, as before #259. Snapshots, write records,
 proposals are unchanged. The grant comes from the mail Google
 OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
 `google_calendar_connection`; renewal checks the OpenID subject under the row lock, and a revoked
-grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in also asks
-Google to revoke the grant (best effort). Scopes: `openid`, `calendar.calendarlist.readonly`,
+grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in is local only and
+never calls Google's revoke endpoint, which would end the shared grant of the mail OAuth client. Scopes: `openid`, `calendar.calendarlist.readonly`,
 `calendar.events`. The sign-in routes are under
 `/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
 `/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the

@@ -305,7 +305,6 @@ async def test_sign_in_binds_one_google_account(row):
         await google_oauth.finish(ORIGIN, code="c", state=state, pending=pending)
     assert row.subject == "subject-1"
 
-    respx.post(google_oauth.REVOKE).mock(return_value=httpx.Response(200))
     with pytest.raises(google_oauth.StaleConnection):
         await google_oauth.disconnect(1)
     out = await google_oauth.disconnect(row.revision)
@@ -417,14 +416,11 @@ async def test_a_write_keeps_its_overall_deadline(row, monkeypatch):
     assert (result.kind, result.reason) == ("failed", "timeout")
 
 
-@respx.mock
-async def test_removing_the_sign_in_revokes_the_grant_at_google(row):
+async def test_removing_the_sign_in_stays_local_and_keeps_the_shared_mail_grant(row):
+    # Google revokes the whole grant of the OAuth client, which Gmail shares (PR 301 review).
     grant(row)
-    revoke = respx.post(google_oauth.REVOKE).mock(return_value=httpx.Response(200))
-    await google_oauth.disconnect(row.revision)
-    assert parse_qs(revoke.calls.last.request.content.decode()) == {"token": ["test-only-refresh"]}
-    assert row.encrypted_grant is None
-    grant(row)
-    revoke.mock(side_effect=httpx.ConnectError("down"))
-    out = await google_oauth.disconnect(row.revision)
-    assert not out.connected
+    with respx.mock(assert_all_called=False) as mock:
+        google_route = mock.route(url__regex=r"https://[a-z0-9.]*google(apis)?\.com/.*")
+        out = await google_oauth.disconnect(row.revision)
+    assert not google_route.called
+    assert not out.connected and row.encrypted_grant is None and row.subject is None
