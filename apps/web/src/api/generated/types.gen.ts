@@ -49,6 +49,12 @@ export type AccountOptionsOut = {
      */
     gmail_connector: boolean;
     /**
+     * Google Calendar Oauth
+     *
+     * Whether Google Calendar signs in with the app's own Google OAuth client (self-hosted, #259).
+     */
+    google_calendar_oauth?: boolean;
+    /**
      * Google Oauth
      */
     google_oauth: boolean;
@@ -1839,6 +1845,32 @@ export type FilingIn = {
      * Remove Labels
      */
     remove_labels?: Array<string>;
+};
+
+/**
+ * GoogleCalendarAccountOut
+ */
+export type GoogleCalendarAccountOut = {
+    /**
+     * Active
+     */
+    active: boolean;
+    /**
+     * Configured
+     */
+    configured: boolean;
+    /**
+     * Connected
+     */
+    connected: boolean;
+    /**
+     * Needs Reconnect
+     */
+    needs_reconnect: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -6346,6 +6378,79 @@ export type CalendarFeedValidationDiscardResponses = {
 };
 
 export type CalendarFeedValidationDiscardResponse = CalendarFeedValidationDiscardResponses[keyof CalendarFeedValidationDiscardResponses];
+
+export type CalendarGoogleAccountDisconnectData = {
+    body: Revision;
+    path?: never;
+    query?: never;
+    url: '/api/v1/calendar/google-account';
+};
+
+export type CalendarGoogleAccountDisconnectErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CalendarGoogleAccountDisconnectError = CalendarGoogleAccountDisconnectErrors[keyof CalendarGoogleAccountDisconnectErrors];
+
+export type CalendarGoogleAccountDisconnectResponses = {
+    /**
+     * Successful Response
+     */
+    200: GoogleCalendarAccountOut;
+};
+
+export type CalendarGoogleAccountDisconnectResponse = CalendarGoogleAccountDisconnectResponses[keyof CalendarGoogleAccountDisconnectResponses];
+
+export type CalendarGoogleAccountGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/calendar/google-account';
+};
+
+export type CalendarGoogleAccountGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: GoogleCalendarAccountOut;
+};
+
+export type CalendarGoogleAccountGetResponse = CalendarGoogleAccountGetResponses[keyof CalendarGoogleAccountGetResponses];
+
+export type CalendarGoogleAccountAuthorizeData = {
+    body: Revision;
+    path?: never;
+    query?: never;
+    url: '/api/v1/calendar/google-account/authorize';
+};
+
+export type CalendarGoogleAccountAuthorizeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CalendarGoogleAccountAuthorizeError = CalendarGoogleAccountAuthorizeErrors[keyof CalendarGoogleAccountAuthorizeErrors];
+
+export type CalendarGoogleAccountAuthorizeResponses = {
+    /**
+     * Successful Response
+     */
+    200: AuthorizeOut;
+};
+
+export type CalendarGoogleAccountAuthorizeResponse = CalendarGoogleAccountAuthorizeResponses[keyof CalendarGoogleAccountAuthorizeResponses];
+
+export type CalendarGoogleAccountCallbackData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/calendar/google-account/callback';
+};
 
 export type CalendarOccurrencesListData = {
     body?: never;

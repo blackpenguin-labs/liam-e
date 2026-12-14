@@ -94,6 +94,8 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "google_tasks_select",
         "google_tasks_refresh",
         "google_tasks_disconnect",
+        "calendar_google_account_authorize",
+        "calendar_google_account_disconnect",
         "tasks_archive",
         "tasks_create",
         "tasks_delete",

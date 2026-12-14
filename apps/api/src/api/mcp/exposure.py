@@ -82,6 +82,8 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "google_tasks_snapshot",
         "google_tasks_callback",
         "google_tasks_lists",
+        "calendar_google_account_get",  # Self-hosted Google sign-in state (#259).
+        "calendar_google_account_callback",
         "agent_access_get",  # Owner switch state is browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.

@@ -8,13 +8,14 @@ import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 
 /** Discovery is dialog-local: a new opening rechecks the current connector identity. */
-export function GoogleSetup({ close, saved }: { close: () => void; saved: () => void }) {
+export function GoogleSetup({ close, saved, ownSignIn = false }: { close: () => void; saved: () => void; ownSignIn?: boolean }) {
   const { texts } = useI18n()
   const [calendars, setCalendars] = useState<GoogleCalendarOut[]>([])
   const [selected, setSelected] = useState<string[]>([])
   const [loading, setLoading] = useState(true), [pending, setPending] = useState(false)
   const [error, setError] = useState(''), [saveError, setSaveError] = useState('')
   const busy = useRef(false), mounted = useRef(true), abort = useRef<AbortController | undefined>(undefined)
+  const notConnected = ownSignIn ? texts.calendar.googleNotSignedIn : texts.calendar.googleNotConnected
   const title = useId(), dismiss = () => { if (!busy.current) close() }
   const trap = useFocusTrap(true, dismiss)
   const load = async () => {
@@ -25,7 +26,7 @@ export function GoogleSetup({ close, saved }: { close: () => void; saved: () => 
     try {
       const result = await calendarGoogleCalendarsList({ signal: request.signal })
       if (!mounted.current || request.signal.aborted) return
-      if (result.response?.status === 409) { setError(texts.calendar.googleNotConnected); return }
+      if (result.response?.status === 409) { setError(notConnected); return }
       if (result.error || !result.data) throw new Error()
       setCalendars(result.data.calendars)
     } catch { if (mounted.current && !request.signal.aborted) setError(texts.calendar.googleError) }
@@ -41,7 +42,7 @@ export function GoogleSetup({ close, saved }: { close: () => void; saved: () => 
     busy.current = true; setPending(true); setSaveError('')
     try {
       const result = await calendarGoogleConnect({ body: { calendar_ids: selected } })
-      if (result.response?.status === 409) { if (mounted.current) setSaveError(texts.calendar.googleNotConnected); return }
+      if (result.response?.status === 409) { if (mounted.current) setSaveError(notConnected); return }
       if (result.error || !result.data) throw new Error()
       saved()
     } catch { if (mounted.current) setSaveError(texts.calendar.googleSaveError) }

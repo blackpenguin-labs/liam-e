@@ -83,12 +83,13 @@ export function FeedSetup({ source, close, saved }: { source?: SourceOut; close:
 export function CalendarSetup({ primary = false }: { primary?: boolean }) {
   const { texts } = useI18n()
   const [open, setOpen] = useState<'ics' | 'google'>(), client = useQueryClient()
-  // Self-hosted deployments have no Studio connector, so only calendar subscriptions remain (#255).
-  const google = useQuery(accountOptionsQuery()).data?.studio_connectors !== false
+  // Self-hosted deployments have no Studio connector (#255); Google then needs the app's own OAuth client (#259).
+  const options = useQuery(accountOptionsQuery()).data
+  const google = options?.studio_connectors !== false || options.google_calendar_oauth === true
   const close = () => setOpen(undefined)
   const saved = () => { close(); void client.invalidateQueries({ queryKey: ['calendar'] }) }
   return <><Button variant={primary ? 'primary' : 'secondary'} onClick={() => setOpen('ics')}>{texts.calendar.subscribe}</Button>
     {google && <Button variant="secondary" onClick={() => setOpen('google')}>{texts.calendar.googleConnect}</Button>}
     {open === 'ics' && <FeedSetup close={close} saved={saved} />}
-    {google && open === 'google' && <GoogleSetup close={close} saved={saved} />}</>
+    {google && open === 'google' && <GoogleSetup close={close} saved={saved} ownSignIn={options?.google_calendar_oauth === true} />}</>
 }

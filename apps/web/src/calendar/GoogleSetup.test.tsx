@@ -74,6 +74,15 @@ test('CalendarSetup hides the Google connector when self-hosted', async () => {
   expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })
 
+test('CalendarSetup offers Google self-hosted when the own sign-in is configured', async () => {
+  spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: true, microsoft_oauth: false, imap_presets: [], studio_connectors: false, google_calendar_oauth: true } } as never)
+  spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ error: {}, response: { status: 409 } } as never)
+  render(<QueryClientProvider client={new QueryClient()}><CalendarSetup /></QueryClientProvider>)
+  fireEvent.click(await screen.findByRole('button', { name: de.calendar.googleConnect }))
+  expect(await screen.findByText(de.calendar.googleNotSignedIn)).toBeTruthy()
+  expect(screen.queryByText(de.calendar.googleNotConnected)).toBeNull()
+})
+
 test.each([409, 502])('discovery status %s shows a fixed error and retry rereads the provider', async status => {
   const list = spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValueOnce({ error: {}, response: { status } } as never).mockResolvedValue({ data: { calendars } } as never)
   render(<GoogleSetup close={mock()} saved={mock()} />)

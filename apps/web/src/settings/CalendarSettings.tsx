@@ -8,12 +8,13 @@ import { CalendarSources } from '../calendar/CalendarSources'
 import { calendarTargetLabel } from '../calendar/state'
 import { Chip, Icon, Menu, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { GoogleCalendarAccount, type GoogleCalendarOutcome } from './GoogleCalendarAccount'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import './settings.css'
 
 // The default calendar collects its change for the save bar; the connected calendars below act at once.
-export function CalendarSettings() {
-  return <><SettingsSaveScope><CalendarSettingsForm /></SettingsSaveScope><CalendarSources /></>
+export function CalendarSettings({ outcome }: { outcome?: GoogleCalendarOutcome } = {}) {
+  return <><SettingsSaveScope><CalendarSettingsForm /></SettingsSaveScope><GoogleCalendarAccount outcome={outcome} /><CalendarSources /></>
 }
 
 function CalendarSettingsForm() {

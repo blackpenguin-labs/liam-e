@@ -25,6 +25,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
+from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
 from api.mail import action_capabilities, connectors, crypto, oauth_intents, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
@@ -97,6 +98,8 @@ class AccountOptionsOut(BaseModel):
     imap_presets: list[ImapPresetOut]
     studio_connectors: bool = Field(
         True, description="Whether Mistral Studio connectors (mail and Google Calendar) exist; false when self-hosted.")
+    google_calendar_oauth: bool = Field(
+        False, description="Whether Google Calendar signs in with the app's own Google OAuth client (self-hosted, #259).")
 
 
 class ImapConnectRequest(BaseModel):
@@ -386,7 +389,7 @@ async def account_options() -> AccountOptionsOut:
             logger.warning("Connector listing failed: %s", type(exc).__name__)
     gmail = bool(names & {"gmail", "google_mail"})
     return AccountOptionsOut(gmail_connector=gmail, outlook_connector="outlook" in names,
-        studio_connectors=available,
+        studio_connectors=available, google_calendar_oauth=google_oauth.available(),
         google_oauth=providers.oauth_configured("google") and not gmail,
         microsoft_oauth=providers.oauth_configured("microsoft"),
         imap_presets=[ImapPresetOut(domain=domain, imap_host=preset[0], smtp_host=preset[2])

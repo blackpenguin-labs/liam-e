@@ -53,6 +53,12 @@
             "title": "Gmail Connector",
             "type": "boolean"
           },
+          "google_calendar_oauth": {
+            "default": false,
+            "description": "Whether Google Calendar signs in with the app's own Google OAuth client (self-hosted, #259).",
+            "title": "Google Calendar Oauth",
+            "type": "boolean"
+          },
           "google_oauth": {
             "title": "Google Oauth",
             "type": "boolean"
@@ -3370,6 +3376,39 @@
           "message_ids"
         ],
         "title": "FilingIn",
+        "type": "object"
+      },
+      "GoogleCalendarAccountOut": {
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "connected": {
+            "title": "Connected",
+            "type": "boolean"
+          },
+          "needs_reconnect": {
+            "title": "Needs Reconnect",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active",
+          "configured",
+          "connected",
+          "needs_reconnect",
+          "revision"
+        ],
+        "title": "GoogleCalendarAccountOut",
         "type": "object"
       },
       "GoogleCalendarOut": {
@@ -11375,6 +11414,109 @@
           }
         },
         "summary": "Discard"
+      }
+    },
+    "/api/v1/calendar/google-account": {
+      "delete": {
+        "operationId": "calendar_google_account_disconnect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleCalendarAccountOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Disconnect"
+      },
+      "get": {
+        "operationId": "calendar_google_account_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleCalendarAccountOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get"
+      }
+    },
+    "/api/v1/calendar/google-account/authorize": {
+      "post": {
+        "operationId": "calendar_google_account_authorize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Authorize"
+      }
+    },
+    "/api/v1/calendar/google-account/callback": {
+      "get": {
+        "operationId": "calendar_google_account_callback",
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Callback"
       }
     },
     "/api/v1/calendar/occurrences": {
