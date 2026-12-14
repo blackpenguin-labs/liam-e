@@ -63,6 +63,19 @@
   }
 }
 
+/* The compact steps chip (list icon and count) replaces the label only on the narrowest phones. */
+.le-steps-short { display: none; }
+
+@media (max-width: 374px) {
+  .le-composer-active-actions .le-steps-short {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .le-composer-active-actions .le-steps-full { display: none; }
+}
+
 .le-composer-active-meta {
   font-size: var(--font-size-caption);
   color: var(--ink-muted);

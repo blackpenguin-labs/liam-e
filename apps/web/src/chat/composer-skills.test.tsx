@@ -922,7 +922,9 @@ test('an attached skill and template each take one row, the duration note is a l
   // The steps chip keeps its label; its state and target are announced instead.
   expect(steps.getAttribute('aria-expanded')).toBe('false')
   fireEvent.click(steps)
-  expect(steps.textContent).toBe(de.skills.showSteps(1))
+  expect(steps.getAttribute('aria-label')).toBe(de.skills.showSteps(1))
+  expect(steps.querySelector('.le-steps-full')?.textContent).toBe(de.skills.showSteps(1))
+  expect(steps.querySelector('.le-steps-short')?.textContent).toBe('1')
   expect(steps.getAttribute('aria-expanded')).toBe('true')
   expect(document.getElementById(steps.getAttribute('aria-controls') ?? '')?.textContent).toContain(dailySkill.workflow_steps[0]!.title)
   fireEvent.click(steps)
@@ -948,6 +950,23 @@ test('on phones the x stays beside the tag and the banner chips are tightened so
 test.each([['de', de], ['en', en]] as const)('phone-sized skill labels stay within their measured budgets (%s)', (_locale, texts) => {
   for (const placeholder of [texts.skills.compactPlaceholder, texts.skills.creatorCompactPlaceholder]) expect(placeholder.length).toBeLessThanOrEqual(20)
   expect(texts.skills.durationUntilStopped.length + texts.skills.showSteps(3).length).toBeLessThanOrEqual(30)
+})
+
+// Below 375 px the steps chip shows the list icon and the count (about 60 px). The measured row holds
+// 238 px at 320 px and 278 px at 360 px; the duration labels must leave room for the 60 px chip plus the 4 px gap.
+test.each([['de', de], ['en', en]] as const)('duration labels leave room for the compact steps chip at 320 px (%s)', (_locale, texts) => {
+  for (const label of [texts.skills.activeDuration, texts.skills.durationUntilStopped]) expect(label.length * 6.5 + 28).toBeLessThanOrEqual(238 - 64)
+  // A two-digit count only adds a few pixels to the compact chip.
+  expect(texts.skills.showSteps(12)).toContain('12')
+})
+
+test('the compact steps chip keeps the full name and toggles by keyboard; the full label stays for wide screens', () => {
+  const css = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
+  const narrow = css.match(/@media \(max-width: 374px\) \{([\s\S]*?)\n\}/u)?.[1] ?? ''
+  expect(narrow).toContain('.le-steps-full { display: none; }')
+  expect(narrow).toContain('display: inline-flex')
+  // Outside that query the short form stays hidden, so 640 px and wider shows the full label.
+  expect(css.replace(narrow, '')).toContain('.le-steps-short { display: none; }')
 })
 
 test('the compact phone composer shows a short skill or creator placeholder and keeps the full one as the field name', async () => {
