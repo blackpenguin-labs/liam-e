@@ -1,0 +1,68 @@
+# Caddy in front of the self-hosted stack (compose.selfhost.yaml). Every request except the
+# sign-in routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
+# together with the shared proxy secret, which Caddy alone adds. Guide: docs/self-hosting.md.
+
+{
+	# Caddy logs the request in error records (a 502 while the API or oauth2-proxy restarts) and the
+	# upstream request with all its headers when a streamed response breaks off ("aborting with
+	# incomplete response", level warn). Its own redaction covers only cookies and authorization
+	# headers. Drop the proxy secret and the signed-in subject, and strip query strings (mail search
+	# terms, OAuth code and state) from the URI and from URL-bearing headers, as
+	# docs/agents/agent-read-facade.md requires for proxy logs. Access logs stay off; an access log
+	# or debug logging would also need its response headers (X-Auth-Request-User) filtered.
+	log default {
+		output stderr
+		format filter {
+			fields {
+				request>uri regexp \?.*$ ?redacted
+				request>headers>X-Liam-Proxy-Secret delete
+				request>headers>X-Auth-Request-User delete
+				request>headers>X-Forwarded-Uri delete
+				request>headers>Referer delete
+			}
+		}
+	}
+}
+
+{$LIAM_DOMAIN} {
+	# A client must never choose the identity or the secret the API trusts.
+	request_header -X-Auth-Request-User
+	request_header -X-Auth-Request-Email
+	request_header -X-Auth-Request-Groups
+	request_header -X-Auth-Request-Preferred-Username
+	request_header -X-Auth-Request-Access-Token
+	request_header -X-Liam-Proxy-Secret
+
+	# Sign-in, callback and sign-out go to oauth2-proxy without a check.
+	handle /oauth2/* {
+		reverse_proxy oauth2-proxy:4180 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+
+	handle {
+		forward_auth oauth2-proxy:4180 {
+			uri /oauth2/auth
+			header_up X-Real-IP {remote_host}
+			# The OIDC subject, set only after a successful sign-in.
+			copy_headers X-Auth-Request-User
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				# A relative return path without the query: oauth2-proxy logs a rejected absolute
+				# rd with its query, and queries (mail search terms) must stay out of logs.
+				redir * /oauth2/sign_in?rd={http.request.uri.path_escaped}
+			}
+		}
+
+		handle /api/* {
+			reverse_proxy api:3000 {
+				header_up X-Liam-Proxy-Secret {file./run/secrets/selfhost_proxy_secret}
+			}
+		}
+
+		handle {
+			reverse_proxy web:3001
+		}
+	}
+}

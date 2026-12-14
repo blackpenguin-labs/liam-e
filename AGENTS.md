@@ -57,6 +57,7 @@ its note; the rules in this file apply everywhere.
 | `apps/api/src/api/audio/`, `apps/web/src/audio/`, speech and live voice | [docs/agents/audio.md](docs/agents/audio.md) |
 | Local stack, Docker Compose, the devcontainer and seed data | [docs/local-development.md](docs/local-development.md) |
 | Providers, Studio setup and deployment | [docs/providers-and-operations.md](docs/providers-and-operations.md) |
+| The self-hosted stack (`compose.selfhost.yaml`, `deploy/selfhost/`) | [docs/self-hosting.md](docs/self-hosting.md) |
 | Publishing the repository | [docs/publishing.md](docs/publishing.md) |
 
 ## Stack & commands

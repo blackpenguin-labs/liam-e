@@ -1,0 +1,181 @@
+# Self-hosted production stack (#256): Caddy with TLS and OIDC sign-in, oauth2-proxy, the API with
+# its mail worker, the web app, Postgres with pgvector and a one-shot migration. No seed data and no
+# Mistral account; the chat model is any OpenAI-compatible server. Guide: docs/self-hosting.md.
+#
+#   docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
+#
+# Settings come from deploy/selfhost/.env (copy deploy/selfhost/env.example). Secret values are
+# never in this file or in that .env: each one is a file under deploy/selfhost/secrets/, mounted as
+# a Compose secret and read through `<NAME>_FILE` (or Caddy's `{file.*}` placeholder). Only Caddy
+# publishes ports; the API, web app, database and oauth2-proxy are reachable on the internal
+# network alone, so every browser request passes the sign-in.
+
+# Its own project name, so its containers and volumes never mix with the development stack in
+# compose.yaml (whose `down --volumes` would otherwise delete this database).
+name: liam-e-selfhost
+
+x-api: &api
+  build:
+    context: .
+    dockerfile: deploy/docker/Dockerfile.api
+    target: api
+  environment: &api-env
+    DEPLOYMENT_PROFILE: selfhosted
+    POSTGRES_HOST: db
+    POSTGRES_USER: liam
+    POSTGRES_DB: liam_e
+    POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    MAIL_TOKEN_ENCRYPTION_KEY_FILE: /run/secrets/mail_token_encryption_key
+    SELFHOST_PROXY_SECRET_FILE: /run/secrets/selfhost_proxy_secret
+    SELFHOST_OWNER: '{"subject": "${SELFHOST_OWNER_SUBJECT:?set SELFHOST_OWNER_SUBJECT}", "origin": "https://${LIAM_DOMAIN:?set LIAM_DOMAIN}"}'
+    # IMAP app passwords: one file per account reference, e.g. mail/yahoo-app-password.
+    SELFHOST_SECRETS_DIR: /run/secrets/mail
+    CORS_ORIGIN: https://${LIAM_DOMAIN}
+    MAIL_OAUTH_REDIRECT_BASE_URL: https://${LIAM_DOMAIN}
+    MAIL_IMAP_ALLOWED_HOSTS: ${MAIL_IMAP_ALLOWED_HOSTS:-}
+    MAIL_OAUTH_GOOGLE_CLIENT_ID: ${MAIL_OAUTH_GOOGLE_CLIENT_ID:-}
+    MAIL_OAUTH_MICROSOFT_CLIENT_ID: ${MAIL_OAUTH_MICROSOFT_CLIENT_ID:-}
+    # Optional secrets live in secrets/optional/; set a *_FILE only when its file exists.
+    MAIL_OAUTH_GOOGLE_CLIENT_SECRET_FILE: ${MAIL_OAUTH_GOOGLE_CLIENT_SECRET_FILE:-}
+    MAIL_OAUTH_MICROSOFT_CLIENT_SECRET_FILE: ${MAIL_OAUTH_MICROSOFT_CLIENT_SECRET_FILE:-}
+    LLM_API_KEY_FILE: ${LLM_API_KEY_FILE:-}
+    LLM_PROVIDER: openai_compatible
+    LLM_BASE_URL: ${LLM_BASE_URL:?set LLM_BASE_URL}
+    LLM_CHAT_MODELS: ${LLM_CHAT_MODELS:?set LLM_CHAT_MODELS}
+    LLM_ALLOW_INSECURE_HTTP: ${LLM_ALLOW_INSECURE_HTTP:-false}
+    LLM_THINKING: ${LLM_THINKING:-}
+    MISTRAL_SECRETS_ENABLED: "false"
+    TELEMETRY_ENABLED: "false"
+  secrets:
+    - postgres_password
+    - mail_token_encryption_key
+    - selfhost_proxy_secret
+  volumes:
+    - ./deploy/selfhost/secrets/mail:/run/secrets/mail:ro
+    - ./deploy/selfhost/secrets/optional:/run/secrets/optional:ro
+  restart: unless-stopped
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9
+    environment:
+      POSTGRES_USER: liam
+      POSTGRES_DB: liam_e
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "liam", "-d", "liam_e"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # Runs on every `up` and exits: `alembic upgrade heads` is idempotent.
+  migrate:
+    <<: *api
+    command: ["sh", "-c", "cd packages/py/db && exec alembic upgrade heads"]
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.web
+      target: runtime
+      args:
+        # Empty: the browser calls /api on the page's own origin, which Caddy routes to the API.
+        VITE_API_URL: ""
+    restart: unless-stopped
+
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?set OIDC_ISSUER_URL}
+      OAUTH2_PROXY_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID}
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/secrets/oauth2_proxy_cookie_secret
+      OAUTH2_PROXY_REDIRECT_URL: https://${LIAM_DOMAIN}/oauth2/callback
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      # Caddy asks /oauth2/auth and copies X-Auth-Request-User (the OIDC subject) to the API.
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_ALLOWED_GROUPS: ${OIDC_ALLOWED_GROUPS:-}
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+      OAUTH2_PROXY_SCOPE: openid email profile
+      # Request logs would carry full URIs, such as mail search terms, and authentication logs the
+      # signed-in e-mail address; errors are still logged.
+      OAUTH2_PROXY_REQUEST_LOGGING: "false"
+      OAUTH2_PROXY_AUTH_LOGGING: "false"
+    secrets:
+      - oidc_client_secret
+      - oauth2_proxy_cookie_secret
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      LIAM_DOMAIN: ${LIAM_DOMAIN}
+    ports:
+      - "${LIAM_HTTP_PORT:-80}:80"
+      - "${LIAM_HTTPS_PORT:-443}:443"
+      - "${LIAM_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./deploy/selfhost/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    secrets:
+      - selfhost_proxy_secret
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+      oauth2-proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # Optional model server on this host: `--profile ollama`, then LLM_BASE_URL=http://ollama:11434/v1
+  # and LLM_ALLOW_INSECURE_HTTP=true (traffic stays on the internal network). GPU access needs a
+  # device reservation; see docs/self-hosting.md.
+  ollama:
+    image: ollama/ollama:0.40.22@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
+    profiles: ["ollama"]
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: unless-stopped
+
+secrets:
+  postgres_password:
+    file: ./deploy/selfhost/secrets/postgres_password
+  mail_token_encryption_key:
+    file: ./deploy/selfhost/secrets/mail_token_encryption_key
+  selfhost_proxy_secret:
+    file: ./deploy/selfhost/secrets/selfhost_proxy_secret
+  oidc_client_secret:
+    file: ./deploy/selfhost/secrets/oidc_client_secret
+  oauth2_proxy_cookie_secret:
+    file: ./deploy/selfhost/secrets/oauth2_proxy_cookie_secret
+
+volumes:
+  db-data:
+  caddy-data:
+  caddy-config:
+  ollama-data:
