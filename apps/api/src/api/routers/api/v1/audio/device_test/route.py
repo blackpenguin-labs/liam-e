@@ -41,7 +41,8 @@ from api.audio.capabilities import (
 )
 from api.audio.containers import MAX_BYTES, check_recording
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.provider import MistralAudio, get_audio_provider
+from api.audio.provider import AudioProvider, get_audio_provider
+from api.audio.server import valid_model
 
 _LOG = logging.getLogger(__name__)
 _WEBM: Literal["audio/webm;codecs=opus"] = "audio/webm;codecs=opus"
@@ -107,10 +108,10 @@ def _refusal_code(exc: HTTPException) -> str:
 
 
 def _valid_model(model: str) -> bool:
-    return re.fullmatch(MODEL_PATTERN, model) is not None
+    return valid_model(model)
 
 
-async def _check_transcription(provider: MistralAudio) -> TranscriptionCheckOut:
+async def _check_transcription(provider: AudioProvider) -> TranscriptionCheckOut:
     model = env.audio_stt_model
     if not _valid_model(model):
         return TranscriptionCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
@@ -135,7 +136,7 @@ async def _check_transcription(provider: MistralAudio) -> TranscriptionCheckOut:
     )
 
 
-async def _check_speech(provider: MistralAudio) -> SpeechCheckOut:
+async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
     model = env.audio_tts_model
     if not _valid_model(model):
         return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
@@ -234,7 +235,7 @@ async def validate(
 )
 async def inference(
     response: Response,
-    provider: Annotated[MistralAudio, Depends(get_audio_provider)],
+    provider: Annotated[AudioProvider, Depends(get_audio_provider)],
     slot: Annotated[recording.Slot, Depends(recording.get_transcription_slot)],
 ) -> DeviceInferenceOut:
     try:

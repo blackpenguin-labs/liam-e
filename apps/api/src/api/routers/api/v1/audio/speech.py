@@ -12,7 +12,7 @@ from starlette.requests import ClientDisconnect
 
 from api.audio.capabilities import audio_capabilities
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.provider import MistralAudio, get_audio_provider
+from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.requests import bounded_body
 from api.audio.speech_text import speech_text
 from api.audio.voices import effective_voice
@@ -87,7 +87,7 @@ async def _visible_reply(reference: SpeechReference) -> str:
     },
 )
 async def synthesize(
-    request: Request, provider: Annotated[MistralAudio, Depends(get_audio_provider)],
+    request: Request, provider: Annotated[AudioProvider, Depends(get_audio_provider)],
 ) -> Response:
     capability = (await audio_capabilities()).tts
     limits = capability.app_limits

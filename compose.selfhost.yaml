@@ -44,6 +44,15 @@ x-api: &api
     LLM_CHAT_MODELS: ${LLM_CHAT_MODELS:?set LLM_CHAT_MODELS}
     LLM_ALLOW_INSECURE_HTTP: ${LLM_ALLOW_INSECURE_HTTP:-false}
     LLM_THINKING: ${LLM_THINKING:-}
+    # Optional speech server for dictation and read-aloud (docs/self-hosting.md, "Speech").
+    AUDIO_PROVIDER: openai_compatible
+    AUDIO_BASE_URL: ${AUDIO_BASE_URL:-}
+    AUDIO_ALLOW_INSECURE_HTTP: ${AUDIO_ALLOW_INSECURE_HTTP:-false}
+    AUDIO_STT_MODEL: ${AUDIO_STT_MODEL:-}
+    AUDIO_TTS_MODEL: ${AUDIO_TTS_MODEL:-}
+    AUDIO_TTS_VOICE_DE: ${AUDIO_TTS_VOICE_DE:-}
+    AUDIO_TTS_VOICE_EN: ${AUDIO_TTS_VOICE_EN:-}
+    AUDIO_API_KEY_FILE: ${AUDIO_API_KEY_FILE:-}
     MISTRAL_SECRETS_ENABLED: "false"
     TELEMETRY_ENABLED: "false"
   secrets:

@@ -370,6 +370,10 @@ export type AudioSettingsOut = {
     tts: ProbeOut;
     upload_limit: UploadLimitOut;
     voice_mode: AudioSwitchOut;
+    /**
+     * Voice Mode Supported
+     */
+    voice_mode_supported: boolean;
 };
 
 /**
@@ -8843,7 +8847,7 @@ export type AudioSettingsEnableErrors = {
      */
     403: unknown;
     /**
-     * No owner binding, a stale expected revision, or the device check has not passed
+     * No owner binding, a stale expected revision, the device check has not passed, or the speech server offers no voice mode
      */
     409: unknown;
     /**

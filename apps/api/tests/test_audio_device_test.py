@@ -3,8 +3,10 @@ only its explicit model probe runs inference."""
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+import json
 import logging
 
+import httpx
 import pytest
 import respx
 from fastapi.testclient import TestClient
@@ -343,3 +345,34 @@ def test_bundled_recording_passes_the_production_validator(recording) -> None:
     assert report["status"] == "accepted"
     assert 1 < report["decoded_seconds"] < 5
     assert report["bytes"] < 32 * 1024
+
+
+def test_device_check_passes_against_an_openai_compatible_speech_server(owner, monkeypatch, audio_store) -> None:
+    """#257: the real provider against a fake server stores passed probes for non-Voxtral model IDs."""
+    from api.audio.provider import OpenAICompatibleAudio
+    from env.audio_server import env as server_env
+
+    stt, tts = "Systran/faster-whisper-small", "speaches-ai/Kokoro-82M-v1.0-ONNX"
+    monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
+    monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/v1")
+    monkeypatch.setattr(server_env, "audio_tts_voice_de", "de_voice")
+    monkeypatch.setattr(env, "audio_stt_model", stt)
+    monkeypatch.setattr(env, "audio_tts_model", tts)
+    monkeypatch.setattr(device_route, "check_recording", lambda kind, file: {"status": "accepted", "probe": kind})
+    owner.app.dependency_overrides[get_audio_provider] = lambda: OpenAICompatibleAudio()
+    with respx.mock(assert_all_called=True) as server:
+        server.post("https://audio.example.test/v1/audio/transcriptions").mock(
+            return_value=httpx.Response(200, json={"text": SAMPLE}))
+        speech = server.post("https://audio.example.test/v1/audio/speech").mock(return_value=httpx.Response(200, content=MP3))
+        response = owner.post(PATH + "/inference")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["stt"]["outcome"], body["stt"]["model"], body["stt"]["matches_sample"]) == ("passed", stt, True)
+    assert (body["tts"]["outcome"], body["tts"]["model"]) == ("passed", tts)
+    assert json.loads(speech.calls.last.request.content)["voice"] == "de_voice"
+    assert audio_store.row.stt_probe["model"] == stt and audio_store.row.stt_probe["outcome"] == "passed"
+    assert audio_store.row.tts_probe["model"] == tts and audio_store.row.tts_probe["outcome"] == "passed"
+    capabilities = owner.get("/api/v1/audio/capabilities").json()
+    assert capabilities["stt"]["model"] == stt and capabilities["tts"]["model"] == tts
+    assert capabilities["stt"]["reason"] == capabilities["tts"]["reason"] == "switched_off"

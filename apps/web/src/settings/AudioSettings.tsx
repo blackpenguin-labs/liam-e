@@ -70,6 +70,7 @@ function mapError(cause: unknown, texts: Texts): Outcome {
   if (code === 'audio_settings_owner_unbound') return { tone: 'danger', text: t.errorUnbound }
   if (code === 'audio_settings_conflict') return { tone: 'danger', text: t.errorConflict, reload: true }
   if (code === 'audio_check_required') return { tone: 'danger', text: t.errorCheckRequired }
+  if (code === 'audio_voice_mode_unsupported') return { tone: 'danger', text: t.voiceModeUnsupported }
   if (identityUnconfirmed(cause)) return { tone: 'danger', text: texts.errors.caller_identity_unavailable }
   if (code === 'audio_settings_unavailable' || status === 503) return { tone: 'danger', text: t.errorUnavailable }
   if (status === 409) return { tone: 'danger', text: t.errorConflict, reload: true }
@@ -158,9 +159,12 @@ export function AudioSettings() {
       {AUDIO_FEATURES.map(feature => {
         const current = state[feature]
         const unbound = !current.enabled && !state.owner_bound
+        // Only Mistral's speech server offers live voice mode (#257).
+        const unsupported = feature === 'voice_mode' && !state.voice_mode_supported
         const lines = [
-          ...(unbound ? [t.errorUnbound] : []),
-          ...(current.enabled && !current.ready ? [t.blocked] : []),
+          ...(unsupported ? [t.voiceModeUnsupported] : []),
+          ...(unbound && !unsupported ? [t.errorUnbound] : []),
+          ...(current.enabled && !current.ready && !unsupported ? [t.blocked] : []),
           ...checkLines(feature, state, texts, locale),
         ]
         return <Switch key={feature} className="le-access-card" checked={current.enabled} label={label(feature)}

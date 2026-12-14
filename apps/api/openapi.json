@@ -575,12 +575,17 @@
           },
           "voice_mode": {
             "$ref": "#/components/schemas/AudioSwitchOut"
+          },
+          "voice_mode_supported": {
+            "title": "Voice Mode Supported",
+            "type": "boolean"
           }
         },
         "required": [
           "revision",
           "changed_at",
           "owner_bound",
+          "voice_mode_supported",
           "voice_mode",
           "dictation",
           "read_aloud",
@@ -14975,7 +14980,7 @@
             "description": "Not the bound owner's own browser session"
           },
           "409": {
-            "description": "No owner binding, a stale expected revision, or the device check has not passed"
+            "description": "No owner binding, a stale expected revision, the device check has not passed, or the speech server offers no voice mode"
           },
           "422": {
             "description": "Invalid body; the rejected payload is not echoed"

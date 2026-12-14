@@ -8,7 +8,7 @@ from starlette.requests import ClientDisconnect
 
 from api.audio.capabilities import current_settings, speech_probe
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.provider import MistralAudio, get_audio_provider
+from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.recording import Slot, get_transcription_slot
 from api.audio.requests import bounded_body
 from api.audio.voices import SAMPLES, VoiceCatalogue, list_voices
@@ -47,7 +47,7 @@ async def _preview_request(request: Request) -> PreviewRequest:
 @router.post('/preview', operation_id='audio_voice_preview', response_class=Response,
              openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {'schema': PreviewRequest.model_json_schema()}}}},
              responses={200: {'content': {'audio/mpeg': {'schema': {'type': 'string', 'format': 'binary'}}}}})
-async def preview(body: Annotated[PreviewRequest, Depends(_preview_request)], provider: Annotated[MistralAudio, Depends(get_audio_provider)],
+async def preview(body: Annotated[PreviewRequest, Depends(_preview_request)], provider: Annotated[AudioProvider, Depends(get_audio_provider)],
                   slot: Annotated[Slot, Depends(get_transcription_slot)]) -> Response:
     # The preview needs the current model's passed speech probe, not the read-aloud switch: it serves
     # voice selection, which voice mode uses too.

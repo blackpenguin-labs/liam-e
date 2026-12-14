@@ -28,6 +28,7 @@ const off = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => ({
   revision: 1,
   changed_at: null,
   owner_bound: true,
+  voice_mode_supported: true,
   voice_mode: { enabled: false, ready: true },
   dictation: { enabled: false, ready: false },
   read_aloud: { enabled: false, ready: false },
@@ -223,11 +224,21 @@ test('without an owner binding nothing can turn on, but a switch that is on can 
   expect(description(voice)).not.toContain(de.audioSettings.errorUnbound)
 })
 
+test('without a live speech server voice mode says why and cannot turn on, but can still turn off', async () => {
+  setup({ initial: checked({ voice_mode_supported: false, voice_mode: { enabled: false, ready: false } }) })
+  const voice = await toggle('voice_mode')
+  expect(isDisabled(voice)).toBe(true)
+  expect(description(voice)).toContain(de.audioSettings.voiceModeUnsupported)
+  expect(description(voice)).not.toContain(de.audioSettings.blocked)
+  expect(isDisabled(await toggle('dictation'))).toBe(false)
+})
+
 test.each([
   ['the owner check', () => refused(403, 'audio_settings_owner_required'), de.audioSettings.errorOwner],
   ['the caller gate', () => Response.json({ detail: 'agent_access_disabled' }, { status: 403 }), de.audioSettings.errorOwner],
   ['an unconfirmed sign-in', () => Response.json({ detail: 'caller_identity_unavailable' }, { status: 503 }), de.errors.caller_identity_unavailable],
   ['a missing binding', () => refused(409, 'audio_settings_owner_unbound'), de.audioSettings.errorUnbound],
+  ['a speech server without voice mode', () => refused(409, 'audio_voice_mode_unsupported'), de.audioSettings.voiceModeUnsupported],
   ['the storage', () => refused(503, 'audio_settings_unavailable'), de.audioSettings.errorUnavailable],
 ])('a turn-on refused by %s says why and stays off', async (_: string, answer: () => Response, text: string) => {
   setup({ respond: request => request.path.endsWith('/enable') ? answer() : undefined })

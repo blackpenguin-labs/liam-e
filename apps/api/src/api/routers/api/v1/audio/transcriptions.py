@@ -10,7 +10,7 @@ from api.locales import resolve_locale
 
 from api.audio.capabilities import audio_capabilities
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.provider import MistralAudio, get_audio_provider
+from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio.recording import RECORDING_REQUEST_BODY, Slot, get_transcription_slot, validated_recording
 
 router = APIRouter()
@@ -38,7 +38,7 @@ class TranscriptionOut(BaseModel):
 async def transcribe(
     request: Request,
     response: Response,
-    provider: Annotated[MistralAudio, Depends(get_audio_provider)],
+    provider: Annotated[AudioProvider, Depends(get_audio_provider)],
     slot: Annotated[Slot, Depends(get_transcription_slot)],
 ) -> TranscriptionOut:
     capability = (await audio_capabilities()).stt

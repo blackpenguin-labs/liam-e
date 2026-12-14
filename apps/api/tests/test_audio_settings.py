@@ -104,7 +104,7 @@ def test_get_reports_everything_off_by_default_without_creating_a_row(client, st
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {
-        "revision": 1, "changed_at": None, "owner_bound": False,
+        "revision": 1, "changed_at": None, "owner_bound": False, "voice_mode_supported": True,
         "voice_mode": {"enabled": False, "ready": True},
         "dictation": {"enabled": False, "ready": False},
         "read_aloud": {"enabled": False, "ready": False},
@@ -440,3 +440,33 @@ def test_switch_logs_carry_no_identity_or_token(client, store, who, clock, caplo
     assert "audio_switch=disabled feature=voice_mode" in caplog.text
     for value in (OWNER, OTHER, ORGANIZATION, WORKSPACE, ORIGIN, TOKEN):
         assert value not in caplog.text
+
+
+def test_voice_mode_cannot_be_turned_on_with_an_openai_compatible_speech_server(client, store, who, monkeypatch):
+    from env.audio_server import env as server_env
+
+    monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
+    page = client.get(PATH, headers=HEADERS).json()
+    assert page["voice_mode_supported"] is False
+    assert page["voice_mode"] == {"enabled": False, "ready": False}
+
+    response = _enable(client, "voice_mode", page["revision"])
+
+    assert response.status_code == 409
+    assert _code(response) == "audio_voice_mode_unsupported"
+    assert client.get(PATH, headers=HEADERS).json()["voice_mode"]["enabled"] is False
+
+
+@pytest.mark.anyio
+async def test_live_voice_stays_closed_with_an_openai_compatible_speech_server(monkeypatch, store):
+    from starlette.requests import Request
+
+    from api.audio import live_access
+    from env.audio_server import env as server_env
+
+    monkeypatch.setattr(env, "audio_studio_owner", BINDING)
+    store.passed(on=("voice_mode",))
+    request = Request({"type": "http", "headers": [(b"origin", ORIGIN.encode())]})
+    assert await live_access.live_voice_allowed(request) is True
+    monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
+    assert await live_access.live_voice_allowed(request) is False
