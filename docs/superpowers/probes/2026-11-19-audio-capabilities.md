@@ -190,8 +190,8 @@ and its new log lines ([Audio and live voice](../../agents/audio.md)).
 
 #### Tests with fakes
 
-CI runs these on every pull request without a device and with the provider replaced. They check
-the code paths of the gate, not this deployment:
+CI runs these on ready pull requests and their later updates, without a device and with the
+provider replaced. They check the code paths of the gate, not this deployment:
 
 - `apps/api/tests/test_audio_device_test.py`: the device check's owner boundary, the validated
   recording, the upload-limit codes and the model check, which stores only codes, models and

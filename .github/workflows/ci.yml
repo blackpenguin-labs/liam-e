@@ -14,7 +14,9 @@ name: CI
 # Actions are pinned to full commit SHAs (tag in the comment): a moved tag cannot run other code.
 
 on:
-  # Draft pull requests run no job (CI is expensive); ready_for_review starts the run.
+  # Draft pull requests run no job (CI is expensive); ready_for_review starts the run. A skipped
+  # job counts as passed for a required check, so on drafts every job reports under a draft-only
+  # name, and the protected names stay outstanding until the ready run registers them.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
@@ -35,7 +37,7 @@ env:
 jobs:
   check:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: bun run check
+    name: ${{ github.event.pull_request.draft && 'bun run check (draft, not run)' || 'bun run check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -61,7 +63,7 @@ jobs:
 
   web-test:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: Web tests
+    name: ${{ github.event.pull_request.draft && 'Web tests (draft, not run)' || 'Web tests' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -81,7 +83,7 @@ jobs:
 
   pytest:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: pytest
+    name: ${{ github.event.pull_request.draft && 'pytest (draft, not run)' || 'pytest' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -101,7 +103,7 @@ jobs:
 
   pg-contract:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: Postgres contract suite
+    name: ${{ github.event.pull_request.draft && 'Postgres contract suite (draft, not run)' || 'Postgres contract suite' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -145,7 +147,7 @@ jobs:
   # and iOS are not covered here; the iPhone check stays a manual acceptance step (#98).
   pwa-matrix:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: PWA matrix (Chromium)
+    name: ${{ github.event.pull_request.draft && 'PWA matrix (Chromium) (draft, not run)' || 'PWA matrix (Chromium)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -180,7 +182,7 @@ jobs:
   # provider.
   compose:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: Compose local start
+    name: ${{ github.event.pull_request.draft && 'Compose local start (draft, not run)' || 'Compose local start' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -222,7 +224,7 @@ jobs:
   # rotated, never silenced by fingerprint or inline comment.
   secrets:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    name: Secret scan (gitleaks)
+    name: ${{ github.event.pull_request.draft && 'Secret scan (gitleaks) (draft, not run)' || 'Secret scan (gitleaks)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
