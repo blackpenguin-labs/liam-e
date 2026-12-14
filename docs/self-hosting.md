@@ -156,13 +156,13 @@ Google Calendar uses the same Google OAuth client as Gmail (`MAIL_OAUTH_GOOGLE_C
 secret file) and `MAIL_TOKEN_ENCRYPTION_KEY`. In the Google Cloud project of that client:
 
 1. Enable the Google Calendar API.
-2. Add the scopes `calendar.readonly` and `calendar.events` to the consent screen.
+2. Add the scopes `calendar.calendarlist.readonly` and `calendar.events` to the consent screen.
 3. Add the redirect URI `https://<LIAM_DOMAIN>/api/v1/calendar/google-account/callback`.
 
 Then sign in under "Settings → Calendar → Google account for calendars" and choose the calendars
 under "Connect Google Calendar". The grant is stored Fernet-encrypted in
-`google_calendar_connection`; removing the sign-in forgets it locally (revoke it at Google too if
-you want). Changes to events still need your confirmation in the calendar or on a proposal card.
+`google_calendar_connection`; removing the sign-in forgets it locally and asks Google to revoke it
+(best effort; check "Third-party apps" in your Google account if in doubt). Changes to events still need your confirmation in the calendar or on a proposal card.
 Without the client settings the option stays hidden.
 
 ## What is different from Studio

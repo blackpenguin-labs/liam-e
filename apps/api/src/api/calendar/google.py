@@ -189,7 +189,15 @@ def map_pages(listing: list[dict], start: datetime, end: datetime,
 
 
 async def identity(*, call: Call | None = None, now: datetime | None = None) -> str:
-    """Read a tiny primary window without calendarId; never persist its summary."""
+    """Read a tiny primary window without calendarId; never persist its summary.
+
+    With the app's own sign-in (#259) the identity is the bound OpenID subject instead.
+    """
+    if call is None:
+        from api.calendar import google_oauth
+
+        if google_oauth.active():
+            return await google_oauth.identity()
     now = now or datetime.now(UTC)
     page = await (call or live_call)("list_events", {
         "startTime": now.astimezone(UTC).isoformat(),
@@ -251,7 +259,7 @@ class GoogleConnectorAdapter:
         state = await calendar_sync_state.get(source_id)
         call = self.call or live_call
         try:
-            if await identity(call=call, now=self.clock()) != source.connection_ref:
+            if await identity(call=self.call, now=self.clock()) != source.connection_ref:
                 raise GoogleError("reconnect_required")
             try:
                 listing = await pages(call, "list_events", {
@@ -260,11 +268,11 @@ class GoogleConnectorAdapter:
                 })
             except GoogleError as error:
                 # A connector switched mid-listing usually surfaces as a missing calendar.
-                if error.code == "calendar_unavailable" and await identity(call=call, now=self.clock()) != source.connection_ref:
+                if error.code == "calendar_unavailable" and await identity(call=self.call, now=self.clock()) != source.connection_ref:
                     raise GoogleError("reconnect_required") from None
                 raise
             # Check again after the listing: pages read under another account must never be stored.
-            if await identity(call=call, now=self.clock()) != source.connection_ref:
+            if await identity(call=self.call, now=self.clock()) != source.connection_ref:
                 raise GoogleError("reconnect_required")
             snapshot = map_pages(listing, start, end, source.timezone)
             return GoogleSnapshot(snapshot.events, snapshot.occurrences, True, source.revision, snapshot.access_role)

@@ -65,12 +65,19 @@ Read evidence and open live questions are in `docs/superpowers/probes/2026-11-18
 With `DEPLOYMENT_PROFILE=selfhosted` there is no Studio connector. `api/calendar/google_oauth.py`
 then answers `google.live_call` and `google_write.call` itself, in the connector's shape, through
 the Google Calendar REST API: `list_events` reads `singleEvents=true` instances, writes send
-`sendUpdates=none`, a `DELETE` answer becomes `{"id", "status": "cancelled"}`, and a timeout after
-sending is `unknown`, never a retry. Everything above the transport (identity hash, snapshots,
-write records, reconciliation, proposals) is unchanged. The grant comes from the mail Google
+`sendUpdates=none`, a `DELETE` answer becomes `{"id", "status": "cancelled"}` and a 410 counts as a
+missing event. A write, credential included, has one 30 s deadline: before sending it ends
+`failed`, after sending `unknown`, never retried. A listing must carry Google's collection `kind`;
+anything else is a provider error, never an empty calendar. The connection identity
+(`connection_ref`) is the hash of the bound OpenID subject, not the primary calendar's name, so a
+different Google account never inherits sources or proposals. Without the client settings every
+call answers `connectors_unavailable`, as before #259. Snapshots, write records, reconciliation and
+proposals are unchanged. The grant comes from the mail Google
 OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
 `google_calendar_connection`; renewal checks the OpenID subject under the row lock, and a revoked
-grant, a missing scope or another account sets `needs_reconnect`. The sign-in routes are under
+grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in also asks
+Google to revoke the grant (best effort). Scopes: `openid`, `calendar.calendarlist.readonly`,
+`calendar.events`. The sign-in routes are under
 `/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
 `/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the
 Google option in the web app.
