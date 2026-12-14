@@ -719,11 +719,20 @@ async function run() {
       const started = performance.now();
       let done = false;
       const changedPromise = window.__swChanged.then(value => { done = true; return value; });
+      // Only an update check that resolves without producing a candidate is retried (#208, #236).
+      // A rejected check fails the case, and no new check starts while one is still pending.
+      let failUpdate;
+      const updateRejected = new Promise(resolve => { failUpdate = resolve; });
       const retryLoop = async () => {
         while (retry && !done && !window.__swCandidate && performance.now() - started < ms) {
           const reg = await navigator.serviceWorker.getRegistration();
           if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
-            await Promise.race([reg.update().catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
+            try {
+              await reg.update();
+            } catch (error) {
+              if (!done) failUpdate(`update-rejected: ${error?.message ?? error}`);
+              return;
+            }
           }
           await new Promise(resolve => setTimeout(resolve, 500));
         }
@@ -732,11 +741,13 @@ async function run() {
       const outcome = await Promise.race([
         changedPromise,
         window.__swCandidateRedundant,
+        updateRejected,
         new Promise(resolve => setTimeout(() => resolve(false), ms)),
       ]);
       done = true;
       const changed = outcome === true;
       const candidateRedundant = outcome === "redundant";
+      const updateFailure = typeof outcome === "string" && outcome.startsWith("update-rejected") ? outcome : null;
       const describe = async worker => {
         if (!worker) return null;
         // Ask the worker itself: only the v2 script answers, so a v1 worker reports "v1" after the
@@ -753,11 +764,13 @@ async function run() {
       const workers = reg
         ? { installing: await describe(reg.installing), waiting: await describe(reg.waiting), active: await describe(reg.active) }
         : null;
-      return { changed, candidateRedundant, waited: Math.round(performance.now() - started), workers };
+      return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started), workers };
     }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
     const [tab1Change, tab2Change] = await Promise.all([controllerChange(page, true), controllerChange(secondTab, false)]);
     const changeDetail = (tab, name) =>
-      (tab.candidateRedundant
+      (tab.updateFailure
+        ? `${name}: a retried update() check rejected before any controllerchange (${tab.updateFailure}) `
+        : tab.candidateRedundant
         ? `${name}: the v2 candidate worker became redundant before any controllerchange (failed install) `
         : `${name} received no controllerchange within ${tab.waited} ms after the browser requested the v2 worker `) +
       `(registration workers ${JSON.stringify(tab.workers)}, v2 worker requests before the wait ${v2RequestsBeforeWait})`;
