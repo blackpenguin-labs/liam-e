@@ -31,6 +31,18 @@ part of the read-only inventory documented in AGENTS.md.
 
 The owner binding plays no part here: a missing binding only stops turning access on and the
 audio owner routes.
+
+**Self-hosted profile (#253).** With ``DEPLOYMENT_PROFILE=selfhosted`` there is no gateway, no
+Users API and no outside agent access. :func:`selfhost_caller_policy` runs first and admits only the
+bound owner signed in through the trusted OIDC proxy (:func:`api.selfhost_auth.proxy_verdict`), on
+every ``/api/v1`` route including GETs and the turn-off operations:
+
+- no valid proxy secret, or a missing, empty or repeated identity header: 401 ``unauthenticated``;
+- an ``x-api-key`` header: 403 ``agent_access_unavailable``;
+- another subject, or a missing or malformed ``SELFHOST_OWNER``: 403 ``owner_required``;
+- a write or a websocket without the bound browser origin: 403 ``origin_refused``.
+
+Refusals log a fixed code only, never a header value.
 """
 
 from __future__ import annotations
@@ -46,6 +58,8 @@ from starlette.routing import compile_path
 
 from api.caller_identity import CallerKind, caller_identity, retry_after_seconds
 from api.mcp.access import ensure_agent_access
+from api.owner_access import owner_binding, selfhosted
+from api.selfhost_auth import ProxyVerdict, proxy_verdict
 
 _LOG = logging.getLogger(__name__)
 _POLICY_INDEX_ATTR = "v1_agent_policy_index"
@@ -171,8 +185,29 @@ async def _apply_agent_policy(request: HTTPConnection, route: object | None, ind
     raise HTTPException(status_code=403, detail="agent_operation_refused", headers=_NO_STORE)
 
 
+def selfhost_caller_policy(request: HTTPConnection) -> None:
+    """Admit only the bound owner through the trusted proxy; see the module docstring."""
+    verdict = proxy_verdict(request)
+    if verdict is ProxyVerdict.UNAUTHENTICATED:
+        _LOG.warning("selfhost_caller=unauthenticated")
+        raise HTTPException(status_code=401, detail="unauthenticated", headers=_NO_STORE)
+    if "x-api-key" in request.headers:
+        _LOG.info("selfhost_caller=agent_refused")
+        raise HTTPException(status_code=403, detail="agent_access_unavailable", headers=_NO_STORE)
+    owner = owner_binding()
+    if verdict is not ProxyVerdict.OWNER or owner is None:
+        _LOG.warning("selfhost_caller=not_owner")
+        raise HTTPException(status_code=403, detail="owner_required", headers=_NO_STORE)
+    if (request.scope.get("type") == "websocket" or not _is_read(request)) and request.headers.get("origin") != owner.origin:
+        _LOG.info("selfhost_caller=origin_refused")
+        raise HTTPException(status_code=403, detail="origin_refused", headers=_NO_STORE)
+
+
 async def agent_caller_policy(request: HTTPConnection) -> None:
     """Treat agent callers on ``/api/v1`` as the owner's switch allows; see the module docstring."""
+    if selfhosted():
+        selfhost_caller_policy(request)
+        return
     index = _policy_index(request.app)
     route = _resolve_route(request, index)
     if _operation_id(route) in ALWAYS_ALLOWED_OPERATIONS:
