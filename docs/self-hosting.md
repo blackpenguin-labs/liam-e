@@ -147,8 +147,23 @@ settings say so (#258).
   `https://<LIAM_DOMAIN>/api/v1/mail/accounts/oauth/<google|microsoft>/callback`, set its client ID
   in the `.env`, and its secret as a file under `secrets/optional/` named in
   `MAIL_OAUTH_GOOGLE_CLIENT_SECRET_FILE` or `MAIL_OAUTH_MICROSOFT_CLIENT_SECRET_FILE`.
-- **Calendars** come in as ICS subscriptions. Studio connectors (Gmail, Outlook and Google
-  Calendar through Mistral) do not exist when self-hosted, and the app hides them.
+- **Calendars** come in as ICS subscriptions, or from Google through your own sign-in (#259). Studio
+  connectors (Gmail, Outlook and Google Calendar through Mistral) do not exist when self-hosted.
+
+## 5. Connect Google Calendar (optional)
+
+Google Calendar uses the same Google OAuth client as Gmail (`MAIL_OAUTH_GOOGLE_CLIENT_ID` and its
+secret file) and `MAIL_TOKEN_ENCRYPTION_KEY`. In the Google Cloud project of that client:
+
+1. Enable the Google Calendar API.
+2. Add the scopes `calendar.readonly` and `calendar.events` to the consent screen.
+3. Add the redirect URI `https://<LIAM_DOMAIN>/api/v1/calendar/google-account/callback`.
+
+Then sign in under "Settings → Calendar → Google account for calendars" and choose the calendars
+under "Connect Google Calendar". The grant is stored Fernet-encrypted in
+`google_calendar_connection`; removing the sign-in forgets it locally (revoke it at Google too if
+you want). Changes to events still need your confirmation in the calendar or on a proposal card.
+Without the client settings the option stays hidden.
 
 ## What is different from Studio
 

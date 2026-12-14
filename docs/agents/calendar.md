@@ -60,6 +60,21 @@ to 5. The shared worker checks Google and ICS every minute. `reconnect_required`
 `provider_unavailable` uses bounded backoff. Removal cleans up only locally, never at Google.
 Read evidence and open live questions are in `docs/superpowers/probes/2026-11-18-google-kalender.md`.
 
+## Own Google sign-in when self-hosted (#259)
+
+With `DEPLOYMENT_PROFILE=selfhosted` there is no Studio connector. `api/calendar/google_oauth.py`
+then answers `google.live_call` and `google_write.call` itself, in the connector's shape, through
+the Google Calendar REST API: `list_events` reads `singleEvents=true` instances, writes send
+`sendUpdates=none`, a `DELETE` answer becomes `{"id", "status": "cancelled"}`, and a timeout after
+sending is `unknown`, never a retry. Everything above the transport (identity hash, snapshots,
+write records, reconciliation, proposals) is unchanged. The grant comes from the mail Google
+OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
+`google_calendar_connection`; renewal checks the OpenID subject under the row lock, and a revoked
+grant, a missing scope or another account sets `needs_reconnect`. The sign-in routes are under
+`/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
+`/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the
+Google option in the web app.
+
 ## Writing to Google calendars (#23)
 
 Own single appointments can be created, changed and deleted through the same connector

@@ -41,6 +41,8 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 The list covers every table in `packages/py/db/src/db/models/`, which holds one model per table and stays the authoritative set. Add an entry here with every new table.
 
+- `google_calendar_connection` — self-hosted only (#259): singleton owner Google sign-in for calendars with
+  the bound OpenID subject, the grant sealed with `MAIL_TOKEN_ENCRYPTION_KEY`, revision and reconnection status.
 - `google_tasks_connection` — singleton owner connection with a bound Google subject, separately
   encrypted grant, revision, selected lists, reconnection status and last complete read-only snapshot.
 - `google_task_export` — durable export attempt keyed by write ID, unique per Google account, selected destination, local occurrence and attempt.

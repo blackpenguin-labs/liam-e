@@ -40,6 +40,11 @@ async def live_call(tool: str, arguments: dict[str, Any]) -> Any:
     """Reuse the connector REST transport, never the mail capability allowlists."""
     if tool not in READ_TOOLS:
         raise GoogleError()
+    from api.calendar import google_oauth
+
+    if google_oauth.active():
+        # Self-hosted (#259): the owner's own Google sign-in answers in the connector's shape.
+        return await google_oauth.read(tool, arguments)
     from api.mail.connectors import ConnectorsUnavailableError, _call_tool
 
     try:

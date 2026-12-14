@@ -37,6 +37,11 @@ def classify(text: str) -> ToolResult:
 async def call(tool: str, arguments: dict) -> ToolResult:
     if tool not in TOOLS:
         raise ValueError("calendar_tool_not_allowed")
+    from api.calendar import google_oauth
+
+    if google_oauth.active():
+        # Self-hosted (#259): the owner's own Google sign-in, with the same result contract.
+        return await google_oauth.write(tool, arguments)
     from api.mail.connectors import ConnectorsUnavailableError, _call_tool
     try:
         # The outer deadline also bounds a slowly streaming response.
