@@ -376,3 +376,30 @@ def test_device_check_passes_against_an_openai_compatible_speech_server(owner, m
     capabilities = owner.get("/api/v1/audio/capabilities").json()
     assert capabilities["stt"]["model"] == stt and capabilities["tts"]["model"] == tts
     assert capabilities["stt"]["reason"] == capabilities["tts"]["reason"] == "switched_off"
+
+
+def test_an_english_only_speech_server_passes_the_speech_check(owner, monkeypatch, audio_store) -> None:
+    """#296: a server with no German voice (Kokoro) is probed in English."""
+    from api.audio.provider import OpenAICompatibleAudio
+    from api.audio.voices import SAMPLES
+    from env.audio_server import env as server_env
+
+    monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
+    monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/v1")
+    monkeypatch.setattr(server_env, "audio_tts_voice_de", "")
+    monkeypatch.setattr(server_env, "audio_tts_voice_en", "en_voice")
+    monkeypatch.setattr(env, "audio_stt_model", "Systran/faster-whisper-small")
+    monkeypatch.setattr(env, "audio_tts_model", "speaches-ai/Kokoro-82M-v1.0-ONNX")
+    monkeypatch.setattr(device_route, "check_recording", lambda kind, file: {"status": "accepted", "probe": kind})
+    owner.app.dependency_overrides[get_audio_provider] = lambda: OpenAICompatibleAudio()
+    with respx.mock(assert_all_called=True) as server:
+        server.post("https://audio.example.test/v1/audio/transcriptions").mock(
+            return_value=httpx.Response(200, json={"text": SAMPLE}))
+        speech = server.post("https://audio.example.test/v1/audio/speech").mock(return_value=httpx.Response(200, content=MP3))
+        response = owner.post(PATH + "/inference")
+
+    assert response.json()["tts"]["outcome"] == "passed"
+    sent = json.loads(speech.calls.last.request.content)
+    assert (sent["voice"], sent["input"]) == ("en_voice", SAMPLES["en"])
+    assert audio_store.row.tts_probe["server"] == "openai_compatible:https://audio.example.test/v1"
+    assert owner.get("/api/v1/audio/capabilities").json()["tts"]["reason"] == "switched_off"

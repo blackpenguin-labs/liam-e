@@ -224,6 +224,11 @@ test('without an owner binding nothing can turn on, but a switch that is on can 
   expect(description(voice)).not.toContain(de.audioSettings.errorUnbound)
 })
 
+test('a check from another speech server asks for a new check', async () => {
+  setup({ initial: off({ tts: probe(TTS, { status: 'server_changed', probed_model: TTS, checked_at: CHECKED }) }) })
+  expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.serverChanged)
+})
+
 test('without a live speech server voice mode says why and cannot turn on, but can still turn off', async () => {
   setup({ initial: checked({ voice_mode_supported: false, voice_mode: { enabled: false, ready: false } }) })
   const voice = await toggle('voice_mode')

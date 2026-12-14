@@ -42,7 +42,9 @@ from api.audio.capabilities import (
 from api.audio.containers import MAX_BYTES, check_recording
 from api.audio.errors import NO_STORE, audio_error
 from api.audio.provider import AudioProvider, get_audio_provider
+from api.audio import server
 from api.audio.server import valid_model
+from api.audio.voices import SAMPLES
 
 _LOG = logging.getLogger(__name__)
 _WEBM: Literal["audio/webm;codecs=opus"] = "audio/webm;codecs=opus"
@@ -140,12 +142,21 @@ async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
     model = env.audio_tts_model
     if not _valid_model(model):
         return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
+    # A speech server may have voices for one language only (Kokoro has no German one): probe the
+    # first language with a configured voice, German if both are (#296).
+    locale = "de" if server.default_voices()["de"] or not server.default_voices()["en"] else "en"
+    text = _SAMPLE_TEXT if locale == "de" else SAMPLES["en"]
     started = time.monotonic()
     try:
-        audio = await provider.synthesize(_SAMPLE_TEXT, model=model, limits=SPEECH_PROBE_LIMITS, locale="de")
+        audio = await provider.synthesize(text, model=model, limits=SPEECH_PROBE_LIMITS, locale=locale)
     except HTTPException as exc:
         return SpeechCheckOut(outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started))
     return SpeechCheckOut(outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), audio_bytes=len(audio))
+
+
+def _server() -> str | None:
+    fingerprint = server.fingerprint()
+    return None if fingerprint == "mistral" else fingerprint
 
 
 def _transcription_probe(check: TranscriptionCheckOut, checked_at: datetime) -> TranscriptionProbe | None:
@@ -162,6 +173,7 @@ def _transcription_probe(check: TranscriptionCheckOut, checked_at: datetime) -> 
         code=None if passed else check.code or "transcript_mismatch",
         formats=(_WEBM,) if passed else (),
         app_limits=TRANSCRIPTION_APP_LIMITS,
+        server=_server(),
     )
 
 
@@ -172,15 +184,24 @@ def _speech_probe(check: SpeechCheckOut, checked_at: datetime) -> SpeechProbe | 
     return SpeechProbe(
         model=check.model, checked_at=checked_at, outcome="passed" if passed else "failed",
         code=None if passed else check.code, formats=(_MP3,) if passed else (), app_limits=SPEECH_PROBE_LIMITS,
+        server=_server(),
     )
+
+
+def _stored(probe: TranscriptionProbe | SpeechProbe) -> dict:
+    """The stored form; a probe against Mistral keeps its earlier shape without ``server``."""
+    stored = probe.model_dump(mode="json")
+    if stored.get("server") is None:
+        stored.pop("server", None)
+    return stored
 
 
 async def _store_probes(stt: TranscriptionCheckOut, tts: SpeechCheckOut, checked_at: datetime) -> bool:
     try:
         stt_probe, tts_probe = _transcription_probe(stt, checked_at), _speech_probe(tts, checked_at)
         await audio_settings.record_probes(
-            stt=stt_probe.model_dump(mode="json") if stt_probe else None,
-            tts=tts_probe.model_dump(mode="json") if tts_probe else None,
+            stt=_stored(stt_probe) if stt_probe else None,
+            tts=_stored(tts_probe) if tts_probe else None,
         )
     except (SQLAlchemyError, OSError, ValidationError):
         _LOG.warning("audio_device_test probe=not_stored")

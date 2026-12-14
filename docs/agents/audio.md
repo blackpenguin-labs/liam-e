@@ -14,7 +14,13 @@ provider accepts exactly the configured `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` 
 model, so the configured one is reported. Speech returns raw MP3, checked against the same size
 bound and MP3 header as Mistral's. The pace goes into `speed` (0.85 slow, 1.15 fast), never as
 Mistral's pace tags. The voice catalogue is exactly `AUDIO_TTS_VOICE_DE` and `AUDIO_TTS_VOICE_EN`
-(always verified, no request). Live voice mode runs only on Mistral: with another server
+(always verified, no request); the catalogue's `defaults` name the voice per language, which the
+settings preview uses when none is selected. The speech device check probes German, or English when
+only `AUDIO_TTS_VOICE_EN` is set. A stored probe records `server`
+(`openai_compatible:<scheme>://<host>[:<port>]<path>`, never credentials; absent means Mistral) and
+counts as `server_changed` after the server changes. The OpenAI-compatible client runs under the chat
+provider's transport-log suppression, so httpx and httpcore log nothing about it. Live voice mode runs
+only on Mistral and never in the `selfhosted` profile (#296): with another server or profile
 `audio_settings_get` reports `voice_mode_supported: false`, turning it on answers 409
 `audio_voice_mode_unsupported`, and `live_voice_allowed` is false even when the stored switch is on.
 

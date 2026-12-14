@@ -7,11 +7,16 @@
 Model IDs are checked per provider. Mistral accepts only ``voxtral-…`` IDs. The OpenAI-compatible
 provider accepts exactly the configured ``AUDIO_STT_MODEL`` and ``AUDIO_TTS_MODEL``, which must be
 plain IDs (letters, digits, ``.``, ``_``, ``:``, ``/``, ``-``; at most 128 characters, as in
-``Systran/faster-whisper-small``). Live voice mode runs on Mistral's realtime API only.
+``Systran/faster-whisper-small``). Live voice mode runs on Mistral's realtime API only and never in
+the ``selfhosted`` profile, even with ``AUDIO_PROVIDER=mistral`` (#296).
+
+:func:`fingerprint` names the speech server without credentials; a stored device check counts only
+for the server it ran against.
 """
 
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from env.audio import env as audio_env
 from env.audio_server import env as server_env
@@ -33,8 +38,23 @@ def provider_name() -> AudioProviderName:
 
 
 def live_voice_supported() -> bool:
-    """Live voice mode needs Mistral's realtime transcription and speech."""
-    return provider_name() == "mistral"
+    """Live voice mode needs Mistral's realtime transcription and speech, and the Studio profile."""
+    return provider_name() == "mistral" and deployment_env.deployment_profile != "selfhosted"
+
+
+def fingerprint() -> str:
+    """``mistral`` or ``openai_compatible:<scheme>://<host>[:<port>]<path>``, never credentials or a query."""
+    if provider_name() == "mistral":
+        return "mistral"
+    try:
+        parts = urlsplit(server_env.audio_base_url.strip())
+        host = (parts.hostname or "").lower()
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "openai_compatible:invalid"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"openai_compatible:{parts.scheme.lower()}://{host}{port}{parts.path.rstrip('/')}"[:300]
 
 
 def valid_model(model: str) -> bool:

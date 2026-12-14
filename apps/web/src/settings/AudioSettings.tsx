@@ -36,6 +36,7 @@ function probeLine(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: L
     case 'passed': return (kind === 'stt' ? t.sttPassed : t.ttsPassed)(probe.model ?? '', when)
     case 'failed': return (kind === 'stt' ? t.sttFailed : t.ttsFailed)(when)
     case 'model_changed': return t.modelChanged(probe.probed_model ?? '', probe.model ?? '')
+    case 'server_changed': return t.serverChanged
     case 'invalid_model_configuration': return t.invalidModel
     case 'not_run': return kind === 'stt' ? t.sttNotRun : t.ttsNotRun
   }

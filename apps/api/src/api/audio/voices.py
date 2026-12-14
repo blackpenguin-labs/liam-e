@@ -24,9 +24,16 @@ class Voice(BaseModel):
     languages: list[str]
 
 
+class VoiceDefaults(BaseModel):
+    de: str
+    en: str
+
+
 class VoiceCatalogue(BaseModel):
     verified: bool
     voices: list[Voice]
+    # The configured provider's voice per language when none is selected; empty when unset (#296).
+    defaults: VoiceDefaults = VoiceDefaults(de='', en='')
 
 
 _LOG = logging.getLogger(__name__)
@@ -99,7 +106,8 @@ def _configured() -> VoiceCatalogue:
     for locale, voice in server.default_voices().items():
         if voice:
             voices.setdefault(voice, []).append(locale)
-    return VoiceCatalogue(verified=True, voices=[Voice(id=voice, name=voice, languages=langs) for voice, langs in voices.items()])
+    return VoiceCatalogue(verified=True, voices=[Voice(id=voice, name=voice, languages=langs) for voice, langs in voices.items()],
+                          defaults=VoiceDefaults(**server.default_voices()))
 
 
 async def list_voices() -> VoiceCatalogue:
@@ -110,10 +118,10 @@ async def list_voices() -> VoiceCatalogue:
         if _cache is not None and time.monotonic() - _cached_at < (600 if _cache.verified else 60):
             return _cache
         try:
-            result = VoiceCatalogue(verified=True, voices=await _fetch())
+            result = VoiceCatalogue(verified=True, voices=await _fetch(), defaults=VoiceDefaults(**server.default_voices()))
         except Exception as error:
             _LOG.warning('voice catalogue unavailable class=%s', type(error).__name__)
-            result = VoiceCatalogue(verified=False, voices=[])
+            result = VoiceCatalogue(verified=False, voices=[], defaults=VoiceDefaults(**server.default_voices()))
         _cache, _cached_at = result, time.monotonic()
         return result
 

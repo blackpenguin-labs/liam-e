@@ -31,7 +31,7 @@ from pydantic import (
 
 from api.audio.containers import MAX_BYTES, MAX_SECONDS
 from api.audio.errors import audio_error
-from api.audio.server import MODEL_PATTERN, valid_model
+from api.audio.server import MODEL_PATTERN, fingerprint, valid_model
 
 AudioModelId = Annotated[str, StringConstraints(pattern=MODEL_PATTERN)]
 # A fixed refusal or outcome code, never provider text.
@@ -78,6 +78,9 @@ class _StoredProbe(BaseModel):
     checked_at: AwareDatetime
     outcome: Literal["passed", "failed"]
     code: ProbeCode | None = None
+    # The speech server it ran against (:func:`api.audio.server.fingerprint`); none means Mistral,
+    # which is where every probe stored before #296 ran.
+    server: Annotated[str, StringConstraints(max_length=300)] | None = None
 
 
 class TranscriptionProbe(_StoredProbe):
@@ -120,7 +123,7 @@ class UploadLimitCheck(BaseModel):
 class ProbeOut(BaseModel):
     """The stored model probe as it counts for the model configured now."""
 
-    status: Literal["not_run", "passed", "failed", "model_changed", "invalid_model_configuration"]
+    status: Literal["not_run", "passed", "failed", "model_changed", "server_changed", "invalid_model_configuration"]
     # The configured model, omitted when it is not a valid Voxtral ID.
     model: str | None
     # The model of the stored probe, which differs from `model` after a model change.
@@ -140,7 +143,7 @@ class _CapabilityState(BaseModel):
     status: Literal["available", "unavailable", "unknown"]
     reason: Literal[
         "invalid_model_configuration", "switched_off", "probe_not_run", "probe_failed", "model_changed",
-        "upload_limit_not_checked",
+        "server_changed", "upload_limit_not_checked",
     ] | None
     model: str | None
     resolved_model: str | None = None
@@ -185,6 +188,8 @@ def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple
     }
     if stored.model != configured:
         return ProbeOut(status="model_changed", **details), None
+    if (stored.server or "mistral") != fingerprint():
+        return ProbeOut(status="server_changed", **details), None
     if stored.outcome != "passed":
         return ProbeOut(status="failed", **details), None
     return ProbeOut(status="passed", **details), stored
@@ -217,7 +222,7 @@ def read_aloud_ready(row: AudioSettings) -> bool:
 
 
 _PROBE_REASONS = {
-    "not_run": "probe_not_run", "failed": "probe_failed", "model_changed": "model_changed",
+    "not_run": "probe_not_run", "failed": "probe_failed", "model_changed": "model_changed", "server_changed": "server_changed",
     "invalid_model_configuration": "invalid_model_configuration",
 }
 

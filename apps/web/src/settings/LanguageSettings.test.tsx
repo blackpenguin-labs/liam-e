@@ -15,7 +15,7 @@ const browserDefaults: UiSettingsOut = {
 
 beforeEach(() => {
   spyOn(sdk, 'chatModelsList').mockResolvedValue({ data: [] } as never)
-  spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_123', name: 'Example', languages: ['en'] }, { id: 'voice_481', name: 'Heidi', languages: ['de'] }, { id: 'voice_478', name: 'Sheila', languages: ['en'] }] } } as never)
+  spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_123', name: 'Example', languages: ['en'] }, { id: 'voice_481', name: 'Heidi', languages: ['de'] }, { id: 'voice_478', name: 'Sheila', languages: ['en'] }], defaults: { de: 'voice_481', en: 'voice_478' } } } as never)
 })
 
 // Sprache and „Modelle und Stimme“ are separate views of one form (#215); by default both render, as
