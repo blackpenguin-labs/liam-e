@@ -14,7 +14,7 @@ type Choice = 'gmail' | 'outlook' | 'other'
 const noPresets: ImapPresetOut[] = []
 export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRef: Ref<HTMLHeadingElement>; reconnect?: { address: string; sequence: number }; onConnected: (account: AccountOut) => void }) {
   const { texts } = useI18n()
-  const options = useQuery(accountOptionsQuery()), connectors = useQuery(connectorsQuery())
+  const options = useQuery(accountOptionsQuery()), connectors = useQuery({ ...connectorsQuery(), enabled: options.data?.studio_connectors !== false })
   const [choice, setChoice] = useState<Choice>(), [initialAddress, setInitialAddress] = useState(''), [reconnectKey, setReconnectKey] = useState(0)
   const [pending, setPending] = useState(false), [error, setError] = useState<string>()
   const pendingRef = useRef(false), panelRef = useRef<HTMLElement>(null)

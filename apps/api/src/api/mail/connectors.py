@@ -8,6 +8,11 @@ Mail accounts connected this way have ``auth_type="mistral_connector"`` and stor
 The SDK's ``beta.connectors.call_tool`` wrapper is deprecated, so this module speaks the REST API
 directly: ``GET /v1/connectors``, ``GET /v1/connectors/{name}/tools``,
 ``POST /v1/connectors/{name}/tools/{tool}/call``.
+
+In the ``selfhosted`` deployment profile (#255) there is no Studio: every call raises
+:class:`ConnectorsUnavailableError` before any request leaves the process, even when a Mistral key
+is configured for the chat model. It subclasses ``MistralNotConfiguredError``, so callers that
+already degrade without a Mistral credential degrade the same way.
 """
 
 from __future__ import annotations
@@ -23,7 +28,8 @@ from urllib.parse import quote
 
 import httpx
 from db.accessors import mail_job, mail_sync_state
-from utils.mistral import mistral_api_url, mistral_app_token
+from env.deployment import env as deployment_env
+from utils.mistral import MistralNotConfiguredError, mistral_api_url, mistral_app_token
 
 from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result
 
@@ -40,6 +46,20 @@ mailbox_credential: ContextVar[str | None] = ContextVar("mailbox_credential", de
 MAIL_CONNECTOR_NAMES = ("gmail", "outlook", "google_mail")
 
 
+class ConnectorsUnavailableError(MistralNotConfiguredError):
+    """Studio connectors do not exist in the self-hosted deployment profile."""
+
+
+def connectors_available() -> bool:
+    """Whether Studio connectors can exist: only in the ``studio`` deployment profile."""
+    return deployment_env.deployment_profile != "selfhosted"
+
+
+def _require_connectors() -> None:
+    if not connectors_available():
+        raise ConnectorsUnavailableError("Studio connectors are not available in the selfhosted profile")
+
+
 def _headers() -> dict[str, str]:
     # Read per call, so a rotated token file is picked up (see utils.mistral.mistral_app_token).
     return {
@@ -49,6 +69,7 @@ def _headers() -> dict[str, str]:
 
 
 async def _get(path: str, params: dict[str, Any] | None = None) -> Any:
+    _require_connectors()
     async with httpx.AsyncClient(timeout=60) as client:
         response = await client.get(
             f"{mistral_api_url()}{path}", headers=_headers(), params=params
@@ -58,6 +79,7 @@ async def _get(path: str, params: dict[str, Any] | None = None) -> Any:
 
 
 async def _post(path: str, payload: dict[str, Any], timeout: float = _TOOL_TIMEOUT_SECONDS) -> Any:
+    _require_connectors()
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
             f"{mistral_api_url()}{path}", headers=_headers(), json=payload
@@ -113,6 +135,7 @@ async def _call_tool(
     on_ambiguous_write: Callable[[], None] | None = None,
 ) -> str:
     """Call one connector tool; returns the joined text content of the MCP-style result."""
+    _require_connectors()
     ref = quote(connector, safe="")
     path = f"/v1/connectors/{ref}/tools/{quote(tool, safe='')}/call"
     credential = mailbox_credential.get()

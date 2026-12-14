@@ -71,6 +71,12 @@
           "outlook_connector": {
             "title": "Outlook Connector",
             "type": "boolean"
+          },
+          "studio_connectors": {
+            "default": true,
+            "description": "Whether Mistral Studio connectors (mail and Google Calendar) exist; false when self-hosted.",
+            "title": "Studio Connectors",
+            "type": "boolean"
           }
         },
         "required": [
@@ -13010,7 +13016,7 @@
     },
     "/api/v1/mail/connectors": {
       "get": {
-        "description": "List the Mistral Studio connectors of this workspace as ``name``/``id`` pairs.\n\nThese are the connectors that can be registered as a mail account. Answers 503 when the app\nhas no Mistral credential of its own.",
+        "description": "List the Mistral Studio connectors of this workspace as ``name``/``id`` pairs.\n\nThese are the connectors that can be registered as a mail account. Answers 503 when the app\nhas no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
         "operationId": "mail_connectors_list",
         "responses": {
           "200": {
@@ -13033,7 +13039,7 @@
     },
     "/api/v1/mail/connectors/{name}/connect": {
       "post": {
-        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own.",
+        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
         "operationId": "mail_account_connect_connector",
         "parameters": [
           {

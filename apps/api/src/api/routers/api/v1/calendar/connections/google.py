@@ -64,6 +64,8 @@ async def discover():
     except google.GoogleError as error:
         if error.code == "reconnect_required":
             raise HTTPException(409, "google_calendar_not_connected") from None
+        if error.code == "connectors_unavailable":
+            raise HTTPException(503, "connectors_unavailable") from None
         raise HTTPException(502, "provider_unavailable") from None
 
 

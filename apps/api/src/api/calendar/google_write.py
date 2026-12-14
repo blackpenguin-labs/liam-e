@@ -37,11 +37,14 @@ def classify(text: str) -> ToolResult:
 async def call(tool: str, arguments: dict) -> ToolResult:
     if tool not in TOOLS:
         raise ValueError("calendar_tool_not_allowed")
-    from api.mail.connectors import _call_tool
+    from api.mail.connectors import ConnectorsUnavailableError, _call_tool
     try:
         # The outer deadline also bounds a slowly streaming response.
         async with asyncio.timeout(30):
             text = await _call_tool("google_calendar", tool, arguments, timeout=30)
         return classify(text)
+    except ConnectorsUnavailableError:
+        # Raised before any request: nothing reached Google, so the write certainly did not apply.
+        return ToolResult("failed", reason="connectors_unavailable")
     except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError):
         return ToolResult("unknown")

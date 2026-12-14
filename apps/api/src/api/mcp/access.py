@@ -3,6 +3,10 @@
 When ``MCP_STUDIO_OWNER`` is valid, :func:`get_read_access_verifier` returns
 :class:`~api.mcp.verifier.StudioMcpReadVerifier`; otherwise it falls back to
 :class:`DenyReadAccess` and rejects every request with 401.
+
+In the ``selfhosted`` deployment profile (#255) there is no Studio gateway to sign MCP clients in,
+so every agent path (``/api/mcp`` and ``/api/agent-read``) answers 401 before the switch is read,
+and the verifier is always ``DenyReadAccess``, whatever ``MCP_STUDIO_OWNER`` says.
 """
 
 from dataclasses import dataclass
@@ -11,6 +15,7 @@ import re
 from typing import Literal, Protocol
 
 from db.accessors import agent_access
+from env.deployment import env as deployment_env
 from fastapi import Depends, HTTPException, Request
 
 _LOG = logging.getLogger(__name__)
@@ -21,8 +26,11 @@ async def ensure_agent_access(*, path_group: PathGroup = "agent-read") -> None:
     """Fail closed unless the owner's outside-access switch is enabled.
 
     Reads the single-row switch on every call with no process-local cache so a change applies to
-    the next request across all instances.
+    the next request across all instances. In the selfhosted profile every caller gets 401 first.
     """
+    if deployment_env.deployment_profile == "selfhosted":
+        _LOG.info("agent_access=refused path_group=%s profile=selfhosted", path_group)
+        raise HTTPException(status_code=401, detail="unauthorized", headers={"Cache-Control": "no-store"})
     try:
         enabled = await agent_access.is_enabled()
     except Exception as error:
@@ -60,7 +68,7 @@ def get_read_access_verifier() -> ReadAccessVerifier:
     """Return ``StudioMcpReadVerifier`` when ``MCP_STUDIO_OWNER`` is valid, else fail closed."""
     from api.mcp.verifier import StudioMcpReadVerifier, mcp_owner_binding
 
-    if mcp_owner_binding() is None:
+    if deployment_env.deployment_profile == "selfhosted" or mcp_owner_binding() is None:
         return DenyReadAccess()
     return StudioMcpReadVerifier()
 
