@@ -40,10 +40,12 @@ async def live_call(tool: str, arguments: dict[str, Any]) -> Any:
     """Reuse the connector REST transport, never the mail capability allowlists."""
     if tool not in READ_TOOLS:
         raise GoogleError()
-    from api.mail.connectors import _call_tool
+    from api.mail.connectors import ConnectorsUnavailableError, _call_tool
 
     try:
         return json.loads(await _call_tool("google_calendar", tool, arguments))
+    except ConnectorsUnavailableError:
+        raise GoogleError("connectors_unavailable") from None
     except httpx.HTTPStatusError as error:
         status = error.response.status_code
         code = "provider_unavailable"

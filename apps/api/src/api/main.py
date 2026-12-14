@@ -7,6 +7,7 @@ from env.api import env as http_env
 from env.logging import env as logging_env
 from env.mistral import env as mistral_env
 from env.telemetry import env as telemetry_env
+from env.telemetry import export_enabled as telemetry_export_enabled
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from mistralai_capabilities.fastapi.hooks import FastAPIHooks
@@ -19,7 +20,7 @@ from utils.telemetry import configure_telemetry, shutdown_telemetry
 def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     configure_logging(log_level=logging_env.log_level, log_format=logging_env.log_format)
     install_access_log_filter()
-    if telemetry_env.telemetry_enabled:
+    if telemetry_export_enabled():
         configure_telemetry(
             endpoint=telemetry_env.telemetry_endpoint,
             api_key=mistral_env.mistral_api_key,

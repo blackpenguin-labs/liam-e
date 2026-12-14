@@ -20,7 +20,9 @@ from api.mail import connectors as connector_service
 from api.mail.connectors import CONNECTOR
 from api.errors import refuse
 from api.mail.service import AccountConflictError, upsert_account
-from api.routers.api.v1.mail.accounts import AccountOut, current_account_out, mistral_not_configured
+from api.routers.api.v1.mail.accounts import (
+    AccountOut, connectors_unavailable, current_account_out, mistral_not_configured,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +63,12 @@ async def list_connectors() -> list[ConnectorOut]:
     """List the Mistral Studio connectors of this workspace as ``name``/``id`` pairs.
 
     These are the connectors that can be registered as a mail account. Answers 503 when the app
-    has no Mistral credential of its own.
+    has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
     """
     try:
         connectors = await connector_service.list_connectors()
+    except connector_service.ConnectorsUnavailableError as error:
+        raise connectors_unavailable() from error
     except MistralNotConfiguredError as error:
         raise mistral_not_configured() from error
     except httpx.HTTPStatusError as error:
@@ -84,6 +88,8 @@ async def list_tools(name: str) -> list[ConnectorToolOut]:
     """
     try:
         tools = await connector_service.list_tools(name)
+    except connector_service.ConnectorsUnavailableError as error:
+        raise connectors_unavailable() from error
     except MistralNotConfiguredError as error:
         raise mistral_not_configured() from error
     except httpx.HTTPStatusError as error:
@@ -103,10 +109,12 @@ async def connect_connector(name: str) -> AccountOut:
     The connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the
     account's e-mail address is derived from a one-message ``search_threads`` call when the
     connector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an
-    account when the app has no Mistral credential of its own.
+    account when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
     """
     try:
         tools = await connector_service.list_tools(name)
+    except connector_service.ConnectorsUnavailableError as error:
+        raise connectors_unavailable() from error
     except MistralNotConfiguredError as error:
         raise mistral_not_configured() from error
     except httpx.HTTPStatusError as error:

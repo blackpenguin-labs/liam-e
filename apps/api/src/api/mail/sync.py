@@ -36,6 +36,9 @@ _html_reread_backoff: dict[str, tuple[int, datetime]] = {}
 def _error_code(error: Exception) -> str:
     if isinstance(error, secrets.WorkspaceSecretNotFoundError):
         return "secret_not_found"
+    # Studio connectors do not exist in the selfhosted profile; checked before its base class.
+    if isinstance(error, connectors.ConnectorsUnavailableError):
+        return "connectors_unavailable"
     # The app's own Mistral access is missing or refused: no new provider login would help.
     if isinstance(error, MistralNotConfiguredError):
         return "mistral_not_configured"

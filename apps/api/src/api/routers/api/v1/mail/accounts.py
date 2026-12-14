@@ -95,6 +95,8 @@ class AccountOptionsOut(BaseModel):
     google_oauth: bool
     microsoft_oauth: bool
     imap_presets: list[ImapPresetOut]
+    studio_connectors: bool = Field(
+        True, description="Whether Mistral Studio connectors (mail and Google Calendar) exist; false when self-hosted.")
 
 
 class ImapConnectRequest(BaseModel):
@@ -135,6 +137,14 @@ def mistral_not_configured() -> HTTPException:
     return refuse(
         503, "mistral_not_configured",
         "liam-e hat keinen Zugang zu Mistral Studio. Hinterleg für die App einen MISTRAL_API_KEY aus diesem Workspace, starte sie neu und versuch es dann noch mal.",
+    )
+
+
+def connectors_unavailable() -> HTTPException:
+    """The refusal for Studio connectors in the selfhosted profile, which has none (#255)."""
+    return refuse(
+        503, "connectors_unavailable",
+        "Ohne Mistral Studio gibt es keine Connectoren. Verbinde Mail über die eigene Anmeldung oder IMAP und abonniere Kalender über ihre Adresse.",
     )
 
 
@@ -367,13 +377,16 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
 @router.get("/options", operation_id="mail_account_options")
 async def account_options() -> AccountOptionsOut:
     """Return available account connection methods and IMAP presets."""
-    try:
-        names = {item["name"] for item in await connectors.list_connectors()}
-    except Exception as exc:
-        logger.warning("Connector listing failed: %s", type(exc).__name__)
-        names = set()
+    available = connectors.connectors_available()
+    names: set[str] = set()
+    if available:
+        try:
+            names = {item["name"] for item in await connectors.list_connectors()}
+        except Exception as exc:
+            logger.warning("Connector listing failed: %s", type(exc).__name__)
     gmail = bool(names & {"gmail", "google_mail"})
     return AccountOptionsOut(gmail_connector=gmail, outlook_connector="outlook" in names,
+        studio_connectors=available,
         google_oauth=providers.oauth_configured("google") and not gmail,
         microsoft_oauth=providers.oauth_configured("microsoft"),
         imap_presets=[ImapPresetOut(domain=domain, imap_host=preset[0], smtp_host=preset[2])

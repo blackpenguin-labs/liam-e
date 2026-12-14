@@ -64,6 +64,12 @@ export type AccountOptionsOut = {
      * Outlook Connector
      */
     outlook_connector: boolean;
+    /**
+     * Studio Connectors
+     *
+     * Whether Mistral Studio connectors (mail and Google Calendar) exist; false when self-hosted.
+     */
+    studio_connectors?: boolean;
 };
 
 /**

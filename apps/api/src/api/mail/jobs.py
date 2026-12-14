@@ -49,6 +49,7 @@ class JobFailed(Exception):
 # Sync errors another run cannot fix: the owner has to sign in again or change the configuration.
 _SYNC_FINAL_ERRORS = frozenset({
     "auth_expired", "secret_not_found", "secret_access_denied", "mistral_not_configured", "host_not_allowed",
+    "connectors_unavailable",
 })
 _MAX_ATTEMPTS = 3
 

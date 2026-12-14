@@ -1,7 +1,8 @@
 // i18n-exempt: CSS classes, browser API options, request keys and dialog roles.
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { accountOptionsQuery } from '../api/queries'
 import { calendarFeedSubscribe, calendarFeedValidate, calendarFeedValidationDiscard } from '../api/generated/sdk.gen'
 import type { CalendarFeedValidateResponse, SourceOut } from '../api/generated/types.gen'
 import { Button, Notice, TextField } from '../ds'
@@ -82,10 +83,12 @@ export function FeedSetup({ source, close, saved }: { source?: SourceOut; close:
 export function CalendarSetup({ primary = false }: { primary?: boolean }) {
   const { texts } = useI18n()
   const [open, setOpen] = useState<'ics' | 'google'>(), client = useQueryClient()
+  // Self-hosted deployments have no Studio connector, so only calendar subscriptions remain (#255).
+  const google = useQuery(accountOptionsQuery()).data?.studio_connectors !== false
   const close = () => setOpen(undefined)
   const saved = () => { close(); void client.invalidateQueries({ queryKey: ['calendar'] }) }
   return <><Button variant={primary ? 'primary' : 'secondary'} onClick={() => setOpen('ics')}>{texts.calendar.subscribe}</Button>
-    <Button variant="secondary" onClick={() => setOpen('google')}>{texts.calendar.googleConnect}</Button>
+    {google && <Button variant="secondary" onClick={() => setOpen('google')}>{texts.calendar.googleConnect}</Button>}
     {open === 'ics' && <FeedSetup close={close} saved={saved} />}
-    {open === 'google' && <GoogleSetup close={close} saved={saved} />}</>
+    {google && open === 'google' && <GoogleSetup close={close} saved={saved} />}</>
 }
