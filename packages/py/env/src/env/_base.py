@@ -3,7 +3,9 @@
 Loads the repo-root ``.env`` (non-overriding, so real process env wins) and applies it to every
 settings class in this package. A setting marked ``WorkspaceSecret`` that neither sets is read from
 the Mistral workspace secret of the same name when ``MISTRAL_SECRETS_ENABLED`` is true and
-``MISTRAL_API_KEY`` is set (see :mod:`env._mistral_secrets`). The ``env`` package is a leaf that
+``MISTRAL_API_KEY`` is set (see :mod:`env._mistral_secrets`). Before that, such a setting is read
+from the file that ``<NAME>_FILE`` names, for Docker or Podman secrets (see
+:mod:`env._secret_files`). The ``env`` package is a leaf that
 needs only ``pydantic-settings`` and ``python-dotenv``.
 """
 
@@ -15,6 +17,7 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, EnvSettingsSource, PydanticBaseSettingsSource, SettingsConfigDict
 
 from env._mistral_secrets import MistralSecretsSettingsSource
+from env._secret_files import SecretFilesSettingsSource
 
 
 def _find_repo_root() -> Path:
@@ -46,7 +49,10 @@ class BaseEnv(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """Workspace secrets rank below the environment and the `.env`, so a local value wins.
+        """Secret files and workspace secrets rank below the environment and the `.env`, so a local value wins.
+
+        A `<NAME>_FILE` file ranks above the workspace secret, so a self-hosted deployment never asks
+        Mistral for a value it has locally.
 
         A blank value, such as a `KEY=` line in the generated `.env`, is dropped from both before the
         sources merge, so it cannot hide the workspace secret below it.
@@ -60,6 +66,7 @@ class BaseEnv(BaseSettings):
             init_settings,
             env_settings,
             dotenv_settings,
+            SecretFilesSettingsSource(settings_cls),
             MistralSecretsSettingsSource(settings_cls),
             file_secret_settings,
         )

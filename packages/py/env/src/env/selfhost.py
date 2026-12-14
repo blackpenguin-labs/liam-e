@@ -19,6 +19,11 @@ secret: set it in ``.env`` or the environment, never in the repository.
 ``x-auth-request-user``, which oauth2-proxy sets). ``SELFHOST_PROXY_ADDRESSES`` optionally limits
 the peers the app accepts requests from, as comma-separated IP addresses or networks; empty accepts
 any peer that has the secret.
+
+``SELFHOST_SECRETS_DIR`` (#254) is the directory where IMAP account password references resolve, for
+example ``/run/secrets``: the reference ``yahoo-app-password`` reads the file of that name there,
+on every use, so a changed file takes effect without reconnecting. Without the file the reference
+falls back to the environment variable ``YAHOO_APP_PASSWORD``. See :mod:`api.mail.secrets`.
 """
 
 from typing import Annotated
@@ -33,6 +38,7 @@ class Env(BaseEnv):
     selfhost_proxy_secret_header: str = "x-liam-proxy-secret"
     selfhost_user_header: str = "x-auth-request-user"
     selfhost_proxy_addresses: str = ""
+    selfhost_secrets_dir: str = ""
 
 
 env = Env()

@@ -79,6 +79,20 @@ same workspace with access to secret values. The workspace secrets there are nam
 the local `.env` take precedence. `MAIL_IMAP_ALLOWED_HOSTS` and `MAIL_OAUTH_REDIRECT_BASE_URL`
 are ordinary runtime variables. An IMAP account's password reference is resolved at runtime
 through a separate retrieval path.
+
+Without Studio (#254), a field marked `WorkspaceSecret` can also come from a file: set
+`<NAME>_FILE` to its path, for example `MAIL_TOKEN_ENCRYPTION_KEY_FILE=/run/secrets/mail_token_encryption_key`
+for Docker or Podman secrets. The environment and the `.env` still win; the file ranks above the
+workspace secret. Trailing line breaks are dropped and an empty file leaves the setting unset; a
+path that cannot be read fails startup with the variable's name, never the value. Unmarked settings
+never read a file. In the `selfhosted` profile an IMAP account's reference, such as
+`yahoo-app-password`, resolves locally instead of through Studio: first the file of that name in
+`SELFHOST_SECRETS_DIR`, read on every use so a changed file takes effect without reconnecting, then
+the environment variable `YAHOO_APP_PASSWORD` (upper case, hyphens as underscores; a change needs a
+restart). The reference must end in `-app-password` and contain only lowercase letters, digits and
+hyphens, so it cannot name a path; a link that leads out of the directory is refused. A missing
+value gives the usual "secret not found" error, and only the reference is stored.
+[Secret files](../packages/py/env/src/env/_secret_files.py),
 [Mail settings](../packages/py/env/src/env/mail.py),
 [Configuration order](../packages/py/env/src/env/_base.py),
 [Workspace secrets](../packages/py/env/src/env/_mistral_secrets.py).

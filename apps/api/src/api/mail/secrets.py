@@ -7,17 +7,30 @@ stored in ``mail_credential`` (encrypted) — never its value — so rotating th
 Studio takes effect on the next sync without reconnecting the account.
 
 Secret names in Mistral Studio are lowercase; the lookup lowercases the requested name.
+
+In the ``selfhosted`` deployment profile (#254) there is no Studio, so the same validated name
+resolves locally instead: first the file of that name in ``SELFHOST_SECRETS_DIR`` (Docker or Podman
+secrets, read on every use, so a changed file takes effect without reconnecting), then the
+environment variable of that name in upper case with underscores (``yahoo-app-password`` reads
+``YAHOO_APP_PASSWORD``). The name allowed by :func:`validate_secret_name` has no path separator and
+no dot, and the file must still lie inside the directory after following links. Nothing else
+changes: only the name is stored, and a missing value is the same "secret not found" error.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
 import pkgutil
 import re
+from pathlib import Path
 
 import env
 import httpx
 from env import BaseEnv, WorkspaceSecret
+from env._secret_files import SecretFileError, read_secret_file
+from env.deployment import env as deployment_env
+from env.selfhost import env as selfhost_env
 from utils.mistral import mistral_api_url, mistral_app_token
 
 _REFERENCE_PREFIX = "secret:workspace:"
@@ -56,9 +69,36 @@ def validate_secret_name(name: str) -> str:
     return key
 
 
+def _local_secret_file(key: str) -> str | None:
+    """The value of the file ``key`` in ``SELFHOST_SECRETS_DIR``, or ``None`` when there is none."""
+    directory = selfhost_env.selfhost_secrets_dir.strip()
+    if not directory:
+        return None
+    root = Path(directory).resolve()
+    candidate = root / key
+    if not candidate.exists():
+        return None
+    if not candidate.resolve().is_relative_to(root):
+        raise WorkspaceSecretNotFoundError(f"Secret {key!r} is outside the secrets directory.")
+    try:
+        return read_secret_file(key, str(candidate))
+    except SecretFileError:
+        raise WorkspaceSecretNotFoundError(f"Secret {key!r} cannot be read.") from None
+
+
+def resolve_local_secret(key: str) -> str:
+    """The value of the validated reference ``key`` in the self-hosted profile, from a file or the environment."""
+    value = _local_secret_file(key) or os.environ.get(key.upper().replace("-", "_"), "")
+    if not value.strip():
+        raise WorkspaceSecretNotFoundError(f"Secret {key!r} not found in the secrets directory or the environment.")
+    return value
+
+
 async def resolve_workspace_secret(name: str) -> str:
     """The value of the workspace secret ``name`` (lowercase, e.g. ``yahoo-app-password``)."""
     key = validate_secret_name(name)
+    if deployment_env.deployment_profile == "selfhosted":
+        return resolve_local_secret(key)
     # The request carries the app's key: no proxy from the environment, no redirects.
     async with httpx.AsyncClient(timeout=30, trust_env=False, follow_redirects=False) as client:
         response = await client.get(
