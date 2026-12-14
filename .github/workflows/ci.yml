@@ -218,6 +218,21 @@ jobs:
         if: always()
         run: docker compose down --volumes
 
+  # The self-hosted production stack (compose.selfhost.yaml, docs/self-hosting.md) with a mock OIDC
+  # provider and synthetic secrets generated per run: nothing is reachable without sign-in, forged
+  # identity headers are ignored, and the signed-in owner reaches the API and the UI.
+  selfhost:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: ${{ github.event.pull_request.draft && 'Self-hosted stack (draft, not run)' || 'Self-hosted stack' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the stack and run the smoke test
+        run: bash tools/selfhost_smoke.sh
+
   # gitleaks over the whole history, every branch and tag, with the rules in .gitleaks.toml.
   # The binary is downloaded from the release page and checked against its SHA-256 before it runs.
   # .gitleaksignore must stay empty and `gitleaks:allow` comments do not count: a real finding is

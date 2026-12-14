@@ -1,9 +1,10 @@
-from typing import Self
+from typing import Annotated, Self
 from urllib.parse import quote
 
 from pydantic import model_validator
 
 from env._base import BaseEnv
+from env._mistral_secrets import WorkspaceSecret
 
 
 def _to_async_url(url: str) -> str:
@@ -21,7 +22,8 @@ class Env(BaseEnv):
     postgres_host: str = ""
     postgres_port: int = 5432
     postgres_user: str = "postgres"
-    postgres_password: str = ""
+    # A secret, so `POSTGRES_PASSWORD_FILE` can supply it in the self-hosted stack (#256).
+    postgres_password: Annotated[str, WorkspaceSecret()] = ""
     postgres_db: str = "postgres"
     postgres_ssl_mode: str = ""
     db_echo: bool = False

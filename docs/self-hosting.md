@@ -1,0 +1,178 @@
+# Self-hosting liam-e
+
+liam-e can run without a Mistral account on your own server. You get the same app as in
+Mistral Studio, signed in through your own OIDC identity provider and with an open chat model on any
+OpenAI-compatible server. This guide covers [`compose.selfhost.yaml`](../compose.selfhost.yaml),
+which is the supported way to run it. The design behind it is in
+[the self-hosting design](superpowers/specs/2026-12-12-self-hosting-design.md).
+
+Self-hosting moves duties to you that Studio otherwise covers: the identity provider, TLS, backups,
+updates and the server itself. Read [What you are responsible for](#what-you-are-responsible-for)
+before you put real mail into it.
+
+## What runs
+
+| Service | Image | Role |
+| --- | --- | --- |
+| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; asks oauth2-proxy before every request, then routes `/api/*` to the API and everything else to the web app. |
+| `oauth2-proxy` | `quay.io/oauth2-proxy/oauth2-proxy` | OIDC client of your identity provider; handles `/oauth2/*` (sign-in, callback, sign-out). |
+| `api` | built from `deploy/docker/Dockerfile.api` (`api` target) | FastAPI with the mail worker, `DEPLOYMENT_PROFILE=selfhosted`. |
+| `web` | built from `deploy/docker/Dockerfile.web` (`runtime` target) | The web app; calls `/api` on its own origin. |
+| `db` | `pgvector/pgvector:0.8.0-pg16` | Postgres with pgvector, data in the `db-data` volume. |
+| `migrate` | same as `api` | Runs `alembic upgrade heads` on every start and exits. |
+| `ollama` | `ollama/ollama` | Optional model server, only with `--profile ollama`. |
+
+The API trusts a request only when Caddy forwards it with the shared proxy secret and the OIDC
+subject of the bound owner. Caddy removes any `X-Auth-Request-*` and `X-Liam-Proxy-Secret` header a
+client sends before it asks oauth2-proxy. The details are in
+[providers-and-operations.md](providers-and-operations.md#credentials-and-configuration) under
+"Sign-in when self-hosted".
+
+## Requirements
+
+- A Linux server with Docker Engine and the Compose plugin (BuildKit), about 4 GB RAM for the app
+  without a model, and ports 80 and 443 reachable for the TLS certificate.
+- A DNS name for the app, `LIAM_DOMAIN`, pointing at the server.
+- An OIDC identity provider you already run or use. None is shipped.
+- An OpenAI-compatible chat model server, local or remote. The model evaluation in #252 accepted
+  Inkling 2 mini (SQ-15 quantization, 32k context) at about 16 GB VRAM; smaller models failed
+  tool selection or JSON output. The Mistral API remains usable as a model server too.
+
+## 1. Register the OIDC client
+
+At your identity provider, create a confidential OIDC client (authorization code flow with PKCE):
+
+- Redirect URI: `https://<LIAM_DOMAIN>/oauth2/callback`
+- Scopes: `openid email profile`
+- Note the issuer URL, the client ID and the client secret.
+
+Limit sign-in to yourself at the provider as well, for example with a group that only you are in.
+Name that group in `OIDC_ALLOWED_GROUPS` if your provider sends a `groups` claim.
+
+You also need your own subject, the `sub` claim the provider issues for your account. Many providers
+show it on the user's page. Otherwise start the stack with any placeholder subject, sign in, and
+open `https://<LIAM_DOMAIN>/oauth2/userinfo`: oauth2-proxy shows the `user` value, which is the `sub`
+claim. Put it into `SELFHOST_OWNER_SUBJECT` and restart. The app refuses every other subject with
+403.
+
+## 2. Create the secret files
+
+Secret values never go into the compose file or the `.env`. Each one is a file under
+`deploy/selfhost/secrets/` (git-ignored and excluded from image builds). Write them without a
+trailing newline (oauth2-proxy requires that for the client secret):
+
+```bash
+cd deploy/selfhost
+mkdir -m 0700 secrets && mkdir -m 0755 secrets/mail secrets/optional
+rand() { python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")'; }
+key() { python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode(), end="")'; }
+rand > secrets/postgres_password
+rand > secrets/selfhost_proxy_secret
+key  > secrets/mail_token_encryption_key
+key  > secrets/oauth2_proxy_cookie_secret
+printf '%s' '<client secret from your provider>' > secrets/oidc_client_secret
+chmod 0444 secrets/*_*
+```
+
+The containers run as their own users, so the files must be world-readable. The `0700` folder keeps
+other users on the host out.
+
+| File | Used by | Note |
+| --- | --- | --- |
+| `postgres_password` | `db`, `api`, `migrate` | Set once: Postgres stores it in the volume on first start. |
+| `mail_token_encryption_key` | `api` | Fernet key for stored mail credentials. **Back it up**: without it, connected accounts cannot be decrypted. |
+| `selfhost_proxy_secret` | `caddy`, `api` | At least 32 characters; shared between Caddy and the API. |
+| `oauth2_proxy_cookie_secret` | `oauth2-proxy` | 32 random bytes, base64 encoded. |
+| `oidc_client_secret` | `oauth2-proxy` | From your identity provider. |
+| `mail/<name>-app-password` | `api` | One per IMAP account, see [Connect mail](#4-connect-mail). |
+| `optional/…` | `api` | Own OAuth client secrets or a model server key, named in the `.env` as `/run/secrets/optional/<file>`. |
+
+Every setting the app marks as a secret can be given as a file this way: `<NAME>_FILE` names the file
+([providers-and-operations.md](providers-and-operations.md#credentials-and-configuration)).
+
+## 3. Configure and start
+
+```bash
+cp deploy/selfhost/env.example deploy/selfhost/.env
+# fill in LIAM_DOMAIN, OIDC_*, SELFHOST_OWNER_SUBJECT, LLM_BASE_URL, LLM_CHAT_MODELS
+docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
+```
+
+Open `https://<LIAM_DOMAIN>`: you are sent to your provider, and after sign-in the app opens.
+
+The model server settings:
+
+- `LLM_BASE_URL` is the server's base URL including `/v1`, for example
+  `http://192.0.2.10:8080/v1` for a server elsewhere on your network.
+- Plain `http` to a host other than localhost needs `LLM_ALLOW_INSECURE_HTTP=true`, because prompts
+  and mail text travel unencrypted. Use it only on a network you trust.
+- Inside the stack, `localhost` is the API container, not the server. Reach a model server on the
+  Docker host through its address on the Docker network or the host's LAN address.
+- With `--profile ollama`, set `LLM_BASE_URL=http://ollama:11434/v1` and
+  `LLM_ALLOW_INSECURE_HTTP=true`, then pull a model with
+  `docker compose ... exec ollama ollama pull <model>`. A GPU needs a device reservation in an
+  override file; see the Docker documentation on GPU access.
+
+## 4. Connect mail
+
+- **IMAP (iCloud, Yahoo and others).** Write the account's app password into
+  `deploy/selfhost/secrets/mail/<name>-app-password` (for example `yahoo-app-password`, lowercase
+  letters, digits and hyphens), then connect the account in the app with that name as the secret.
+  The file is read on every use: replacing it rotates the password without reconnecting. Own
+  server names go into `MAIL_IMAP_ALLOWED_HOSTS`.
+- **Gmail and Outlook.** Register your own OAuth client with the redirect URI
+  `https://<LIAM_DOMAIN>/api/v1/mail/accounts/oauth/<google|microsoft>/callback`, set its client ID
+  in the `.env`, and its secret as a file under `secrets/optional/` named in
+  `MAIL_OAUTH_GOOGLE_CLIENT_SECRET_FILE` or `MAIL_OAUTH_MICROSOFT_CLIENT_SECRET_FILE`.
+- **Calendars** come in as ICS subscriptions. Studio connectors (Gmail, Outlook and Google
+  Calendar through Mistral) do not exist when self-hosted, and the app hides them.
+
+## What is different from Studio
+
+- No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
+  export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own.
+- Dictation, read-aloud and live voice still need the Mistral API (#257, #258).
+- Model prices are not shown; the model list holds exactly `LLM_CHAT_MODELS`.
+
+## Backups
+
+The database holds the mail index, chat history and encrypted credentials:
+
+```bash
+docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml exec -T db \
+  pg_dump -U liam -d liam_e --format=custom > liam-e-$(date +%F).dump
+```
+
+Restore into an empty stack with `pg_restore -U liam -d liam_e --clean --if-exists` through
+`exec -T db`. Keep `deploy/selfhost/secrets/` backed up separately and encrypted: the dump is useless
+for mail accounts without `mail_token_encryption_key`, and anyone with both can read your mail
+credentials.
+
+## Updates
+
+```bash
+git pull
+docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
+```
+
+`migrate` applies new migrations before the API starts. Take a backup first. Images are pinned by
+digest in the compose file; updating them is a change to that file.
+
+## What you are responsible for
+
+- **The identity provider**: who can sign in, multi-factor authentication, and that only your
+  subject is bound in `SELFHOST_OWNER_SUBJECT`.
+- **TLS and exposure**: only Caddy should be reachable; keep ports 3000, 3001, 4180 and 5432
+  closed. Caddy renews certificates automatically when ports 80 and 443 are reachable.
+- **Secrets**: the files under `deploy/selfhost/secrets/`, their backups and rotation. A leaked proxy
+  secret together with network access to the API would bypass sign-in.
+- **Backups and updates**, including security updates of the host and Docker.
+- **The model server**: where mail text goes when the agent or a summary runs.
+
+## Checking the stack
+
+`bash tools/selfhost_smoke.sh` starts the stack with a mock OIDC provider and synthetic secrets
+and checks that nothing is reachable without sign-in, that forged identity headers are ignored,
+and that the signed-in owner reaches the API and the web app. CI runs it on every pull request. It
+refuses to run while `deploy/selfhost/secrets/` exists, so it never touches a real setup. It does
+not check a real provider, a real certificate, mail sync or a chat turn.

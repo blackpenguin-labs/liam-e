@@ -47,3 +47,7 @@ ingest/
 # be excluded again after that exception.
 **/node_modules/**
 **/.venv/**
+
+# Self-hosting secrets never enter an image.
+deploy/selfhost/.env
+deploy/selfhost/secrets

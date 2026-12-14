@@ -1,0 +1,44 @@
+# Caddy in front of the self-hosted stack (compose.selfhost.yaml). Every request except the
+# sign-in routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
+# together with the shared proxy secret, which Caddy alone adds. Guide: docs/self-hosting.md.
+
+{$LIAM_DOMAIN} {
+	# A client must never choose the identity or the secret the API trusts.
+	request_header -X-Auth-Request-User
+	request_header -X-Auth-Request-Email
+	request_header -X-Auth-Request-Groups
+	request_header -X-Auth-Request-Preferred-Username
+	request_header -X-Auth-Request-Access-Token
+	request_header -X-Liam-Proxy-Secret
+
+	# Sign-in, callback and sign-out go to oauth2-proxy without a check.
+	handle /oauth2/* {
+		reverse_proxy oauth2-proxy:4180 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Uri {uri}
+		}
+	}
+
+	handle {
+		forward_auth oauth2-proxy:4180 {
+			uri /oauth2/auth
+			header_up X-Real-IP {remote_host}
+			# The OIDC subject, set only after a successful sign-in.
+			copy_headers X-Auth-Request-User
+			@unauthenticated status 401
+			handle_response @unauthenticated {
+				redir * /oauth2/sign_in?rd={scheme}://{host}{uri}
+			}
+		}
+
+		handle /api/* {
+			reverse_proxy api:3000 {
+				header_up X-Liam-Proxy-Secret {file./run/secrets/selfhost_proxy_secret}
+			}
+		}
+
+		handle {
+			reverse_proxy web:3001
+		}
+	}
+}

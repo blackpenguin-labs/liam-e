@@ -90,3 +90,7 @@ coverage.xml
 .claude/settings.local.json
 .claude/worktrees/
 .playwright-mcp/
+
+# Self-hosting: operator settings and secret files (docs/self-hosting.md).
+deploy/selfhost/.env
+deploy/selfhost/secrets/
