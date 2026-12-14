@@ -9,9 +9,9 @@ from zoneinfo import ZoneInfo
 from db.accessors import chat_context, chat_settings, mail_insight, mail_message
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
-from env.mail import env as mail_env
 from pydantic import BaseModel, ValidationError, field_validator
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
+from api.llm import chat_provider, insight_model
 
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.agent_prompt import ENGLISH_TERMS_AND_FORMATS, TERMS_AND_FORMATS
@@ -119,6 +119,11 @@ class MessageNotFound(LookupError):
     """The requested message does not exist."""
 
 
+async def _always() -> bool:
+    """No chat grant binds an insight the owner's browser asked for."""
+    return True
+
+
 def escape_delimiters(text: str) -> str:
     return unicodedata.normalize("NFKC", text).replace("<", "&lt;").replace(">", "&gt;")
 
@@ -156,15 +161,23 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
         )
     user = (f"<mail>\nBetreff: {escape_delimiters(message.subject)}\nAbsender: {escape_delimiters(message.sender)}\n"
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
+    model = insight_model()
     for _ in range(2):
+        try:
+            provider = chat_provider(mistral_client)
+            # Credentials before the grant check, so no slow lookup sits between check and request.
+            await provider.prepare()
+        except Exception as error:
+            raise InsightError("Model call failed") from error
         if context_id is not None and not await chat_context.is_live(context_id):
             raise InsightContextRevoked
         try:
-            client = mistral_client()
-            response = await client.chat.complete_async(
-                model=mail_env.mail_insight_model,
+            content = await provider.complete(
+                model=model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                response_format={"type": "json_object"},
+                json_object=True,
+                # A provider that sends the mail a second time (JSON-format fallback) asks first.
+                resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
             )
         except Exception as error:
             if status_code(error) in ACCESS_ERROR_STATUSES:
@@ -176,10 +189,10 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
             logger.info("Insight jobs resume: the model answered")
             _clear_access_pause()
         try:
-            payload = InsightPayload.model_validate_json(response.choices[0].message.content)
+            payload = InsightPayload.model_validate_json(content)
         except (ValidationError, ValueError, TypeError):
             continue
-        return _stored(await mail_insight.store_if_missing(message.id, **payload.model_dump(), model=mail_env.mail_insight_model, summarized=message.body_text, locale=locale))
+        return _stored(await mail_insight.store_if_missing(message.id, **payload.model_dump(), model=model, summarized=message.body_text, locale=locale))
     raise InsightError("Invalid insight response")
 
 

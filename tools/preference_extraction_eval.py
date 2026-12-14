@@ -1,13 +1,24 @@
-"""Synthetic-only preference evaluation. Offline by default; --live explicitly calls Mistral."""
+"""Synthetic-only preference evaluation. Offline by default; --live explicitly calls the chat provider.
+
+Live runs use the model a new conversation without its own model gets, which runtime extraction
+then uses: the saved default from the chat model settings when it is still available, otherwise the
+app default (``api.mail.models_catalog.resolve_default_chat_model``, as ``api.mail.context_resolver``
+resolves it). They need the app database and call the configured provider (``api.llm``).
+"""
 import argparse
 import asyncio
 import json
 from pathlib import Path
 
+from api.mail.models_catalog import resolve_default_chat_model
 from api.preferences.extraction import extract, validate_output
-from env.mail import env
 
 FIXTURES = Path(__file__).resolve().parents[1] / 'apps/api/tests/fixtures/preference_extraction.json'
+
+
+async def synthetic():
+    """The fixtures are synthetic, so the JSON-format fallback may send them again."""
+    return True
 
 
 async def main(live=False):
@@ -17,9 +28,10 @@ async def main(live=False):
     """
     matched = model_matched = 0
     cases = json.loads(FIXTURES.read_text())
+    model = await resolve_default_chat_model() if live else None
     for case in cases:
         try:
-            items = (await extract(case['text'], env.mail_chat_model) if live else
+            items = (await extract(case['text'], model, resend_allowed=synthetic) if live else
                      validate_output(json.dumps({'candidates': case['candidates']}), case['text']))
             got = len(items)
         except ValueError:

@@ -1574,14 +1574,17 @@ export type DoneEvent = {
 /**
  * ErrorEvent
  *
- * `model_access`: the model API refused the call (401, 402 or 403), so a retry cannot help until
- * access or credit is restored in the Mistral account. `model_unavailable`: any other model failure.
+ * `model_access`: the Mistral API refused the call (401, 402 or 403), so a retry cannot help until
+ * access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
+ * an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is
+ * no longer configured (LLM_CHAT_MODELS). `conversation_recipient_change_requires_new`: an earlier turn
+ * loaded preferences for another model recipient, so its history needs a new conversation. `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'aborted' | 'internal' | 'context_revoked' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable';
     /**
      * Event
      */
@@ -2778,6 +2781,28 @@ export type MessagePageOut = {
 };
 
 /**
+ * ModelRecipientOut
+ *
+ * Who receives preference data: Mistral (``origin`` set when ``MISTRAL_BASE_URL`` points
+ * elsewhere than the public API), or the OpenAI-compatible server at ``origin``. ``id``
+ * is the opaque value an enable request sends back to say which recipient the owner was shown.
+ */
+export type ModelRecipientOut = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Origin
+     */
+    origin?: string | null;
+    /**
+     * Provider
+     */
+    provider: 'mistral' | 'openai_compatible';
+};
+
+/**
  * OAuthAuthorizeOut
  */
 export type OAuthAuthorizeOut = {
@@ -2793,12 +2818,25 @@ export type OAuthAuthorizeOut = {
 
 /**
  * PersonalizationOut
+ *
+ * ``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for
+ * ``recipient``. ``use_needs_consent`` / ``suggest_needs_consent`` say that switch is stored on for
+ * another recipient and must be turned on again before anything goes to ``recipient``.
  */
 export type PersonalizationOut = {
+    recipient: ModelRecipientOut;
+    /**
+     * Suggest Needs Consent
+     */
+    suggest_needs_consent: boolean;
     /**
      * Suggest Preferences
      */
     suggest_preferences: boolean;
+    /**
+     * Use Needs Consent
+     */
+    use_needs_consent: boolean;
     /**
      * Use Preferences
      */
@@ -2811,12 +2849,18 @@ export type PersonalizationOut = {
 
 /**
  * PersonalizationUpdate
+ *
+ * Turning a switch on needs ``recipient``: the ``recipient.id`` the browser showed.
  */
 export type PersonalizationUpdate = {
     /**
      * Expected Version
      */
     expected_version: number;
+    /**
+     * Recipient
+     */
+    recipient?: string | null;
     /**
      * Suggest Preferences
      */

@@ -94,15 +94,70 @@ list: read-only alone does not make personal values agent-safe. Write operations
 `PATCH /settings` enables `suggest_preferences` with `expected_version` independently of usage.
 Each re-enablement sets a new random activation ID and time boundary. Only own messages stored
 afterwards are eligible; neither history nor the disabled interval is backfilled. Before enabling,
-the UI explains that selected new messages go to Mistral and do not remain only in the app database.
+the UI explains that selected new messages go to the model recipient and do not remain only in the
+app database.
+
+**Recipient-bound consent.** `api.llm.model_recipient()` names who receives model requests:
+`mistral`, `mistral:<origin>` when `MISTRAL_BASE_URL` points anywhere but `https://api.mistral.ai` (`mistral:`
+when it holds whitespace or control characters),
+or `openai_compatible:<origin>` (`openai_compatible:` for any `LLM_BASE_URL` model calls refuse, including one with whitespace or control characters or a host httpx refuses, such as an IPv4 octet over 255), with origin `<scheme>://<host>[:<port>]` (path left out, the scheme's default port 80 or 443 dropped). Whether
+Studio itself sets `MISTRAL_BASE_URL` is not verified; if it set another origin, existing opt-ins
+would ask for consent again (fail-safe). The preference
+settings show it (`recipient`: Mistral, or the model server's origin) in the transfer, suggestion
+and deletion texts. Turning `use_preferences` or `suggest_preferences` on stores the recipient shown
+(`preferences_recipient`, `suggestion_recipient`); these columns are the grants, `NULL` meaning off,
+and turning a switch off clears its recipient. The older booleans `use_preferences` and
+`suggest_preferences` stay false: code from before the recipient columns reads only them, with
+whatever endpoint it is configured for, so no grant shows there. A database trigger
+(`personalization_legacy_writer`, revision `714a0719a474`) keeps them false and treats any write without the recipient-writer
+marker (`set_config('liam.preference_writer', 'recipient', true)`, set by `update_settings`) as an
+older writer whose intent cannot be told: it ends every grant and revokes the turns that loaded
+preferences, so an opt-out sent to an older replica during a rolling upgrade is honoured and an
+opt-in there asks again. A turn that loaded preferences records their recipient
+(`chat_context.preference_recipient`, unknown for turns from before revision `714a0719a474`); a later
+turn of that conversation for another (or an unknown) recipient answers 409
+`conversation_recipient_change_requires_new`, even without preferences, because the history may
+carry them (a signed draft). The agent repeats that check on the history it actually sends (an
+answer another replica appended meanwhile) and then ends the turn with the same code. Do not run
+older replicas next to newer ones; see the upgrade note in
+[providers and operations](../providers-and-operations.md). The downgrade takes the preference lock `380038` before any
+table lock, turns both opt-ins off and revokes, so a turn resolving its context finishes first and
+is revoked too, and the conversations that loaded preferences get no mail scope version, which the
+older resolver refuses to continue (a down/up cycle keeps no consent); an extraction claim ends
+its unlocked read before it waits for that lock. An opt-in counts only while its recipient is still the configured one: turn context resolution (`chat_context.resolve(preference_recipient=...)`) treats
+preferences as off, extraction claims nothing, and `settings_get` reports that switch off with
+`use_needs_consent` / `suggest_needs_consent`, which the UI names one by one. Turning a switch on
+sends the `recipient.id` the browser showed; a different current recipient answers 409
+`preference_recipient_changed`, and an unparsable `LLM_BASE_URL` (no named recipient) 409
+`preference_recipient_unknown` (its own notice, naming the `setting` the refusal reports: `LLM_BASE_URL`, or `MISTRAL_BASE_URL` for `mistral:`). A
+switch reported off because its recipient changed offers „Frühere Einwilligung widerrufen“, which
+turns the stored grant off without consenting to the new recipient, so a rollback cannot revive it;
+a staged edit of the other switch is rebased onto the returned version, not dropped, while an
+unchanged switch follows the server. Every staged enable must carry the recipient captured when it
+was turned on. A settings answer without `recipient` (an older server during a rollout or rollback)
+still allows turning off; turning on asks for a reload. `MISTRAL_BASE_URL` is checked unstripped,
+as the SDK receives it, before anything is saved. Turning off needs no recipient and works
+even with a malformed URL. The browser records the recipient at the moment a switch is turned on
+(or the usage dialog opens) and sends that one; a refetch that reports another recipient drops the
+draft or dialog and says why. Rebinding preference use to another recipient revokes turns that
+loaded preferences, like turning it off. The migration's downgrade turns both opt-ins off, whatever their recipient, and revokes turns
+that loaded preferences before it drops the columns: the older code cannot tell whom an opt-in was
+given for, so the owner opts in again. Turning a switch on again binds it to the new recipient; suggestions get a
+new activation, so messages from before that consent never qualify. Before the provider's JSON-format
+fallback sends a message a second time, extraction re-checks that the claim is still eligible for the
+recipient (`preference_extraction.still_eligible`). The migration binds opt-ins
+given before this to `mistral`, the only recipient the UI named then.
 
 `api/preferences/extraction.py` starts an unawaited task in the agent once the own message is
 stored and the turn has passed its scope checks. A turn aborted at a mail, calendar or task
 boundary does not forward its message. Input is exclusively that message's text, never history,
 mail/calendar context, tool results or assistant text. More than 2,000 characters are skipped,
-not truncated. The model matches the chat turn selection (`conversation.model`, otherwise
-`mail_chat_model`). The existing private Mistral client uses JSON mode, no tools and at most 15
-seconds runtime. There is no scheduler and no retry. A process termination can lose a suggestion;
+not truncated. The model matches the chat turn selection (`conversation.model`, otherwise the
+app's chat default `api.llm.app_chat_model()`: `MAIL_CHAT_MODEL`, or the first of `LLM_CHAT_MODELS`
+under the OpenAI-compatible provider when `MAIL_CHAT_MODEL` is not set); `extraction_model()` in
+`extraction.py` is that resolution. The call goes through the configured chat provider
+(`api.llm.chat_provider()`, the trace-free Mistral client in Studio) with JSON mode, no tools and at
+most 15 seconds runtime. There is no scheduler and no retry. A process termination can lose a suggestion;
 an already stored claim remains consumed nonetheless.
 
 Extractor version 1 requires at most three strictly validated entries with field, scope, value,
@@ -138,7 +193,9 @@ Offline and live evaluation:
 [Preference suggestions of 18.11.2026](../superpowers/probes/2026-11-18-praeferenz-vorschlaege.md).
 `bash tools/uv.sh run --no-sync python tools/preference_extraction_eval.py` checks twelve synthetic
 cases without a model. Only explicitly appending `--live` sends those twelve fixtures through the
-existing app client to Mistral; no historical data. Live, the model was right in 7 and 6 of 12 cases
+configured chat provider (Mistral in Studio) on the model a new conversation gets
+(`resolve_default_chat_model()`: the saved default, otherwise the app default; it needs the app
+database); no historical data. Live, the model was right in 7 and 6 of 12 cases
 respectively in two runs; validation rejected the others, so in both runs the expected result would
 be stored in all twelve cases. Salutation and signature must appear verbatim in the cited evidence;
 answer lengths are paraphrases bound to the message only through the evidence. Validation is thus

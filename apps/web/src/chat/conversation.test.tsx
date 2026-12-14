@@ -123,8 +123,24 @@ for (const phase of ['stopped', 'error'] as const) test(`saved partial answer is
 })
 
 test.each([
+  [[{ id: 'm2', label: 'Modell Zwei', group: 'general', is_default: false, availability: 'available' }], 'retry'],
+  [[{ id: 'm1', label: 'Modell Eins', group: 'general', is_default: true, availability: 'unverified' }], 'new'],
+] as const)('a removed model offers a retry only while another model can be chosen (%#)', async (models, action) => {
+  const { client } = setup('/chat/c')
+  act(() => { client.setQueryData(['models'], models) })
+  fireEvent.change(await screen.findByPlaceholderText(de.chat.placeholder), { target: { value: 'Meine Frage' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'error', code: 'model_unknown' }) })
+  const notice = (await screen.findByText(de.errors.model_unknown)).closest('[role="alert"]') as HTMLElement
+  expect(within(notice).queryByRole('button', { name: de.chat.retry }) !== null).toBe(action === 'retry')
+  expect(within(notice).queryByRole('button', { name: de.shell.newConversation }) !== null).toBe(action === 'new')
+})
+
+test.each([
   ['de', 'model_access', false],
   ['en', 'model_access', false],
+  ['de', 'model_server_access', false],
+  ['en', 'model_server_access', false],
   ['de', 'model_unavailable', true],
   ['en', 'model_unavailable', true],
 ] as const)('a %s %s error names its cause and offers a retry only when one can help', async (locale, code, retry) => {
@@ -336,6 +352,7 @@ for (const path of ['/', '/chat/c']) test(`invalid context names both account an
 for (const [code, action] of [
   ['preferences_unavailable', de.preferences.continueWithout],
   ['conversation_scope_change_requires_new', de.shell.newConversation],
+  ['conversation_recipient_change_requires_new', de.shell.newConversation],
 ] as const) test(`voice refusal ${code} offers the existing recovery action`, async () => {
   const originalSocket = globalThis.WebSocket
   let socket!: FakeSocket
@@ -469,6 +486,16 @@ test('account change in a conversation offers a new conversation instead of a re
   expect(screen.queryByRole('button', { name: 'Alle Konten' })).toBeNull()
 })
 
+test('a conversation whose preferences went to another model provider offers a new conversation', async () => {
+  const { router } = setup('/chat/c', false, 'a')
+  globalThis.fetch = (() => Promise.resolve(new Response(JSON.stringify({ detail: { code: 'conversation_recipient_change_requires_new' } }), { status: 409 }))) as unknown as typeof fetch
+  await send()
+  const notice = (await screen.findByText(/Präferenzen genutzt, die für einen anderen Modellanbieter/)).closest('[role="alert"]') as HTMLElement
+  expect(within(notice).queryByRole('button', { name: 'Noch mal versuchen' })).toBeNull()
+  fireEvent.click(within(notice).getByRole('button', { name: 'Neue Unterhaltung' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/'))
+})
+
 test('in a conversation the other task choices say they need a new conversation', async () => {
   setup('/chat/c')
   const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
@@ -600,9 +627,9 @@ test('model selection errors do not follow a conversation switch', async () => {
   act(() => { client.setQueryData(['models'], [{ id: 'm1', label: 'Modell Eins', group: 'general', is_default: true }, { id: 'm2', label: 'Modell Zwei', group: 'general', is_default: false }]) })
   fireEvent.click(await screen.findByRole('button', { name: /Modell Eins/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Modell Zwei/ }))
-  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeTruthy()
+  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.')).toBeTruthy()
   await act(async () => { await router.navigate({ to: '/chat/$conversationId', params: { conversationId: 'b' } }) })
-  expect(screen.queryByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeNull()
+  expect(screen.queryByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.')).toBeNull()
 })
 
 test('template selection errors do not follow a conversation switch', async () => {
@@ -681,7 +708,7 @@ test('unknown model refusal renders its explanation', async () => {
   act(() => { client.setQueryData(['models'], [{ id: 'm1', label: 'Modell Eins', group: 'general', is_default: true }, { id: 'm2', label: 'Modell Zwei', group: 'general', is_default: false }]) })
   fireEvent.click(await screen.findByRole('button', { name: /Modell Eins/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: /Modell Zwei/ }))
-  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle ein anderes.')).toBeTruthy()
+  expect(await screen.findByText('Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.')).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Modell Eins' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Modell Eins' }))
   expect(screen.queryByRole('menuitemradio', { name: /Modell Zwei/ })).toBeNull()

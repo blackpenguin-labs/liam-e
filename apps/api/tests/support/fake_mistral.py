@@ -3,6 +3,10 @@
 from types import SimpleNamespace
 
 
+class Unfinished(list):
+    """A stream whose last choice carries no finish reason (the SDK iterator just ends)."""
+
+
 class FakeMistral:
     def __init__(self, responses=(), streams=(), models=(), strict_order=False):
         self.strict_order = strict_order
@@ -19,7 +23,7 @@ class FakeMistral:
         if isinstance(response, Exception):
             raise response
         if isinstance(response, str):
-            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=response, tool_calls=None))])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=response, tool_calls=None), finish_reason='stop')])
         return response
 
     async def stream_async(self, **kwargs):
@@ -39,7 +43,7 @@ class FakeMistral:
         chunks = self.streams.pop(0)
         if isinstance(chunks, Exception):
             raise chunks
-        return FakeStream(chunks)
+        return FakeStream(chunks, finished=not isinstance(chunks, Unfinished))
 
     async def list_async(self, **kwargs):
         self.requests.append(kwargs)
@@ -50,8 +54,13 @@ class FakeMistral:
 
 
 class FakeStream:
-    def __init__(self, chunks):
+    """Like the SDK stream, a finished one ends with a choice that carries its finish reason: a final
+    empty chunk is added unless a chunk already set one (``Unfinished`` adds none)."""
+
+    def __init__(self, chunks, finished=True):
         self.chunks = iter(chunks)
+        self.finished = finished
+        self.reason_seen = False
 
     async def __aenter__(self):
         return self
@@ -66,11 +75,18 @@ class FakeStream:
         try:
             chunk = next(self.chunks)
         except StopIteration:
+            if self.finished and not self.reason_seen:
+                self.reason_seen = True
+                return SimpleNamespace(data=SimpleNamespace(choices=[SimpleNamespace(
+                    delta=SimpleNamespace(content=None, tool_calls=None), finish_reason='stop')]))
             raise StopAsyncIteration from None
         if isinstance(chunk, Exception):
             raise chunk
         if isinstance(chunk, str):
             chunk = SimpleNamespace(data=SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=chunk, tool_calls=None))]))
+        choices = getattr(getattr(chunk, 'data', None), 'choices', None) or [None]
+        if getattr(choices[0], 'finish_reason', None) is not None:
+            self.reason_seen = True
         return chunk
 
     async def aclose(self):

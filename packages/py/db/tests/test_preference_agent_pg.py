@@ -8,9 +8,11 @@ from db.accessors import chat_settings
 
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 
+# The shared conftest pins the Mistral provider; preference use below is turned on for that recipient.
 
-def delta(content=None, calls=None):
-    return NS(data=NS(choices=[NS(delta=NS(content=content, tool_calls=calls))]))
+
+def delta(content=None, calls=None, finish=None):
+    return NS(data=NS(choices=[NS(delta=NS(content=content, tool_calls=calls), finish_reason=finish)]))
 
 
 class Stream:
@@ -18,7 +20,7 @@ class Stream:
     async def __aexit__(self, *args): pass
     def __aiter__(self): return self.generate()
     async def generate(self):
-        yield delta('Antwort')
+        yield delta('Antwort', finish='stop')
 
 
 def test_real_model_payload_scope_and_history(pg_db, monkeypatch, caplog):
@@ -40,14 +42,15 @@ def test_real_model_payload_scope_and_history(pg_db, monkeypatch, caplog):
         monkeypatch.setattr(agent, 'mistral_client', lambda: NS(chat=NS(stream_async=stream_async)))
         async def turn(account=None, skip=False):
             resolved = await c.resolve(conversation_id=None, title='', model='', revision_id=template.revision_id,
-                                       account_id=account, app_prompt_version='test', without_preferences=skip)
+                                       account_id=account, app_prompt_version='test', without_preferences=skip,
+                                       preference_recipient='mistral')
             events = [e async for e in agent.run_turn_events(conversation_id=None, text='Bitte lang antworten',
                 account_id=account, resolved_context=resolved)]
             assert events[-1].event == 'done'
             return resolved[1]
         await turn(one.id)
         assert 'test-only kurz' not in json.dumps(requests[-1])
-        await p.update_settings(1, use_preferences=True)
+        await p.update_settings(1, use_preferences=True, recipient='mistral')
         for account, expected, absent in [(one.id, 'test-only one', 'test-only two'), (two.id, 'test-only two', 'test-only one'), (None, 'test-only kurz', 'test-only one')]:
             snapshot = await turn(account)
             sent = json.dumps(requests[-1], ensure_ascii=False)
@@ -81,7 +84,7 @@ def test_revocation_reaches_only_turns_that_used_the_preference(pg_db):
         one = await a.create_account(provider='imap', auth_type='imap_password', email_address='one@example.test')
         two = await a.create_account(provider='imap', auth_type='imap_password', email_address='two@example.test')
         await chat_settings.update(1, [one.id, two.id])
-        await p.update_settings(1, use_preferences=True)
+        await p.update_settings(1, use_preferences=True, recipient='mistral')
         signature = await p.create(key='signature', scope=one.id, value='test-only one')
         await p.create(key='answer_length', value='test-only paused', status='paused')
         async def turn(account):
@@ -106,7 +109,7 @@ def test_pause_and_delete_revoke_turns_of_every_revision(pg_db, action):
         from db.accessors import user_preference as p, mail_account as a, chat_context as c
         one = await a.create_account(provider='imap', auth_type='imap_password', email_address='one@example.test')
         await chat_settings.update(1, [one.id])
-        await p.update_settings(1, use_preferences=True)
+        await p.update_settings(1, use_preferences=True, recipient='mistral')
         await p.create(key='signature', scope=one.id, value='test-only one')
         async def turn(account):
             return (await c.resolve(conversation_id=None, title='', model='', revision_id=None,
@@ -132,7 +135,7 @@ def test_account_value_overrides_global_per_key(pg_db):
         one = await a.create_account(provider='imap', auth_type='imap_password', email_address='one@example.test')
         two = await a.create_account(provider='imap', auth_type='imap_password', email_address='two@example.test')
         await chat_settings.update(1, [one.id, two.id])
-        await p.update_settings(1, use_preferences=True)
+        await p.update_settings(1, use_preferences=True, recipient='mistral')
         general = await p.create(key='answer_length', value='test-only global')
         specific = await p.create(key='answer_length', scope=one.id, value='test-only one')
         async def used(account):
@@ -149,7 +152,7 @@ def test_resolver_failure_requires_explicit_skip(pg_db, monkeypatch):
     async def run():
         from db.accessors import user_preference as p, chat_context as c
         from sqlalchemy.exc import SQLAlchemyError
-        async def broken(*args):
+        async def broken(*args, **kwargs):
             raise SQLAlchemyError('test-only')
         monkeypatch.setattr(p, 'resolve_in_session', broken)
         args = dict(conversation_id=None, title='', model='', revision_id=None, account_id=None, app_prompt_version='test')
@@ -166,14 +169,14 @@ def test_paused_stream_actual_revocation(pg_db, monkeypatch, action):
         from api.mail import agent
         from db.accessors import user_preference as p
         row = await p.create(key='answer_length', value='test-only')
-        await p.update_settings(1, use_preferences=True)
+        await p.update_settings(1, use_preferences=True, recipient='mistral')
         entered, release = asyncio.Event(), asyncio.Event()
         class Paused(Stream):
             async def generate(self):
                 yield delta('Teil')
                 entered.set()
                 await release.wait()
-                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"texts":["Weiter"]}'))])
+                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"texts":["Weiter"]}'))], finish='tool_calls')
         requests = []
         async def stream_async(**kw):
             requests.append(kw)

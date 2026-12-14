@@ -29,10 +29,132 @@ retry) and with `model_unavailable` otherwise; `POST /api/v1/chat` answers both 
 names only the exception class and HTTP status (`api.mail.chat_client.status_code`, shared with
 insights). Only the model call itself (starting the stream and reading it, `_model_deltas` in
 `api/mail/agent.py`) maps to these codes (#225); an error in the turn's own steps around it (tool
-schemas, the client, revocation checks) ends the turn as `internal`, keeps partial text as stopped
+schemas, the provider, revocation checks) ends the turn as `internal`, keeps partial text as stopped
 and logs only the class. The live voice turn forwards the same codes and sends nothing after them.
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
+
+## Chat provider
+
+Chat turns, mail insights and preference extraction reach the model only through
+`api.llm.chat_provider()` (`stream()` for the agent, `complete()` for JSON answers), never through
+the Mistral SDK directly. `LLM_PROVIDER` picks `mistral` or `openai_compatible`; unset, it is
+`mistral` under `DEPLOYMENT_PROFILE=studio` (the default) and `openai_compatible` under
+`selfhosted`. The `mistral` provider wraps the trace-free client from `api.mail.chat_client` and sends
+exactly the SDK requests from before the seam. `openai_compatible` posts to
+`<LLM_BASE_URL>/chat/completions` (base URL including `/v1`, local or remote) with an optional
+`LLM_API_KEY` bearer token. The key has its own settings class, resolved by `env.llm.api_key()` in a
+worker thread before each request (never under Mistral, never blocking the event loop); a found key
+is kept, a missing one is looked up again, since a failed secrets lookup looks like an absent key.
+On a Studio worker with only `MISTRAL_SA_TOKEN_PATH` (no `MISTRAL_API_KEY`) and
+`MISTRAL_SECRETS_ENABLED`, the `llm_api_key` workspace secret alone is read with the service-account
+token, rereading the token file on each lookup. The secrets reader follows no redirect, so no
+credential is resent to another location.
+Surrounding whitespace is dropped; a key with spaces, control or non-ASCII characters fails with a
+fixed `LLMConfigurationError` before any request, so the transport never logs it. Callers gate a
+request on a grant only after `provider.prepare()` has resolved the credentials: the agent and
+insights call it before their last `chat_context.is_live()` check, extraction re-checks its claim
+after it, so no slow lookup sits between the check and the request. httpx and httpcore records
+(request and response headers) are dropped during each read and the close of a model request, never
+across a `yield`, so the suppression holds when the chat route resumes the stream from another task. The Mistral chat client
+follows no redirects: a 307 or 308 would resend the body to another origin. `LLM_BASE_URL` must use `https`; plain `http` is accepted only for the
+loopback hosts `localhost`, `127.0.0.1` and `::1`, or with the explicit opt-in
+`LLM_ALLOW_INSECURE_HTTP=true`, because prompts carry mail text and the key. Without a usable
+`LLM_BASE_URL` (missing, not http or https, plaintext to another host without the opt-in, or with
+credentials in the URL, which httpx would log) every model call fails with `LLMConfigurationError`
+before any request, and no Mistral client is built.
+
+Provider capabilities decide the optional parameters: only `mistral` receives `tool_choice` and the
+voice turn's `reasoning_effort`. For other providers the agent ends its last round by omitting
+`tools` (Ollama rejects `tool_choice`), and streamed reasoning (`reasoning_content`) is dropped.
+Because it is not kept, `LLM_THINKING` can turn thinking off in every request: `disabled` sends
+DeepSeek's `"thinking": {"type": "disabled"}` (unset, only `api.deepseek.com` and Moonshot's `api.moonshot.ai`/`api.moonshot.cn` and Xiaomi's `api.xiaomimimo.com` get it, because their
+default thinking mode refuses a request with tools, HTTP 400, unless every earlier assistant message
+carries its `reasoning_content`), `template` sends `"chat_template_kwargs": {"enable_thinking": false}`
+(vLLM, SGLang or llama.cpp with a template such as Qwen3's), and `server` sends neither. History
+sends each assistant tool call as one group with its results (the first unclaimed result with its
+id from the same turn context); anything stored in between (the proposal card `create_draft` saves
+before its result, rows of an overlapping turn) follows the group, because strict servers refuse
+anything in between. Empty tool arguments run as `{}` and are sent back as `"{}"`, in the follow-up
+and in replayed history (Ollama refuses an empty string). An
+HTTP error raises `ChatProviderHTTPError` with the status only, so 401, 402 and 403 still map to
+`model_access`, and 429 and 5xx to `model_unavailable`. A stream that ends without `data: [DONE]`,
+or whose last choice carries no `finish_reason`, raises `ChatProviderResponseError`: the turn ends
+with `model_unavailable`, keeps partial text only as stopped and runs none of that round's tool
+calls. The provider logs nothing; errors never carry the answer's body, the prompt or the key.
+
+With `openai_compatible` the model catalogue lists exactly `LLM_CHAT_MODELS`, without prices and
+without asking Mistral; an empty list answers like an unreachable catalogue (`unverified`), and a saved default other
+than the app default is then `unlisted`: shown, but new conversations get the app default. The
+first listed model is the chat and insight default unless `MAIL_CHAT_MODEL` or `MAIL_INSIGHT_MODEL`
+is set; a set value wins even when it equals the schema default (`model_fields_set`). The configured
+models are ordinary selectable choices (group `general`) in the chat and settings pickers. A default
+outside the list (`MAIL_CHAT_MODEL` set to another model) is listed as `unlisted` with `is_default`,
+so the pickers show it as a disabled, checked row and no request accepts it. A conversation pinned
+to a model not in `LLM_CHAT_MODELS` (removed since, or any model while the list is empty), other
+than that operator default, ends its turn with `model_unknown` before any request; a voice turn is
+checked on its final model, after its own voice model choice. The chat offers a retry for
+`model_unknown` while the model menu has a selectable model (choosing one changes the conversation),
+otherwise a new conversation, which gets the app default. The stream parser
+joins multi-line `data:` fields per event, splits lines only at CR, LF or CRLF (a CR ending a chunk
+ends its line at once, and an LF opening the next chunk completes that CRLF) and drops one leading
+byte order mark. Tool results go out without the Mistral-only `name` field (`tool_call_id` names
+the call). A chunk without `choices` (or `null`, or an empty list) is metadata and skipped;
+any other malformed `choices` fails the stream, and so does a choice without an object `delta`
+before the finish reason. A streamed `delta.refusal` is shown as answer text, never saved as an
+empty completed answer. `delta.content` is text, `null` or a list of `{"type": "text"}` parts (joined; Mistral's `{"type": "thinking"}` parts are left out);
+any other shape fails the stream. Text that arrives in the same choice as an unsuccessful finish reason is kept
+(only as stopped); that choice's tool calls are dropped. `tool_calls` must be a list of objects, a present `function` an object (an
+id-only fragment has none) and its `arguments` text or an object; any other shape fails the stream instead of running the tool with empty arguments. A tool call's name may arrive in fragments across deltas and is joined; a delta that
+repeats the whole name does not double it. Fragments merge in `agent.merge_tool_call_fragments()` under one rule: every fragment that brings an
+id, an index, a name or arguments must belong to exactly one call, never one another entry of the same delta took (except arguments alone sent with the index of the call the previous entry went to, as vLLM batches a header and the start of its arguments; no new call opens while an earlier call has no name; and a delta with several entries joins none of them to an existing call by a late id, index or name, through an id or index that joined it by inference, or as an anonymous continuation), or the round fails as
+`model_unavailable` before any tool runs ("open" means arguments not yet one JSON object; an index
+counts only when sent, since the Mistral SDK fills a missing one with 0). A known id names its call
+(an index naming another call fails). A known index names its holder, which must then be the only
+open call; a new id on it is the holder's late id or, once every call is complete, a new call (a
+server reusing index 0) when the holder got its id and index from one fragment and no call without either could take it as its late identity (once a fragment with no id, index or name, or one joined to an existing call by inference (also through an id or index that joined it by inference earlier), brought arguments, no new call opens in that round; once any fragment without id or name brought arguments, every new call (after arguments sent only with an index: one at that index or without one) must get arguments from a fragment carrying its id, name or index before the round ends); JSON whitespace after the holder's end is kept. A new id or index attaches to the one call from an earlier delta that holds no index and
+lacks every identifier it brings (a call holding an index is reached only through it; a new id without an index or arguments fails while such a call without an id could take it), when no other call is open, or starts a new call once every call is
+complete. A fragment with neither continues the only open call or starts a new call once every call
+is complete; a name alone goes to the one call that could take it (one without a name, one with this
+very name, or an open one whose name may still be streaming), and several fail. A server that interleaves parallel calls is
+therefore refused. One exception covers a parameterless call that some gateways send with `arguments: ""` and nothing after it: a call with its own id, name and index and no argument text at all closes as `{}` when the next call brings its own id, index and name, and afterwards a fragment for its index or without id and index fails the round. Any argument value, `{}` included, counts as supplied. A top-level argument the tool's schema does not declare, a value of another type than declared (`null` included, unless declared; enum and array item types too) and a repeated key fail the round before any tool runs (Ollama has wrapped a filter as `{"name": ..., "arguments": {...}}`, which would otherwise run the search without it). Before any tool
+runs, `agent.check_tool_round()` refuses a round with a nameless call, a name no registered tool has
+(two joined names) or arguments that are not empty or one JSON object. A server that streams
+parallel calls interleaved without repeating each call's id is therefore refused. A call's opaque `extra_content` (Gemini 3's `google.thought_signature`) goes back with that call in
+the turn's later rounds, which Gemini requires; it is not stored, so a later turn sends the call without it. OpenRouter's `delta.reasoning_details` blocks (which carry that signature there) are collected in order (a block with another `id` stays separate) and sent back unchanged, an empty list included, on the round's assistant message in the same turn, and are not stored either. An assistant tool round without text goes out with `content: null`. Preference extraction uses the chat turn's model
+(`api.preferences.extraction.extraction_model()`); its live evaluation resolves the model a new
+conversation gets (`resolve_default_chat_model()`, the saved default or the app default)
+([`api/llm/`](../../apps/api/src/api/llm/), [settings](../../packages/py/env/src/env/llm.py)).
+
+The Mistral provider checks each streamed choice the same way: `length`, `model_length` or `error`
+passes on that choice's text without its tool calls and fails the turn as `model_unavailable`, and
+so does a stream whose last choice carries no finish reason; both providers refuse a chunk with more
+than one choice or a choice other than index 0 (the request asks for one), and both refuse a stream whose chunks carry different non-empty completion ids or a present completion id that is not a string (null included), and both refuse deltas of a second message index (`delta.index`, when present); a completion that did not finish with
+`stop` or `tool_calls` raises instead of returning its content (no insight or extraction is stored).
+Tool call ids Mistral refuses (anything but nine ASCII letters or digits, such as a stored `call_...`
+from an OpenAI-compatible server) are mapped to stable nine-character ids in each Mistral request,
+the same in the call and its result. A token limit goes out as `LLM_MAX_TOKENS_FIELD`; unset,
+`api.openai.com` and `*.openai.azure.com` get `max_completion_tokens` (their reasoning models
+require it) and other servers `max_tokens`. A stream choice that only carries Azure's content filter
+annotations (no delta, no finish reason) is skipped and keeps the earlier finish reason; an explicit
+`content_filter` finish still fails.
+A stream or completion counts only when it finishes with `stop` or `tool_calls`; `length`,
+`content_filter`, the legacy `function_call` (whose payload is never read) and any other reason fail
+the call like a cut-off stream, so no truncated text is
+saved as complete and no tool call runs. `LLM_BASE_URL` may not carry credentials, a query string or
+a fragment. A loopback server is reached without proxy environment variables (`trust_env=False`); it still
+trusts the CA named by `SSL_CERT_FILE` (or, when that is unset, `SSL_CERT_DIR`), as httpx does with
+`trust_env`. JSON mode
+(insights, preference extraction) sends `response_format: json_object`; a server that answers 400
+(LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format,
+and the process remembers the schema per URL and model (dropped again when the schema is refused).
+That second send happens only when the caller passes `resend_allowed` and it still returns True:
+insights re-check the chat grant (`chat_context.is_live`), extraction re-checks its claim; without
+it the 400 is raised. Checked live against LM Studio with
+`ministral-3-8b-instruct-2512`: streaming, a tool call (`tool_calls`) and the `length` failure.
+An access refusal (401, 402, 403) is `model_access` / `insight_model_access` under Mistral and
+`model_server_access` / `insight_model_server_access` under an OpenAI-compatible server, so the
+recovery text names the right place to fix it.
 
 ## Server-side skill runtime (#84)
 

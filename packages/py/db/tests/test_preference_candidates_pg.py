@@ -174,7 +174,7 @@ def test_browser_confirm_conflict_cancel_and_next_turn_resolution(pg_db):
             assert (await client.post(path, json=body)).status_code == 409
             async with get_session_maker()() as session:
                 assert await p.resolve_in_session(session, None) == (False, [])
-            await p.update_settings(1, use_preferences=True)
+            await p.update_settings(1, recipient='mistral', use_preferences=True)
             async with get_session_maker()() as session:
                 enabled, revisions = await p.resolve_in_session(session, None)
                 assert enabled and len(revisions) == 1
@@ -356,7 +356,7 @@ def test_request_tool_confirmation_and_next_answer_with_mocked_model(pg_db, monk
             def __aiter__(self):
                 return self.generate()
             async def generate(self):
-                yield NS(data=NS(choices=[NS(delta=self.delta)]))
+                yield NS(data=NS(choices=[NS(delta=self.delta, finish_reason='stop')]))
         class Model:
             def __init__(self):
                 self.chat, self.requests = self, []
@@ -380,7 +380,9 @@ def test_request_tool_confirmation_and_next_answer_with_mocked_model(pg_db, monk
         await anext_turn(agent, conversation_id)
         prefix = 'Passende manuell bestätigte Stilpräferenzen'
         assert not any(m.get('content', '').startswith(prefix) for m in model.requests[-1]['messages'])
-        await p.update_settings(1, use_preferences=True)
+        from api.llm import model_recipient
+        # Turned on for the model recipient the turn uses; another recipient would read it as off.
+        await p.update_settings(1, recipient=model_recipient(), use_preferences=True)
         await anext_turn(agent, conversation_id)
         injected = [m for m in model.requests[-1]['messages'] if m.get('content', '').startswith(prefix)]
         assert len(injected) == 1 and injected[0]['role'] == 'user'

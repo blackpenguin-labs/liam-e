@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import { Preferences, PreferenceEditor } from './Preferences'
 import { PreferenceContext } from '../chat/PreferenceContext'
@@ -11,9 +11,11 @@ import type { ContextOut } from '../api/generated/types.gen'
 const original = globalThis.fetch, config = api.getConfig()
 const row = { id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', version: 1, revision_id: 'r1', source: 'manual', confirmed_at: '2026-01-01T00:00:00Z' }
 let requests: { method: string; path: string; body: any }[]
-function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>) {
+let queryClient: QueryClient | undefined
+const MISTRAL = { recipient: { id: 'mistral', provider: 'mistral', origin: null }, use_needs_consent: false, suggest_needs_consent: false }
+function setup(path: string, respond?: (request: Request) => Promise<Response | undefined>, initial: Record<string, unknown> = {}) {
   requests = []
-  let current = { ...row }, personalization = { use_preferences: false, suggest_preferences: false, version: 1 }
+  let current = { ...row }, personalization: Record<string, unknown> = { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, ...initial }
   api.setConfig({ baseUrl: 'https://api.example.test' })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init), url = new URL(req.url)
@@ -33,6 +35,7 @@ function setup(path: string, respond?: (request: Request) => Promise<Response | 
     return Response.json([current])
   }) as typeof fetch
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  queryClient = query
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
   const list = createRoute({ getParentRoute: () => root, path: '/settings/preferences', component: Preferences })
   const fresh = createRoute({ getParentRoute: () => root, path: '/settings/preferences/new', component: PreferenceEditor })
@@ -42,6 +45,152 @@ function setup(path: string, respond?: (request: Request) => Promise<Response | 
   render(<RouterProvider router={router} />)
 }
 afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config) })
+
+const SERVER = { id: 'openai_compatible:https://model.example.test:8443', provider: 'openai_compatible', origin: 'https://model.example.test:8443' }
+
+test('texts name the model server the opt-ins are bound to, and a changed recipient asks again', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_needs_consent: true })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen und Vorschläge bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()
+  expect(screen.getByText(/ausgewählte neue Nachrichten von dir an den Modellserver https:\/\/model\.example\.test:8443 übermittelt/)).toBeTruthy()
+  expect(screen.queryByText(/Mistral/)).toBeNull()
+  const usage = screen.getByRole('switch', { name: 'Präferenzen verwenden' })
+  expect(usage.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(usage)
+  expect(within(screen.getByRole('dialog')).getByText('Passende Präferenzen werden für Antworten an den Modellserver https://model.example.test:8443 übermittelt.')).toBeTruthy()
+})
+
+test('a refetch that reports another recipient drops the draft instead of saving it for that one', async () => {
+  let recipient: Record<string, unknown> = MISTRAL.recipient
+  setup('/settings/preferences', async req => {
+    if (new URL(req.url).pathname.endsWith('/settings') && req.method === 'GET')
+      return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, recipient } })
+    return undefined
+  })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
+  recipient = SERVER
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert, deshalb wurde nichts eingeschaltet. Lade den aktuellen Stand und prüf, wohin die Daten gehen.')).toBeTruthy()
+  const save = screen.queryByRole('button', { name: 'Auswahl speichern' }) as HTMLButtonElement | null
+  expect(save === null || save.disabled).toBe(true)
+  expect(screen.getByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }).getAttribute('aria-checked')).toBe('false')
+  expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
+})
+
+test('a refetch that names no recipient drops a draft enable instead of saving it', async () => {
+  let recipient: Record<string, unknown> | undefined = MISTRAL.recipient
+  setup('/settings/preferences', async req => {
+    if (new URL(req.url).pathname.endsWith('/settings') && req.method === 'GET')
+      return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL, recipient } })
+    return undefined
+  })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
+  recipient = undefined
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  expect(await screen.findByText(/Lade den aktuellen Stand, bevor du etwas einschaltest/)).toBeTruthy()
+  const save = screen.queryByRole('button', { name: 'Auswahl speichern' }) as HTMLButtonElement | null
+  expect(save === null || save.disabled).toBe(true)
+  expect(screen.getByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }).getAttribute('aria-checked')).toBe('false')
+  expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
+})
+
+test('the notice names only the switch that still needs consent', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, suggest_preferences: true, use_needs_consent: true })
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert. Präferenzen bleiben aus, bis du sie für den Modellserver https://model.example.test:8443 wieder einschaltest.')).toBeTruthy()
+  expect(screen.queryByText(/Vorschläge bleiben aus/)).toBeNull()
+})
+
+test('enabling sends the shown recipient and explains a recipient change instead of saving', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_changed', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: SERVER })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText('Der Modellanbieter hat sich geändert, deshalb wurde nichts eingeschaltet. Lade den aktuellen Stand und prüf, wohin die Daten gehen.')).toBeTruthy()
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: SERVER.id } })
+})
+
+test('an invalid model server address gets its own notice naming LLM_BASE_URL', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: SERVER })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
+  expect(screen.queryByText(/Der Modellanbieter hat sich geändert, deshalb/)).toBeNull()
+})
+
+test('the notice names the setting the server reports, not the cached provider', async () => {
+  // Cached as Mistral, but the deployment now runs an OpenAI-compatible server with an invalid URL.
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'LLM_BASE_URL', message: 'x' } }, { status: 409 })
+    return undefined
+  }, MISTRAL)
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
+})
+
+test('an invalid Mistral endpoint names MISTRAL_BASE_URL', async () => {
+  setup('/settings/preferences', async req => {
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'MISTRAL_BASE_URL', message: 'x' } }, { status: 409 })
+    return undefined
+  }, { recipient: { id: 'mistral:', provider: 'mistral', origin: null } })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
+  expect(await screen.findByText(/Die Adresse des Modellservers in MISTRAL_BASE_URL ist ungültig/)).toBeTruthy()
+})
+
+test('a grant for a former recipient can be withdrawn without consenting to the new one', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_needs_consent: true })
+  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')).toBeTruthy())
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: false, suggest_preferences: false } })
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('withdrawing a former grant keeps a staged change of the other switch', async () => {
+  setup('/settings/preferences', undefined, { recipient: SERVER, use_needs_consent: true, suggest_preferences: true })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(1))
+  expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: false } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl speichern' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(2))
+  expect(requests.filter(r => r.method === 'PATCH')[1]?.body).toEqual({ personalization: { expected_version: 2, suggest_preferences: false } })
+})
+
+test('withdrawing after a provider change never turns an unchanged switch on for the new server', async () => {
+  let moved = false
+  const B = { id: 'openai_compatible:https://other.example.test', provider: 'openai_compatible', origin: 'https://other.example.test' }
+  setup('/settings/preferences', async req => {
+    if (!moved || req.method !== 'GET' || !new URL(req.url).pathname.endsWith('/settings')) return undefined
+    return Response.json({ personalization: { use_preferences: false, suggest_preferences: false, version: 1, recipient: B, use_needs_consent: true, suggest_needs_consent: true } })
+  }, { recipient: SERVER, use_preferences: true, suggest_preferences: true })
+  fireEvent.click(await screen.findByRole('switch', { name: 'Präferenzen verwenden' }))  // stage use off
+  moved = true
+  await act(async () => { await queryClient!.invalidateQueries({ queryKey: ['personalization'] }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Frühere Einwilligung widerrufen' }))
+  await waitFor(() => expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(1))
+  // Nothing is left to save: the carried-over suggestions value followed the server instead.
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Auswahl speichern' })).toBeNull())
+  expect(requests.filter(r => r.method === 'PATCH').some(r => JSON.stringify(r.body).includes('true'))).toBe(false)
+})
+
+test('without a recipient from the server, turning off works and turning on asks for a reload', async () => {
+  setup('/settings/preferences', undefined, { recipient: undefined, use_needs_consent: false, suggest_needs_consent: false, suggest_preferences: true })
+  const suggest = await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' })
+  fireEvent.click(screen.getByRole('switch', { name: 'Präferenzen verwenden' }))
+  expect(await screen.findByText(/Lade den aktuellen Stand, bevor du etwas einschaltest/)).toBeTruthy()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Aktuelle Fassung laden' }))
+  fireEvent.click(suggest)  // turning suggestions off
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl speichern' }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: false } }))
+})
 
 test('list names scope, source and status, with explicit opt-in confirmation and global save', async () => {
   setup('/settings/preferences')
@@ -65,7 +214,7 @@ test('list names scope, source and status, with explicit opt-in confirmation and
   expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
   expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(0)
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: true } }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, use_preferences: true, recipient: 'mistral' } }))
   await waitFor(() => expect(screen.queryByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeNull())
 })
 
@@ -151,13 +300,13 @@ test('suggestions switch explains transmission and patches only its own opt-in v
   expect(toggle.getAttribute('aria-checked')).toBe('true')
   expect(screen.getByRole('region', { name: 'Ungespeicherte Änderungen' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true } }))
+  await waitFor(() => expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: 'mistral' } }))
   expect(screen.getByText('Präferenzen aus')).toBeTruthy()
   expect(await screen.findByText('Keine offenen Vorschläge. Du kannst im Chat mit „Merke dir:“ um eine Präferenz bitten.')).toBeTruthy()
 })
 
 test('suggestion version conflicts offer a reload or discard that restores the confirmed switch state', async () => {
-  let stored = { use_preferences: false, suggest_preferences: false, version: 1 }
+  let stored = { use_preferences: false, suggest_preferences: false, version: 1, ...MISTRAL }
   setup('/settings/preferences', async req => {
     if (req.method === 'PATCH') {
       const body = await req.json() as { personalization: { expected_version: number; suggest_preferences?: boolean } }
@@ -184,8 +333,8 @@ test('suggestion version conflicts offer a reload or discard that restores the c
   fireEvent.click(toggle)
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
   await waitFor(() => expect(requests.filter(r => r.method === 'PATCH').map(r => r.body)).toEqual([
-    { personalization: { expected_version: 1, suggest_preferences: true } },
-    { personalization: { expected_version: 2, suggest_preferences: true } },
+    { personalization: { expected_version: 1, suggest_preferences: true, recipient: 'mistral' } },
+    { personalization: { expected_version: 2, suggest_preferences: true, recipient: 'mistral' } },
   ]))
 })
 

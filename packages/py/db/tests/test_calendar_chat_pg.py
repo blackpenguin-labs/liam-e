@@ -739,7 +739,7 @@ def test_calendar_scope_and_model_history_isolation(pg_db, monkeypatch):
             async def __aenter__(self): return self
             async def __aexit__(self, *args): pass
             async def __aiter__(self):
-                yield NS(data=NS(choices=[NS(delta=NS(content='Antwort', tool_calls=None))]))
+                yield NS(data=NS(choices=[NS(delta=NS(content='Antwort', tool_calls=None), finish_reason='stop')]))
         class Chat:
             async def stream_async(self, **kwargs):
                 requests.append(copy.deepcopy(kwargs))
