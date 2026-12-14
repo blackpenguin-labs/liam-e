@@ -98,23 +98,35 @@ async def stop_connection(provider: str, connection_ref: str | None, *, now: dat
     stops every source of ``provider``, including those bound to an earlier identity scheme.
     """
     async with get_session_maker()() as session:
-        query = select(CalendarSource.id).where(CalendarSource.provider == provider)
-        if connection_ref is not None:
-            query = query.where(CalendarSource.connection_ref == connection_ref)
-        ids = sorted((await session.execute(query)).scalars())
-        for source_id in ids:
-            # The same lock order as snapshots and removal.
-            await lock_source(session, source_id)
-            source = (await session.execute(select(CalendarSource).where(
-                CalendarSource.id == source_id).with_for_update())).scalar_one_or_none()
-            if source is None:
-                continue
-            source.revision += 1
-            state = await session.get(CalendarSyncState, source_id) or CalendarSyncState(source_id=source_id)
-            state.last_checked_at = now
-            state.last_error = code
-            state.failure_count = 3
-            state.next_attempt_at = None
-            session.add_all([source, state])
+        ids = await stop_sources(session, provider, connection_ref, now=now, code=code)
         await session.commit()
         return ids
+
+
+async def stop_sources(session, provider: str, connection_ref: str | None, *, now: datetime, code: str,
+                       other_than: str | None = None) -> list[str]:
+    """``stop_connection`` inside the caller's transaction, which commits it together with its own change.
+
+    ``other_than`` stops the provider's sources of every connection except that one.
+    """
+    query = select(CalendarSource.id).where(CalendarSource.provider == provider)
+    if connection_ref is not None:
+        query = query.where(CalendarSource.connection_ref == connection_ref)
+    if other_than is not None:
+        query = query.where(CalendarSource.connection_ref != other_than)
+    ids = sorted((await session.execute(query)).scalars())
+    for source_id in ids:
+        # The same lock order as snapshots and removal.
+        await lock_source(session, source_id)
+        source = (await session.execute(select(CalendarSource).where(
+            CalendarSource.id == source_id).with_for_update())).scalar_one_or_none()
+        if source is None:
+            continue
+        source.revision += 1
+        state = await session.get(CalendarSyncState, source_id) or CalendarSyncState(source_id=source_id)
+        state.last_checked_at = now
+        state.last_error = code
+        state.failure_count = 3
+        state.next_attempt_at = None
+        session.add_all([source, state])
+    return ids

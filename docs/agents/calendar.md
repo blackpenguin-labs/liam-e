@@ -83,14 +83,15 @@ OAuth client and is sealed with `MAIL_TOKEN_ENCRYPTION_KEY` in the singleton
 grant, a missing scope or another account sets `needs_reconnect`; removing the sign-in is local only and
 never calls Google's revoke endpoint, which would end the shared grant of the mail OAuth client. Scopes: `openid`, `calendar.calendarlist.readonly`,
 `calendar.events`; a grant from before PR 301 with `calendar.readonly` still renews. Removing the
-sign-in first stops every Google source (`calendar_feed_sync.stop_connection` with no ref: new
-revision, `reconnect_required`), including sources bound before PR 301 to a calendar name, and only
-then forgets the grant, so a crash in between leaves the sign-in in place for another try (#302,
-#305). Stopped sources leave chat and the sync until a manual fetch after a new sign-in. The calendar
+sign-in locks the grant row, checks its revision, and then stops every Google source
+(`calendar_feed_sync.stop_sources` with no ref: new revision, `reconnect_required`), including
+sources bound before PR 301 to a calendar name, in the same transaction that forgets the grant; a
+stale revision stops nothing (#302, #305, #309). A new sign-in stops Google sources of every other
+identity in the transaction that stores it. Stopped sources leave chat and the sync until a manual fetch after a new sign-in. The calendar
 view (`api/calendar/visibility.py`) shows a Google source only while its `connection_ref` is the
 signed-in account's; seed calendars always show. A browser write waits, like chat, until a sync has
-verified a stopped source again, and a write refused for a missing or other sign-in keeps the
-`reconnect_required` code. Studio keeps its connector-based view and write gate. The sign-in routes are under
+verified a stopped source again, and a write refused for a missing or other sign-in, also in the
+`get_event` preflight of an update or delete, keeps the `reconnect_required` code. Studio keeps its connector-based view and write gate. The sign-in routes are under
 `/api/v1/calendar/google-account` (owner-only, browser-only); the callback redirects to
 `/settings/calendar?google=<outcome>`. `mail_account_options.google_calendar_oauth` shows the
 Google option in the web app.

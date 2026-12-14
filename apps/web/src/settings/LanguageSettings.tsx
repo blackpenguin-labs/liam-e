@@ -232,7 +232,8 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
         const defaultId = voices.data?.defaults?.[language] ?? ''
         const defaultVoice = voices.data?.voices.find(voice => voice.id === defaultId)
         // Like reading aloud, a saved voice that left the catalogue falls back to the default (#307).
-        const previewVoice = item?.id ?? defaultId
+        // The preview accepts only a listed voice, so an unlisted default previews nothing (#309).
+        const previewVoice = item?.id ?? defaultVoice?.id ?? ''
         const defaultLabel = defaultVoice ? `${defaultVoice.name} (${texts.voiceSelection.default})` : texts.voiceSelection.default
         const ordered = [...(voices.data?.voices ?? [])].sort((a, b) => (a.languages[0] ?? '').localeCompare(b.languages[0] ?? '') || a.name.localeCompare(b.name))
         const grouped = new Map<string, typeof ordered>()

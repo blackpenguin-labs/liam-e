@@ -41,8 +41,10 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const { scope, ready, saved } = useConversationScope(conversationId, contextMail)
   const tasks = useTaskScope(conversationId, contextMessageId)
   const stt = useAudioCapabilities()?.stt
-  // The server refuses a language the device check did not cover, so the microphone is not offered for it.
-  const format = coversLocale(stt, locale) ? supportedAudioFormat(stt) : undefined
+  const format = supportedAudioFormat(stt)
+  // The server refuses a language the device check did not cover, so no new recording starts in it;
+  // the recorder stays mounted so a capture under way survives a language switch (#309).
+  const recordable = coversLocale(stt, locale)
   const stopLiveVoice = useRef<(() => void) | null>(null)
   const registerVoiceStop = useCallback((stop: (() => void) | null) => { stopLiveVoice.current = stop }, [])
   const lockDraft = useCallback((locked: boolean) => {
@@ -303,7 +305,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
           }, { preserveDraft: true, voiceAudio, onConversationCreated: onConversationId, onError })
         }} />
         {stt && format && <AudioRecorder key={voiceContext} format={format}
-        limits={stt.app_limits} disabled={busy || !ready || !tasks.ready}
+        limits={stt.app_limits} disabled={busy || !ready || !tasks.ready} available={recordable}
         onLock={lockDraft} onTranscript={appendTranscript} />}</>}
     />
     <SlashPicker

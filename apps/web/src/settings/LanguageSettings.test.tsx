@@ -285,3 +285,11 @@ test('a saved voice that left the catalogue previews the default, or nothing wit
   await waitFor(() => expect(preview).toHaveBeenCalledTimes(1))
   expect((preview.mock.calls[0]?.[0] as { body: unknown }).body).toEqual({ locale: 'de', voice: 'voice_481' })
 })
+
+test('a default voice missing from the catalogue previews nothing (#309)', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_478', name: 'Sheila', languages: ['en'] }], defaults: { de: 'voice_unlisted', en: 'voice_478' } } } as never)
+  open(undefined, ['voice'])
+  await screen.findByRole('heading', { name: 'Stimmen' })
+  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Probe anhören' }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
+})

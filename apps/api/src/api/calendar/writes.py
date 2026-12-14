@@ -335,6 +335,7 @@ async def execute(request: WriteRequest, *, write_id: str | None = None) -> Writ
             args["eventId"] = target.external_id
             result = await google_write.call("get_event", {"calendarId": source.external_id, "eventId": target.external_id})
             if result.kind != "event":
+                if result.reason == "reconnect_required": raise WriteError("reconnect_required")
                 raise WriteError("calendar_event_gone" if result.status == 404 else "calendar_unavailable")
             if not google.editable(result.event)[0]: raise WriteError("calendar_event_not_editable")
             if result.event.get("updated") != request.expected_revision:
