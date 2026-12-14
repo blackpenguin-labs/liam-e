@@ -84,6 +84,11 @@ expect_sign_in "$base/"
 expect_sign_in "$base/api/v1/mail/accounts"
 expect_sign_in "$base/api/health/ready"
 
+echo "== the sign-in redirect keeps the path but drops the query"
+result=$(status_and_location "$base/mail/inbox?q=signin-query-marker")
+test "$result" = "302 $base/oauth2/sign_in?rd=%2Fmail%2Finbox" || { echo "unexpected sign-in redirect: $result" >&2; exit 1; }
+"${curl_tls[@]}" --output /dev/null "$base/oauth2/sign_in?rd=%2Fmail%2Finbox"
+
 echo "== client-supplied identity and secret headers do not sign in"
 expect_sign_in -H 'X-Auth-Request-User: owner-test' -H 'X-Liam-Proxy-Secret: test-only-forged' "$base/api/v1/mail/accounts"
 
@@ -113,16 +118,18 @@ status=$("${curl_tls[@]}" --cookie "$jar" --output /dev/null --write-out '%{http
   --data '{}' "$base/api/v1/settings/ui")
 test "$status" = 403 || { echo "expected 403 for a cross-origin write, got $status" >&2; exit 1; }
 
-echo "== proxy error records hold neither the proxy secret nor query strings"
+echo "== logs hold neither the proxy secret nor query strings"
 # Stop the API so that Caddy writes a real 502 error record for a request with a query marker.
 "${compose[@]}" stop api
 status=$("${curl_tls[@]}" --cookie "$jar" --output /dev/null --write-out '%{http_code}' \
-  "$base/api/v1/mail/messages?q=smoke-query-marker")
+  "$base/api/v1/smoke-502-probe?q=smoke-query-marker")
 test "$status" = 502 || { echo "expected 502 with the API stopped, got $status" >&2; exit 1; }
 logs="$work/logs.txt"
 "${compose[@]}" logs --no-color > "$logs"
-grep -q '"status":502' "$logs" || { echo "no 502 error record in the Caddy log" >&2; exit 1; }
-for needle in smoke-query-marker "$(cat "$secrets/selfhost_proxy_secret")"; do
+"${compose[@]}" start api
+grep '/api/v1/smoke-502-probe?redacted' "$logs" | grep -q '"status":502' \
+  || { echo "no redacted 502 error record for the probe in the Caddy log" >&2; exit 1; }
+for needle in smoke-query-marker signin-query-marker "$(cat "$secrets/selfhost_proxy_secret")"; do
   set +e; grep -qF -- "$needle" "$logs"; found=$?; set -e
   case "$found" in
     1) ;;

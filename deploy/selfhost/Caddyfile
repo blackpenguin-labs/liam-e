@@ -49,7 +49,9 @@
 			copy_headers X-Auth-Request-User
 			@unauthenticated status 401
 			handle_response @unauthenticated {
-				redir * /oauth2/sign_in?rd={scheme}://{host}{uri}
+				# A relative return path without the query: oauth2-proxy logs a rejected absolute
+				# rd with its query, and queries (mail search terms) must stay out of logs.
+				redir * /oauth2/sign_in?rd={http.request.uri.path_escaped}
 			}
 		}
 
