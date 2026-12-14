@@ -543,6 +543,46 @@ async def test_studio_never_stops_its_connector_calendars_through_disconnect(row
     assert configured.stopped == [] and row.subject == "subject-1"
 
 
+def test_studio_refuses_the_sign_in_removal_route_for_the_verified_owner(client, row, configured, monkeypatch):
+    """#311: the verified Studio owner's DELETE answers 409 google_calendar_unconfigured and stops nothing."""
+    from api.owner_access import OwnerVerdict
+    from api.routers.api.v1.calendar import google_account
+
+    async def owner(_request):
+        return OwnerVerdict.OWNER
+
+    grant(row, subject="subject-1")
+    monkeypatch.setattr(deployment_env, "deployment_profile", "studio")
+    monkeypatch.setattr(google_account, "studio_owner_verdict", owner)
+    response = client.request("DELETE", "/api/v1/calendar/google-account", json={"revision": row.revision})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "google_calendar_unconfigured"
+    assert configured.stopped == [] and row.subject == "subject-1"
+
+
+async def test_a_selection_inserts_only_while_its_account_is_signed_in(row, monkeypatch):
+    """#311: the grant is locked and checked in the transaction that inserts the selection."""
+    added = []
+
+    async def add_google(_session, ref, calendars, *, now, interval):
+        added.append(ref)
+        return [ref]
+
+    monkeypatch.setattr(google_oauth.calendar_source, "add_google", add_google)
+    args = {"now": datetime.now(UTC), "interval": 5}
+    with pytest.raises(google.GoogleError, match="^reconnect_required$"):
+        await google_oauth.connect_sources(google_oauth._ref("subject-1"), [], **args)
+    grant(row, subject="subject-2")
+    with pytest.raises(google.GoogleError, match="^reconnect_required$"):
+        await google_oauth.connect_sources(google_oauth._ref("subject-1"), [], **args)
+    row.needs_reconnect = True
+    with pytest.raises(google.GoogleError, match="^reconnect_required$"):
+        await google_oauth.connect_sources(google_oauth._ref("subject-2"), [], **args)
+    assert added == []
+    row.needs_reconnect = False
+    assert await google_oauth.connect_sources(google_oauth._ref("subject-2"), [], **args) == [google_oauth._ref("subject-2")]
+
+
 @respx.mock
 async def test_a_write_preflight_reads_only_with_the_checked_account(row):
     """#311: after an account switch the get_event preflight refuses instead of reading the other account."""

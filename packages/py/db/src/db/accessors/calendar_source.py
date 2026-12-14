@@ -142,27 +142,34 @@ async def list_connection(provider: str, connection_ref: str) -> list[CalendarSo
 async def connect_google(connection_ref: str, calendars: list[dict], *, now: datetime,
                          interval: int) -> list[CalendarSource]:
     """Create missing selections and first manual jobs atomically; never re-home sources."""
-    result = {}
     async with get_session_maker()() as session:
-        # Stable lock order also makes concurrent requests with reversed selections safe.
-        for calendar in sorted(calendars, key=lambda item: item["id"]):
-            row = CalendarSource(provider="google", connection_ref=connection_ref,
-                                 external_id=calendar["id"], name=calendar["name"].strip()[:80],
-                                 timezone=calendar["timezone"], capabilities_json='["read"]')
-            created = (await session.execute(insert(CalendarSource).values(**row.model_dump())
-                .on_conflict_do_nothing(constraint="uq_calendar_source_external")
-                .returning(CalendarSource.id))).scalar_one_or_none()
-            if created is not None:
-                job = MailJob(kind="calendar_sync", payload_json=json.dumps({"source_id": created}),
-                              dedupe_key=f"calendar_sync:{created}", run_after=now)
-                session.add(job)
-                session.add(CalendarSyncState(source_id=created, last_checked_at=now,
-                                               next_attempt_at=now + timedelta(minutes=interval)))
-            stored = (await session.execute(select(CalendarSource).where(
-                CalendarSource.provider == "google", CalendarSource.connection_ref == connection_ref,
-                CalendarSource.external_id == calendar["id"]).with_for_update())).scalar_one()
-            result[stored.external_id] = stored
+        rows = await add_google(session, connection_ref, calendars, now=now, interval=interval)
         await session.commit()
+    return rows
+
+
+async def add_google(session, connection_ref: str, calendars: list[dict], *, now: datetime,
+                     interval: int) -> list[CalendarSource]:
+    """``connect_google`` inside the caller's transaction, which commits it together with its own check."""
+    result = {}
+    # Stable lock order also makes concurrent requests with reversed selections safe.
+    for calendar in sorted(calendars, key=lambda item: item["id"]):
+        row = CalendarSource(provider="google", connection_ref=connection_ref,
+                             external_id=calendar["id"], name=calendar["name"].strip()[:80],
+                             timezone=calendar["timezone"], capabilities_json='["read"]')
+        created = (await session.execute(insert(CalendarSource).values(**row.model_dump())
+            .on_conflict_do_nothing(constraint="uq_calendar_source_external")
+            .returning(CalendarSource.id))).scalar_one_or_none()
+        if created is not None:
+            job = MailJob(kind="calendar_sync", payload_json=json.dumps({"source_id": created}),
+                          dedupe_key=f"calendar_sync:{created}", run_after=now)
+            session.add(job)
+            session.add(CalendarSyncState(source_id=created, last_checked_at=now,
+                                           next_attempt_at=now + timedelta(minutes=interval)))
+        stored = (await session.execute(select(CalendarSource).where(
+            CalendarSource.provider == "google", CalendarSource.connection_ref == connection_ref,
+            CalendarSource.external_id == calendar["id"]).with_for_update())).scalar_one()
+        result[stored.external_id] = stored
     return [result[calendar["id"]] for calendar in calendars]
 
 

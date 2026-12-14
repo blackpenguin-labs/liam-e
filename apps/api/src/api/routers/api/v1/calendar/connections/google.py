@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from db.accessors import calendar_feed_sync, calendar_source
+from db.accessors import calendar_source
 from env.calendar import env
 from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -83,19 +83,14 @@ async def connect(body: GoogleConnectInput) -> list[SourceOut]:
     if any(identifier not in available for identifier in body.calendar_ids):
         raise HTTPException(422, "calendar_unknown")
     selected = [available[identifier] for identifier in body.calendar_ids]
-    rows = await calendar_source.connect_google(ref, selected, now=datetime.now(UTC),
-                                               interval=env.calendar_google_sync_interval_minutes)
-    if google_oauth.active() and not await _still_signed_in(ref):
-        # The own sign-in was removed or changed while the selection ran (#311): a removal that
-        # committed before these rows existed could not stop them, so stop them now. A removal after
-        # this point stops them itself.
-        await calendar_feed_sync.stop_connection("google", ref, now=datetime.now(UTC), code="reconnect_required")
-        raise HTTPException(409, "google_calendar_not_connected")
+    args = {"now": datetime.now(UTC), "interval": env.calendar_google_sync_interval_minutes}
+    if google_oauth.active():
+        # The own sign-in may be removed or changed while discovery runs (#311): the grant is
+        # locked and checked in the transaction that inserts the sources.
+        try:
+            rows = await google_oauth.connect_sources(ref, selected, **args)
+        except google.GoogleError:
+            raise HTTPException(409, "google_calendar_not_connected") from None
+    else:
+        rows = await calendar_source.connect_google(ref, selected, **args)
     return [await source_out(row) for row in rows]
-
-
-async def _still_signed_in(ref: str) -> bool:
-    try:
-        return await google_oauth.identity() == ref
-    except google.GoogleError:
-        return False

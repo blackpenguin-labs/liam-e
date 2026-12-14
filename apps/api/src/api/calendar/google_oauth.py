@@ -30,7 +30,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from db import get_session_maker
-from db.accessors import calendar_feed_sync
+from db.accessors import calendar_feed_sync, calendar_source
 from db.accessors import google_calendar_connection as store
 from env.mail import env as mail_env
 from pydantic import BaseModel
@@ -292,6 +292,23 @@ async def identity() -> str:
     if row.needs_reconnect or not row.encrypted_grant or not row.subject:
         raise GoogleError("reconnect_required")
     return _ref(row.subject)
+
+
+async def connect_sources(ref: str, calendars: list[dict], *, now: datetime, interval: int) -> list:
+    """Add a calendar selection only while ``ref`` is still the signed-in account.
+
+    The grant row is locked and checked in the transaction that inserts the sources and their
+    jobs, grant row first and sources second, like :func:`disconnect` and :func:`finish`. A
+    removal or new sign-in therefore either commits first, and the selection is refused here, or
+    waits for this commit and then sees, and stops, the new sources (#311).
+    """
+    async with get_session_maker()() as session:
+        row = await store.get(session, lock=True)
+        if row.needs_reconnect or not row.encrypted_grant or not row.subject or _ref(row.subject) != ref:
+            raise GoogleError("reconnect_required")
+        rows = await calendar_source.add_google(session, ref, calendars, now=now, interval=interval)
+        await session.commit()
+    return rows
 
 
 def _ref(subject: str) -> str:
