@@ -12,7 +12,6 @@ turns the switches on and off in the settings (:mod:`api.routers.api.v1.settings
 """
 
 from datetime import datetime, timezone
-import re
 from typing import Annotated, Any, Literal
 
 from db.accessors import audio_settings
@@ -32,8 +31,8 @@ from pydantic import (
 
 from api.audio.containers import MAX_BYTES, MAX_SECONDS
 from api.audio.errors import audio_error
+from api.audio.server import MODEL_PATTERN, valid_model
 
-MODEL_PATTERN = r"^voxtral-[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
 AudioModelId = Annotated[str, StringConstraints(pattern=MODEL_PATTERN)]
 # A fixed refusal or outcome code, never provider text.
 ProbeCode = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z_]{0,63}$")]
@@ -175,7 +174,7 @@ def _stored[T: _StoredProbe | UploadLimitCheck](raw: Any, schema: type[T]) -> T 
 
 def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple[ProbeOut, T | None]:
     """The probe's state for ``configured`` and the stored probe when it passed for that model."""
-    if re.fullmatch(MODEL_PATTERN, configured) is None:
+    if not valid_model(configured):
         return ProbeOut(status="invalid_model_configuration", model=None), None
     stored = _stored(raw, schema)
     if stored is None:

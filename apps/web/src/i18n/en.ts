@@ -541,6 +541,7 @@ export const en = {
     errorUnbound: 'Turning this on isn’t set up yet: Studio doesn’t say who owns this app.',
     errorConflict: 'The audio settings changed in the meantime. Reload them and check where things stand.',
     errorCheckRequired: 'This works only once the device check has passed for the configured model. The current state is loaded.',
+    voiceModeUnsupported: 'Voice mode needs Mistral’s live speech, which this speech server doesn’t offer. Dictation and read-aloud still work.',
     errorUnavailable: 'The current state can’t be loaded right now. Until then, audio stays off.',
   },
   mcpAccounts: {

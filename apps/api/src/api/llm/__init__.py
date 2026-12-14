@@ -120,35 +120,45 @@ def model_recipient() -> str:
 
 
 def _base_url() -> str:
-    url = llm_env.llm_base_url.strip()
+    return check_base_url(llm_env.llm_base_url, prefix="LLM", allow_insecure_http=llm_env.llm_allow_insecure_http,
+                          missing="LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
+
+
+def check_base_url(raw: str, *, prefix: str, allow_insecure_http: bool, missing: str) -> str:
+    """``<prefix>_BASE_URL`` checked for an OpenAI-compatible server; raises LLMConfigurationError.
+
+    Shared by the chat provider (``LLM``) and the speech server (``AUDIO``, :mod:`api.audio.provider`).
+    """
+    name = f"{prefix}_BASE_URL"
+    url = raw.strip()
     if not url:
-        raise LLMConfigurationError("LLM_BASE_URL is required for LLM_PROVIDER=openai_compatible")
+        raise LLMConfigurationError(missing)
     if any(char.isspace() or not char.isprintable() for char in url):
         # urlsplit() silently drops tabs and newlines that httpx refuses: the recipient would name a
         # URL no request can use.
-        raise LLMConfigurationError("LLM_BASE_URL must not contain whitespace or control characters")
+        raise LLMConfigurationError(f"{name} must not contain whitespace or control characters")
     try:
         parts = urlsplit(url)
     except ValueError:
-        raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL") from None
+        raise LLMConfigurationError(f"{name} must be an http or https URL") from None
     if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise LLMConfigurationError("LLM_BASE_URL must be an http or https URL")
+        raise LLMConfigurationError(f"{name} must be an http or https URL")
     if "@" in parts.netloc:
-        # httpx logs each request URL; a key belongs in LLM_API_KEY, never in the URL.
-        raise LLMConfigurationError("LLM_BASE_URL must not contain credentials; set LLM_API_KEY instead")
+        # httpx logs each request URL; a key belongs in <prefix>_API_KEY, never in the URL.
+        raise LLMConfigurationError(f"{name} must not contain credentials; set {prefix}_API_KEY instead")
     if parts.query or parts.fragment or url.endswith(("?", "#")):
-        # The provider appends /chat/completions to the path; a query or fragment would swallow it.
-        raise LLMConfigurationError("LLM_BASE_URL must not contain a query string or fragment")
+        # The provider appends its endpoint to the path; a query or fragment would swallow it.
+        raise LLMConfigurationError(f"{name} must not contain a query string or fragment")
     try:
         host, _port = parts.hostname, parts.port
     except ValueError:
-        raise LLMConfigurationError("LLM_BASE_URL must name a valid host and port") from None
+        raise LLMConfigurationError(f"{name} must name a valid host and port") from None
     if not host:
-        raise LLMConfigurationError("LLM_BASE_URL must name a host")
-    if parts.scheme == "http" and host not in LOOPBACK_HOSTS and not llm_env.llm_allow_insecure_http:
-        # Prompts carry mail text and the request carries LLM_API_KEY: never in plaintext by accident.
+        raise LLMConfigurationError(f"{name} must name a host")
+    if parts.scheme == "http" and host not in LOOPBACK_HOSTS and not allow_insecure_http:
+        # Requests carry mail text or audio and the key: never in plaintext by accident.
         raise LLMConfigurationError(
-            "LLM_BASE_URL must use https unless its host is loopback; set LLM_ALLOW_INSECURE_HTTP=true to allow http"
+            f"{name} must use https unless its host is loopback; set {prefix}_ALLOW_INSECURE_HTTP=true to allow http"
         )
     # The URL the requests go to must also parse for httpx, which refuses hosts urlsplit() accepts
     # (e.g. an IPv4 address with an octet over 255): otherwise a recipient would name a server no
@@ -156,11 +166,11 @@ def _base_url() -> str:
     try:
         httpx.URL(url.rstrip("/") + "/chat/completions")
     except httpx.InvalidURL:
-        raise LLMConfigurationError("LLM_BASE_URL must name a valid host and port") from None
+        raise LLMConfigurationError(f"{name} must name a valid host and port") from None
     return url
 
 
-def _is_loopback(url: str) -> bool:
+def is_loopback(url: str) -> bool:
     # Called only with a URL _base_url() has already parsed.
     return urlsplit(url).hostname in LOOPBACK_HOSTS
 
@@ -194,7 +204,7 @@ def chat_provider(mistral_factory: Callable[[], object] | None = None) -> ChatPr
         url = _base_url()
         # A loopback server is reached directly: HTTP(S)_PROXY or ALL_PROXY must never carry its
         # plaintext requests (prompts with mail text, LLM_API_KEY) off the machine.
-        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=_is_loopback(url),
+        return OpenAICompatibleProvider(base_url=url, api_key=llm_settings.api_key, direct=is_loopback(url),
                                         thinking_off=_thinking_off(url), token_limit_field=_token_limit_field(url),
                                         eof_ends_stream=llm_env.llm_stream_end == "eof")
     if mistral_factory is None:

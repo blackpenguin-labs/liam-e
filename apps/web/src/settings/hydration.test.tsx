@@ -86,7 +86,7 @@ test.each(views)('%s hydrates the loading state the server rendered, then shows 
 })
 
 const audio: AudioSettingsOut = {
-  revision: 2, changed_at: '2026-01-01T00:00:00Z', owner_bound: true,
+  revision: 2, changed_at: '2026-01-01T00:00:00Z', owner_bound: true, voice_mode_supported: true,
   voice_mode: { enabled: true, ready: true }, dictation: { enabled: false, ready: false }, read_aloud: { enabled: false, ready: false },
   stt: { status: 'not_run', model: 'voxtral-mini-transcribe-3' }, tts: { status: 'not_run', model: 'voxtral-mini-tts-3-0' },
   upload_limit: { status: 'not_run', max_upload_bytes: 10_485_760, checked_at: null },

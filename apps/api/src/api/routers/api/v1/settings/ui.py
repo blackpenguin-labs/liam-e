@@ -97,7 +97,7 @@ async def update_ui_settings(body: UiSettingsUpdate) -> UiSettingsOut:
     if body.voice_model is not None and body.voice_model != 'chat':
         models_catalog.require_available_model(body.voice_model, await models_catalog.list_chat_models(body.voice_model))
     for field, locale in (('voice_de', 'de'), ('voice_en', 'en')):
-        if field in body.model_fields_set and getattr(body, field) == voices.DEFAULTS[locale]:
+        if field in body.model_fields_set and getattr(body, field) == voices.default_voice(locale):
             setattr(body, field, None)
     selected = [getattr(body, field) for field in ('voice_de', 'voice_en') if field in body.model_fields_set and getattr(body, field) is not None]
     if selected:

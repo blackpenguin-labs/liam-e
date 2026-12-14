@@ -113,6 +113,29 @@ The model server settings:
   `docker compose ... exec ollama ollama pull <model>`. A GPU needs a device reservation in an
   override file; see the Docker documentation on GPU access.
 
+## Speech (optional)
+
+Dictation and read-aloud work with any speech server that offers OpenAI's
+`/v1/audio/transcriptions` and `/v1/audio/speech`, for example [Speaches](https://speaches.ai)
+(faster-whisper for recognition; Kokoro or Piper for speech) or vLLM serving open Voxtral weights.
+Without `AUDIO_BASE_URL` both stay off.
+
+- `AUDIO_BASE_URL` includes `/v1`. As with the model server, plain `http` to another host needs
+  `AUDIO_ALLOW_INSECURE_HTTP=true`: recordings and reply text travel unencrypted.
+- `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` are the server's model IDs, for example
+  `Systran/faster-whisper-small` and `speaches-ai/Kokoro-82M-v1.0-ONNX`. The app sends only these
+  two. Speaches loads a model only after it was downloaded on the server (`speaches-cli model download <id>`).
+- `AUDIO_TTS_VOICE_DE` and `AUDIO_TTS_VOICE_EN` are the voices for German and English replies, for
+  example `af_heart` for English with Kokoro. They are the only voices the settings offer. One speech
+  model serves both languages: pick one that has a voice for each language you use (Kokoro has no
+  German voice).
+- An optional key goes into a file under `secrets/optional/`, named in `AUDIO_API_KEY_FILE`.
+
+Then run the device check under „Einstellungen → Audio“: it sends a bundled sample to both models
+and stores the result. Dictation and read-aloud turn on only after it passed. The pace setting is
+sent as OpenAI's `speed`. Live voice mode needs Mistral's realtime speech and stays off; the
+settings say so (#258).
+
 ## 4. Connect mail
 
 - **IMAP (iCloud, Yahoo and others).** Write the account's app password into
@@ -131,7 +154,8 @@ The model server settings:
 
 - No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
   export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own.
-- Dictation, read-aloud and live voice still need the Mistral API (#257, #258).
+- Dictation and read-aloud need your own speech server (see "Speech"); live voice mode is not
+  available (#258).
 - Model prices are not shown; the model list holds exactly `LLM_CHAT_MODELS`.
 
 ## Backups

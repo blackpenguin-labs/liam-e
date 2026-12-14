@@ -2,6 +2,22 @@
 
 Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its index, and its rules apply here too.
 
+## Speech server (#257)
+
+`api/audio/server.py` picks the speech server for dictation and read-aloud: `AUDIO_PROVIDER`
+`mistral` (Voxtral on `api.mistral.ai`) or `openai_compatible` (`AUDIO_BASE_URL`, OpenAI's
+`/audio/transcriptions` and `/audio/speech`); unset, it follows `DEPLOYMENT_PROFILE`
+(settings in `env/audio_server.py`). `AUDIO_BASE_URL` passes the same check as `LLM_BASE_URL`
+(`api.llm.check_base_url`). Mistral accepts only `voxtral-…` model IDs; the OpenAI-compatible
+provider accepts exactly the configured `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` (plain IDs such as
+`Systran/faster-whisper-small`) and sends nothing for any other. Its transcription answer names no
+model, so the configured one is reported. Speech returns raw MP3, checked against the same size
+bound and MP3 header as Mistral's. The pace goes into `speed` (0.85 slow, 1.15 fast), never as
+Mistral's pace tags. The voice catalogue is exactly `AUDIO_TTS_VOICE_DE` and `AUDIO_TTS_VOICE_EN`
+(always verified, no request). Live voice mode runs only on Mistral: with another server
+`audio_settings_get` reports `voice_mode_supported: false`, turning it on answers 409
+`audio_voice_mode_unsupported`, and `live_voice_allowed` is false even when the stored switch is on.
+
 `audio_capabilities_get` and the paid `audio_transcribe` and `audio_speech` operations stay browser-only. The audio subtree verifies the Studio gateway's
 caller with the Mistral Users API against the API module's `AUDIO_STUDIO_OWNER` binding.
 Workspace keys and missing identity are denied. Audio POSTs also require the configured

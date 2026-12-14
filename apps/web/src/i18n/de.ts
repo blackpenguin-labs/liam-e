@@ -531,6 +531,7 @@ export const de = {
     errorUnbound: 'Einschalten ist noch nicht eingerichtet: In Studio fehlt die Angabe, wem diese App gehört.',
     errorConflict: 'Die Audio-Einstellungen wurden inzwischen geändert. Lade sie neu und prüf den Stand.',
     errorCheckRequired: 'Das geht erst, wenn die Prüfungen in der Geräteprobe für das eingestellte Modell bestanden sind. Der aktuelle Stand ist geladen.',
+    voiceModeUnsupported: 'Der Sprachmodus braucht die Live-Sprache von Mistral, und die bietet dieser Sprachserver nicht. Diktieren und Vorlesen gehen trotzdem.',
     errorUnavailable: 'Der Stand ist gerade nicht abrufbar. So lange bleibt Audio aus.',
   },
   mcpAccounts: {

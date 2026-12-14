@@ -1,4 +1,9 @@
-"""Bounded provider preset inventory; custom and workspace voices are never accepted."""
+"""Bounded provider preset inventory; custom and workspace voices are never accepted.
+
+With Mistral the catalogue is the preset list from ``/v2/audio/voices``. With an OpenAI-compatible
+speech server (#257) it is exactly the configured ``AUDIO_TTS_VOICE_DE`` and ``AUDIO_TTS_VOICE_EN``,
+so it needs no request and is always verified.
+"""
 import asyncio
 import json
 import logging
@@ -9,6 +14,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel
 from utils.mistral import mistral_app_token
+
+from api.audio import server
 
 
 class Voice(BaseModel):
@@ -24,7 +31,8 @@ class VoiceCatalogue(BaseModel):
 
 _LOG = logging.getLogger(__name__)
 
-DEFAULTS = {'de': 'voice_481', 'en': 'voice_478'}
+# Mistral's defaults; use default_voice() for the configured provider.
+DEFAULTS = server.MISTRAL_DEFAULT_VOICES
 SAMPLES = {'de': 'Hallo, ich bin Liam. Wie kann ich dir helfen?',
            'en': 'Hello, I am Liam. How can I help you?'}
 _cache: VoiceCatalogue | None = None
@@ -81,8 +89,23 @@ async def _fetch() -> list[Voice]:
     raise ValueError('too many catalogue pages')
 
 
+def default_voice(locale: Literal['de', 'en']) -> str:
+    """The configured provider's voice for ``locale``; empty when an OpenAI-compatible one is unset."""
+    return server.default_voices()[locale]
+
+
+def _configured() -> VoiceCatalogue:
+    voices: dict[str, list[str]] = {}
+    for locale, voice in server.default_voices().items():
+        if voice:
+            voices.setdefault(voice, []).append(locale)
+    return VoiceCatalogue(verified=True, voices=[Voice(id=voice, name=voice, languages=langs) for voice, langs in voices.items()])
+
+
 async def list_voices() -> VoiceCatalogue:
     global _cache, _cached_at
+    if server.provider_name() == 'openai_compatible':
+        return _configured()
     async with _lock:
         if _cache is not None and time.monotonic() - _cached_at < (600 if _cache.verified else 60):
             return _cache
@@ -106,4 +129,4 @@ async def effective_voice(selected: str | None, locale: Literal['de', 'en']) -> 
         catalogue = await list_voices()
         if catalogue.verified and any(voice.id == selected for voice in catalogue.voices):
             return selected
-    return DEFAULTS[locale]
+    return default_voice(locale)
