@@ -448,7 +448,7 @@ async function run() {
 
     if (version === "v2" && req.url === "/service-worker.js") {
       v2WorkerRequests++;
-      const body = v1SwText + "\n/* matrix-v2 */\n";
+      const body = v1SwText + "\n/* matrix-v2 */\nself.addEventListener(\"message\", e => { if (e.data === \"matrix-version\" && e.ports[0]) e.ports[0].postMessage(\"v2\"); });\n";
       res.writeHead(200, {
         "Content-Type": "text/javascript; charset=utf-8",
         "Cache-Control": "no-cache",
@@ -659,20 +659,30 @@ async function run() {
 
     // Each tab listens from before the update, so controllerchange cannot fire unobserved. The
     // bounded wait for it starts only once the browser has requested the v2 worker.
-    await Promise.all([
-      page.evaluate(() => {
-        window.__stayAliveToken = "tab-1-alive";
-        window.__swChanged = new Promise(resolve => {
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
-        });
-      }),
-      secondTab.evaluate(() => {
-        window.__stayAliveToken = "tab-2-alive";
-        window.__swChanged = new Promise(resolve => {
-          navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
-        });
-      }),
-    ]);
+    // The first worker that starts installing is the v2 candidate. If it turns redundant before the
+    // controller changes, its install failed, and the update check fails with it (#236).
+    const armTab = (tab, token) => tab.evaluate(async aliveToken => {
+      window.__stayAliveToken = aliveToken;
+      let changed = false;
+      window.__swChanged = new Promise(resolve => {
+        navigator.serviceWorker.addEventListener("controllerchange", () => { changed = true; resolve(true); }, { once: true });
+      });
+      window.__swCandidate = null;
+      const reg = await navigator.serviceWorker.getRegistration();
+      window.__swCandidateRedundant = new Promise(resolve => {
+        const watch = worker => {
+          if (!worker || window.__swCandidate) return;
+          window.__swCandidate = worker;
+          const check = () => { if (worker.state === "redundant" && !changed) resolve("redundant"); };
+          worker.addEventListener("statechange", check);
+          check();
+        };
+        if (!reg) return;
+        reg.addEventListener("updatefound", () => watch(reg.installing));
+        watch(reg.installing || reg.waiting);
+      });
+    }, token);
+    await Promise.all([armTab(page, "tab-1-alive"), armTab(secondTab, "tab-2-alive")]);
 
     // The sync request stays open from before the update until both tabs have the v2 controller,
     // however long the update takes. The proxy switches to v2 only once the request has arrived, so
@@ -694,19 +704,89 @@ async function run() {
     for (let calls = 0; v2WorkerRequests === 0; calls++) {
       const remaining = updateDeadline - Date.now();
       assert.ok(remaining > 0, `the browser requested no v2 service worker within ${SW_UPDATE_WAIT_MS} ms (${calls} update() calls)`);
+      // The check's outcome stays on the page: if the timer wins while it is still pending, the
+      // controller wait below still fails on its later rejection.
       await page.evaluate(ms => navigator.serviceWorker.getRegistration().then(reg => {
         if (!reg) throw new Error("no service worker registration");
-        return Promise.race([reg.update(), new Promise(resolve => setTimeout(resolve, ms))]);
+        window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
+        return Promise.race([
+          window.__swUpdate.then(result => { if (!result.ok) throw new Error(`update() rejected: ${result.message}`); }),
+          new Promise(resolve => setTimeout(resolve, ms)),
+        ]);
       }), remaining);
     }
-    const controllerChange = tab => tab.evaluate(async ms => {
+    // A request counted above can come from an update check that never installs v2 (for example one
+    // that joined an older job). So tab 1 keeps calling update() until a candidate worker starts
+    // installing, and only until then: a candidate that turns redundant before the controller changes
+    // (a failed install) fails the check instead of being retried away (#236). Every wait stays
+    // bounded. On a timeout the message reports each tab's registration workers.
+    const v2RequestsBeforeWait = v2WorkerRequests;
+    const controllerChange = (tab, retryUpdate) => tab.evaluate(async ({ ms, retry }) => {
       const started = performance.now();
-      const changed = await Promise.race([window.__swChanged, new Promise(resolve => setTimeout(() => resolve(false), ms))]);
-      return { changed, waited: Math.round(performance.now() - started) };
-    }, SW_CONTROLLER_WAIT_MS);
-    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page), controllerChange(secondTab)]);
-    assert.equal(tab1Change.changed, true, `tab 1 received no controllerchange within ${tab1Change.waited} ms after the browser requested the v2 worker`);
-    assert.equal(tab2Change.changed, true, `tab 2 received no controllerchange within ${tab2Change.waited} ms after the browser requested the v2 worker`);
+      let done = false;
+      const changedPromise = window.__swChanged.then(value => { done = true; return value; });
+      // Only an update check that resolves without producing a candidate is retried (#208, #236).
+      // A rejected check fails the case, and no new check starts while one is still pending.
+      let failUpdate;
+      const updateRejected = new Promise(resolve => { failUpdate = resolve; });
+      // Every check, including one still pending from before this wait, is awaited before the next
+      // one starts, and its rejection fails the case.
+      const retryLoop = async () => {
+        while (retry && !done && performance.now() - started < ms) {
+          if (window.__swUpdate) {
+            const result = await window.__swUpdate;
+            if (!result.ok) {
+              if (!done) failUpdate(`update-rejected: ${result.message}`);
+              return;
+            }
+          }
+          if (done || window.__swCandidate) return;
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
+            window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
+          }
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      };
+      retryLoop();
+      const outcome = await Promise.race([
+        changedPromise,
+        window.__swCandidateRedundant,
+        updateRejected,
+        new Promise(resolve => setTimeout(() => resolve(false), ms)),
+      ]);
+      done = true;
+      const changed = outcome === true;
+      const candidateRedundant = outcome === "redundant";
+      const updateFailure = typeof outcome === "string" && outcome.startsWith("update-rejected") ? outcome : null;
+      const describe = async worker => {
+        if (!worker) return null;
+        // Ask the worker itself: only the v2 script answers, so a v1 worker reports "v1" after the
+        // short timeout. Fetching the script URL would return whatever the proxy serves now.
+        const script = await new Promise(resolve => {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = e => resolve(e.data);
+          setTimeout(() => resolve("v1"), 500);
+          try { worker.postMessage("matrix-version", [channel.port2]); } catch { resolve("unknown"); }
+        });
+        return `${worker.state}/${script}`;
+      };
+      const reg = await navigator.serviceWorker.getRegistration();
+      const workers = reg
+        ? { installing: await describe(reg.installing), waiting: await describe(reg.waiting), active: await describe(reg.active) }
+        : null;
+      return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started), workers };
+    }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
+    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page, true), controllerChange(secondTab, false)]);
+    const changeDetail = (tab, name) =>
+      (tab.updateFailure
+        ? `${name}: a retried update() check rejected before any controllerchange (${tab.updateFailure}) `
+        : tab.candidateRedundant
+        ? `${name}: the v2 candidate worker became redundant before any controllerchange (failed install) `
+        : `${name} received no controllerchange within ${tab.waited} ms after the browser requested the v2 worker `) +
+      `(registration workers ${JSON.stringify(tab.workers)}, v2 worker requests before the wait ${v2RequestsBeforeWait})`;
+    assert.equal(tab1Change.changed, true, changeDetail(tab1Change, "tab 1"));
+    assert.equal(tab2Change.changed, true, changeDetail(tab2Change, "tab 2"));
     syncHold.release();
     const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
     assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
