@@ -4,6 +4,7 @@ Silero itself on the bundled synthetic samples."""
 from array import array
 import math
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -98,6 +99,7 @@ def test_resampling_keeps_speech_and_removes_what_16_khz_cannot_hold():
     assert level(11_000) < 0.05
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg is needed to decode the bundled samples")
 @pytest.mark.parametrize("name", ["device-sample.webm", "device-sample-en.webm"])
 async def test_silero_finds_one_turn_in_each_bundled_sample(name):
     pcm = await decode((SAMPLES / name).read_bytes(), "matroska", "s16le")

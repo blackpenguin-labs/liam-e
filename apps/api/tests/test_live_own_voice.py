@@ -266,6 +266,11 @@ async def test_the_final_text_adds_the_words_that_were_not_streamed(recognizer, 
     ("Die Email kam", " die E-Mail kam gestern", " gestern"),
     (" Eine gelbe Ende", "Eine gelbe Ente schwimmt im Teich", " schwimmt im Teich"),  # a corrected word
     (" Wir treffen uns um neun", "Wir treffen uns um 9 Uhr", " Uhr"),
+    ("Please call him him", "Please call him now", " now"),  # a word streamed twice
+    ("Turn on light", "Turn on the light now", " now"),  # a word added before the last one
+    ("Guten Morgan", "Guten Morgen Linus", " Linus"),
+    ("one two", "one two three", " three"),
+    ("Please call him Bob", "Please call him now", " now"),  # unclear: rather a word too many
     (" Was steht an", "was steht an", ""),
     (" Was steht heute an.", "was steht heute an?", ""),
     (" Was steht heute an", "Was steht", ""),
@@ -310,10 +315,12 @@ async def test_a_failing_recognizer_ends_the_session_with_a_fixed_error(recogniz
 async def test_a_recognizer_that_never_completes_a_turn_times_out(recognizer, loud_is_speech, monkeypatch):
     monkeypatch.setattr(turns, "_LAST_TEXT_SECONDS", 0.1)
     recognizer("Eine gelbe Ente", fault="silent_end")
-    with pytest.raises(TimeoutError):
-        async with own_live("transcription", locale="de") as session:
-            await _send(session, SPOKEN, PAUSE)
-            await _until(session, "turn.end")
+    async with own_live("transcription", locale="de") as session:
+        await _send(session, SPOKEN, PAUSE)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(5) as outer:  # shorter than the limit in _until
+                await _until(session, "turn.end")
+        assert not outer.expired()  # the session's own deadline ended it
 
 
 @pytest.mark.parametrize(("stuck", "limit"), [("append", "_WRITE_SECONDS"), ("finish", "_LAST_TEXT_SECONDS")])

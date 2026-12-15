@@ -16,7 +16,9 @@ import base64
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from functools import cache
 from itertools import accumulate
+from os.path import commonprefix
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -84,20 +86,33 @@ def _letters(text: str) -> str:
     return "".join(char for char in text.casefold() if char.isalnum())
 
 
+def _change(word: str, other: str) -> float:
+    """The cost of ``word`` becoming ``other``: 0 for the same word, 2 for an unrelated one."""
+    if word == other:
+        return 0
+    if word.isdigit() != other.isdigit():
+        return 1  # a number, once spelled out and once in digits
+    start = len(commonprefix([word, other]))
+    end = len(commonprefix([word[start:][::-1], other[start:][::-1]]))
+    return min(2, 3 * (1 - 2 * (start + end) / (len(word) + len(other))))
+
+
 def _spoken_letters(streamed: str, final: str) -> int:
     """How many letters of ``final`` the words of ``streamed`` already cover, though some differ."""
     heard = [letters for word in streamed.split() if (letters := _letters(word))]
     words = [letters for word in final.split() if (letters := _letters(word))]
-    # Edit distance over whole words: ``row[n]`` changes turn the streamed words into the first n of ``final``.
-    row = list(range(len(words) + 1))
-    for count, word in enumerate(heard, 1):
-        above, row = row, [count]
+    change = cache(_change)
+    # Edit distance over whole words: ``row[n]`` is the cost of turning the streamed words into the first
+    # n of ``final``. Dropping a streamed word (1.5) costs less than changing it into an unrelated one,
+    # which then counts as not streamed, but more than a word added (1) or changed into a similar one.
+    row = [float(n) for n in range(len(words) + 1)]
+    for word in heard:
+        above, row = row, [row[0] + 1.5]
         for n, other in enumerate(words, 1):
-            row.append(min(above[n] + 1, row[n - 1] + 1, above[n - 1] + (word != other)))
-    # Several beginnings can fit equally well; the one about as long as the streamed text counts.
+            row.append(min(above[n] + 1.5, row[n - 1] + 1, above[n - 1] + change(word, other)))
+    # Of equally good ends the first one counts: repeating a word is better than losing one.
+    best = row.index(min(row))
     ends = [0, *accumulate(map(len, words))]
-    spoken = sum(map(len, heard))
-    best = min(range(len(ends)), key=lambda n: (row[n], abs(ends[n] - spoken)))
     if best and heard and words[best - 1].startswith(heard[-1]):
         return ends[best - 1] + len(heard[-1])  # the last word may have been streamed in part
     return ends[best]
