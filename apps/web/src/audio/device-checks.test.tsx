@@ -152,6 +152,34 @@ test('failed capabilities show their code and cause in German', async () => {
   expect(screen.getByText(`${texts.ttsFailed('audio_timeout')} ${de.errors.audio_timeout}`)).toBeTruthy()
 })
 
+test.each(['de', 'en'] as const)('an own speech server’s check names passed and failed languages (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { deviceTest, checkedLanguages } = texts.audio
+  const { languages } = texts.voiceSelection
+  spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => ({ data: {
+    ...passed, stt: { ...passed.stt, locales: ['en'] }, tts: { ...passed.tts, locales: ['de', 'en'] },
+  } })) as never)
+  render(<I18nProvider locale={locale}><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+  fireEvent.click(screen.getByRole('button', { name: deviceTest.inferenceRun }))
+  const stt = await screen.findByText(`${checkedLanguages.passed(languages.en)} ${checkedLanguages.sttFailed(languages.de)}`, { exact: false })
+  // One word may differ there, so the notice does not claim an identical text.
+  expect(stt.textContent).not.toContain(deviceTest.sttMatches)
+  expect(screen.getByText(checkedLanguages.passed(`${languages.de}, ${languages.en}`), { exact: false })).toBeTruthy()
+})
+
+test('a check that no language passed names them all', async () => {
+  const { checkedLanguages } = en.audio
+  spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => ({ data: {
+    ...passed, stt: { ...passed.stt, matches_sample: false, locales: [] },
+    tts: { outcome: 'failed', code: 'audio_timeout', model: 'voice-test', elapsed_ms: 20000, audio_bytes: null, locales: [] },
+  } })) as never)
+  render(<I18nProvider locale="en"><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+  fireEvent.click(screen.getByRole('button', { name: copy.inferenceRun }))
+  const stt = await screen.findByText(checkedLanguages.sttFailed('German, English'), { exact: false })
+  expect(stt.textContent).toContain(copy.sttDiffers)
+  expect(screen.getByText(checkedLanguages.ttsFailed('German, English'), { exact: false })).toBeTruthy()
+})
+
 test('a refused model check request shows the server’s reason and unlocks again', async () => {
   spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => {
     throw { detail: { code: 'audio_rate_limited', message: 'x' } }

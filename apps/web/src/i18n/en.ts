@@ -647,6 +647,11 @@ export const en = {
     uploading: 'Transcribing the recording …',
     transcribed: 'Text added. You can edit it before sending.',
     microphoneError: 'The microphone was unavailable. You can keep typing.',
+    checkedLanguages: {
+      passed: languages => `Passed: ${languages}.`,
+      sttFailed: languages => `Not passed: ${languages}.`,
+      ttsFailed: languages => `Not passed or no voice configured: ${languages}.`,
+    },
     deviceTest: {
       title: 'Audio device check',
       intro: 'Say a short test sentence. When you upload, liam-e validates the recording in the app container and discards it. The draft and spoken sentence are examples. Recording and playback call no audio models.',

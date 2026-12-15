@@ -85,7 +85,7 @@ class InferenceCheckOut(BaseModel):
 
 class TranscriptionCheckOut(InferenceCheckOut):
     reported_model: str | None = None
-    # Whether the normalized transcript equals the sample sentence. The text itself is not returned.
+    # Whether the transcript matches the sample sentence (`_matches_sample`). The text itself is not returned.
     matches_sample: bool | None = None
     # Own speech server only (#298): the languages whose sample was recognized; none for Mistral.
     locales: list[Locale] | None = None
@@ -126,6 +126,20 @@ def _own_server() -> bool:
     return server.provider_name() != "mistral"
 
 
+def _matches_sample(text: str, expected: str) -> bool:
+    """Whether the normalized transcript counts as the sample sentence.
+
+    Mistral's check needs the exact words. On an own speech server one word may differ while the
+    number of words stays the same: the samples are synthetic voices, and a recognizer that knows
+    the language can still mishear one word ("schwingt" for "schwimmt"). A recognizer that does not
+    know the language misses more than one.
+    """
+    heard, sample = _normalized(text).split(), _normalized(expected).split()
+    if not _own_server():
+        return heard == sample
+    return len(heard) == len(sample) and sum(a != b for a, b in zip(heard, sample)) <= 1
+
+
 async def _transcribe_sample(provider: AudioProvider, model: str, locale: Locale) -> TranscriptionCheckOut:
     path, expected = _RECORDINGS[locale]
     with path.open("rb") as fixture:
@@ -145,7 +159,7 @@ async def _transcribe_sample(provider: AudioProvider, model: str, locale: Locale
         )
     return TranscriptionCheckOut(
         outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), reported_model=reported_model,
-        matches_sample=_normalized(text) == _normalized(expected),
+        matches_sample=_matches_sample(text, expected),
     )
 
 
@@ -217,7 +231,8 @@ def _transcription_probe(check: TranscriptionCheckOut, checked_at: datetime) -> 
         formats=(_WEBM,) if passed else (),
         app_limits=TRANSCRIPTION_APP_LIMITS,
         server=_server(),
-        locales=tuple(check.locales) if passed and check.locales is not None else None,
+        # Empty when an own server failed in every language, so the settings can name them.
+        locales=tuple(check.locales) if check.locales is not None else None,
     )
 
 
@@ -228,7 +243,7 @@ def _speech_probe(check: SpeechCheckOut, checked_at: datetime) -> SpeechProbe | 
     return SpeechProbe(
         model=check.model, checked_at=checked_at, outcome="passed" if passed else "failed",
         code=None if passed else check.code, formats=(_MP3,) if passed else (), app_limits=SPEECH_PROBE_LIMITS,
-        server=_server(), locales=tuple(check.locales) if passed and check.locales is not None else None,
+        server=_server(), locales=tuple(check.locales) if check.locales is not None else None,
     )
 
 

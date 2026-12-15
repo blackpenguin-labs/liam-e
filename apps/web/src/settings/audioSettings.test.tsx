@@ -230,6 +230,23 @@ test('a check from another speech server asks for a new check', async () => {
   expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.serverChanged)
 })
 
+test.each(['de', 'en'] as const)('an own speech server’s checks name passed and failed languages (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { checkedLanguages } = texts.audio
+  const { languages } = texts.voiceSelection
+  setup({ locale, initial: checked({
+    stt: probe(STT, { status: 'passed', probed_model: STT, checked_at: CHECKED, locales: ['en'] }),
+    tts: probe(TTS, { status: 'failed', probed_model: TTS, checked_at: CHECKED, code: 'audio_timeout', locales: [] }),
+  }) })
+  expect(description(await toggle('dictation', texts))).toContain(`${checkedLanguages.passed(languages.en)} ${checkedLanguages.sttFailed(languages.de)}`)
+  expect(description(await toggle('read_aloud', texts))).toContain(checkedLanguages.ttsFailed(`${languages.de}, ${languages.en}`))
+})
+
+test('the languages of an outdated check are not shown', async () => {
+  setup({ initial: checked({ stt: probe(STT, { status: 'server_changed', probed_model: STT, checked_at: CHECKED, locales: ['en'] }) }) })
+  expect(description(await toggle('dictation'))).not.toContain(de.audio.checkedLanguages.passed(de.voiceSelection.languages.en))
+})
+
 test('without a live speech server voice mode says why and cannot turn on, but can still turn off', async () => {
   setup({ initial: checked({ voice_mode_supported: false, voice_mode: { enabled: false, ready: false } }) })
   const voice = await toggle('voice_mode')
