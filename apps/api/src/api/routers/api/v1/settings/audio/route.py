@@ -35,6 +35,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from api.audio.server import live_voice_supported
 from api.audio.capabilities import (
+    LiveProbeOut,
     ProbeOut,
     UploadLimitOut,
     dictation_ready,
@@ -107,7 +108,7 @@ class AudioSettingsOut(BaseModel):
     stt: ProbeOut
     tts: ProbeOut
     # The own streaming recognizer's check; null with Mistral and while none is configured.
-    live: ProbeOut | None
+    live: LiveProbeOut | None
     upload_limit: UploadLimitOut
 
 

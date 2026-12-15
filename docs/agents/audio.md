@@ -50,23 +50,34 @@ logs) applies to both.
   speaks llama.cpp's `/v1/realtime?intent=transcription`. Words the model holds back at a plain commit move to
   the next item, so every turn has its own connection and ends with `"final": true`. An error
   event, a dropped connection, a malformed event or a `completed` before the end fails the session;
-  unknown well-formed events are ignored. No redirect is followed, and the WebSocket library's log is dropped.
+  unknown well-formed events are ignored. When the completed text differs from the streamed one (spaces,
+  capitals, punctuation, a corrected word), only the words after the streamed ones are added. No redirect
+  is followed, and the WebSocket library's log is dropped. Closing is bounded too, because the library
+  first waits until the server has read everything sent.
 - **Pauses** (`pauses.py`): Silero VAD (`pysilero-vad`, MIT) runs on the CPU over 32 ms frames
   resampled to 16 kHz. A turn starts after three speech frames and includes about 300 ms before
   them; it ends after `AUDIO_REALTIME_SILENCE_MS` without speech. Audio between turns is never sent.
 - **Turns** (`turns.py`): emits the events the browser knows from Mistral (`turn.start`,
   `transcription.text.delta`, `turn.end`, `transcription.done`). A connection is opened and closed once
   before the first frame, so an unreachable server fails early. `turn.end` follows the turn's last
-  word. At most ten seconds of audio wait for the recognizer, a turn has at most 8,000 characters, and
-  its last text is due within 15 seconds of its end.
+  word. The browser submits 480 ms after it unless the next `turn.start` arrives, so after the first turn
+  speech that has begun is announced at once, without waiting for its recognizer connection, but never
+  before the previous `turn.end`. The first `turn.start` waits for the connection, so an unreachable
+  recognizer does not look like a turn. At most ten seconds of audio wait for the recognizer, each write
+  to it may take ten seconds, a turn has at most 8,000 characters, and its last text is due within
+  15 seconds of its end, the final commit included.
 - **Speech**: one `/v1/audio/speech` request per sentence (longer ones split at spaces within 500
-  characters), its MP3 decoded by the image's FFmpeg to 24 kHz float32. The pace goes into `speed`.
+  characters), its MP3 decoded by the image's FFmpeg to 24 kHz float32. The pace goes into `speed`. `audio_live_speech` checks
+  voice mode again before each piece of a saved reply is sent and ends the audio when it is off.
 - **Availability**: the device check streams both synthetic recordings through a live session and
-  stores `live_probe` with its own `server` digest. Voice mode is ready when one language passed both
-  that check and the speech check. `live_voice_covers` refuses the other languages in the status,
+  stores `live_probe` with its own `server` digest. It also decodes the spoken samples of the speech check
+  as live playback does and stores the languages that worked as `playable_locales`; dictation and
+  read-aloud do not depend on them. Voice mode is ready when one language passed both
+  that check and the speech check and is playable. `live_voice_covers` refuses the other languages in the status,
   transcription, turn and speech routes. `audio_live_status` takes the browser's `locale` and returns
   `shows_words`, with which the overlay shows the words while they are spoken; Mistral's mode shows none.
-- Tests use a fake recognizer (`tests/support/realtime_server.py`) and a fake speech server. No real
+- Tests use a fake recognizer (`tests/support/realtime_server.py`), a fake speech server and, outside the
+  tests of the decoding itself, a fake decoder, because CI has no FFmpeg. No real
   server has been tested through the app yet; the evaluation in #258 measured the model alone.
 
 ## Audio operations and live voice

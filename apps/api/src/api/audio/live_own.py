@@ -6,7 +6,7 @@ the 24 kHz float32 PCM the browser plays. Neither contacts Mistral.
 """
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import HTTPException
@@ -24,6 +24,8 @@ _MAX_DECODED_SECONDS = 120
 _PIECE_BYTES = SAMPLE_RATE * 4  # one second of float32
 _CHECK_SECONDS = 30
 _CHUNK_BYTES = 8192  # about what the browser sends at once
+
+Allowed = Callable[[], Awaitable[bool]]
 
 
 async def decode(media: bytes, demuxer: str, sample_format: str) -> bytes:
@@ -61,6 +63,19 @@ async def recognize_recording(webm: bytes, locale: str) -> str:
     return text.strip()
 
 
+async def playable(mp3: bytes) -> bool:
+    """The device check: whether a spoken sample decodes as :class:`OwnSpeech` decodes every sentence."""
+    try:
+        await _browser_pcm(mp3)
+    except (LiveAudioError, TimeoutError, OSError):
+        return False
+    return True
+
+
+async def _browser_pcm(mp3: bytes) -> bytes:
+    return await decode(mp3, "mp3", "f32le")
+
+
 def _parts(text: str, limit: int) -> list[str]:
     """``text`` in pieces of at most ``limit`` characters, cut at spaces where there is one."""
     parts, rest = [], text.strip()
@@ -76,10 +91,12 @@ def _parts(text: str, limit: int) -> list[str]:
 class OwnSpeech:
     """The interface of :class:`api.audio.live_provider.LiveSpeech`, one HTTP request per sentence."""
 
-    def __init__(self, locale: str = "en", voice: str | None = None, pace: str = "normal") -> None:
+    def __init__(
+        self, locale: str = "en", voice: str | None = None, pace: str = "normal", allowed: Allowed | None = None,
+    ) -> None:
         if locale not in {"de", "en"}:
             raise LiveAudioError()
-        self._locale, self._voice, self._pace = locale, voice, pace
+        self._locale, self._voice, self._pace, self._allowed = locale, voice, pace, allowed
         self._texts: list[str] = []
         self._pcm = b""
 
@@ -95,6 +112,9 @@ class OwnSpeech:
         if not self._pcm:
             if not self._texts:
                 return None
+            if self._allowed is not None and not await self._allowed():
+                self._texts.clear()  # the speech ends here; no further text leaves the app
+                return None
             self._pcm = await self._speak(self._texts.pop(0))
         piece, self._pcm = self._pcm[:_PIECE_BYTES], self._pcm[_PIECE_BYTES:]
         return piece
@@ -105,7 +125,7 @@ class OwnSpeech:
                 text, model=audio_env.audio_tts_model, limits=SPEECH_PROBE_LIMITS, locale=self._locale,
                 pace=self._pace, voice=self._voice,
             )
-            return await decode(speech, "mp3", "f32le")
+            return await _browser_pcm(speech)
         except HTTPException as error:
             if error.status_code == 504:
                 raise TimeoutError from None
@@ -118,12 +138,13 @@ class OwnSpeech:
 
 @asynccontextmanager
 async def own_live(
-    kind: str, *, locale: str = "en", voice: str | None = None, pace: str = "normal",
+    kind: str, *, locale: str = "en", voice: str | None = None, pace: str = "normal", allowed: Allowed | None = None,
 ) -> AsyncIterator[TurnTranscription | OwnSpeech]:
+    """A live session; speech asks ``allowed`` before each request to the speech server and ends when it says no."""
     if kind == "transcription":
         async with turn_transcription(get_recognizer(), locale=locale) as session:
             yield session
     elif kind == "speech":
-        yield OwnSpeech(locale, voice, pace)
+        yield OwnSpeech(locale, voice, pace, allowed)
     else:
         raise LiveAudioError()

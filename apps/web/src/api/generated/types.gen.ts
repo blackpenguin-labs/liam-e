@@ -367,7 +367,7 @@ export type AudioSettingsOut = {
      */
     changed_at: string | null;
     dictation: AudioSwitchOut;
-    live: ProbeOut | null;
+    live: LiveProbeOut | null;
     /**
      * Owner Bound
      */
@@ -2189,6 +2189,10 @@ export type LiveCheckOut = {
      * Outcome
      */
     outcome: 'passed' | 'failed';
+    /**
+     * Playable Locales
+     */
+    playable_locales: Array<'de' | 'en'>;
 };
 
 /**
@@ -2255,6 +2259,44 @@ export type LiveEvent = {
      * Title
      */
     title: string;
+};
+
+/**
+ * LiveProbeOut
+ */
+export type LiveProbeOut = {
+    /**
+     * Checked At
+     */
+    checked_at?: string | null;
+    /**
+     * Code
+     */
+    code?: string | null;
+    /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
+    /**
+     * Model
+     */
+    model: string | null;
+    /**
+     * Playable Locales
+     */
+    playable_locales?: Array<'de' | 'en'>;
+    /**
+     * Probed Model
+     */
+    probed_model?: string | null;
+    /**
+     * Resolved Model
+     */
+    resolved_model?: string | null;
+    /**
+     * Status
+     */
+    status: 'not_run' | 'passed' | 'failed' | 'model_changed' | 'server_changed' | 'invalid_model_configuration';
 };
 
 /**

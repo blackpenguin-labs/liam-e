@@ -7,7 +7,8 @@ application limits. A changed model or changed limits make the stored result cou
 Every stored result is validated on read, so a malformed one also counts as not run.
 
 Voice mode needs no check with Mistral. On the owner's own servers it is available only in the app
-languages that both the live transcription check and the speech check passed for.
+languages that both the live transcription check and the speech check passed for, and whose speech
+sample live playback could decode.
 
 The switches and results live in ``audio_settings`` (:mod:`db.accessors.audio_settings`); the
 device check writes the results (:mod:`api.routers.api.v1.audio.device_test.route`) and the owner
@@ -130,6 +131,10 @@ class SpeechProbe(_StoredProbe):
 class LiveProbe(_StoredProbe):
     """The streaming recognizer's check; ``server`` is :func:`api.audio.server.realtime_fingerprint`."""
 
+    # The languages whose spoken sample from the same device check decoded as live playback needs it.
+    # Dictation and read-aloud do not depend on it: the browser plays their MP3 itself.
+    playable_locales: tuple[Literal["de", "en"], ...] = Field(default=(), max_length=2)
+
 
 class UploadLimitCheck(BaseModel):
     """A full upload of the application limit reached the app; stored only when it did."""
@@ -153,6 +158,11 @@ class ProbeOut(BaseModel):
     code: str | None = None
     # The app languages the check passed for; none means it was not run per language.
     locales: tuple[Literal["de", "en"], ...] | None = None
+
+
+class LiveProbeOut(ProbeOut):
+    # The languages whose speech sample live playback could decode.
+    playable_locales: tuple[Literal["de", "en"], ...] = ()
 
 
 class UploadLimitOut(BaseModel):
@@ -233,11 +243,13 @@ def speech_probe(row: AudioSettings) -> tuple[ProbeOut, SpeechProbe | None]:
     return _probe(model, row.tts_probe, SpeechProbe, valid=valid_model(model), server=fingerprint())
 
 
-def live_probe(row: AudioSettings) -> tuple[ProbeOut | None, LiveProbe | None]:
+def live_probe(row: AudioSettings) -> tuple[LiveProbeOut | None, LiveProbe | None]:
     """The streaming recognizer's check; nothing with Mistral or while the recognizer is not configured."""
     if not own_server() or not live_voice_supported():
         return None, None
-    return _probe(realtime_env.audio_realtime_model, row.live_probe, LiveProbe, valid=True, server=realtime_fingerprint())
+    out, passed = _probe(realtime_env.audio_realtime_model, row.live_probe, LiveProbe, valid=True, server=realtime_fingerprint())
+    stored = _stored(row.live_probe, LiveProbe)
+    return LiveProbeOut(**out.model_dump(), playable_locales=stored.playable_locales if stored else ()), passed
 
 
 def upload_limit(row: AudioSettings) -> UploadLimitOut:
@@ -268,7 +280,9 @@ def voice_mode_covers(row: AudioSettings, locale: str) -> bool:
     if not own_server():
         return live_voice_supported()
     live, speech = live_probe(row)[1], speech_probe(row)[1]
-    return live is not None and speech is not None and covers(live, locale) and covers(speech, locale)
+    if live is None or speech is None:
+        return False
+    return covers(live, locale) and covers(speech, locale) and locale in live.playable_locales
 
 
 def voice_mode_ready(row: AudioSettings) -> bool:

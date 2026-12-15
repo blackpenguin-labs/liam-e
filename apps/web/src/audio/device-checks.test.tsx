@@ -184,7 +184,7 @@ test.each(['de', 'en'] as const)('the live recognition of own servers has its ow
   const texts = { de, en }[locale]
   const { deviceTest, checkedLanguages } = texts.audio
   const { languages } = texts.voiceSelection
-  const live = { outcome: 'passed', code: null, model: 'voxtral-realtime-test', elapsed_ms: 900, matches_sample: true, locales: ['de'] }
+  const live = { outcome: 'passed', code: null, model: 'voxtral-realtime-test', elapsed_ms: 900, matches_sample: true, locales: ['de'], playable_locales: ['de'] }
   const result = spyOn(sdk, 'audioDeviceTestInference')
   const run = async (value: object) => {
     cleanup()
@@ -200,6 +200,25 @@ test.each(['de', 'en'] as const)('the live recognition of own servers has its ow
   expect((await screen.findByText(/voxtral-realtime-test/)).textContent).toContain(deviceTest.liveDiffers)
   await run({ ...live, outcome: 'failed', code: 'audio_timeout', matches_sample: null, locales: [] })
   expect((await screen.findByText(deviceTest.liveFailed('audio_timeout'), { exact: false })).textContent).toContain(texts.errors.audio_timeout)
+})
+
+test.each(['de', 'en'] as const)('the check says which speech voice mode cannot play (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { checkedLanguages, deviceTest } = texts.audio
+  const { languages } = texts.voiceSelection
+  const live = { outcome: 'passed', code: null, model: 'voxtral-realtime-test', elapsed_ms: 900, matches_sample: true, locales: ['de', 'en'] }
+  const result = spyOn(sdk, 'audioDeviceTestInference')
+  const run = async (playable: string[]) => {
+    cleanup()
+    result.mockImplementation((async () => ({ data: { ...passed, tts: { ...passed.tts, locales: ['de', 'en'] }, live: { ...live, playable_locales: playable } } })) as never)
+    render(<I18nProvider locale={locale}><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+    fireEvent.click(screen.getByRole('button', { name: deviceTest.inferenceRun }))
+    await screen.findByText(/voxtral-realtime-test/)
+  }
+  await run(['en'])
+  expect(screen.getByText(checkedLanguages.notPlayable(languages.de))).toBeTruthy()
+  await run(['de', 'en'])
+  expect(screen.queryByText(checkedLanguages.notPlayable(languages.de))).toBeNull()
 })
 
 test('a refused model check request shows the server’s reason and unlocks again', async () => {

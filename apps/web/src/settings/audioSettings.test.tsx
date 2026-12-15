@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
-import type { AudioSettingsOut, ProbeOut } from '../api/generated/types.gen'
+import type { AudioSettingsOut, LiveProbeOut, ProbeOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { formatStamp } from '../i18n/format'
@@ -264,7 +264,7 @@ test.each(['de', 'en'] as const)('voice mode on own servers names what its check
   const texts = { de, en }[locale]
   const { languages } = texts.voiceSelection
   const t = texts.audioSettings
-  const live = (over: Partial<ProbeOut>) => probe(LIVE, { probed_model: LIVE, checked_at: CHECKED, ...over })
+  const live = (over: Partial<LiveProbeOut>): LiveProbeOut => ({ ...probe(LIVE, { probed_model: LIVE, checked_at: CHECKED }), playable_locales: ['de', 'en'], ...over })
   const speech = probe(TTS, { status: 'passed', probed_model: TTS, checked_at: CHECKED, locales: ['en'] })
   const shown = async (state: Partial<AudioSettingsOut>) => {
     cleanup()
@@ -284,6 +284,11 @@ test.each(['de', 'en'] as const)('voice mode on own servers names what its check
   const apart = await shown({ live: live({ status: 'passed', locales: ['de'] }) })
   expect(apart.disabled).toBe(true)
   expect(apart.text).toContain(t.liveNoCommonLanguage)
+
+  const unplayable = await shown({ live: live({ status: 'passed', locales: ['en'], playable_locales: [] }) })
+  expect(unplayable.disabled).toBe(true)
+  expect(unplayable.text).toContain(texts.audio.checkedLanguages.notPlayable(languages.en))
+  expect(unplayable.text).not.toContain(t.liveNoCommonLanguage)
 
   const ready = await shown({ voice_mode: { enabled: false, ready: true }, live: live({ status: 'passed', locales: ['en'] }) })
   expect(ready.disabled).toBe(false)

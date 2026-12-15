@@ -3,6 +3,9 @@
 The recognizer runs on loopback (``support.realtime_server``); the speech server is answered by
 respx, which refuses every other outgoing HTTP request. Mistral's realtime API is replaced by a
 failure, so a test that reached it would not pass.
+
+Only the tests of the decoding itself run FFmpeg, through the ``ffmpeg`` fixture, and skip without it.
+Every test has a time limit: the test client waits for a WebSocket message without one.
 """
 
 import asyncio
@@ -10,6 +13,8 @@ from array import array
 import json
 import logging
 from pathlib import Path
+import shutil
+import signal
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -22,9 +27,10 @@ from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocketDisconnect
 
 from api.audio import live_own, live_provider, recording, server, turns
+from api.audio import recognizer as recognizer_module
 from api.audio.live_own import decode, own_live
 from api.audio.live_provider import LiveAudioError
-from api.audio.recognizer import RealtimeRecognizer
+from api.audio.recognizer import RealtimeRecognizer, _unstreamed
 from conftest import build_app
 from env.audio import env as audio_env
 import env.audio_realtime as realtime_settings
@@ -46,8 +52,46 @@ KEY = "test-only-realtime-key"
 SAMPLES = Path(recording.__file__).parent
 SPOKEN = array("h", [12_000] * (640 * 24)).tobytes()
 PAUSE = bytes(800 * 48)
+# Passes the speech provider's checks (an ID3 header, enough bytes) but holds no audio.
+UNDECODABLE = b"ID3" + bytes(2000)
 TRANSCRIPTION, TURN = "/api/v1/audio/live/transcription", "/api/v1/audio/live/turn"
 STATUS, SETTINGS = "/api/v1/audio/live/status", "/api/v1/settings/audio"
+
+
+@pytest.fixture(autouse=True)
+def time_limit():
+    """Fails a test that waits for something that never comes, such as a WebSocket message."""
+    def stop(*_):
+        raise TimeoutError("the test waited too long")
+
+    before = signal.signal(signal.SIGALRM, stop)
+    # Again after a while, in case leaving the test's context managers waits as well.
+    signal.setitimer(signal.ITIMER_REAL, 30, 5)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+@pytest.fixture
+def ffmpeg():
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg is needed to decode the bundled samples")
+
+
+@pytest.fixture
+def decoded(monkeypatch):
+    """Replaces FFmpeg: speech becomes a steady tone of 1.5 seconds, a recording loud samples."""
+    from api.routers.api.v1.audio.device_test import route
+
+    async def fake(media, demuxer, sample_format):
+        if media == UNDECODABLE:
+            raise LiveAudioError()
+        return array("f", [0.25] * 36_000).tobytes() if sample_format == "f32le" else SPOKEN * 2
+
+    monkeypatch.setattr(live_own, "decode", fake)
+    monkeypatch.setattr(route, "check_recording", lambda kind, file: {"status": "accepted", "probe": kind})
 
 
 @pytest.fixture(autouse=True)
@@ -81,8 +125,8 @@ def recognizer(monkeypatch):
     """Starts a fake recognizer and points the settings at it."""
     running = []
 
-    def start(*texts: str, fault: str | None = None) -> RealtimeServer:
-        fake = RealtimeServer(list(texts), fault=fault).__enter__()
+    def start(*texts: str, fault: str | None = None, finals: list[str] | None = None) -> RealtimeServer:
+        fake = RealtimeServer(list(texts), fault=fault, finals=finals).__enter__()
         running.append(fake)
         monkeypatch.setattr(realtime_env, "audio_realtime_base_url", fake.url)
         return fake
@@ -156,6 +200,81 @@ async def test_no_word_moves_between_two_turns_in_a_row(recognizer, loud_is_spee
     assert len(fake.audio) == 2 and all(audio.count(SPOKEN) == 1 for audio in fake.audio)
 
 
+async def test_resumed_speech_is_announced_before_a_slow_recognizer_answers(recognizer, loud_is_speech):
+    """The browser submits 480 ms after ``turn.end`` unless the next ``turn.start`` is there by then."""
+    fake = recognizer("Was steht heute an", "und morgen frueh")
+    async with own_live("transcription", locale="de") as session:
+        fake.handshake_seconds = 0.7  # each turn connects anew
+        await _send(session, SPOKEN, PAUSE, SPOKEN)
+        first = await _until(session, "turn.end")
+        async with asyncio.timeout(0.3):
+            start = await session.receive()
+        assert start["type"] == "turn.start" and start["time_s"] > first[-1]["time_s"]
+        assert len(fake.sessions) == 2  # the check and the first turn: the second is still connecting
+        await _send(session, PAUSE)
+        second = await _until(session, "turn.end")
+    assert _text(first) == " Was steht heute an"
+    assert [event["type"] for event in second] == [*["transcription.text.delta"] * 3, "turn.end"]
+    assert _text(second) == " und morgen frueh"
+
+
+async def test_speech_that_resumes_after_the_turn_end_is_announced_at_once(recognizer, loud_is_speech):
+    fake = recognizer("Was steht heute an", "und morgen")
+    async with own_live("transcription", locale="de") as session:
+        await _send(session, SPOKEN, PAUSE)
+        await _until(session, "turn.end")
+        fake.handshake_seconds = 0.7
+        await _send(session, SPOKEN)
+        async with asyncio.timeout(0.3):
+            assert (await session.receive())["type"] == "turn.start"
+
+
+async def test_a_recognizer_that_becomes_unreachable_still_ends_the_session(recognizer, loud_is_speech):
+    fake = recognizer("Was steht heute an")
+    async with own_live("transcription", locale="de") as session:
+        fake.fault = "refused"
+        await _send(session, SPOKEN, PAUSE)
+        with pytest.raises(LiveAudioError):
+            await session.receive()  # the first turn never looked like one to the browser
+    fake.fault = None
+    async with own_live("transcription", locale="de") as session:
+        await _send(session, SPOKEN, PAUSE)
+        await _until(session, "turn.end")
+        fake.fault = "refused"
+        await _send(session, SPOKEN, PAUSE)
+        assert (await session.receive())["type"] == "turn.start"
+        with pytest.raises(LiveAudioError):
+            await session.receive()
+
+
+async def test_the_final_text_adds_the_words_that_were_not_streamed(recognizer, loud_is_speech):
+    recognizer("was steht heute an", finals=["Was steht heute an?"])
+    async with own_live("transcription", locale="de") as session:
+        await _send(session, SPOKEN, PAUSE)
+        assert _text(await _until(session, "turn.end")) == " was steht heute an?"
+
+
+@pytest.mark.parametrize(("streamed", "final", "rest"), [
+    ("", "Was steht an", "Was steht an"),
+    (" Was steht", " Was steht heute an", " heute an"),
+    (" Was steht", "Was steht heute an", " heute an"),
+    ("was steht", " Was  steht heute an?", " heute an?"),
+    ("Was steht ", "was steht heute an", "heute an"),
+    ("Was steht heu", " was steht heute an", "te an"),  # a word streamed in part
+    ("Guten Morgen.", " guten Morgen. Was steht an", " Was steht an"),
+    ("Guten Morgen", " guten Morgen. Was steht an", ". Was steht an"),
+    ("Die Email kam", " die E-Mail kam gestern", " gestern"),
+    (" Eine gelbe Ende", "Eine gelbe Ente schwimmt im Teich", " schwimmt im Teich"),  # a corrected word
+    (" Wir treffen uns um neun", "Wir treffen uns um 9 Uhr", " Uhr"),
+    (" Was steht an", "was steht an", ""),
+    (" Was steht heute an.", "was steht heute an?", ""),
+    (" Was steht heute an", "Was steht", ""),
+    (" Was steht heute an", "", ""),
+])
+def test_a_differing_final_text_neither_loses_nor_repeats_words(streamed, final, rest):
+    assert _unstreamed(streamed, final) == rest
+
+
 async def test_the_end_of_the_input_finishes_an_open_turn(recognizer, loud_is_speech):
     recognizer("Eine gelbe Ente")
     async with own_live("transcription", locale="de") as session:
@@ -195,6 +314,53 @@ async def test_a_recognizer_that_never_completes_a_turn_times_out(recognizer, lo
         async with own_live("transcription", locale="de") as session:
             await _send(session, SPOKEN, PAUSE)
             await _until(session, "turn.end")
+
+
+@pytest.mark.parametrize(("stuck", "limit"), [("append", "_WRITE_SECONDS"), ("finish", "_LAST_TEXT_SECONDS")])
+async def test_a_recognizer_that_stops_reading_ends_the_session(loud_is_speech, monkeypatch, stuck, limit):
+    from contextlib import asynccontextmanager
+
+    class Turn:
+        async def append(self, audio):
+            await self._write("append")
+
+        async def finish(self):
+            await self._write("finish")
+
+        async def _write(self, step):
+            if step == stuck:
+                await asyncio.Event().wait()
+
+        async def texts(self):
+            await asyncio.Event().wait()
+            yield ""
+
+    class Stuck:
+        @asynccontextmanager
+        async def turn(self, locale):
+            yield Turn()
+
+    monkeypatch.setattr(turns, limit, 0.1)
+    async with turns.turn_transcription(Stuck(), locale="de") as session:
+        await _send(session, SPOKEN, PAUSE)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(5) as outer:
+                while True:
+                    await session.receive()
+        assert not outer.expired()
+
+
+async def test_a_connection_whose_server_stopped_reading_closes_within_its_limit(recognizer, monkeypatch):
+    monkeypatch.setattr(recognizer_module, "_CLOSE_SECONDS", 0.1)
+    recognizer("Eine gelbe Ente", fault="stops_reading")
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with RealtimeRecognizer().turn("de") as turn:
+            async with asyncio.timeout(1):
+                while True:  # until the buffers of both ends are full
+                    await turn.append(bytes(24_000))
+                    await asyncio.sleep(0)
+    assert time.monotonic() - started < 10
 
 
 async def test_a_server_that_refuses_or_is_not_there_fails_before_listening(recognizer, monkeypatch):
@@ -308,7 +474,7 @@ async def _speak(session, text: str) -> bytes:
     return pcm
 
 
-async def test_speech_comes_from_the_own_server_as_browser_pcm():
+async def test_speech_comes_from_the_own_server_as_browser_pcm(ffmpeg):
     mp3 = (SAMPLES / "device-sample.mp3").read_bytes()
     with respx.mock() as router:
         route = router.post(SPEECH_BASE + "/audio/speech").mock(return_value=httpx.Response(200, content=mp3))
@@ -322,7 +488,7 @@ async def test_speech_comes_from_the_own_server_as_browser_pcm():
         for text in ("Guten Morgen.", "Es ist neun Uhr.")]
 
 
-async def test_a_long_sentence_is_split_at_spaces_within_the_request_limit():
+async def test_a_long_sentence_is_split_at_spaces_within_the_request_limit(decoded):
     text = " ".join(["Beispielwort"] * 60) + "."
     with respx.mock() as router:
         route = router.post(SPEECH_BASE + "/audio/speech").mock(
@@ -338,10 +504,10 @@ async def test_a_long_sentence_is_split_at_spaces_within_the_request_limit():
 @pytest.mark.parametrize(("answer", "error"), [
     (httpx.Response(500, text=MARKER), LiveAudioError),
     (httpx.Response(504), TimeoutError),
-    (httpx.Response(200, content=b"ID3" + bytes(2000)), LiveAudioError),
+    (httpx.Response(200, content=UNDECODABLE), LiveAudioError),
     (httpx.Response(200, content=MARKER.encode()), LiveAudioError),
 ])
-async def test_a_failing_speech_server_ends_with_a_fixed_error(answer, error, caplog):
+async def test_a_failing_speech_server_ends_with_a_fixed_error(answer, error, decoded, caplog):
     caplog.set_level(logging.DEBUG)
     with respx.mock() as router:
         router.post(SPEECH_BASE + "/audio/speech").mock(return_value=answer)
@@ -351,7 +517,21 @@ async def test_a_failing_speech_server_ends_with_a_fixed_error(answer, error, ca
     assert MARKER not in caplog.text and "Guten Morgen" not in caplog.text
 
 
-async def test_decoding_stops_at_the_duration_limit(monkeypatch):
+async def test_decoding_refuses_media_without_audio(ffmpeg):
+    with pytest.raises(LiveAudioError):
+        await decode(UNDECODABLE, "mp3", "f32le")
+
+
+async def test_the_bundled_recordings_pass_decoding_and_pause_detection(ffmpeg, recognizer):
+    """The device check's samples with the real decoder and the real detector; only the text is scripted."""
+    texts = {"de": "Eine gelbe Ente", "en": "A yellow duck"}
+    fake = recognizer(*texts.values())
+    for locale, name in (("de", "device-sample.webm"), ("en", "device-sample-en.webm")):
+        assert await live_own.recognize_recording((SAMPLES / name).read_bytes(), locale) == texts[locale]
+    assert len(fake.audio) == 2 and all(len(audio) > 48_000 for audio in fake.audio)
+
+
+async def test_decoding_stops_at_the_duration_limit(ffmpeg, monkeypatch):
     monkeypatch.setattr(live_own, "_MAX_DECODED_SECONDS", 0.5)
     with pytest.raises(LiveAudioError):
         await decode((SAMPLES / "device-sample.mp3").read_bytes(), "mp3", "f32le")
@@ -362,7 +542,7 @@ async def test_decoding_stops_at_the_duration_limit(monkeypatch):
 
 def _live_probe(*locales: str, **values) -> dict:
     return {"model": MODEL, "checked_at": CHECKED_AT, "outcome": "passed", "code": None,
-            "server": server.realtime_fingerprint(), "locales": list(locales), **values}
+            "server": server.realtime_fingerprint(), "locales": list(locales), "playable_locales": ["de", "en"], **values}
 
 
 def _checked(store, *live: str, speech: tuple[str, ...] = ("de", "en"), on: bool = True) -> None:
@@ -404,6 +584,11 @@ def test_voice_mode_is_offered_only_in_the_languages_both_checks_passed_for(app,
         _checked(audio_store, "de", "en", speech=("en",))
         assert _status(client, "de") == {"available": False}
         assert _status(client, "en") == {"available": True, "shows_words": True}
+        # And live playback must be able to decode the speech.
+        _checked(audio_store, "de", "en")
+        audio_store.put(live_probe=_live_probe("de", "en", playable_locales=["de"]))
+        assert _status(client, "de") == {"available": True, "shows_words": True}
+        assert _status(client, "en") == {"available": False}
 
 
 @pytest.mark.parametrize("change", [
@@ -412,6 +597,7 @@ def test_voice_mode_is_offered_only_in_the_languages_both_checks_passed_for(app,
     pytest.param({"live_probe": {"outcome": "failed", "code": "transcript_mismatch", "locales": []}}, id="failed"),
     pytest.param({"live_probe": {"model": "another-model"}}, id="other-model"),
     pytest.param({"live_probe": {"server": "openai_compatible:" + "0" * 64}}, id="other-server"),
+    pytest.param({"live_probe": {"playable_locales": []}}, id="speech-not-playable"),
     pytest.param({"tts_probe": None}, id="speech-not-run"),
 ])
 def test_voice_mode_stays_off_without_a_passed_check(app, audio_store, change):
@@ -437,7 +623,7 @@ def test_the_settings_say_what_voice_mode_is_missing(app, audio_store, monkeypat
         audio_store.put(live_probe=_live_probe(outcome="failed", code="transcript_mismatch"))
         assert client.get(SETTINGS, headers=HEADERS).json()["live"] | {"checked_at": None} == {
             "status": "failed", "model": MODEL, "probed_model": MODEL, "resolved_model": None, "checked_at": None,
-            "code": "transcript_mismatch", "locales": []}
+            "code": "transcript_mismatch", "locales": [], "playable_locales": ["de", "en"]}
         _checked(audio_store, "de", on=False)
         body = client.get(SETTINGS, headers=HEADERS).json()
         assert body["voice_mode"]["ready"] is True and body["live"]["locales"] == ["de"]
@@ -465,8 +651,9 @@ async def test_turning_voice_mode_on_needs_the_settings_and_the_check(audio_stor
     (("A yellow duck swims in the pond.", "A yellow duck swims in the pond."), ["en"], None),
     (("Etwas ganz anderes hier.", "Something else entirely here."), [], "transcript_mismatch"),
 ])
-def test_the_device_check_runs_both_samples_through_a_live_session(app, audio_store, recognizer, texts, locales, code):
-    """Real decoding and real pause detection; only the recognized text is scripted."""
+def test_the_device_check_runs_both_samples_through_a_live_session(
+    app, audio_store, recognizer, decoded, loud_is_speech, texts, locales, code,
+):
     fake = recognizer(*texts)
     mp3 = (SAMPLES / "device-sample.mp3").read_bytes()
     with TestClient(app) as client, respx.mock() as router:
@@ -480,14 +667,38 @@ def test_the_device_check_runs_both_samples_through_a_live_session(app, audio_st
     stored = audio_store.row.live_probe
     assert (stored["outcome"], stored["code"], stored["locales"]) == ("passed" if locales else "failed", code, locales)
     assert stored["model"] == MODEL and "127.0.0.1" not in json.dumps(stored)
+    assert body["live"]["playable_locales"] == stored["playable_locales"] == ["de", "en"]
 
 
-def test_a_device_check_with_a_dead_recognizer_reports_only_a_code(app, audio_store):
+def test_speech_that_live_playback_cannot_decode_keeps_only_voice_mode_off(
+    app, audio_store, recognizer, decoded, loud_is_speech,
+):
+    recognizer("Eine gelbe Ente schwimmt im Teich.", "A yellow duck swims in the pond.")
+    mp3 = (SAMPLES / "device-sample.mp3").read_bytes()
+    with TestClient(app) as client, respx.mock() as router:
+        # The German voice returns something MP3-shaped without audio.
+        router.post(SPEECH_BASE + "/audio/speech").mock(
+            side_effect=[httpx.Response(200, content=UNDECODABLE), httpx.Response(200, content=mp3)])
+        router.post(SPEECH_BASE + "/audio/transcriptions").mock(return_value=httpx.Response(200, json={"text": "x"}))
+        body = client.post("/api/v1/audio/device-test/inference", headers=HEADERS).json()
+        # Read-aloud keeps its rule: the browser plays that MP3 itself.
+        assert (body["tts"]["outcome"], body["tts"]["locales"]) == ("passed", ["de", "en"])
+        assert (body["live"]["locales"], body["live"]["playable_locales"]) == (["de", "en"], ["en"])
+        settings = client.get(SETTINGS, headers=HEADERS).json()
+        assert settings["read_aloud"]["ready"] is True and settings["tts"]["locales"] == ["de", "en"]
+        assert settings["live"]["playable_locales"] == ["en"]
+        audio_store.put(voice_mode=True)
+        assert _status(client, "de") == {"available": False}
+        assert _status(client, "en") == {"available": True, "shows_words": True}
+
+
+def test_a_device_check_with_a_dead_recognizer_reports_only_a_code(app, audio_store, decoded):
     with TestClient(app) as client, respx.mock() as router:
         router.post(url__startswith=SPEECH_BASE).mock(return_value=httpx.Response(500))
         body = client.post("/api/v1/audio/device-test/inference", headers=HEADERS).json()
     assert body["live"] | {"elapsed_ms": 0} == {
-        "outcome": "failed", "code": "audio_unavailable", "model": MODEL, "elapsed_ms": 0, "matches_sample": None, "locales": []}
+        "outcome": "failed", "code": "audio_unavailable", "model": MODEL, "elapsed_ms": 0, "matches_sample": None, "locales": [],
+        "playable_locales": []}
     assert audio_store.row.live_probe["outcome"] == "failed"
 
 
@@ -545,10 +756,19 @@ def chat(app, monkeypatch):
 
 
 @pytest.fixture
-def speech_server():
+def speech_server(decoded):
     with respx.mock(assert_all_called=False) as router:
         yield router.post(SPEECH_BASE + "/audio/speech").mock(
             return_value=httpx.Response(200, content=(SAMPLES / "device-sample.mp3").read_bytes()))
+
+
+def _events(ws, last: str) -> list[dict]:
+    """The turn's events up to ``last``; failed speech or an early end fails at once."""
+    events = [ws.receive_json()]
+    while events[-1]["event"] != last:
+        assert events[-1]["event"] not in ("error", "voice_audio_error", "voice_audio_end"), events[-1]
+        events.append(ws.receive_json())
+    return events
 
 
 def _ask(client, text: str):
@@ -556,14 +776,16 @@ def _ask(client, text: str):
     return socket, {"conversation_id": "c", "text": text, "voice_response": True, "locale": "de"}
 
 
-async def test_a_complete_turn_from_spoken_words_to_spoken_sentences(app, audio_store, recognizer, chat, speech_server, caplog):
+def test_a_complete_turn_from_spoken_words_to_spoken_sentences(
+    app, audio_store, recognizer, loud_is_speech, chat, speech_server, caplog,
+):
     from api.routers.api.v1.audio.live import transcription
 
     caplog.set_level(logging.DEBUG)
     question = "Was steht heute an"
     fake = recognizer(question)
     _checked(audio_store, "de")
-    pcm = await decode((SAMPLES / "device-sample.webm").read_bytes(), "matroska", "s16le") + bytes(48_000)
+    pcm = SPOKEN + PAUSE
     with TestClient(app) as client:
         with client.websocket_connect(TRANSCRIPTION + "?locale=de", headers=HEADERS) as ws:
             for offset in range(0, len(pcm), 8192):
@@ -577,16 +799,13 @@ async def test_a_complete_turn_from_spoken_words_to_spoken_sentences(app, audio_
         socket, request = _ask(client, _text(heard).strip())
         with socket as ws:
             ws.send_json(request)
-            events = [ws.receive_json()]
-            while events[-1]["event"] != "voice_audio_end":
-                events.append(ws.receive_json())
+            events = _events(ws, "voice_audio_end")
             _acknowledge(ws)
     assert chat.asked == [question]
     assert len(fake.audio) == 1
     spoken = [json.loads(call.request.content)["input"].strip() for call in speech_server.calls]
     assert spoken == ["Du hast zwei Termine.", "Der erste ist um neun."]
     assert sum(event["event"] == "voice_audio" for event in events) > 2
-    assert not any(event["event"] == "voice_audio_error" for event in events)
     for private in (question, "zwei Termine", KEY, fake.url, "audio.example.test", MODEL):
         assert private not in caplog.text
 
@@ -600,16 +819,14 @@ def test_interrupting_a_reply_stops_the_chat_and_the_speech(app, audio_store, re
         socket, request = _ask(client, "Was steht an")
         with socket as ws:
             ws.send_json(request)
-            while ws.receive_json()["event"] != "voice_audio":
-                pass
+            _events(ws, "voice_audio")
             _hang_up(ws, lambda: chat.closed)
         sent = len(speech_server.calls)
         chat.hold = False
         socket, request = _ask(client, "Und morgen")
         with socket as ws:
             ws.send_json(request)
-            while ws.receive_json()["event"] != "voice_audio_end":
-                pass
+            _events(ws, "voice_audio_end")
             _acknowledge(ws)
     assert sent <= 2 and len(speech_server.calls) == sent + 2
     assert chat.asked == ["Was steht an", "Und morgen"]
@@ -623,14 +840,40 @@ def test_turning_voice_mode_off_ends_a_running_reply(app, audio_store, recognize
         socket, request = _ask(client, "Was steht an")
         with socket as ws:
             ws.send_json(request)
-            while ws.receive_json()["event"] != "voice_audio":
-                pass
+            _events(ws, "voice_audio")
             audio_store.put(voice_mode=False)
             event = ws.receive_json()
             while event["event"] == "voice_audio":
                 event = ws.receive_json()
             assert (event["event"], event["code"]) == ("error", "context_revoked")
         _wait(lambda: chat.closed)
+
+
+def test_turning_voice_mode_off_stops_reading_a_saved_reply_aloud(app, audio_store, decoded, monkeypatch):
+    """``audio_live_speech`` sends a saved reply in pieces; none follows once voice mode is off."""
+    from api.routers.api.v1.audio.live import speech
+
+    _checked(audio_store, "de")
+    monkeypatch.setattr(speech, "_visible_reply", AsyncMock(return_value=" ".join(["Beispielwort"] * 120)))
+    body = {"conversation_id": "c", "message_id": "m", "locale": "de"}
+    sent, turn_off = [], True
+
+    def answer(request):
+        sent.append(json.loads(request.content)["input"])
+        if turn_off:
+            audio_store.put(voice_mode=False)
+        return httpx.Response(200, content=(SAMPLES / "device-sample.mp3").read_bytes())
+
+    with TestClient(app) as client, respx.mock() as router:
+        router.post(SPEECH_BASE + "/audio/speech").mock(side_effect=answer)
+        stopped = client.post("/api/v1/audio/live/speech", json=body, headers=HEADERS)
+        assert stopped.status_code == 200 and len(stopped.content) == 36_000 * 4  # the piece already requested
+        assert len(sent) == 1
+        turn_off = False
+        audio_store.put(voice_mode=True)
+        whole = client.post("/api/v1/audio/live/speech", json=body, headers=HEADERS)
+    pieces = len(sent) - 1
+    assert pieces > 2 and len(whole.content) == pieces * 36_000 * 4
 
 
 def test_turning_voice_mode_off_ends_a_running_transcription(app, audio_store, recognizer, loud_is_speech, monkeypatch):

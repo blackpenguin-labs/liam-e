@@ -645,6 +645,7 @@ export const de = {
       passed: (languages: string) => `Bestanden: ${languages}.`,
       sttFailed: (languages: string) => `Nicht bestanden: ${languages}.`,
       ttsFailed: (languages: string) => `Nicht bestanden oder keine Stimme eingestellt: ${languages}.`,
+      notPlayable: (languages: string) => `Der Sprachmodus kann die Sprachausgabe nicht abspielen: ${languages}.`,
     },
     deviceTest: {
       title: 'Audio-Geräteprobe',

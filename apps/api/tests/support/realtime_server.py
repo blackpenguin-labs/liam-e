@@ -4,13 +4,17 @@ It runs on loopback in its own threads and recognizes nothing: each connection t
 answers with the next text in ``turns``. Like the real server it holds the last word back and moves
 it to the next item at a plain commit; only ``"final": true`` releases it, sends ``completed`` and
 closes the connection.
+
+``finals`` replaces the text of ``completed`` per turn; the held-back word then comes only there.
+``handshake_seconds`` and ``fault`` may change while the server runs and count for later connections.
 """
 
 import base64
 import json
 import logging
 from socket import SHUT_RDWR
-from threading import Thread
+from threading import Event, Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from websockets.exceptions import ConnectionClosed
@@ -22,8 +26,13 @@ MARKER = "synthetic-server-detail"
 
 
 class RealtimeServer:
-    def __init__(self, turns: list[str] | None = None, *, fault: str | None = None) -> None:
+    def __init__(
+        self, turns: list[str] | None = None, *, fault: str | None = None, finals: list[str] | None = None,
+    ) -> None:
         self.turns = list(turns or [])
+        self.finals = finals
+        self.handshake_seconds = 0.0
+        self._stopped = Event()
         self.fault = fault
         self.queries: list[dict] = []
         self.headers: list[dict[str, str]] = []
@@ -41,6 +50,7 @@ class RealtimeServer:
         return self
 
     def __exit__(self, *_):
+        self._stopped.set()
         self._server.shutdown()
 
     def _handle(self, socket) -> None:
@@ -59,6 +69,7 @@ class RealtimeServer:
             send("error", error={"type": "invalid_request_error", "message": MARKER})
             return
         session = {"object": "realtime.transcription_session", "audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}}
+        time.sleep(self.handshake_seconds)
         send("session.created", session=session)
         index, held = None, ""
         for raw in socket:
@@ -76,6 +87,10 @@ class RealtimeServer:
                         send("error", error={"type": "server_error", "message": MARKER})
                     elif self.fault == "dropped":
                         socket.socket.shutdown(SHUT_RDWR)  # no closing handshake
+                        return
+                    elif self.fault == "stops_reading":
+                        self._stopped.wait(60)
+                        socket.socket.shutdown(SHUT_RDWR)
                         return
                     elif self.fault == "not_json":
                         socket.send(MARKER + " {")
@@ -100,6 +115,8 @@ class RealtimeServer:
                     continue
                 if self.fault == "silent_end":
                     continue
-                send(DELTA, item_id="item", delta=" " + held)
-                send(COMPLETED, item_id="item", transcript=" " + self.turns[index])
+                if self.finals is None:
+                    send(DELTA, item_id="item", delta=" " + held)
+                final = " " + self.turns[index] if self.finals is None else self.finals[index]
+                send(COMPLETED, item_id="item", transcript=final)
                 return

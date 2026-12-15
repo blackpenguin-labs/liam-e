@@ -655,6 +655,7 @@ export const en = {
       passed: languages => `Passed: ${languages}.`,
       sttFailed: languages => `Not passed: ${languages}.`,
       ttsFailed: languages => `Not passed or no voice configured: ${languages}.`,
+      notPlayable: languages => `Voice mode can’t play the speech output: ${languages}.`,
     },
     deviceTest: {
       title: 'Audio device check',

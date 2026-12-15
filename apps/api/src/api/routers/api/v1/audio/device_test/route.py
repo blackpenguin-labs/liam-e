@@ -6,7 +6,7 @@ is no expiry. Recording and playback never call an audio model. Only the model p
 the bundled synthetic recording to speech recognition and the fixed sample sentence to speech
 synthesis with the app's own inference credential, exactly as the regular routes would. With a
 configured streaming recognizer (:mod:`env.audio_realtime`) the recordings also run through a live
-session as in voice mode, pause detection included.
+session as in voice mode, pause detection included, and the spoken samples are decoded as for live playback.
 
 The results are stored in ``audio_settings`` and decide whether dictation, read-aloud and voice mode
 on own servers can be turned on (:mod:`api.audio.capabilities`). The probe stores per capability the configured model,
@@ -45,7 +45,7 @@ from api.audio.capabilities import (
 )
 from api.audio.containers import MAX_BYTES, check_recording
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.live_own import recognize_recording
+from api.audio.live_own import playable, recognize_recording
 from api.audio.live_provider import LiveAudioError
 from api.audio.provider import AudioProvider, get_audio_provider
 from api.audio import server
@@ -108,6 +108,8 @@ class LiveCheckOut(InferenceCheckOut):
     matches_sample: bool | None = None
     # The languages whose sample was recognized in a live session.
     locales: list[Locale]
+    # The languages whose speech sample live playback could decode.
+    playable_locales: list[Locale]
 
 
 class DeviceInferenceOut(BaseModel):
@@ -196,38 +198,44 @@ async def _check_transcription(provider: AudioProvider) -> TranscriptionCheckOut
     )
 
 
-async def _speak_sample(provider: AudioProvider, model: str, locale: Locale) -> SpeechCheckOut:
+async def _speak_sample(provider: AudioProvider, model: str, locale: Locale) -> tuple[SpeechCheckOut, bytes]:
     text = _SAMPLE_TEXT if locale == "de" else SAMPLES["en"]
     started = time.monotonic()
     try:
         audio = await provider.synthesize(text, model=model, limits=SPEECH_PROBE_LIMITS, locale=locale)
     except HTTPException as exc:
-        return SpeechCheckOut(outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started))
-    return SpeechCheckOut(outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), audio_bytes=len(audio))
+        return SpeechCheckOut(outcome="failed", code=_refusal_code(exc), model=model, elapsed_ms=_elapsed_ms(started)), b""
+    return SpeechCheckOut(outcome="passed", model=model, elapsed_ms=_elapsed_ms(started), audio_bytes=len(audio)), audio
 
 
-async def _check_speech(provider: AudioProvider) -> SpeechCheckOut:
+async def _check_speech(provider: AudioProvider) -> tuple[SpeechCheckOut, list[Locale]]:
+    """The speech check, and the languages live playback could decode, which counts for voice mode only."""
     model = env.audio_tts_model
     if not _valid_model(model):
-        return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0)
+        return SpeechCheckOut(outcome="failed", code="invalid_model_configuration", model=None, elapsed_ms=0), []
     if not _own_server():
-        return await _speak_sample(provider, model, "de")
+        return (await _speak_sample(provider, model, "de"))[0], []
     # Each configured language is checked with its own voice (#298); a server may have voices for
     # one language only (Kokoro has no German one).
     voices = server.default_voices()
     locales: list[Locale] = [locale for locale in ("de", "en") if voices[locale]] or ["de"]
-    checks = {locale: await _speak_sample(provider, model, locale) for locale in locales}
+    samples = {locale: await _speak_sample(provider, model, locale) for locale in locales}
+    checks = {locale: check for locale, (check, _) in samples.items()}
     spoken: list[Locale] = [locale for locale, check in checks.items() if check.outcome == "passed"]
     first = checks[spoken[0]] if spoken else next(iter(checks.values()))
     return SpeechCheckOut(
         outcome="passed" if spoken else "failed", code=None if spoken else first.code, model=model,
         elapsed_ms=sum(check.elapsed_ms for check in checks.values()), audio_bytes=first.audio_bytes,
         locales=spoken,
-    )
+    ), [locale for locale in spoken if _checks_live() and await playable(samples[locale][1])]
 
 
-async def _check_live() -> LiveCheckOut | None:
-    if not _own_server() or not server.live_voice_supported():
+def _checks_live() -> bool:
+    return _own_server() and server.live_voice_supported()
+
+
+async def _check_live(playable_locales: list[Locale]) -> LiveCheckOut | None:
+    if not _checks_live():
         return None
     started = time.monotonic()
     heard: dict[Locale, bool] = {}
@@ -249,7 +257,7 @@ async def _check_live() -> LiveCheckOut | None:
     return LiveCheckOut(
         outcome="passed" if heard else "failed", code=None if heard else codes[0],
         model=realtime_env.audio_realtime_model, elapsed_ms=_elapsed_ms(started),
-        matches_sample=bool(matched) if heard else None, locales=matched,
+        matches_sample=bool(matched) if heard else None, locales=matched, playable_locales=playable_locales,
     )
 
 
@@ -295,7 +303,7 @@ def _live_probe(check: LiveCheckOut, checked_at: datetime) -> LiveProbe:
     return LiveProbe(
         model=check.model, checked_at=checked_at, outcome="passed" if passed else "failed",
         code=None if passed else check.code or "transcript_mismatch", server=server.realtime_fingerprint(),
-        locales=tuple(check.locales),
+        locales=tuple(check.locales), playable_locales=tuple(check.playable_locales),
     )
 
 
@@ -381,8 +389,8 @@ async def inference(
             # One after the other, so each duration measures one provider call. A failure of one
             # capability is reported and never stops the other.
             stt = await _check_transcription(provider)
-            tts = await _check_speech(provider)
-            live = await _check_live()
+            tts, playable_locales = await _check_speech(provider)
+            live = await _check_live(playable_locales)
     except (SQLAlchemyError, OSError):
         raise audio_error("audio_unavailable") from None
     checked_at = datetime.now(timezone.utc)

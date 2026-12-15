@@ -52,10 +52,15 @@ async def synthesize(request: Request) -> StreamingResponse:
     except ValueError:
         raise audio_error("audio_text_too_long") from None
 
+    async def allowed() -> bool:
+        # An own server gets the reply piece by piece, so turning voice mode off stops the rest.
+        return await live_voice_allowed(request)
+
     async def frames() -> AsyncIterator[bytes]:
         total = 0
         try:
-            live = own_live('speech', locale=locale, pace=pace) if own else mistral_live('speech', locale=locale)
+            live = (own_live('speech', locale=locale, pace=pace, allowed=allowed) if own
+                    else mistral_live('speech', locale=locale))
             async with asyncio.timeout(60), live as session:
                 await session.append(text)
                 await session.finish()

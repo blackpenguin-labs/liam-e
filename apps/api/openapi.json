@@ -571,7 +571,7 @@
           "live": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ProbeOut"
+                "$ref": "#/components/schemas/LiveProbeOut"
               },
               {
                 "type": "null"
@@ -3967,13 +3967,25 @@
             ],
             "title": "Outcome",
             "type": "string"
+          },
+          "playable_locales": {
+            "items": {
+              "enum": [
+                "de",
+                "en"
+              ],
+              "type": "string"
+            },
+            "title": "Playable Locales",
+            "type": "array"
           }
         },
         "required": [
           "outcome",
           "model",
           "elapsed_ms",
-          "locales"
+          "locales",
+          "playable_locales"
         ],
         "title": "LiveCheckOut",
         "type": "object"
@@ -4129,6 +4141,114 @@
           "title"
         ],
         "title": "LiveEvent",
+        "type": "object"
+      },
+      "LiveProbeOut": {
+        "properties": {
+          "checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "locales": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locales"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "playable_locales": {
+            "default": [],
+            "items": {
+              "enum": [
+                "de",
+                "en"
+              ],
+              "type": "string"
+            },
+            "title": "Playable Locales",
+            "type": "array"
+          },
+          "probed_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probed Model"
+          },
+          "resolved_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Model"
+          },
+          "status": {
+            "enum": [
+              "not_run",
+              "passed",
+              "failed",
+              "model_changed",
+              "server_changed",
+              "invalid_model_configuration"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "model"
+        ],
+        "title": "LiveProbeOut",
         "type": "object"
       },
       "LiveStatus": {

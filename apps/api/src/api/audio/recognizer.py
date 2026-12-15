@@ -16,6 +16,7 @@ import base64
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from itertools import accumulate
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -31,6 +32,7 @@ from env.audio_realtime import env as realtime_env
 
 MAX_TURN_CHARACTERS = 8000  # the browser's bound for one voice turn
 _CONNECT_SECONDS = 10
+_CLOSE_SECONDS = 3
 _DELTA = "conversation.item.input_audio_transcription.delta"
 _COMPLETED = "conversation.item.input_audio_transcription.completed"
 
@@ -60,11 +62,64 @@ class _Connect(connect):
         return exc
 
 
+async def _close(socket: Any) -> None:
+    """Close within a bound: the library's own limit starts only once the server has read everything sent."""
+    try:
+        async with asyncio.timeout(_CLOSE_SECONDS + 1):
+            await socket.close()
+    except Exception:
+        pass  # the turn's own result counts
+    finally:
+        socket.transport.abort()  # does nothing to a closed connection
+
+
 def _url() -> str:
     parts = urlsplit(server.realtime_base_url())
     query = urlencode({"intent": "transcription", "model": realtime_env.audio_realtime_model})
     scheme = "wss" if parts.scheme == "https" else "ws"
     return urlunsplit((scheme, parts.netloc, parts.path.rstrip("/") + "/realtime", query, ""))
+
+
+def _letters(text: str) -> str:
+    return "".join(char for char in text.casefold() if char.isalnum())
+
+
+def _spoken_letters(streamed: str, final: str) -> int:
+    """How many letters of ``final`` the words of ``streamed`` already cover, though some differ."""
+    heard = [letters for word in streamed.split() if (letters := _letters(word))]
+    words = [letters for word in final.split() if (letters := _letters(word))]
+    # Edit distance over whole words: ``row[n]`` changes turn the streamed words into the first n of ``final``.
+    row = list(range(len(words) + 1))
+    for count, word in enumerate(heard, 1):
+        above, row = row, [count]
+        for n, other in enumerate(words, 1):
+            row.append(min(above[n] + 1, row[n - 1] + 1, above[n - 1] + (word != other)))
+    # Several beginnings can fit equally well; the one about as long as the streamed text counts.
+    ends = [0, *accumulate(map(len, words))]
+    spoken = sum(map(len, heard))
+    best = min(range(len(ends)), key=lambda n: (row[n], abs(ends[n] - spoken)))
+    if best and heard and words[best - 1].startswith(heard[-1]):
+        return ends[best - 1] + len(heard[-1])  # the last word may have been streamed in part
+    return ends[best]
+
+
+def _unstreamed(streamed: str, final: str) -> str:
+    """What ``final`` adds to ``streamed``, also when both differ in spaces, capitals, punctuation or a word."""
+    if final.startswith(streamed):
+        return final[len(streamed):]
+    heard = _letters(streamed)
+    missing = len(heard) if _letters(final).startswith(heard) else _spoken_letters(streamed, final)
+    cut = 0
+    while missing > 0 and cut < len(final):
+        missing -= len(_letters(final[cut]))
+        cut += 1
+    rest = final[cut:]
+    start = next((index for index, char in enumerate(rest) if char.isalnum()), len(rest))
+    gap, words = rest[:start], rest[start:]
+    if streamed and not streamed[-1].isalnum():
+        # The streamed text already ends with its own punctuation or space.
+        gap = " " if words and not streamed[-1].isspace() and any(map(str.isspace, gap)) else ""
+    return gap + words
 
 
 class _RealtimeTurn:
@@ -109,11 +164,11 @@ class _RealtimeTurn:
                 continue  # OpenAI-style servers report more than the text, such as the committed item
             completed = event["type"] == _COMPLETED
             text = event.get("transcript" if completed else "delta")
-            if not isinstance(text, str) or (completed and not self._finished):
+            if not isinstance(text, str) or len(text) > MAX_TURN_CHARACTERS or (completed and not self._finished):
                 raise LiveAudioError()
             if completed:
                 # The whole text once more; a server that sent no deltas delivers it only here.
-                text = text[len(seen):] if text.startswith(seen) else ""
+                text = _unstreamed(seen, text)
             seen += text
             if len(seen) > MAX_TURN_CHARACTERS:
                 raise LiveAudioError()
@@ -131,14 +186,17 @@ class RealtimeRecognizer:
             key = await realtime_settings.api_key()
             if key:
                 headers["Authorization"] = f"Bearer {_checked_key(key)}"
-            async with _Connect(
+            socket = await _Connect(
                 url, additional_headers=headers, compression=None, proxy=None if is_loopback(url) else True,
-                max_size=128_000, open_timeout=_CONNECT_SECONDS, close_timeout=3, logger=_SILENT,
-            ) as socket:
+                max_size=128_000, open_timeout=_CONNECT_SECONDS, close_timeout=_CLOSE_SECONDS, logger=_SILENT,
+            )
+            try:
                 turn = _RealtimeTurn(socket)
                 async with asyncio.timeout(_CONNECT_SECONDS):
                     await turn.start(locale)
                 yield turn
+            finally:
+                await _close(socket)
         except (LiveAudioError, TimeoutError):
             raise
         except Exception:

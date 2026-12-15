@@ -7,7 +7,7 @@ import { Button, Notice, Switch, Tooltip } from '../ds'
 import { formatStamp } from '../i18n/format'
 import { useI18n } from '../i18n/I18n'
 import { useHydrated } from '../shell/useHydrated'
-import { languagesLine } from '../audio/checked-languages'
+import { languagesLine, unplayableLine } from '../audio/checked-languages'
 import { providerText } from '../audio/provider-text'
 import { useAudioCapabilities } from '../chat/audio-capabilities'
 import {
@@ -68,10 +68,16 @@ function checkLines(feature: AudioFeature, state: AudioSettingsOut, texts: Texts
   if (feature === 'dictation') return [...probeLines('stt', state.stt, texts, locale), uploadLine(state.upload_limit, texts, locale)]
   if (feature === 'read_aloud') return probeLines('tts', state.tts, texts, locale)
   if (!state.live) return []
+  const { live, tts } = state
   // Both checks passed, but for different languages: voice mode needs one language that passed both.
-  const apart = !state.voice_mode.ready && state.live.status === 'passed' && state.tts.status === 'passed'
+  const apart = !state.voice_mode.ready && live.status === 'passed' && tts.status === 'passed'
+    && !live.locales?.some(checked => tts.locales?.includes(checked))
+  // The speech check passed, but live playback could not decode the sample.
+  const current = live.status === 'passed' || live.status === 'failed'
+  const unplayable = current && tts.status === 'passed' ? unplayableLine(tts.locales, live.playable_locales ?? [], texts) : ''
   return [...new Set([
     ...(apart ? [texts.audioSettings.liveNoCommonLanguage] : []),
+    ...(unplayable ? [unplayable] : []),
     ...probeLines('live', state.live, texts, locale), ...probeLines('tts', state.tts, texts, locale),
   ])]
 }
