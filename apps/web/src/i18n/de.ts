@@ -682,6 +682,7 @@ export const de = {
       inferenceRunning: 'Modellprobe läuft …',
       checkedAt: (time: string) => `Geprüft am ${time}.`,
       sttPassed: (model: string, reported: string, duration: string) => `Spracherkennung bestanden: ${model} (gemeldet: ${reported}), ${duration}.`,
+      sttNoLanguage: (model: string, reported: string, duration: string) => `Spracherkennung: Der Server hat geantwortet (${model}, gemeldet: ${reported}, ${duration}), aber keine Sprache wurde genau genug erkannt.`,
       sttMatches: 'Der erkannte Text stimmt mit dem Beispielsatz überein.',
       sttDiffers: 'Der erkannte Text weicht vom Beispielsatz ab. Deshalb gilt die Spracherkennung nicht als bestanden.',
       stored: 'Ergebnis gespeichert. Den Stand siehst du in den Einstellungen unter Audio.',

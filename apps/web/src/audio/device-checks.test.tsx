@@ -167,17 +167,24 @@ test.each(['de', 'en'] as const)('an own speech server’s check names passed an
   expect(screen.getByText(checkedLanguages.passed(`${languages.de}, ${languages.en}`), { exact: false })).toBeTruthy()
 })
 
-test('a check that no language passed names them all', async () => {
-  const { checkedLanguages } = en.audio
+test.each(['de', 'en'] as const)('a check that no language passed names them all (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { deviceTest, checkedLanguages } = texts.audio
+  const { languages } = texts.voiceSelection
+  const all = `${languages.de}, ${languages.en}`
   spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => ({ data: {
     ...passed, stt: { ...passed.stt, matches_sample: false, locales: [] },
     tts: { outcome: 'failed', code: 'audio_timeout', model: 'voice-test', elapsed_ms: 20000, audio_bytes: null, locales: [] },
   } })) as never)
-  render(<I18nProvider locale="en"><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
-  fireEvent.click(screen.getByRole('button', { name: copy.inferenceRun }))
-  const stt = await screen.findByText(checkedLanguages.sttFailed('German, English'), { exact: false })
-  expect(stt.textContent).toContain(copy.sttDiffers)
-  expect(screen.getByText(checkedLanguages.ttsFailed('German, English'), { exact: false })).toBeTruthy()
+  render(<I18nProvider locale={locale}><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+  fireEvent.click(screen.getByRole('button', { name: deviceTest.inferenceRun }))
+  const stt = await screen.findByText(checkedLanguages.sttFailed(all), { exact: false })
+  const elapsed = deviceTest.milliseconds('812')
+  expect(stt.textContent).toContain(deviceTest.sttNoLanguage(passed.stt.model!, passed.stt.reported_model!, elapsed))
+  expect(stt.textContent).not.toContain(deviceTest.sttPassed(passed.stt.model!, passed.stt.reported_model!, elapsed))
+  expect(stt.textContent).not.toContain(deviceTest.sttMatches)
+  expect(stt.textContent).not.toContain(deviceTest.sttDiffers)
+  expect(screen.getByText(checkedLanguages.ttsFailed(all), { exact: false })).toBeTruthy()
 })
 
 test('a refused model check request shows the server’s reason and unlocks again', async () => {

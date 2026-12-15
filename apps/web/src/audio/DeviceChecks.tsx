@@ -99,13 +99,23 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
     stt.matches_sample ? (stt.locales ? '' : copy.sttMatches) : copy.sttDiffers,
     languagesLine('stt', stt.locales, texts),
   ].filter(Boolean).join(' ')
+  const sttResult = (stt: DeviceInferenceOut['stt']) => {
+    if (stt.outcome !== 'passed') {
+      return <Notice tone="danger">{copy.sttFailed(stt.code ?? '')} {reason(stt.code)} {languagesLine('stt', stt.locales, texts)}</Notice>
+    }
+    if (stt.locales?.length === 0) {
+      return <Notice tone="info">
+        {copy.sttNoLanguage(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
+        {languagesLine('stt', stt.locales, texts)}
+      </Notice>
+    }
+    return <Notice tone={stt.matches_sample && !failedLanguages(stt.locales).length ? 'success' : 'info'}>
+      {copy.sttPassed(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
+      {sttDetail(stt)}
+    </Notice>
+  }
   const results = ({ stt, tts, checked_at, stored }: DeviceInferenceOut) => <>
-    {stt.outcome === 'passed'
-      ? <Notice tone={stt.matches_sample && !failedLanguages(stt.locales).length ? 'success' : 'info'}>
-          {copy.sttPassed(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
-          {sttDetail(stt)}
-        </Notice>
-      : <Notice tone="danger">{copy.sttFailed(stt.code ?? '')} {reason(stt.code)} {languagesLine('stt', stt.locales, texts)}</Notice>}
+    {sttResult(stt)}
     {tts.outcome === 'passed'
       ? <Notice tone={failedLanguages(tts.locales).length ? 'info' : 'success'}>
           {copy.ttsPassed(tts.model ?? '', duration(tts.elapsed_ms), size(tts.audio_bytes ?? 0))}{' '}
