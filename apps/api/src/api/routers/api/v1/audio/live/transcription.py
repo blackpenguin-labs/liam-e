@@ -54,6 +54,24 @@ async def _first_completed(*steps: Coroutine[Any, Any, None]) -> None:
 
 @router.websocket('')
 async def transcribe(websocket: WebSocket) -> None:
+    # A test client cancels the surrounding scope the moment the connect block is left, while this
+    # handler can still be unwinding the provider session. A cancellation arriving inside that
+    # cleanup then surfaces as a CancelledError that escapes the session future. Running the
+    # session as its own task keeps the cancellation out of the cleanup: it is forwarded (a
+    # session really cut short still logs ``failed``), the cleanup always runs to completion, and
+    # only then does the cancellation propagate to the caller.
+    session = asyncio.create_task(_transcribe(websocket))
+    try:
+        await asyncio.shield(session)
+    except asyncio.CancelledError:
+        session.cancel()
+        while not session.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(session)
+        raise
+
+
+async def _transcribe(websocket: WebSocket) -> None:
     if not await live_voice_allowed(websocket):
         await websocket.close(code=1008)
         _log_end('refused', 1008)

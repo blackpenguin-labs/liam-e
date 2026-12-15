@@ -59,6 +59,76 @@ def test_live_transcription_requires_owner_voice_mode_and_origin(monkeypatch, ui
         warm.assert_called_once_with()
 
 
+def test_leaving_the_connect_block_survives_a_cleanup_still_in_flight(monkeypatch, ui_locale_in_browser_mode, audio_store):
+    """Leaving a ``websocket_connect`` block sends the disconnect and cancels the app's scope at
+    once, so it races the handler's cleanup. The session must still finish while the block is
+    being left, with one truthful end line and the slot released, and the cancellation must not
+    escape into the test session."""
+    from api.audio.access import get_audio_owner_verifier
+    from env.audio import env
+    from api.routers.api.v1.audio.live import transcription
+
+    ui_locale_in_browser_mode.return_value.locale = 'de'
+    class Provider:
+        async def append(self, data): pass
+        async def receive(self): await asyncio.Future()
+
+    @asynccontextmanager
+    async def parked_live(kind, **kwargs):
+        yield Provider()
+
+    ends = []
+    monkeypatch.setattr(transcription, '_log_end', lambda end, close, error=None: ends.append((end, close, type(error).__name__ if error else 'none')))
+    app = build_app()
+    async def allow(_): return True
+    app.dependency_overrides[get_audio_owner_verifier] = lambda: allow
+    monkeypatch.setattr(transcription, 'mistral_live', parked_live)
+    monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
+    monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
+    monkeypatch.setattr(env, 'audio_studio_owner', json.dumps({'user_id': '00000000-0000-0000-0000-000000000001', 'organization_id': '00000000-0000-0000-0000-000000000002', 'workspace_id': '00000000-0000-0000-0000-000000000003', 'origin': 'https://test.example'}))
+    audio_store.put(voice_mode=True)
+    with TestClient(app) as client:
+        with client.websocket_connect('/api/v1/audio/live/transcription', headers={'origin': 'https://test.example'}) as ws:
+            ws.send_bytes(b'\x00\x01')
+    # Either the queued disconnect or the cancellation wins the race; both ends are truthful.
+    # What must always hold: the session finished before the block returned, with one end line,
+    # and the cancellation never escaped into the test session.
+    assert [end for end, _, _ in ends] in (['client_closed'], ['failed'])
+    assert not transcription._slot.locked()
+
+
+@pytest.mark.anyio
+async def test_a_session_cancelled_mid_flight_still_logs_failed(monkeypatch, caplog):
+    """A cancellation that really cuts a running session short keeps its truthful end line."""
+    from api.routers.api.v1.audio.live import transcription
+
+    class Socket:
+        async def close(self, code): pass
+        async def accept(self): pass
+        async def receive_bytes(self): await asyncio.Future()
+        async def send_json(self, value): pass
+    class Provider:
+        async def append(self, data): pass
+        async def receive(self): await asyncio.Future()
+    @asynccontextmanager
+    async def fake_live(kind, **kwargs):
+        yield Provider()
+    monkeypatch.setattr(transcription, 'mistral_live', fake_live)
+    monkeypatch.setattr(transcription, 'live_voice_allowed', AsyncMock(return_value=True))
+    monkeypatch.setattr(transcription, 'prewarm_catalog', lambda: None)
+    monkeypatch.setattr(transcription, 'prewarm_voices', lambda: None)
+    monkeypatch.setattr(transcription, 'resolve_locale', AsyncMock(return_value='de'))
+    caplog.set_level('INFO', logger=transcription.__name__)
+    task = asyncio.create_task(transcription.transcribe(Socket()))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    ends = [record.getMessage() for record in caplog.records if record.getMessage().startswith('voice_transcription_end=')]
+    assert ends == ['voice_transcription_end=failed close=1011 class=none']
+    assert not transcription._slot.locked()
+
+
 @pytest.mark.anyio
 async def test_reconnect_waits_for_previous_provider_cleanup(monkeypatch):
     from api.routers.api.v1.audio.live import transcription
