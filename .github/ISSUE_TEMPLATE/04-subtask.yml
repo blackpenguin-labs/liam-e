@@ -51,7 +51,7 @@ body:
     id: verification
     attributes:
       label: Validation and delivery
-      description: Commands and suites to run, live evidence separately from tests with fakes.
+      description: "Commands and suites to run, live evidence separately from tests with fakes. Name the smallest regression fixture and command, the expected result, and when to stop and report a blocker instead of substituting a weaker check."
     validations:
       required: true
   - type: textarea
