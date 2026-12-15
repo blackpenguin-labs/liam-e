@@ -47,6 +47,71 @@ def test_idempotent_concurrent_connect_and_other_identity(pg_db):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("first", ["removal", "selection"])
+def test_a_selection_racing_a_sign_in_removal_ends_stopped_or_refused(pg_db, monkeypatch, first):
+    """#311: two sessions; whichever holds the grant lock first, no new source stays readable."""
+    async def run():
+        from api.calendar import google, google_oauth
+        from db.accessors import calendar_feed_sync, calendar_source
+        from db.accessors import google_calendar_connection as store
+        from db.engine import get_session_maker
+        from env.deployment import env as deployment_env
+        from sqlalchemy import text
+
+        monkeypatch.setattr(deployment_env, "deployment_profile", "selfhosted")
+        async with get_session_maker()() as session:
+            row = await store.get(session, lock=True)
+            row.subject, row.encrypted_grant = "subject-1", "test-only-sealed-grant"
+            await session.commit()
+            revision = row.revision
+        ref = google_oauth._ref("subject-1")
+        selections = [{"id": "garden@example.org", "name": "Example", "timezone": "UTC"}]
+        paused, release = asyncio.Event(), asyncio.Event()
+
+        def holding(original):
+            # Pause the first transaction after its work and before its commit, with the grant row locked.
+            async def hold(*args, **kwargs):
+                result = await original(*args, **kwargs)
+                paused.set()
+                await release.wait()
+                return result
+            return hold
+
+        if first == "removal":
+            monkeypatch.setattr(calendar_feed_sync, "stop_sources", holding(calendar_feed_sync.stop_sources))
+            leader = asyncio.create_task(google_oauth.disconnect(revision))
+            follower = google_oauth.connect_sources(ref, selections, now=datetime.now(UTC), interval=5)
+        else:
+            monkeypatch.setattr(calendar_source, "add_google", holding(calendar_source.add_google))
+            leader = asyncio.create_task(google_oauth.connect_sources(ref, selections, now=datetime.now(UTC), interval=5))
+            follower = google_oauth.disconnect(revision)
+        await asyncio.wait_for(paused.wait(), 10)
+        follower = asyncio.create_task(follower)
+
+        async def blocked():
+            async with get_session_maker()() as session:
+                return (await session.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted"))).scalar_one()
+
+        for _ in range(200):
+            if await blocked():
+                break
+            await asyncio.sleep(0.05)
+        assert await blocked() and not follower.done()
+        release.set()
+        await leader
+        if first == "removal":
+            with pytest.raises(google.GoogleError, match="^reconnect_required$"):
+                await follower
+            assert await calendar_source.list_connection("google", ref) == []
+        else:
+            await follower
+            (source,) = await calendar_source.list_connection("google", ref)
+            catalog = {item.id: (item, state) for item, state in await calendar_source.catalog()}
+            assert calendar_source.chat_access(*catalog[source.id]) == "disconnected"
+            assert await calendar_source.readable_ids(None) == []
+    asyncio.run(run())
+
+
 def test_stopping_a_connection_fences_its_sources_and_leaves_others(pg_db):
     async def run():
         from db.accessors import calendar_feed_sync, calendar_source
