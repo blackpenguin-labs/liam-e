@@ -3,6 +3,7 @@ import type { DeviceInferenceOut } from '../api/generated/types.gen'
 import { apiErrorMessage, messageForCode } from '../api/unwrap'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { failedLanguages, languagesLine } from './checked-languages'
 import { providerText, type AudioProvider } from './provider-text'
 import { answerKind, checkUploadLimit, runInference, type UploadAnswer, type UploadLimitResult } from './device-checks'
 
@@ -92,16 +93,25 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
       ? copy.reasons[code as keyof typeof copy.reasons]
       : messageForCode(code, texts) ?? ''
   }
+  // An own speech server is checked per language and may mishear one word, so its result names the
+  // languages instead of claiming an identical text.
+  const sttDetail = (stt: DeviceInferenceOut['stt']) => [
+    stt.matches_sample ? (stt.locales ? '' : copy.sttMatches) : copy.sttDiffers,
+    languagesLine('stt', stt.locales, texts),
+  ].filter(Boolean).join(' ')
   const results = ({ stt, tts, checked_at, stored }: DeviceInferenceOut) => <>
     {stt.outcome === 'passed'
-      ? <Notice tone={stt.matches_sample ? 'success' : 'info'}>
+      ? <Notice tone={stt.matches_sample && !failedLanguages(stt.locales).length ? 'success' : 'info'}>
           {copy.sttPassed(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
-          {stt.matches_sample ? copy.sttMatches : copy.sttDiffers}
+          {sttDetail(stt)}
         </Notice>
-      : <Notice tone="danger">{copy.sttFailed(stt.code ?? '')} {reason(stt.code)}</Notice>}
+      : <Notice tone="danger">{copy.sttFailed(stt.code ?? '')} {reason(stt.code)} {languagesLine('stt', stt.locales, texts)}</Notice>}
     {tts.outcome === 'passed'
-      ? <Notice tone="success">{copy.ttsPassed(tts.model ?? '', duration(tts.elapsed_ms), size(tts.audio_bytes ?? 0))}</Notice>
-      : <Notice tone="danger">{copy.ttsFailed(tts.code ?? '')} {reason(tts.code)}</Notice>}
+      ? <Notice tone={failedLanguages(tts.locales).length ? 'info' : 'success'}>
+          {copy.ttsPassed(tts.model ?? '', duration(tts.elapsed_ms), size(tts.audio_bytes ?? 0))}{' '}
+          {languagesLine('tts', tts.locales, texts)}
+        </Notice>
+      : <Notice tone="danger">{copy.ttsFailed(tts.code ?? '')} {reason(tts.code)} {languagesLine('tts', tts.locales, texts)}</Notice>}
     <p>{copy.checkedAt(new Intl.DateTimeFormat(localeTag, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(checked_at)))}</p>
     {stored ? <p>{copy.stored}</p> : <Notice tone="danger">{copy.notStored}</Notice>}
   </>

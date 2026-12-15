@@ -7,6 +7,7 @@ import { Button, Notice, Switch, Tooltip } from '../ds'
 import { formatStamp } from '../i18n/format'
 import { useI18n } from '../i18n/I18n'
 import { useHydrated } from '../shell/useHydrated'
+import { languagesLine } from '../audio/checked-languages'
 import { providerText } from '../audio/provider-text'
 import { useAudioCapabilities } from '../chat/audio-capabilities'
 import {
@@ -44,6 +45,13 @@ function probeLine(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: L
   }
 }
 
+/** The result and, for an own speech server's current check, the languages that passed and failed. */
+function probeLines(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: Locale): string[] {
+  const current = probe.status === 'passed' || probe.status === 'failed'
+  const languages = current ? languagesLine(kind, probe.locales, texts) : ''
+  return [probeLine(kind, probe, texts, locale), ...(languages ? [languages] : [])]
+}
+
 function uploadLine(upload: UploadLimitOut, texts: Texts, locale: Locale): string {
   const t = texts.audioSettings
   switch (upload.status) {
@@ -55,8 +63,8 @@ function uploadLine(upload: UploadLimitOut, texts: Texts, locale: Locale): strin
 
 /** What a switch needs before it can turn on: voice mode needs no stored check. */
 function checkLines(feature: AudioFeature, state: AudioSettingsOut, texts: Texts, locale: Locale): string[] {
-  if (feature === 'dictation') return [probeLine('stt', state.stt, texts, locale), uploadLine(state.upload_limit, texts, locale)]
-  if (feature === 'read_aloud') return [probeLine('tts', state.tts, texts, locale)]
+  if (feature === 'dictation') return [...probeLines('stt', state.stt, texts, locale), uploadLine(state.upload_limit, texts, locale)]
+  if (feature === 'read_aloud') return probeLines('tts', state.tts, texts, locale)
   return []
 }
 

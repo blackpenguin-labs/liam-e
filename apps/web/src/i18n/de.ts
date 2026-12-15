@@ -637,6 +637,11 @@ export const de = {
     uploading: 'Sprache wird in Text umgewandelt …',
     transcribed: 'Text eingefügt. Du kannst ihn bearbeiten und senden.',
     microphoneError: 'Das Mikrofon konnte nicht verwendet werden. Du kannst weiter tippen.',
+    checkedLanguages: {
+      passed: (languages: string) => `Bestanden: ${languages}.`,
+      sttFailed: (languages: string) => `Nicht bestanden: ${languages}.`,
+      ttsFailed: (languages: string) => `Nicht bestanden oder keine Stimme eingestellt: ${languages}.`,
+    },
     deviceTest: {
       title: 'Audio-Geräteprobe',
       intro: 'Sprich einen kurzen Testsatz. Beim Übertragen prüft liam-e die Aufnahme im App-Container und verwirft sie anschließend. Der Entwurf und der vorgelesene Satz sind Beispiele. Aufnahme und Wiedergabe rufen keine Audio-Modelle auf.',

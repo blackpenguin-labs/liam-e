@@ -82,7 +82,7 @@ class _StoredProbe(BaseModel):
     # which is where every probe stored before #296 ran.
     server: Annotated[str, StringConstraints(max_length=300)] | None = None
     # The app languages the check passed for (#298); none means every language, which is how
-    # Mistral probes and every probe stored before #298 count.
+    # Mistral probes and every probe stored before #298 count. Empty on a failed own-server check.
     locales: tuple[Literal["de", "en"], ...] | None = Field(default=None, max_length=2)
 
 
@@ -134,7 +134,7 @@ class ProbeOut(BaseModel):
     resolved_model: str | None = None
     checked_at: AwareDatetime | None = None
     code: str | None = None
-    # The app languages a passed check covers; none means every language.
+    # The app languages the check passed for; none means it was not run per language.
     locales: tuple[Literal["de", "en"], ...] | None = None
 
 

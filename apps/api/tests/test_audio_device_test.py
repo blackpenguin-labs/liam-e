@@ -108,6 +108,7 @@ def test_sample_download_serves_local_mpeg_audio(owner) -> None:
 
 
 SAMPLE = "Eine gelbe Ente schwimmt im Teich."
+ONE_WORD_OFF = "Eine gelbe Ente schwingt im Teich."
 TRANSCRIPT = "eine gelbe Ente schwimmt im Teich"
 MP3 = b"ID3" + b"\x00" * 2045
 
@@ -217,6 +218,45 @@ def test_a_different_transcript_is_reported_without_its_text(owner, smoke, audio
     stored = audio_store.row.stt_probe
     assert (stored["outcome"], stored["code"], stored["formats"]) == ("failed", "transcript_mismatch", [])
     assert "Frosch" not in repr(audio_store.row.model_dump())
+
+
+def test_mistral_still_needs_the_exact_words(owner, smoke, audio_store) -> None:
+    smoke(FakeAudio(transcript=ONE_WORD_OFF))
+    assert run_smoke(owner).json()["stt"]["matches_sample"] is False
+    assert audio_store.row.stt_probe["outcome"] == "failed" and "locales" not in audio_store.row.stt_probe
+
+
+@pytest.mark.parametrize(("transcript", "passes"), [
+    (SAMPLE, True),
+    (ONE_WORD_OFF, True),
+    ("Eine gelbe Ende schwingt im Teich.", False),
+    ("Eine gelbe Ente im Teich.", False),
+    ("Eine gelbe Ente schwimmt im im Teich.", False),
+    ("A yellow duck swims in the pond.", False),
+    ("", False),
+])
+def test_an_own_server_passes_german_with_at_most_one_misheard_word(
+    owner, smoke, monkeypatch, audio_store, transcript, passes,
+) -> None:
+    from env.audio_server import env as server_env
+
+    monkeypatch.setattr(server_env, "audio_provider", "openai_compatible")
+    monkeypatch.setattr(server_env, "audio_base_url", "https://audio.example.test/v1")
+    monkeypatch.setattr(env, "audio_stt_model", "whisper-test")
+    monkeypatch.setattr(env, "audio_tts_model", "voice-test")
+    audio = smoke(FakeAudio())
+
+    async def transcribe(data, *, kind, model, language):
+        return transcript if language == "de" else "unrelated", model
+
+    monkeypatch.setattr(audio, "transcribe", transcribe)
+    stt = run_smoke(owner).json()["stt"]
+    locales = ["de"] if passes else []
+    assert (stt["matches_sample"], stt["locales"]) == (passes, locales)
+    stored = audio_store.row.stt_probe
+    assert (stored["outcome"], stored["locales"]) == ("passed" if passes else "failed", locales)
+    # The settings can name the languages of a failed check too.
+    assert owner.get("/api/v1/settings/audio").json()["stt"]["locales"] == locales
 
 
 @pytest.mark.parametrize(("stt_error", "tts_error"), [
