@@ -16,8 +16,6 @@ import base64
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from functools import cache
-from itertools import accumulate
 from os.path import commonprefix
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -35,6 +33,8 @@ from env.audio_realtime import env as realtime_env
 MAX_TURN_CHARACTERS = 8000  # the browser's bound for one voice turn
 _CONNECT_SECONDS = 10
 _CLOSE_SECONDS = 3
+# Bounds the matching of the final text with the streamed words: at most 16 * 32 * 64 comparisons.
+_MATCH_PARTS, _MATCH_WORDS = 16, 32
 _DELTA = "conversation.item.input_audio_transcription.delta"
 _COMPLETED = "conversation.item.input_audio_transcription.completed"
 
@@ -97,25 +97,37 @@ def _change(word: str, other: str) -> float:
     return min(2, 3 * (1 - 2 * (start + end) / (len(word) + len(other))))
 
 
-def _spoken_letters(streamed: str, final: str) -> int:
-    """How many letters of ``final`` the words of ``streamed`` already cover, though some differ."""
-    heard = [letters for word in streamed.split() if (letters := _letters(word))]
-    words = [letters for word in final.split() if (letters := _letters(word))]
-    change = cache(_change)
-    # Edit distance over whole words: ``row[n]`` is the cost of turning the streamed words into the first
-    # n of ``final``. Dropping a streamed word (1.5) costs less than changing it into an unrelated one,
-    # which then counts as not streamed, but more than a word added (1) or changed into a similar one.
+def _covered(heard: list[str], words: list[str]) -> int:
+    """How many of the first ``words`` the ``heard`` ones stand for, by edit distance over whole words."""
+    # ``row[n]`` is the cost of turning the streamed words into the first n of ``words``. Dropping a
+    # streamed word (1.5) costs less than changing it into an unrelated one, which then counts as not
+    # streamed, but more than a word added (1) or changed into a similar one.
     row = [float(n) for n in range(len(words) + 1)]
     for word in heard:
         above, row = row, [row[0] + 1.5]
         for n, other in enumerate(words, 1):
-            row.append(min(above[n] + 1.5, row[n - 1] + 1, above[n - 1] + change(word, other)))
+            row.append(min(above[n] + 1.5, row[n - 1] + 1, above[n - 1] + _change(word, other)))
     # Of equally good ends the first one counts: repeating a word is better than losing one.
-    best = row.index(min(row))
-    ends = [0, *accumulate(map(len, words))]
-    if best and heard and words[best - 1].startswith(heard[-1]):
-        return ends[best - 1] + len(heard[-1])  # the last word may have been streamed in part
-    return ends[best]
+    return row.index(min(row))
+
+
+def _spoken_letters(streamed: str, final: str) -> int:
+    """How many letters of ``final`` the words of ``streamed`` already cover, though some differ."""
+    heard = [letters for word in streamed.split() if (letters := _letters(word))]
+    words = [letters for word in final.split() if (letters := _letters(word))]
+    at = end = 0  # the first ``at`` streamed words cover the first ``end`` words of ``final``
+    for _ in range(_MATCH_PARTS):
+        while at < len(heard) and end < len(words) and heard[at] == words[end]:
+            at, end = at + 1, end + 1
+        # Only what follows a difference is compared, a short part at a time.
+        end += _covered(heard[at:at + _MATCH_WORDS], words[end:end + 2 * _MATCH_WORDS])
+        at += _MATCH_WORDS
+        if at >= len(heard):
+            break
+    # Streamed words beyond the last part cover nothing: repeating words is better than losing one.
+    if at >= len(heard) and end and heard and words[end - 1].startswith(heard[-1]):
+        return sum(map(len, words[:end - 1])) + len(heard[-1])  # the last word may have been streamed in part
+    return sum(map(len, words[:end]))
 
 
 def _unstreamed(streamed: str, final: str) -> str:

@@ -280,6 +280,32 @@ def test_a_differing_final_text_neither_loses_nor_repeats_words(streamed, final,
     assert _unstreamed(streamed, final) == rest
 
 
+@pytest.mark.parametrize("shared", [0, 1000])
+def test_matching_long_different_texts_takes_a_bounded_number_of_comparisons(monkeypatch, shared):
+    # 4,000 one-letter words on each side, all different after the shared beginning.
+    letters = [chr(0x4E00 + n) for n in range(8000)]
+    added = letters[4000:8000 - shared]
+    streamed, final = " ".join(letters[:4000]), " ".join(letters[:shared] + added)
+    change, compared = recognizer_module._change, 0
+
+    def counted(word, other):
+        nonlocal compared
+        compared += 1
+        return change(word, other)
+
+    monkeypatch.setattr(recognizer_module, "_change", counted)
+    assert _unstreamed(streamed, final).split() == added  # no word is lost
+    assert 0 < compared <= 16 * 32 * 64
+
+
+def test_a_long_turn_with_corrected_words_repeats_nothing():
+    words = [chr(0x4E00 + n) * 2 for n in range(1200)]
+    final = [word for n, word in enumerate(words) if n % 100 != 50]  # some words streamed by mistake
+    final[3:3] = ["added"]
+    final[400] = "other"
+    assert _unstreamed(" ".join(words), " ".join([*final, "and", "more"])) == " and more"
+
+
 async def test_the_end_of_the_input_finishes_an_open_turn(recognizer, loud_is_speech):
     recognizer("Eine gelbe Ente")
     async with own_live("transcription", locale="de") as session:
