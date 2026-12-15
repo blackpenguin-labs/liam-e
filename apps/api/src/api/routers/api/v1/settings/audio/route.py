@@ -12,10 +12,11 @@ Turning a switch on needs the bound owner's own browser session (:mod:`api.owner
 workspace key, the bound origin, the matching Studio identity) and the current revision. While the
 Users API gives no answer, it answers 503 ``caller_identity_unavailable``, never a pass. Dictation
 and read-aloud also need the device check's stored results for the models configured now
-(:mod:`api.audio.capabilities`); voice mode needs none, but only a Mistral speech server offers it:
-with an OpenAI-compatible one (#257) turning it on answers 409 ``audio_voice_mode_unsupported``. The
-audio routes read the switches on every
-request, so a change applies to the next request. Every answer is ``Cache-Control: no-store``.
+(:mod:`api.audio.capabilities`). Voice mode needs none with Mistral. On the owner's own servers it
+needs the streaming recognizer's settings, otherwise turning it on answers 409
+``audio_voice_mode_unsupported``, and a passed live transcription and speech check in a common
+language. The audio routes read the switches on every request, so a change applies to the next
+request. Every answer is ``Cache-Control: no-store``.
 """
 
 from collections.abc import Callable
@@ -37,10 +38,12 @@ from api.audio.capabilities import (
     ProbeOut,
     UploadLimitOut,
     dictation_ready,
+    live_probe,
     read_aloud_ready,
     speech_probe,
     transcription_probe,
     upload_limit,
+    voice_mode_ready,
 )
 from api.errors import refuse
 from api.owner_access import OwnerCheck, OwnerVerdict, owner_binding, studio_owner_verdict
@@ -48,7 +51,7 @@ from api.owner_access import OwnerCheck, OwnerVerdict, owner_binding, studio_own
 _LOG = logging.getLogger(__name__)
 _NO_STORE = {"Cache-Control": "no-store"}
 _READY: dict[str, Callable[[AudioSettings], bool]] = {
-    "voice_mode": lambda _row: live_voice_supported(),
+    "voice_mode": voice_mode_ready,
     "dictation": dictation_ready,
     "read_aloud": read_aloud_ready,
 }
@@ -87,7 +90,7 @@ router = APIRouter(route_class=AudioSettingsRoute, responses={
 
 class AudioSwitchOut(BaseModel):
     enabled: bool
-    # Whether the stored device check allows turning the switch on; voice mode needs no check.
+    # Whether the stored device check allows turning the switch on; Mistral's voice mode needs no check.
     ready: bool
 
 
@@ -96,13 +99,15 @@ class AudioSettingsOut(BaseModel):
     changed_at: datetime | None
     # Whether an owner is bound at all; without one no switch can be turned on.
     owner_bound: bool
-    # Whether the configured speech server offers live voice mode (only Mistral's does).
+    # Whether the settings offer live voice mode: Mistral's, or one on an own streaming recognizer.
     voice_mode_supported: bool
     voice_mode: AudioSwitchOut
     dictation: AudioSwitchOut
     read_aloud: AudioSwitchOut
     stt: ProbeOut
     tts: ProbeOut
+    # The own streaming recognizer's check; null with Mistral and while none is configured.
+    live: ProbeOut | None
     upload_limit: UploadLimitOut
 
 
@@ -131,11 +136,12 @@ def _out(row: AudioSettings) -> AudioSettingsOut:
         changed_at=row.changed_at,
         owner_bound=owner_binding() is not None,
         voice_mode_supported=live_voice_supported(),
-        voice_mode=AudioSwitchOut(enabled=row.voice_mode, ready=live_voice_supported()),
+        voice_mode=AudioSwitchOut(enabled=row.voice_mode, ready=voice_mode_ready(row)),
         dictation=AudioSwitchOut(enabled=row.dictation, ready=dictation_ready(row)),
         read_aloud=AudioSwitchOut(enabled=row.read_aloud, ready=read_aloud_ready(row)),
         stt=transcription_probe(row)[0],
         tts=speech_probe(row)[0],
+        live=live_probe(row)[0],
         upload_limit=upload_limit(row),
     )
 
@@ -170,7 +176,7 @@ async def enable_audio_switch(
     if owner_binding() is None:
         raise _refuse(409, "audio_settings_owner_unbound", "No owner is bound to this app, so audio cannot be turned on.")
     if body.feature == "voice_mode" and not live_voice_supported():
-        raise _refuse(409, "audio_voice_mode_unsupported", "Voice mode needs Mistral's realtime speech; the configured speech server does not offer it.")
+        raise _refuse(409, "audio_voice_mode_unsupported", "Voice mode needs Mistral's realtime speech or an own streaming recognizer (AUDIO_REALTIME_BASE_URL and AUDIO_REALTIME_MODEL).")
     verdict = await verify(request)
     if verdict is OwnerVerdict.UNVERIFIED:
         raise HTTPException(503, detail="caller_identity_unavailable", headers={**_NO_STORE, "Retry-After": "5"})

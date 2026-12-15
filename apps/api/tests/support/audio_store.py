@@ -101,9 +101,11 @@ class AudioStore:
         self.row = current
         return self._current()
 
-    async def record_probes(self, *, stt: dict[str, Any] | None, tts: dict[str, Any] | None) -> AudioSettings:
+    async def record_probes(
+        self, *, stt: dict[str, Any] | None, tts: dict[str, Any] | None, live: dict[str, Any] | None = None,
+    ) -> AudioSettings:
         self._check()
-        self.row = self._current(stt_probe=stt, tts_probe=tts)
+        self.row = self._current(stt_probe=stt, tts_probe=tts, live_probe=live)
         return self._current()
 
     async def record_upload_limit(self, result: dict[str, Any]) -> AudioSettings:

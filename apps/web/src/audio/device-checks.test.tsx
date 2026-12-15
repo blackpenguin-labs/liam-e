@@ -180,6 +180,28 @@ test('a check that no language passed names them all', async () => {
   expect(screen.getByText(checkedLanguages.ttsFailed('German, English'), { exact: false })).toBeTruthy()
 })
 
+test.each(['de', 'en'] as const)('the live recognition of own servers has its own result (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { deviceTest, checkedLanguages } = texts.audio
+  const { languages } = texts.voiceSelection
+  const live = { outcome: 'passed', code: null, model: 'voxtral-realtime-test', elapsed_ms: 900, matches_sample: true, locales: ['de'] }
+  const result = spyOn(sdk, 'audioDeviceTestInference')
+  const run = async (value: object) => {
+    cleanup()
+    result.mockImplementation((async () => ({ data: { ...passed, live: value } })) as never)
+    render(<I18nProvider locale={locale}><InferenceCheck disabled={false} onBusy={() => {}} /></I18nProvider>)
+    fireEvent.click(screen.getByRole('button', { name: deviceTest.inferenceRun }))
+  }
+  await run(live)
+  const answered = await screen.findByText(/voxtral-realtime-test/)
+  expect(answered.textContent).toContain(`${checkedLanguages.passed(languages.de)} ${checkedLanguages.sttFailed(languages.en)}`)
+  expect(answered.textContent).not.toContain(deviceTest.liveDiffers)
+  await run({ ...live, matches_sample: false, locales: [] })
+  expect((await screen.findByText(/voxtral-realtime-test/)).textContent).toContain(deviceTest.liveDiffers)
+  await run({ ...live, outcome: 'failed', code: 'audio_timeout', matches_sample: null, locales: [] })
+  expect((await screen.findByText(deviceTest.liveFailed('audio_timeout'), { exact: false })).textContent).toContain(texts.errors.audio_timeout)
+})
+
 test('a refused model check request shows the server’s reason and unlocks again', async () => {
   spyOn(sdk, 'audioDeviceTestInference').mockImplementation((async () => {
     throw { detail: { code: 'audio_rate_limited', message: 'x' } }

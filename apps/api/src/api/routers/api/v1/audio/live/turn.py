@@ -8,7 +8,7 @@ from db.accessors import chat_conversation
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from api.audio.live_access import live_voice_allowed
+from api.audio.live_access import live_voice_allowed, live_voice_covers
 from api.audio.voice_turn import run_voice_turn
 from api.audio.metrics import VoiceMetrics
 from api.audio.voices import effective_voice
@@ -53,6 +53,9 @@ async def voice_turn(socket: WebSocket) -> None:
                 await socket.send_json({'event': 'refusal', 'code': code if isinstance(code, str) else 'internal'})
                 return
             locale = await resolve_locale(body.locale)
+            if not await live_voice_covers(locale):
+                await socket.close(code=1008)
+                return
             settings = await ui_settings.get_or_create()
             events = run_turn_events(**body.model_dump(exclude={'voice_stt_elapsed_ms'}), resolved_context=resolved, resolved_locale=locale, voice_metrics=metrics, voice_model=settings.voice_model, live_voice_turn=True)
             pace = settings.speech_pace

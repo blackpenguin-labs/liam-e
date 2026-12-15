@@ -91,6 +91,42 @@ test('suspends microphone transport and ignores late events until explicit inter
   fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
 })
 
+test.each([true, undefined])('words appear while they are spoken only with an own recognizer (shows_words: %p)', async shows_words => {
+  const status = spyOn(sdk, 'audioLiveStatus').mockResolvedValue({ data: { available: true, shows_words } } as never)
+  let ws!: FakeSocket
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onerror?: () => void; onclose?: () => void; onmessage?: (e: { data: string }) => void
+    constructor() { ws = this; queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+    emit(value: object) { this.onmessage?.({ data: JSON.stringify(value) }) }
+  }
+  class FakeContext {
+    sampleRate = 24000; destination = {}
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+  }
+  Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } })
+  render(<LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={() => new Promise(() => {})} />)
+  fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+  await screen.findByText('Zuhören')
+  expect(['de', 'en']).toContain((status.mock.calls[0]![0] as { query: { locale: string } }).query.locale)
+  const words = () => document.querySelector('.le-voice-words')?.textContent
+  act(() => { ws.emit({ type: 'turn.start' }); ws.emit({ type: 'transcription.text.delta', text: ' Was steht' }) })
+  expect(words()).toBe(shows_words ? 'Was steht' : undefined)
+  act(() => { ws.emit({ type: 'transcription.text.delta', text: ' heute an' }) })
+  expect(words()).toBe(shows_words ? 'Was steht heute an' : undefined)
+  await act(async () => { ws.emit({ type: 'turn.end' }); await new Promise(resolve => setTimeout(resolve, 510)) })
+  // The question stays in view while liam-e thinks, and goes once listening resumes.
+  expect(words()).toBe(shows_words ? 'Was steht heute an' : undefined)
+  fireEvent.click(screen.getByRole('button', { name: 'Antwort unterbrechen' }))
+  expect(words()).toBeUndefined()
+  fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
+})
+
 test('two synthetic turns play audio, interruption and ending release resources', async () => {
   let ws: FakeSocket, stopped = 0, played = 0, closed = 0
   const decoded: Float32Array[] = []

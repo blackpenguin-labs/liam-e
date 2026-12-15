@@ -6,6 +6,9 @@ the model configured right now; dictation also needs a stored upload-limit check
 application limits. A changed model or changed limits make the stored result count as not run.
 Every stored result is validated on read, so a malformed one also counts as not run.
 
+Voice mode needs no check with Mistral. On the owner's own servers it is available only in the app
+languages that both the live transcription check and the speech check passed for.
+
 The switches and results live in ``audio_settings`` (:mod:`db.accessors.audio_settings`); the
 device check writes the results (:mod:`api.routers.api.v1.audio.device_test.route`) and the owner
 turns the switches on and off in the settings (:mod:`api.routers.api.v1.settings.audio.route`).
@@ -17,6 +20,7 @@ from typing import Annotated, Any, Literal
 from db.accessors import audio_settings
 from db.models.audio_settings import AudioSettings
 from env.audio import env
+from env.audio_realtime import env as realtime_env
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic import (
     AwareDatetime,
@@ -31,7 +35,16 @@ from pydantic import (
 
 from api.audio.containers import MAX_BYTES, MAX_SECONDS
 from api.audio.errors import audio_error
-from api.audio.server import MODEL_PATTERN, AudioProviderName, fingerprint, provider_name, valid_model
+from api.audio.server import (
+    MODEL_PATTERN,
+    AudioProviderName,
+    fingerprint,
+    live_voice_supported,
+    own_server,
+    provider_name,
+    realtime_fingerprint,
+    valid_model,
+)
 
 AudioModelId = Annotated[str, StringConstraints(pattern=MODEL_PATTERN)]
 # A fixed refusal or outcome code, never provider text.
@@ -114,6 +127,10 @@ class SpeechProbe(_StoredProbe):
         return self
 
 
+class LiveProbe(_StoredProbe):
+    """The streaming recognizer's check; ``server`` is :func:`api.audio.server.realtime_fingerprint`."""
+
+
 class UploadLimitCheck(BaseModel):
     """A full upload of the application limit reached the app; stored only when it did."""
 
@@ -184,9 +201,11 @@ def _stored[T: _StoredProbe | UploadLimitCheck](raw: Any, schema: type[T]) -> T 
     return stored if stored.checked_at <= datetime.now(timezone.utc) else None
 
 
-def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple[ProbeOut, T | None]:
+def _probe[T: _StoredProbe](
+    configured: str, raw: Any, schema: type[T], *, valid: bool, server: str,
+) -> tuple[ProbeOut, T | None]:
     """The probe's state for ``configured`` and the stored probe when it passed for that model."""
-    if not valid_model(configured):
+    if not valid:
         return ProbeOut(status="invalid_model_configuration", model=None), None
     stored = _stored(raw, schema)
     if stored is None:
@@ -197,7 +216,7 @@ def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple
     }
     if stored.model != configured:
         return ProbeOut(status="model_changed", **details), None
-    if (stored.server or "mistral") != fingerprint():
+    if (stored.server or "mistral") != server:
         return ProbeOut(status="server_changed", **details), None
     if stored.outcome != "passed":
         return ProbeOut(status="failed", **details), None
@@ -205,11 +224,20 @@ def _probe[T: _StoredProbe](configured: str, raw: Any, schema: type[T]) -> tuple
 
 
 def transcription_probe(row: AudioSettings) -> tuple[ProbeOut, TranscriptionProbe | None]:
-    return _probe(env.audio_stt_model, row.stt_probe, TranscriptionProbe)
+    model = env.audio_stt_model
+    return _probe(model, row.stt_probe, TranscriptionProbe, valid=valid_model(model), server=fingerprint())
 
 
 def speech_probe(row: AudioSettings) -> tuple[ProbeOut, SpeechProbe | None]:
-    return _probe(env.audio_tts_model, row.tts_probe, SpeechProbe)
+    model = env.audio_tts_model
+    return _probe(model, row.tts_probe, SpeechProbe, valid=valid_model(model), server=fingerprint())
+
+
+def live_probe(row: AudioSettings) -> tuple[ProbeOut | None, LiveProbe | None]:
+    """The streaming recognizer's check; nothing with Mistral or while the recognizer is not configured."""
+    if not own_server() or not live_voice_supported():
+        return None, None
+    return _probe(realtime_env.audio_realtime_model, row.live_probe, LiveProbe, valid=True, server=realtime_fingerprint())
 
 
 def upload_limit(row: AudioSettings) -> UploadLimitOut:
@@ -233,6 +261,19 @@ def dictation_ready(row: AudioSettings) -> bool:
 def read_aloud_ready(row: AudioSettings) -> bool:
     """Whether the stored checks allow read-aloud: the current model's speech probe passed."""
     return speech_probe(row)[1] is not None
+
+
+def voice_mode_covers(row: AudioSettings, locale: str) -> bool:
+    """Whether the settings and stored checks allow a voice turn in ``locale``."""
+    if not own_server():
+        return live_voice_supported()
+    live, speech = live_probe(row)[1], speech_probe(row)[1]
+    return live is not None and speech is not None and covers(live, locale) and covers(speech, locale)
+
+
+def voice_mode_ready(row: AudioSettings) -> bool:
+    """Whether the settings and stored checks allow voice mode in at least one app language."""
+    return any(voice_mode_covers(row, locale) for locale in ("de", "en"))
 
 
 _PROBE_REASONS = {

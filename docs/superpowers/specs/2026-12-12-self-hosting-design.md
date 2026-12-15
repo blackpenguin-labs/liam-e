@@ -115,11 +115,21 @@ particular provider; the requirements are standard OIDC claims and the configure
 - Dictation and read-aloud map to `/v1/audio/transcriptions` and `/v1/audio/speech`. Candidates:
   [Speaches](https://speaches.ai/) (faster-whisper for speech-to-text, Kokoro or Piper for speech),
   or vLLM serving open Voxtral weights for transcription.
-- Live voice mode uses Mistral's realtime WebSocket protocol. vLLM documents a realtime endpoint at
-  `/v1/realtime` for Voxtral Mini Realtime
-  ([recipe](https://recipes.vllm.ai/mistralai/Voxtral-Mini-4B-Realtime-2602.md)), but whether its
-  protocol matches what `live_provider.py` expects is **unverified**. Until checked, voice mode is
-  unavailable in the self-hosted profile, while dictation and read-aloud can work.
+- Live voice mode (decided 15 December 2026 after the evaluation in #258) keeps Mistral's realtime
+  protocol in Studio and uses own servers when self-hosted: llama.cpp's
+  `/v1/realtime?intent=transcription` for streaming transcription, pause detection in the API
+  (Silero VAD on the CPU), and `/v1/audio/speech` per sentence for the reply. The recognizer sits
+  behind an interface (`api/audio/recognizer.py`), so another one does not touch the turn logic.
+  - Voxtral Mini 4B Realtime (Q8_0, llama.cpp b13331, about 5 GB of GPU memory on a 12 GB card) is the first
+    target: 6 word errors in 304 synthetic German words and 2 in 76 words of one real speaker, against 9 and 2
+    for Whisper large-v3-turbo (not streaming) and 11 and 3 for Nemotron 3.5 ASR Streaming. With
+    added noise (10 dB) on the real speaker: 4, 3 and 9. The samples are small.
+  - The final text came about 0.34 s after the end of speech, the first words about 1.5 s after its
+    start. `--temp 0` is required. The server command is in
+    [self-hosting.md](../../self-hosting.md#voice-mode-optional).
+  - The documented events hold no pause detection and no language setting for this model.
+  - vLLM's realtime endpoint for the same model
+    ([recipe](https://recipes.vllm.ai/mistralai/Voxtral-Mini-4B-Realtime-2602.md)) stays **unverified**.
 - Model validation is provider-specific today: `api/audio/capabilities.py` and `provider.py`
   accept only model IDs matching `^voxtral-…` (`MODEL_PATTERN`), and the voice catalogue is
   Mistral's. The OpenAI-compatible provider needs its own model and voice validation (configured

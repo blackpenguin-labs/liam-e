@@ -124,12 +124,14 @@ async def _record(values: dict[str, dict[str, Any] | None]) -> AudioSettings:
         return await session.get(AudioSettings, OWNER_SCOPE, populate_existing=True)
 
 
-async def record_probes(*, stt: dict[str, Any] | None, tts: dict[str, Any] | None) -> AudioSettings:
-    """Store the latest model probe results for both capabilities; switches and revision stay.
+async def record_probes(
+    *, stt: dict[str, Any] | None, tts: dict[str, Any] | None, live: dict[str, Any] | None = None,
+) -> AudioSettings:
+    """Store the latest model probe results for every capability; switches and revision stay.
 
     ``None`` clears a capability's result, for a probe that could not run at all.
     """
-    return await _record({"stt_probe": stt, "tts_probe": tts})
+    return await _record({"stt_probe": stt, "tts_probe": tts, "live_probe": live})
 
 
 async def record_upload_limit(result: dict[str, Any]) -> AudioSettings:

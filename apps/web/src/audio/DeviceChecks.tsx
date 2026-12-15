@@ -99,7 +99,7 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
     stt.matches_sample ? (stt.locales ? '' : copy.sttMatches) : copy.sttDiffers,
     languagesLine('stt', stt.locales, texts),
   ].filter(Boolean).join(' ')
-  const results = ({ stt, tts, checked_at, stored }: DeviceInferenceOut) => <>
+  const results = ({ stt, tts, live, checked_at, stored }: DeviceInferenceOut) => <>
     {stt.outcome === 'passed'
       ? <Notice tone={stt.matches_sample && !failedLanguages(stt.locales).length ? 'success' : 'info'}>
           {copy.sttPassed(stt.model ?? '', stt.reported_model ?? '', duration(stt.elapsed_ms))}{' '}
@@ -112,6 +112,12 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
           {languagesLine('tts', tts.locales, texts)}
         </Notice>
       : <Notice tone="danger">{copy.ttsFailed(tts.code ?? '')} {reason(tts.code)} {languagesLine('tts', tts.locales, texts)}</Notice>}
+    {live && (live.outcome === 'passed'
+      ? <Notice tone={failedLanguages(live.locales).length ? 'info' : 'success'}>
+          {copy.livePassed(live.model ?? '', duration(live.elapsed_ms))}{' '}
+          {live.matches_sample ? '' : `${copy.liveDiffers} `}{languagesLine('stt', live.locales, texts)}
+        </Notice>
+      : <Notice tone="danger">{copy.liveFailed(live.code ?? '')} {reason(live.code)} {languagesLine('stt', live.locales, texts)}</Notice>)}
     <p>{copy.checkedAt(new Intl.DateTimeFormat(localeTag, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(checked_at)))}</p>
     {stored ? <p>{copy.stored}</p> : <Notice tone="danger">{copy.notStored}</Notice>}
   </>

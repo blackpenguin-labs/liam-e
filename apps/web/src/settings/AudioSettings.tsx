@@ -32,23 +32,25 @@ function stamp(value: string | null | undefined, locale: Locale): string {
   return date && !Number.isNaN(date.getTime()) ? formatStamp(date, new Date(), undefined, locale) : ''
 }
 
-function probeLine(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: Locale): string {
+type Check = 'stt' | 'tts' | 'live'
+
+function probeLine(kind: Check, probe: ProbeOut, texts: Texts, locale: Locale): string {
   const t = texts.audioSettings
   const when = stamp(probe.checked_at, locale)
   switch (probe.status) {
-    case 'passed': return (kind === 'stt' ? t.sttPassed : t.ttsPassed)(probe.model ?? '', when)
-    case 'failed': return (kind === 'stt' ? t.sttFailed : t.ttsFailed)(when)
+    case 'passed': return t[`${kind}Passed`](probe.model ?? '', when)
+    case 'failed': return t[`${kind}Failed`](when)
     case 'model_changed': return t.modelChanged(probe.probed_model ?? '', probe.model ?? '')
     case 'server_changed': return t.serverChanged
     case 'invalid_model_configuration': return t.invalidModel
-    case 'not_run': return kind === 'stt' ? t.sttNotRun : t.ttsNotRun
+    case 'not_run': return t[`${kind}NotRun`]
   }
 }
 
 /** The result and, for an own speech server's current check, the languages that passed and failed. */
-function probeLines(kind: 'stt' | 'tts', probe: ProbeOut, texts: Texts, locale: Locale): string[] {
+function probeLines(kind: Check, probe: ProbeOut, texts: Texts, locale: Locale): string[] {
   const current = probe.status === 'passed' || probe.status === 'failed'
-  const languages = current ? languagesLine(kind, probe.locales, texts) : ''
+  const languages = current ? languagesLine(kind === 'tts' ? 'tts' : 'stt', probe.locales, texts) : ''
   return [probeLine(kind, probe, texts, locale), ...(languages ? [languages] : [])]
 }
 
@@ -61,11 +63,17 @@ function uploadLine(upload: UploadLimitOut, texts: Texts, locale: Locale): strin
   }
 }
 
-/** What a switch needs before it can turn on: voice mode needs no stored check. */
+/** What a switch needs before it can turn on: Mistral's voice mode needs no stored check, so `live` is empty. */
 function checkLines(feature: AudioFeature, state: AudioSettingsOut, texts: Texts, locale: Locale): string[] {
   if (feature === 'dictation') return [...probeLines('stt', state.stt, texts, locale), uploadLine(state.upload_limit, texts, locale)]
   if (feature === 'read_aloud') return probeLines('tts', state.tts, texts, locale)
-  return []
+  if (!state.live) return []
+  // Both checks passed, but for different languages: voice mode needs one language that passed both.
+  const apart = !state.voice_mode.ready && state.live.status === 'passed' && state.tts.status === 'passed'
+  return [...new Set([
+    ...(apart ? [texts.audioSettings.liveNoCommonLanguage] : []),
+    ...probeLines('live', state.live, texts, locale), ...probeLines('tts', state.tts, texts, locale),
+  ])]
 }
 
 /** The caller gate's and the turn-on's refusal while Mistral can't confirm the sign-in (#200). */
@@ -93,7 +101,8 @@ function mapError(cause: unknown, texts: Texts): Outcome {
  * „Audio“ (#228): the owner's switches for voice mode, dictation and read-aloud. They apply at once
  * without the shared save bar and read „an“ only once the API confirms. Turning off is always
  * offered, even while the state cannot load; turning on sends the revision the page shows and, for
- * dictation and read-aloud, needs the device check's stored results for the configured model.
+ * dictation, read-aloud and voice mode on own servers, needs the device check's stored results for
+ * the configured model.
  */
 export function AudioSettings() {
   const provider = useAudioCapabilities()?.provider
@@ -171,7 +180,7 @@ export function AudioSettings() {
       {AUDIO_FEATURES.map(feature => {
         const current = state[feature]
         const unbound = !current.enabled && !state.owner_bound
-        // Only Mistral's speech server offers live voice mode (#257).
+        // An own speech server offers voice mode only with a streaming recognizer beside it.
         const unsupported = feature === 'voice_mode' && !state.voice_mode_supported
         const lines = [
           ...(unsupported ? [t.voiceModeUnsupported] : []),

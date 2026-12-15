@@ -135,8 +135,46 @@ Then run the device check under „Einstellungen → Audio“: it sends a German
 synthetic sample to recognition and a sample sentence per configured voice to speech, and stores
 which languages passed. Dictation and read-aloud turn on only after it passed, and only work in
 the languages that passed. The pace setting is
-sent as OpenAI's `speed`. Live voice mode needs Mistral's realtime speech and stays off; the
-settings say so (#258).
+sent as OpenAI's `speed`.
+
+### Voice mode (optional)
+
+In voice mode you talk with the chat: your words appear while you speak, a pause ends your turn, and
+the reply is spoken sentence by sentence. It needs the speech server above for the replies and a
+second server that recognizes speech while it streams, with an OpenAI-style WebSocket at
+`/v1/realtime?intent=transcription`. The app was built for llama.cpp's `llama-server`
+([server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md))
+with Voxtral Mini Realtime. Nothing goes to Mistral's API.
+
+- `AUDIO_REALTIME_BASE_URL` includes `/v1` and is written with `https` or `http`; the app derives the
+  WebSocket address. Plain `http` to another host needs `AUDIO_REALTIME_ALLOW_INSECURE_HTTP=true`.
+- `AUDIO_REALTIME_MODEL` is the server's model ID (`--alias` in llama.cpp): letters, digits and `._:/-`.
+- `AUDIO_REALTIME_SILENCE_MS` is the pause that ends your turn, 500 ms by default. Raise it if you
+  are cut off while thinking; every reply then starts that much later.
+- An optional key goes into a file under `secrets/optional/`, named in `AUDIO_REALTIME_API_KEY_FILE`.
+
+The server command, with the model files of the evaluation on 15 December 2026 (#258):
+
+```bash
+llama-server --host 127.0.0.1 --port 8080 --alias voxtral-realtime --temp 0 \
+  -m Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf --mmproj mmproj-Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf
+```
+
+The evaluation ran llama.cpp b13331 with the model and its `mmproj` file, both Q8_0, on a consumer
+GPU with 12 GB; Voxtral used about 5 GB of its memory. `--temp 0` is required: with the default
+sampling the same recording gave different texts and twice as many errors. The first words came about
+1.5 s after speech began, the last ones about 0.3 s after it ended. Host, port, alias and file names
+are examples. A server on the same machine is not `127.0.0.1` for the containers: let it listen on an
+address they reach, and keep that address off public networks or set a key.
+
+The app finds the pauses itself on the CPU (Silero VAD), because the server reports none. llama.cpp
+documents no language setting for this model, so it can answer in the wrong language when speech is
+unclear.
+
+Then run the device check again: it also sends both synthetic samples through a live session. Voice
+mode turns on once a language passed the live recognition and the speech check, and only works in
+such languages. Without the settings or the check it stays off, and the audio settings say what is
+missing.
 
 ## 4. Connect mail
 
@@ -172,8 +210,8 @@ Without the client settings the option stays hidden.
 
 - No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
   export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own.
-- Dictation and read-aloud need your own speech server (see "Speech"); live voice mode is not
-  available (#258).
+- Dictation and read-aloud need your own speech server (see "Speech"); live voice mode also needs a
+  streaming recognizer (see "Voice mode").
 - Model prices are not shown; the model list holds exactly `LLM_CHAT_MODELS`.
 
 ## Backups

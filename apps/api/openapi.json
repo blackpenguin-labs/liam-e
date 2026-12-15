@@ -568,6 +568,16 @@
           "dictation": {
             "$ref": "#/components/schemas/AudioSwitchOut"
           },
+          "live": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProbeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "owner_bound": {
             "title": "Owner Bound",
             "type": "boolean"
@@ -606,6 +616,7 @@
           "read_aloud",
           "stt",
           "tts",
+          "live",
           "upload_limit"
         ],
         "title": "AudioSettingsOut",
@@ -2769,6 +2780,16 @@
             "title": "Checked At",
             "type": "string"
           },
+          "live": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LiveCheckOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stored": {
             "title": "Stored",
             "type": "boolean"
@@ -3889,6 +3910,74 @@
         "title": "Lists",
         "type": "object"
       },
+      "LiveCheckOut": {
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "elapsed_ms": {
+            "title": "Elapsed Ms",
+            "type": "integer"
+          },
+          "locales": {
+            "items": {
+              "enum": [
+                "de",
+                "en"
+              ],
+              "type": "string"
+            },
+            "title": "Locales",
+            "type": "array"
+          },
+          "matches_sample": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matches Sample"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "outcome": {
+            "enum": [
+              "passed",
+              "failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "model",
+          "elapsed_ms",
+          "locales"
+        ],
+        "title": "LiveCheckOut",
+        "type": "object"
+      },
       "LiveEvent": {
         "properties": {
           "description": {
@@ -4046,6 +4135,11 @@
         "properties": {
           "available": {
             "title": "Available",
+            "type": "boolean"
+          },
+          "shows_words": {
+            "default": false,
+            "title": "Shows Words",
             "type": "boolean"
           }
         },
@@ -11070,7 +11164,30 @@
     },
     "/api/v1/audio/live/status": {
       "post": {
+        "description": "`locale` is the browser's language, the hint the transcription socket gets as well.",
         "operationId": "audio_live_status",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "locale",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "de",
+                    "en"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Locale"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -11081,6 +11198,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Status"

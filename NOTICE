@@ -44,9 +44,21 @@ This repository contains or builds on the following third-party material.
 
    Every other dependency keeps its own license; see the package metadata.
 
-5. apps/api/src/api/audio/device-sample.mp3
+5. apps/api/src/api/audio/device-sample.mp3 and device-sample.webm
 
    A short synthetic German sentence created for this project. It was
-   generated offline with the eSpeak NG speech synthesizer and encoded with
-   FFmpeg. It contains no recorded human voice. Neither tool is part of this
-   repository.
+   generated offline with the speech synthesizer Piper (piper-tts 1.9.1) and
+   the voice "de_DE-thorsten-medium" from rhasspy/piper-voices, and encoded
+   with FFmpeg's libraries. The voice was trained on the Thorsten-Voice
+   dataset, which its author released under CC0 1.0. The files contain
+   synthesized speech, not a recording. Neither the tools nor the voice are
+   part of this repository.
+
+6. pysilero-vad and the Silero VAD model
+
+   Installed through PyPI, not stored in this repository. The API uses it to
+   find pauses in voice mode on own servers; an API image contains it.
+
+   - pysilero-vad, MIT License.
+   - Silero VAD model, included in that package, Copyright (c) 2020-present
+     Silero Team, MIT License.
