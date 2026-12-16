@@ -122,7 +122,7 @@ test('a failed options refresh keeps an open dialog mounted, its selection and t
   // dialog keeps the last known value of the own sign-in.
   const available = { gmail_connector: false, outlook_connector: false, google_oauth: true, microsoft_oauth: false, imap_presets: [], studio_connectors: false, google_calendar_oauth: true }
   const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: available } as never)
-  const list = spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ data: { calendars } } as never)
+  spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ data: { calendars } } as never)
   const connect = spyOn(sdk, 'calendarGoogleConnect').mockResolvedValue({ data: [] } as never)
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
@@ -135,21 +135,21 @@ test('a failed options refresh keeps an open dialog mounted, its selection and t
   expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
   const dialog = screen.getByRole('dialog', { name: de.calendar.googleConnect })
   expect((within(dialog).getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
-  // ... and with the last known sign-in state, which a 409 answer still words as the own sign-in.
-  list.mockResolvedValue({ error: {}, response: { status: 409 } } as never)
-  fireEvent.click(within(dialog).getByRole('button', { name: de.calendar.retry }))
+  // ... and after the recovery the same selection is still there without selecting anew.
+  options.mockResolvedValue({ data: available } as never)
+  await act(async () => { await query.refetchQueries({ queryKey: ['account-options'] }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(await screen.findByRole('button', { name: de.calendar.googleConnect })).toBeTruthy()
+  expect((within(screen.getByRole('dialog', { name: de.calendar.googleConnect })).getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
+  // The dialog still words a 409 for the app's own sign-in, and the second submit connects
+  // exactly the calendar selected at the start.
+  connect.mockResolvedValueOnce({ error: {}, response: { status: 409 } } as never)
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
   expect(await screen.findByText(de.calendar.googleNotSignedIn)).toBeTruthy()
   expect(screen.queryByText(de.calendar.googleNotConnected)).toBeNull()
-  // The recovery after the failure keeps the dialog usable: the button returns and the
-  // selection made now still connects.
-  options.mockResolvedValue({ data: available } as never)
-  list.mockResolvedValue({ data: { calendars } } as never)
-  await act(async () => { await query.refetchQueries({ queryKey: ['account-options'] }) })
-  expect(await screen.findByRole('button', { name: de.calendar.googleConnect })).toBeTruthy()
-  fireEvent.click(within(screen.getByRole('dialog', { name: de.calendar.googleConnect })).getByRole('button', { name: de.calendar.retry }))
-  fireEvent.click(await screen.findByRole('checkbox', { name: 'Garten' }))
+  expect((screen.getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
-  await waitFor(() => expect(connect).toHaveBeenCalledWith({ body: { calendar_ids: ['garden@example.org'] } }))
+  await waitFor(() => expect(connect).toHaveBeenLastCalledWith({ body: { calendar_ids: ['work@example.org'] } }))
 })
 
 test.each([409, 502])('discovery status %s shows a fixed error and retry rereads the provider', async status => {
