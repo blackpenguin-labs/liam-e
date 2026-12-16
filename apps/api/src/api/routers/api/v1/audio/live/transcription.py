@@ -26,6 +26,7 @@ from api.mail.models_catalog import prewarm_catalog
 router = APIRouter()
 _LOG = logging.getLogger(__name__)
 _slot = asyncio.Semaphore(1)
+_sessions: set[asyncio.Task[None]] = set()
 _MAX_SESSION_SECONDS = 600
 _SLOT_WAIT_SECONDS = 4
 # Slightly longer than the provider WebSocket's 3-second close timeout.
@@ -42,6 +43,26 @@ def _log_end(end: str, close: object, error: BaseException | None = None) -> Non
               type(error).__name__ if error is not None else 'none')
 
 
+async def _finish_cleanup(cleanup: asyncio.Future[Any]) -> None:
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        # A caller or timeout may interrupt this wait more than once. Keep
+        # cleanup owned by this session and propagate the first cancellation.
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
+def _session_done(session: asyncio.Task[None]) -> None:
+    _sessions.discard(session)
+    if not session.cancelled():
+        session.exception()
+
+
 async def _first_completed(*steps: Coroutine[Any, Any, None]) -> None:
     """Run ``steps`` until the first one ends, re-raise its error, and cancel the rest."""
     tasks = [asyncio.create_task(step) for step in steps]
@@ -55,21 +76,23 @@ async def _first_completed(*steps: Coroutine[Any, Any, None]) -> None:
         # Cancelling the gather would cancel its children again, potentially
         # interrupting an already-running provider context exit.
         cleanup = asyncio.gather(*tasks, return_exceptions=True)
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            await asyncio.shield(cleanup)
-            raise
+        await _finish_cleanup(cleanup)
 
 
 @router.websocket('')
 async def transcribe(websocket: WebSocket) -> None:
     # Keep provider teardown owned by the session, not the caller's cancel scope.
     session = asyncio.create_task(_transcribe(websocket))
+    # Keep a reference if cleanup outlasts the caller's grace period.
+    _sessions.add(session)
+    session.add_done_callback(_session_done)
     try:
         await asyncio.shield(session)
     except asyncio.CancelledError:
-        session.cancel()
+        # If the session deadline already started cancellation, don't mask
+        # its timeout classification by injecting a second cancellation.
+        if not session.cancelling():
+            session.cancel()
         deadline = asyncio.get_running_loop().time() + _SHUTDOWN_WAIT_SECONDS
         while not session.done():
             remaining = deadline - asyncio.get_running_loop().time()
@@ -81,13 +104,8 @@ async def transcribe(websocket: WebSocket) -> None:
             except asyncio.CancelledError:
                 continue
         # On timeout the session still owns the slot until its provider exits.
-        # Consume any eventual exception without attaching it to a new session.
-        def observe_result(done):
-            if not done.cancelled():
-                done.exception()
-
-        session.add_done_callback(observe_result)
         raise
+
 
 async def _transcribe(websocket: WebSocket) -> None:
     if not await live_voice_allowed(websocket):
@@ -129,11 +147,7 @@ async def _transcribe(websocket: WebSocket) -> None:
             # A disconnect can already be closing the provider when the app is
             # cancelled. Let that exit finish before the session releases its slot.
             cleanup = asyncio.create_task(stack.__aexit__(*sys.exc_info()))
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await asyncio.shield(cleanup)
-                raise
+            await _finish_cleanup(cleanup)
 
     end, close, failure, limit = 'failed', 1011, None, None
     try:

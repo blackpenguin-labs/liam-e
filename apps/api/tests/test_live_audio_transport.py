@@ -629,3 +629,59 @@ def test_voice_client_disconnect_is_not_logged_as_provider_failure(monkeypatch):
             with pytest.raises(WebSocketDisconnect): ws.receive_json()
     logger.warning.assert_not_called()
     assert any(call.args[0] == 'live voice turn ended code=client_disconnect' for call in logger.info.call_args_list)
+
+
+@pytest.mark.anyio
+async def test_caller_cancel_during_session_timeout_preserves_cleanup_and_reason(monkeypatch):
+    from api.routers.api.v1.audio.live import transcription
+
+    slot = asyncio.Semaphore(1)
+    closing, finish, closed, ended = (asyncio.Event() for _ in range(4))
+    ends = []
+
+    class Socket:
+        async def accept(self): pass
+        async def close(self, code): pass
+        async def receive_bytes(self): await asyncio.Future()
+        async def send_json(self, value): pass
+
+    class Provider:
+        async def receive(self): await asyncio.Future()
+        async def append(self, value): pass
+
+    @asynccontextmanager
+    async def fake_live(*args, **kwargs):
+        try:
+            yield Provider()
+        finally:
+            closing.set()
+            await finish.wait()
+            closed.set()
+
+    def log_end(*args):
+        ends.append(args)
+        ended.set()
+
+    for name, value in {
+        "_slot": slot, "_MAX_SESSION_SECONDS": 0.02, "_SHUTDOWN_WAIT_SECONDS": 0.02,
+        "_log_end": log_end, "mistral_live": fake_live,
+        "live_voice_allowed": AsyncMock(return_value=True), "resolve_locale": AsyncMock(return_value="de"),
+        "prewarm_catalog": lambda: None, "prewarm_voices": lambda: None,
+    }.items():
+        monkeypatch.setattr(transcription, name, value)
+
+    task = asyncio.create_task(transcription.transcribe(Socket()))
+    try:
+        # Neither relay direction disconnects, so this event necessarily follows the deadline.
+        await asyncio.wait_for(closing.wait(), 1)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.5)
+        assert task in done
+        assert slot.locked() and not closed.is_set() and not ends
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(ended.wait(), 1)
+    assert closed.is_set() and not slot.locked()
+    assert len(ends) == 1 and ends[0][0] == "session_limit"
