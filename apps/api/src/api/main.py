@@ -2,7 +2,9 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from api.mcp.access_log import install as install_access_log_filter
+from api.mcp.exposure import SelfhostAuthenticationMiddleware
 from api.mcp.transport import mount_mcp_transport
+from api.websocket_log import install as install_websocket_log_filter
 from env.api import env as http_env
 from env.logging import env as logging_env
 from env.mistral import env as mistral_env
@@ -20,6 +22,7 @@ from utils.telemetry import configure_telemetry, shutdown_telemetry
 def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     configure_logging(log_level=logging_env.log_level, log_format=logging_env.log_format)
     install_access_log_filter()
+    install_websocket_log_filter()
     if telemetry_export_enabled():
         configure_telemetry(
             endpoint=telemetry_env.telemetry_endpoint,
@@ -52,6 +55,7 @@ def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     manager.configure(app)
     app.include_router(create_api_router("api.routers"))
     mcp_server = mount_mcp_transport(app)
+    app.add_middleware(SelfhostAuthenticationMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[http_env.cors_origin],

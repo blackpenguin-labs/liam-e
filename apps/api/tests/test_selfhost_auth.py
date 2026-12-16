@@ -8,8 +8,11 @@ reaches a Users API: any outbound call fails the test.
 from collections.abc import Iterator
 import json
 import logging
+import runpy
 from types import SimpleNamespace
 
+import httpx
+from env import _mistral_secrets, selfhost as selfhost_settings
 from env.deployment import env as deployment_env
 from env.selfhost import env as selfhost_env
 from fastapi.testclient import TestClient
@@ -17,6 +20,7 @@ import pytest
 import respx
 from starlette.requests import HTTPConnection
 from starlette.websockets import WebSocketDisconnect
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from api.owner_access import OwnerVerdict, owner_binding, studio_owner_verdict
 from api.selfhost_auth import ProxyVerdict, proxy_verdict
@@ -129,6 +133,54 @@ def test_a_repeated_identity_or_secret_header_is_refused(client):
     _refused(client.get(READ, headers=repeated_secret), 401, "unauthenticated")
 
 
+@pytest.mark.parametrize(
+    "profile,headers,reads_body",
+    [("selfhosted", {}, False), ("selfhosted", OWNER_WRITE, True), ("studio", {}, True)],
+    ids=["selfhosted-unauthenticated", "selfhosted-owner", "studio"],
+)
+async def test_authentication_precedes_body_parsing(selfhosted, monkeypatch, profile, headers, reads_body):
+    from api.main import create_app
+
+    monkeypatch.setattr(deployment_env, "deployment_profile", profile)
+    body_read = False
+
+    async def malformed_json():
+        nonlocal body_read
+        body_read = True
+        yield b"{"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url=ORIGIN) as http:
+        response = await http.post(WRITE, headers={**headers, "content-type": "application/json"},
+                                   content=malformed_json())
+    assert body_read is reads_body
+    if reads_body:
+        assert response.status_code == 422
+    else:
+        _refused(response, 401, "unauthenticated")
+
+
+def test_preflight_and_unsupported_head_reach_cors_and_routing(client):
+    from env.api import env as http_env
+
+    response = client.options(WRITE, headers={"origin": http_env.cors_origin, "access-control-request-method": "POST"})
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == http_env.cors_origin
+    assert response.text == "OK"
+
+    response = client.head(READ)
+    assert response.status_code == 405
+    assert response.content == b""
+
+
+def test_supported_head_still_requires_the_proxy(client):
+    @client.app.head("/api/v1/test-head")
+    async def head():
+        return None
+
+    assert client.head("/api/v1/test-head").status_code == 401
+    assert client.head("/api/v1/test-head", headers=PROXIED).status_code == 200
+
+
 @pytest.mark.parametrize("method,path", [("GET", READ), ("GET", SETTINGS), ("POST", WRITE), ("POST", ENABLE)])
 def test_another_signed_in_user_gets_403(client, switch, method, path):
     headers = {SECRET_HEADER: SECRET, USER_HEADER: OTHER_SUBJECT, "origin": ORIGIN}
@@ -187,6 +239,24 @@ def test_proxy_verdict_checks_the_peer_address(selfhosted, monkeypatch):
     assert proxy_verdict(_connection(PROXIED, "198.51.100.1")) is ProxyVerdict.UNAUTHENTICATED
 
 
+@pytest.mark.parametrize("forwarded_allow_ips", ["", "127.0.0.1"], ids=["disabled", "trust-loopback"])
+def test_loopback_proxy_forwarding_a_remote_browser(client, monkeypatch, forwarded_allow_ips):
+    loopback = "127.0.0.1"
+    monkeypatch.setattr(selfhost_env, "selfhost_proxy_addresses", loopback)
+    forwarded = {"x-forwarded-for": "192.0.2.10", "x-forwarded-proto": "https"}
+    proxied_app = ProxyHeadersMiddleware(client.app, trusted_hosts=forwarded_allow_ips)
+    proxy = TestClient(proxied_app, client=(loopback, 1234))
+
+    response = proxy.get(READ, headers={**PROXIED, **forwarded})
+    if forwarded_allow_ips:
+        _refused(response, 401, "unauthenticated")
+    else:
+        assert response.status_code == 200
+    _refused(proxy.get(READ, headers={USER_HEADER: SUBJECT, **forwarded}), 401, "unauthenticated")
+    direct = TestClient(proxied_app, client=("192.0.2.10", 1234))
+    _refused(direct.get(READ, headers={**PROXIED, "x-forwarded-for": loopback}), 401, "unauthenticated")
+
+
 def test_header_names_are_configurable(selfhosted, monkeypatch):
     monkeypatch.setattr(selfhost_env, "selfhost_user_header", "X-Forwarded-User")
     monkeypatch.setattr(selfhost_env, "selfhost_proxy_secret_header", "X-Proxy-Token")
@@ -209,6 +279,29 @@ def test_the_studio_profile_ignores_the_proxy_headers(monkeypatch, selfhosted):
 
     monkeypatch.setattr(audio_env, "audio_studio_owner", None)
     assert owner_binding() is None  # the Studio binding is AUDIO_STUDIO_OWNER, not SELFHOST_OWNER
+
+
+@pytest.mark.parametrize("profile", ["studio", "selfhosted"])
+def test_loading_settings_only_resolves_the_secret_in_selfhosted(monkeypatch, profile):
+    monkeypatch.setattr(deployment_env, "deployment_profile", profile)
+    monkeypatch.setenv("MISTRAL_SECRETS_ENABLED", "true")
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-only-key")
+    monkeypatch.delenv("SELFHOST_PROXY_SECRET", raising=False)
+    monkeypatch.delenv("SELFHOST_PROXY_SECRET_FILE", raising=False)
+    workspace = _mistral_secrets._Workspace("https://example.test", "test-only-key")
+    monkeypatch.setattr(_mistral_secrets, "_workspace", lambda *_args: workspace)
+    monkeypatch.setattr(workspace, "_list_names", lambda: frozenset({"selfhost_proxy_secret"}))
+
+    def unreadable(names):
+        assert names == ("selfhost_proxy_secret",)
+        raise _mistral_secrets.WorkspaceSecretsForbiddenError("test-only refusal")
+
+    monkeypatch.setattr(workspace, "_read_values", unreadable)
+    if profile == "selfhosted":
+        with pytest.raises(_mistral_secrets.WorkspaceSecretsForbiddenError):
+            runpy.run_path(selfhost_settings.__file__)
+    else:
+        assert runpy.run_path(selfhost_settings.__file__)["env"].selfhost_proxy_secret is None
 
 
 def test_no_secret_or_subject_in_logs_or_bodies(client, caplog):

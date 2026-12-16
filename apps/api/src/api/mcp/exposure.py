@@ -35,7 +35,9 @@ audio owner routes.
 **Self-hosted profile (#253).** With ``DEPLOYMENT_PROFILE=selfhosted`` there is no gateway, no
 Users API and no outside agent access. :func:`selfhost_caller_policy` runs first and admits only the
 bound owner signed in through the trusted OIDC proxy (:func:`api.selfhost_auth.proxy_verdict`), on
-every ``/api/v1`` route including GETs and the turn-off operations:
+every ``/api/v1`` route including GETs and the turn-off operations. The ASGI middleware checks HTTP
+before FastAPI can read the body. CORS preflights and unsupported HEAD requests are handled by
+the CORS middleware and routing, respectively.
 
 - no valid proxy secret, or a missing, empty or repeated identity header: 401 ``unauthenticated``;
 - an ``x-api-key`` header: 403 ``agent_access_unavailable``;
@@ -53,8 +55,11 @@ import re
 
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, iter_route_contexts
+from starlette._utils import get_route_path
 from starlette.requests import HTTPConnection
+from starlette.responses import JSONResponse
 from starlette.routing import compile_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from api.caller_identity import CallerKind, caller_identity, retry_after_seconds
 from api.mcp.access import ensure_agent_access
@@ -203,6 +208,31 @@ def selfhost_caller_policy(request: HTTPConnection) -> None:
     if (request.scope.get("type") == "websocket" or not _is_read(request)) and request.headers.get("origin") != owner.origin:
         _LOG.info("selfhost_caller=origin_refused")
         raise HTTPException(status_code=403, detail="origin_refused", headers=_NO_STORE)
+
+
+class SelfhostAuthenticationMiddleware:
+    """Apply the self-hosted HTTP policy before the application reads from receive."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and selfhosted():
+            path = get_route_path(scope)
+            if path == "/api/v1" or path.startswith("/api/v1/"):
+                request = HTTPConnection(scope)
+                # Let routing return its usual response for unsupported HEAD requests.
+                if scope["method"] != "HEAD" or any(
+                    "HEAD" in methods and regex.match(path)
+                    for regex, methods, _ in _policy_index(request.app).http_routes
+                ):
+                    try:
+                        selfhost_caller_policy(request)
+                    except HTTPException as error:
+                        response = JSONResponse({"detail": error.detail}, error.status_code, headers=error.headers)
+                        await response(scope, receive, send)
+                        return
+        await self.app(scope, receive, send)
 
 
 async def agent_caller_policy(request: HTTPConnection) -> None:
