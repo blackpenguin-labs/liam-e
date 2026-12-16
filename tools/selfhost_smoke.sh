@@ -127,10 +127,12 @@ test "$status" = 502 || { echo "expected 502 with the API stopped, got $status" 
 logs="$work/logs.txt"
 "${compose[@]}" logs --no-color > "$logs"
 "${compose[@]}" start api
-grep '/api/v1/smoke-502-probe?redacted' "$logs" | grep -q '"status":502' \
+# --text: a container may write bytes that make grep treat the whole log as binary and print
+# only "binary file matches" instead of the matching line.
+grep --text '/api/v1/smoke-502-probe?redacted' "$logs" | grep -q '"status":502' \
   || { echo "no redacted 502 error record for the probe in the Caddy log" >&2; exit 1; }
 for needle in smoke-query-marker signin-query-marker "$(cat "$secrets/selfhost_proxy_secret")"; do
-  set +e; grep -qF -- "$needle" "$logs"; found=$?; set -e
+  set +e; grep --text -qF -- "$needle" "$logs"; found=$?; set -e
   case "$found" in
     1) ;;
     0) echo "a container log holds a value that must stay out of logs" >&2; exit 1 ;;
