@@ -3,7 +3,7 @@ import type { DeviceInferenceOut } from '../api/generated/types.gen'
 import { apiErrorMessage, messageForCode } from '../api/unwrap'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
-import { failedLanguages, languagesLine } from './checked-languages'
+import { failedLanguages, languagesLine, unplayableLine } from './checked-languages'
 import { providerText, type AudioProvider } from './provider-text'
 import { answerKind, checkUploadLimit, runInference, type UploadAnswer, type UploadLimitResult } from './device-checks'
 
@@ -114,7 +114,7 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
       {sttDetail(stt)}
     </Notice>
   }
-  const results = ({ stt, tts, checked_at, stored }: DeviceInferenceOut) => <>
+  const results = ({ stt, tts, live, checked_at, stored }: DeviceInferenceOut) => <>
     {sttResult(stt)}
     {tts.outcome === 'passed'
       ? <Notice tone={failedLanguages(tts.locales).length ? 'info' : 'success'}>
@@ -122,6 +122,13 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
           {languagesLine('tts', tts.locales, texts)}
         </Notice>
       : <Notice tone="danger">{copy.ttsFailed(tts.code ?? '')} {reason(tts.code)} {languagesLine('tts', tts.locales, texts)}</Notice>}
+    {live && (live.outcome === 'passed'
+      ? <Notice tone={failedLanguages(live.locales).length ? 'info' : 'success'}>
+          {copy.livePassed(live.model ?? '', duration(live.elapsed_ms))}{' '}
+          {live.matches_sample ? '' : `${copy.liveDiffers} `}{languagesLine('stt', live.locales, texts)}
+        </Notice>
+      : <Notice tone="danger">{copy.liveFailed(live.code ?? '')} {reason(live.code)} {languagesLine('stt', live.locales, texts)}</Notice>)}
+    {live && unplayableLine(tts.locales, live.playable_locales, texts) && <Notice tone="danger">{unplayableLine(tts.locales, live.playable_locales, texts)}</Notice>}
     <p>{copy.checkedAt(new Intl.DateTimeFormat(localeTag, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(checked_at)))}</p>
     {stored ? <p>{copy.stored}</p> : <Notice tone="danger">{copy.notStored}</Notice>}
   </>

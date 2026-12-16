@@ -474,7 +474,7 @@ def test_audio_settings_migration_creates_an_empty_all_off_table_and_reverts(scr
     asyncio.run(_admin_on(url, "INSERT INTO audio_settings (owner_scope, revision) VALUES ('installation', 1)"))
     assert asyncio.run(_scalar(
         url, "SELECT voice_mode OR dictation OR read_aloud OR stt_probe IS NOT NULL OR tts_probe IS NOT NULL "
-             "OR upload_limit IS NOT NULL FROM audio_settings",
+             "OR live_probe IS NOT NULL OR upload_limit IS NOT NULL FROM audio_settings",
     )) is False
 
     command.downgrade(config, "2d8c225427e2")

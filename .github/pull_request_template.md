@@ -13,6 +13,8 @@ Closes #
 
 ## Verification
 
+<!-- For each required check record the tested commit, exact command or CI job, result and evidence. A skipped check is NOT RUN, not PASS; an exit-zero agent run is not test evidence. Review applies only to the current PR head. -->
+
 <!-- Commands actually run with results (exit code, counts). Identify what was not run. Tests with fakes do not prove behavior in Studio, with providers or on devices. -->
 
 - `bun run check`:

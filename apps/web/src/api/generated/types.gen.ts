@@ -367,6 +367,7 @@ export type AudioSettingsOut = {
      */
     changed_at: string | null;
     dictation: AudioSwitchOut;
+    live: LiveProbeOut | null;
     /**
      * Owner Bound
      */
@@ -1522,6 +1523,7 @@ export type DeviceInferenceOut = {
      * Checked At
      */
     checked_at: string;
+    live?: LiveCheckOut | null;
     /**
      * Stored
      */
@@ -2160,6 +2162,40 @@ export type Lists = {
 };
 
 /**
+ * LiveCheckOut
+ */
+export type LiveCheckOut = {
+    /**
+     * Code
+     */
+    code?: string | null;
+    /**
+     * Elapsed Ms
+     */
+    elapsed_ms: number;
+    /**
+     * Locales
+     */
+    locales: Array<'de' | 'en'>;
+    /**
+     * Matches Sample
+     */
+    matches_sample?: boolean | null;
+    /**
+     * Model
+     */
+    model: string | null;
+    /**
+     * Outcome
+     */
+    outcome: 'passed' | 'failed';
+    /**
+     * Playable Locales
+     */
+    playable_locales: Array<'de' | 'en'>;
+};
+
+/**
  * LiveEvent
  */
 export type LiveEvent = {
@@ -2226,6 +2262,44 @@ export type LiveEvent = {
 };
 
 /**
+ * LiveProbeOut
+ */
+export type LiveProbeOut = {
+    /**
+     * Checked At
+     */
+    checked_at?: string | null;
+    /**
+     * Code
+     */
+    code?: string | null;
+    /**
+     * Locales
+     */
+    locales?: Array<'de' | 'en'> | null;
+    /**
+     * Model
+     */
+    model: string | null;
+    /**
+     * Playable Locales
+     */
+    playable_locales?: Array<'de' | 'en'>;
+    /**
+     * Probed Model
+     */
+    probed_model?: string | null;
+    /**
+     * Resolved Model
+     */
+    resolved_model?: string | null;
+    /**
+     * Status
+     */
+    status: 'not_run' | 'passed' | 'failed' | 'model_changed' | 'server_changed' | 'invalid_model_configuration';
+};
+
+/**
  * LiveStatus
  */
 export type LiveStatus = {
@@ -2233,6 +2307,10 @@ export type LiveStatus = {
      * Available
      */
     available: boolean;
+    /**
+     * Shows Words
+     */
+    shows_words?: boolean;
 };
 
 /**
@@ -6089,9 +6167,23 @@ export type AudioLiveSpeechResponse = AudioLiveSpeechResponses[keyof AudioLiveSp
 export type AudioLiveStatusData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Locale
+         */
+        locale?: 'de' | 'en' | null;
+    };
     url: '/api/v1/audio/live/status';
 };
+
+export type AudioLiveStatusErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type AudioLiveStatusError = AudioLiveStatusErrors[keyof AudioLiveStatusErrors];
 
 export type AudioLiveStatusResponses = {
     /**

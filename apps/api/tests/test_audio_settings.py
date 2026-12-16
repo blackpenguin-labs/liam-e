@@ -112,6 +112,7 @@ def test_get_reports_everything_off_by_default_without_creating_a_row(client, st
                 "checked_at": None, "code": None, "locales": None},
         "tts": {"status": "not_run", "model": "voxtral-mini-tts-3-0", "probed_model": None, "resolved_model": None,
                 "checked_at": None, "code": None, "locales": None},
+        "live": None,
         "upload_limit": {"status": "not_run", "max_upload_bytes": STT_LIMITS["max_upload_bytes"], "checked_at": None},
     }
     assert store.row is None

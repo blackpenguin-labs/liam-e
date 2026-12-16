@@ -141,6 +141,11 @@ def test_storing_check_results_keeps_switches_and_revision(pg_db):
         newer = {**STT, 'outcome': 'failed', 'code': 'transcript_mismatch'}
         replaced = await audio_settings.record_probes(stt=newer, tts=TTS)
         assert (replaced.stt_probe, replaced.upload_limit, replaced.read_aloud, replaced.revision) == (newer, limit, True, on.revision)
+
+        live = {**STT, 'model': 'voxtral-realtime-test', 'locales': ['de']}
+        assert (await audio_settings.record_probes(stt=newer, tts=TTS, live=live)).live_probe == live
+        # A check without a streaming recognizer clears its earlier result.
+        assert (await audio_settings.record_probes(stt=newer, tts=TTS)).live_probe is None
         assert await _rows() == 1
 
     asyncio.run(run())

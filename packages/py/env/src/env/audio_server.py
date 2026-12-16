@@ -14,8 +14,8 @@ network). ``AUDIO_API_KEY`` is optional and sent as a bearer token.
 The models are ``AUDIO_STT_MODEL`` and ``AUDIO_TTS_MODEL`` (:mod:`env.audio`); with this provider
 they are the only models the app sends or accepts. ``AUDIO_TTS_VOICE_DE`` and
 ``AUDIO_TTS_VOICE_EN`` name the server's voice for each app language; together they are the whole
-voice catalogue the settings offer. Live voice mode needs Mistral's realtime API and stays off with
-this provider.
+voice catalogue the settings offer. Live voice mode with this provider also needs a streaming
+recognizer (:mod:`env.audio_realtime`).
 """
 
 import asyncio
