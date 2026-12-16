@@ -1,5 +1,6 @@
 """Account secrets cannot select application credentials."""
 
+import errno
 import os
 
 import httpx
@@ -7,6 +8,10 @@ import pytest
 from unittest.mock import Mock
 
 from api.mail import secrets
+
+# Root ignores file modes, so a test that denies access through ``chmod`` would not deny anything.
+_RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+_MODE_TESTS_SKIP_REASON = "file modes are not enforced for root"
 
 
 def answer_with(monkeypatch, status, body=()):
@@ -188,6 +193,7 @@ async def test_selfhosted_follows_kubernetes_rotation_links(selfhosted):
 
 
 @pytest.mark.anyio
+@pytest.mark.skipif(_RUNNING_AS_ROOT, reason=_MODE_TESTS_SKIP_REASON)
 async def test_selfhosted_unreadable_directory_is_not_found_without_the_environment(selfhosted, monkeypatch):
     monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
     (selfhosted / "yahoo-app-password").write_text("test-only-file")
@@ -201,6 +207,33 @@ async def test_selfhosted_unreadable_directory_is_not_found_without_the_environm
 
 
 @pytest.mark.anyio
+async def test_selfhosted_permission_error_on_the_directory_is_not_found_without_the_environment(selfhosted, monkeypatch):
+    """A directory the entry stat may not search gives the sanitized error, never the environment.
+
+    Works for every user, root included: the ``PermissionError`` that an unreadable secrets
+    directory causes in the entry stat against the pinned root descriptor is raised from
+    that very call, so no file mode has to be enforced.
+    """
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    (selfhosted / "yahoo-app-password").write_text("test-only-file")
+    real_stat = os.stat
+    denied = []
+
+    def denying_stat(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and not denied:
+            denied.append(True)
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", denying_stat)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert denied
+    assert "test-only-stale" not in str(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(_RUNNING_AS_ROOT, reason=_MODE_TESTS_SKIP_REASON)
 async def test_selfhosted_unreadable_entry_is_not_found_without_the_environment(selfhosted, monkeypatch):
     monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
     entry = selfhosted / "yahoo-app-password"
@@ -208,6 +241,32 @@ async def test_selfhosted_unreadable_entry_is_not_found_without_the_environment(
     entry.chmod(0o000)
     with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
         await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert "test-only-stale" not in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_permission_error_on_the_entry_is_not_found_without_the_environment(selfhosted, monkeypatch):
+    """An entry that may not be opened gives the sanitized error, never the environment.
+
+    Works for every user, root included: the ``PermissionError`` that an unreadable entry file
+    causes in the open of the final component against the held descriptor is raised from
+    that very call, so no file mode has to be enforced.
+    """
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    (selfhosted / "yahoo-app-password").write_text("test-only-file")
+    real_open = os.open
+    denied = []
+
+    def denying_open(path, flags, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and os.fspath(path) == "yahoo-app-password" and not denied:
+            denied.append(True)
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", denying_open)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert denied
     assert "test-only-stale" not in str(caught.value)
 
 
