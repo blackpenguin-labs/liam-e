@@ -4,7 +4,10 @@ Export to Mistral's own endpoint uses the application credential and stays inert
 credential is present. The key may leave only for Mistral's API origin itself and only over
 ``https``, scheme, host and port all matching — so neither another origin nor plain ``http``
 is ever sent it — while a ``TELEMETRY_ENDPOINT`` of your own receives no credential and export
-there works without one. ``TELEMETRY_ENABLED`` unset means on in the ``studio`` deployment profile
+there works without one. The comparison refuses ambiguous URLs outright and reads the origin
+from the request the exporter's HTTP client itself prepares, so no string that two parsers
+could take for two different hosts ever qualifies (#291 follow-up).
+``TELEMETRY_ENABLED`` unset means on in the ``studio`` deployment profile
 and off in ``selfhosted`` (#255), so a self-hosted app never sends logs to Mistral unless asked;
 see :func:`export_enabled`.
 """
@@ -38,29 +41,57 @@ class Env(BaseEnv):
 env = Env()
 
 
-def _origin(url: str) -> tuple[str, str, int]:
-    """``(scheme, host, port)`` of ``url`` with the scheme's default port filled in.
-
-    A port that is not a number cannot be an origin anyone shares, so it stays a value of its own.
-    """
+def _unambiguous(url: str) -> bool:
+    """Whether ``url`` has one reading only: no backslash (``urlsplit`` counts it as user info,
+    the exporter's HTTP client as a path separator), no whitespace or control characters (some
+    readers strip them) and no user info."""
+    if any(char == "\\" or char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return False
     parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
+    return parsed.username is None and parsed.password is None
+
+
+def _client_origin(url: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of the request the exporter's HTTP client prepares for ``url``.
+
+    The exporter posts through the ``requests`` library, whose URL preparation can read another
+    host from an ambiguous URL than ``urlsplit`` does, so the origin comes from the prepared
+    request itself. A URL the client cannot prepare goes nowhere, and without the library no
+    URL qualifies: the key is then attached nowhere rather than by a second guess. A port that is
+    not a number cannot be an origin anyone shares, so it stays a value of its own.
+    """
     try:
-        port = parsed.port
-    except ValueError:
-        port = -1
-    return scheme, (parsed.hostname or "").lower(), port if port is not None else {"https": 443, "http": 80}.get(scheme, -1)
+        from requests import PreparedRequest
+    except ImportError:
+        return None
+    prepared = PreparedRequest()
+    try:
+        prepared.prepare(method="POST", url=url, data=b"")
+        parsed = urlsplit(prepared.url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:  # requests raises InvalidURL, a ValueError subclass, on unusable URLs
+        return None
+    scheme = parsed.scheme.lower()
+    if not scheme or not host:
+        return None
+    return scheme, host, port if port is not None else {"https": 443, "http": 80}.get(scheme, -1)
 
 
 def is_mistral_endpoint(url: str) -> bool:
     """Whether ``url`` is Mistral's API origin (``MISTRAL_BASE_URL`` or the public one).
 
     Only such an endpoint may receive the Mistral key as a bearer (#291 follow-up), and only over
-    ``https``: scheme, host and port must all match the origin, so neither another origin, another
-    port nor plain ``http`` is sent the key. A collector of your own never does, and it needs no
-    credential, so export there works without a key.
+    ``https``: scheme, host and port must all match the origin as the exporter's HTTP client
+    prepares it, so neither another origin, another port nor plain ``http`` is sent the key — and
+    an ambiguous URL, which ``urlsplit`` and the client could read as two different hosts, never
+    counts. A collector of your own never does, and it needs no credential, so export there works
+    without a key.
     """
-    return _origin(url) == _origin(mistral_env.mistral_base_url or _PUBLIC_API) and _origin(url)[0] == "https"
+    base = mistral_env.mistral_base_url or _PUBLIC_API
+    if not _unambiguous(url) or not _unambiguous(base):
+        return False
+    origin = _client_origin(url)
+    return origin is not None and origin == _client_origin(base) and origin[0] == "https"
 
 
 def export_enabled() -> bool:

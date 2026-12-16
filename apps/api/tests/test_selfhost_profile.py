@@ -13,10 +13,12 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 import pytest
+import requests
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -299,6 +301,42 @@ def test_only_the_mistral_api_origin_over_https_counts_as_mistral_telemetry_endp
     assert telemetry.is_mistral_endpoint("https://models.example:8443/telemetry/v1/logs") is False
     assert telemetry.is_mistral_endpoint("http://models.example/telemetry/v1/logs") is False
     assert telemetry.is_mistral_endpoint("https://api.mistral.ai/telemetry/v1/logs") is False
+
+
+def test_a_backslash_ambiguous_telemetry_endpoint_counts_as_nowhere(monkeypatch):
+    """``urlsplit`` and the exporter's HTTP client read different hosts from one ambiguous URL
+    (#291 follow-up): a backslash is user info to the first and a path separator to the second,
+    so a naive host comparison would pass while the request goes to another host. The decision
+    follows the request the client itself prepares, checked here without any network."""
+    monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", None)
+    url = "https://evil.com\\@api.mistral.ai/telemetry/v1/logs"
+    assert urlsplit(url).hostname == "api.mistral.ai"  # the naive comparison would attach the key
+    prepared = requests.PreparedRequest()
+    prepared.prepare(method="POST", url=url, data=b"")  # what the exporter's client would send
+    assert urlsplit(prepared.url).hostname == "evil.com"  # where the request actually goes
+    assert telemetry.is_mistral_endpoint(url) is False
+
+
+@pytest.mark.parametrize("url", [
+    "https://user@api.mistral.ai/telemetry/v1/logs",  # user info
+    "https://evil.com\t@api.mistral.ai/telemetry/v1/logs",  # a tab some parsers strip
+    "https://api.mistral.ai\t/telemetry/v1/logs",
+    " https://api.mistral.ai/telemetry/v1/logs",  # leading whitespace
+    "https://api.mistral.ai\x01@api.mistral.ai/telemetry/v1/logs",  # a control character
+])
+def test_an_ambiguous_telemetry_endpoint_is_refused_whatever_the_client_prepares(monkeypatch, url):
+    """Spellings that ``urlsplit`` reads as Mistral's origin are refused (#291 follow-up): the
+    exporter's HTTP client may prepare a request to another host, to the right host or to none,
+    and whatever it prepares, the key is attached nowhere."""
+    monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", None)
+    assert urlsplit(url).hostname == "api.mistral.ai"  # without the refusal each one would count
+    prepared = requests.PreparedRequest()
+    try:
+        prepared.prepare(method="POST", url=url, data=b"")  # the request the client would send
+        destination = urlsplit(prepared.url).hostname
+    except ValueError:  # the client refuses the URL itself and would send nowhere
+        destination = None
+    assert telemetry.is_mistral_endpoint(url) is False, f"the client would send to {destination!r}"
 
 
 @pytest.mark.parametrize("endpoint,key,expected", [

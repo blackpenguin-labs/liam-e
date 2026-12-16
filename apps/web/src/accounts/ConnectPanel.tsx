@@ -17,7 +17,9 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   // Connector features wait for the account options (#291 follow-up): while they are pending or
   // failed, no connector list is requested, so a self-hosted refusal never reaches the panel. A
   // failed refresh leaves the cache filled but must not serve it: the features count as available
-  // only after a successful answer.
+  // only after a successful answer — and no provider that depends on them may be submitted
+  // without it, not even through the own OAuth. A connector list that fails loading says so with
+  // a retry; its connect stays disabled until a list has arrived.
   const options = useQuery(accountOptionsQuery())
   const available = options.isError ? undefined : options.data
   const connectors = useQuery({ ...connectorsQuery(), enabled: available !== undefined && available.studio_connectors !== false })
@@ -36,6 +38,9 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   const company = choice === 'outlook' ? 'Microsoft' : 'Google' // i18n-exempt
   const connect = async () => {
     if (pendingRef.current || !choice || choice === 'other') return
+    // Without current account options no provider that depends on them may be submitted
+    // (#291 follow-up): a failed refresh must not fall through to the own OAuth.
+    if (!available) return
     // A connector connect may leave only once the connector list has arrived (#291 follow-up):
     // an installation that offers only `google_mail` would otherwise submit `gmail` and fail.
     if (connector && connectors.data === undefined) return
@@ -61,10 +66,18 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   if (available?.outlook_connector || available?.microsoft_oauth) rows.push({ key: 'outlook', title: texts.accounts.outlook, sub: available.outlook_connector ? texts.accounts.outlookConnectorSub : texts.accounts.microsoftSub })
   if (!options.isPending || choice === 'other') rows.push({ key: 'other', title: texts.accounts.other, sub: texts.accounts.otherSub })
   const gmailConnector = choice === 'gmail' && connector
+  const providersError = <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void options.refetch() } }}>{texts.accounts.providersError}</Notice>
   return <section className="le-accounts-connect" ref={panelRef}><h2 className="heading" ref={headingRef} tabIndex={-1}>{texts.accounts.connect}</h2>
     {options.isPending && <><span className="le-sr" role="status">{texts.accounts.providersLoading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div key={i} className="le-connect-placeholder"><span /></div>)}</div></>}
-    {options.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void options.refetch() } }}>{texts.accounts.providersError}</Notice>}
+    {/* The notice stands above the provider rows, or inside the open provider detail in their place. */}
+    {options.isError && !(choice && choice !== 'other') && providersError}
+    {/* The connector list may fail while the options arrived: offer the same notice with a retry that reloads the list. */}
+    {connectors.isError && (available?.gmail_connector || available?.outlook_connector) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void connectors.refetch() } }}>{texts.accounts.providersError}</Notice>}
     <div className="le-connect-options" role="group" aria-label={texts.accounts.providersLabel}>{rows.map(row => <Button key={row.key} data-choice={row.key} variant="secondary" className="le-connect-option" aria-pressed={choice === row.key} disabled={pending} onClick={() => choose(row.key)}><span className="le-connect-icon"><Icon name={row.key === 'other' ? 'at-sign' : 'mail-open'} /></span><span className="le-connect-option-text"><strong>{row.title}</strong><small className="le-muted">{row.sub}</small></span></Button>)}</div>
-    {choice === 'other' ? <ImapForm key={reconnectKey} presets={available?.imap_presets ?? noPresets} initialAddress={initialAddress} focusSecret={Boolean(reconnectKey)} onBusyChange={setPending} onCancel={cancel} onConnected={account => { setChoice(undefined); onConnected(account) }} /> : choice && <div className="le-connect-detail"><p>{gmailConnector ? texts.accounts.gmailConnectorLogin : connector ? texts.accounts.connectorDescription(provider, company) : texts.accounts.loginDescription(company)}</p>{gmailConnector && <GmailCapabilitiesNotice />}{error && <Notice tone="danger">{error}</Notice>}<div className="le-connect-actions"><Tooltip content={connector ? texts.accounts.connectorTip(provider) : texts.accounts.loginTip(company)}><Button variant="primary" disabled={pending || (connector && connectors.data === undefined)} aria-busy={pending} onClick={() => { void connect() }}>{connector ? texts.accounts.connectProvider(provider) : texts.accounts.loginProvider(company)}</Button></Tooltip><Button variant="ghost" disabled={pending} onClick={cancel}>{texts.controls.cancel}</Button></div></div>}
+    {choice === 'other' ? <ImapForm key={reconnectKey} presets={available?.imap_presets ?? noPresets} initialAddress={initialAddress} focusSecret={Boolean(reconnectKey)} onBusyChange={setPending} onCancel={cancel} onConnected={account => { setChoice(undefined); onConnected(account) }} /> : choice && <div className="le-connect-detail">{available === undefined
+      // Without current options the open provider detail must not offer the own OAuth either
+      // (#291 follow-up): the error with its retry stands in until options arrive again.
+      ? providersError
+      : <><p>{gmailConnector ? texts.accounts.gmailConnectorLogin : connector ? texts.accounts.connectorDescription(provider, company) : texts.accounts.loginDescription(company)}</p>{gmailConnector && <GmailCapabilitiesNotice />}{error && <Notice tone="danger">{error}</Notice>}<div className="le-connect-actions"><Tooltip content={connector ? texts.accounts.connectorTip(provider) : texts.accounts.loginTip(company)}><Button variant="primary" disabled={pending || (connector && connectors.data === undefined)} aria-busy={pending} onClick={() => { void connect() }}>{connector ? texts.accounts.connectProvider(provider) : texts.accounts.loginProvider(company)}</Button></Tooltip><Button variant="ghost" disabled={pending} onClick={cancel}>{texts.controls.cancel}</Button></div></>}</div>}
   </section>
 }

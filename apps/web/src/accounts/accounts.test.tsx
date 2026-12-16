@@ -16,7 +16,7 @@ afterEach(() => { cleanup(); mock.restore(); window.matchMedia = originalMatchMe
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 const props = { onSync: () => {}, onReconnect: () => {}, onRename: () => {}, onRemove: () => {} }
 const options: AccountOptionsOut = { gmail_connector: false, outlook_connector: false, google_oauth: true, microsoft_oauth: false, imap_presets: [{ domain: 'yahoo.com', imap_host: 'imap.mail.yahoo.com', smtp_host: 'smtp.mail.yahoo.com' }] }
-function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/accounts', item = account, extra: AccountOut[] = [], available = options, connectorNames: string[] = [], optionsMode: 'ready' | 'error' | 'loading' = 'ready', connectorsMode: 'ready' | 'loading' = 'ready') {
+function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/accounts', item = account, extra: AccountOut[] = [], available = options, connectorNames: string[] = [], optionsMode: 'ready' | 'error' | 'loading' = 'ready', connectorsMode: 'ready' | 'loading' | 'error' = 'ready') {
   window.matchMedia = (() => ({ matches: true, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [] } as never)
   const list = spyOn(sdk, 'mailAccountsList').mockImplementation((async () => { if (mode === 'loading') return await new Promise(() => {}); if (mode === 'error') throw new Error('offline'); return { data: mode === 'empty' ? [] : [item, ...extra] } }) as never)
@@ -24,6 +24,7 @@ function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/acc
   let releaseConnectors!: (names: string[]) => void
   spyOn(sdk, 'mailConnectorsList').mockImplementation((async () => {
     if (connectorsMode === 'loading') return await new Promise(resolve => { releaseConnectors = names => resolve({ data: names.map(name => ({ id: name, name })) }) })
+    if (connectorsMode === 'error') throw new Error('offline')
     return { data: connectorNames.map(name => ({ id: name, name })) }
   }) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -398,6 +399,34 @@ test('gmail connector connect stays disabled while the connector list is loading
   fireEvent.click(button)
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
   expect(connect.mock.calls[0]?.[0]?.path).toEqual({ name: 'google_mail' })
+})
+test('a failed connector list shows the panel error with a retry and connect stays disabled', async () => {
+  // The options arrived, but their connector list did not (#291 follow-up): Gmail and Outlook
+  // must not stay disabled without a word. The panel shows the error notice with a retry that
+  // loads the list again, and connect stays disabled until a list has arrived.
+  setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, [], 'ready', 'error')
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
+  expect(await screen.findByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
+  const connect = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
+  expect(connect.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' }))
+  await waitFor(() => expect(sdk.mailConnectorsList).toHaveBeenCalledTimes(2))
+  expect(connect.disabled).toBe(true)
+})
+test('a failed options refresh while a provider is open replaces its connect with the error', async () => {
+  // Without current options no provider that depends on them may be submitted (#291 follow-up):
+  // the open detail must not fall through to the own OAuth. The error with retry stands in, and
+  // IMAP stays available.
+  const { client, optionList } = setup('empty', '/accounts', account, [], options, [])
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
+  expect(screen.getByRole('button', { name: 'Bei Google anmelden' })).toBeTruthy()
+  optionList.mockRejectedValue(new Error('offline'))
+  await act(async () => { await client.refetchQueries({ queryKey: ['account-options'] }) })
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Bei Google anmelden' })).toBeNull())
+  expect(screen.getByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' }))
+  await waitFor(() => expect(optionList).toHaveBeenCalledTimes(3))
+  expect(screen.getByRole('button', { name: /Anderer Anbieter/ })).toBeTruthy()
 })
 test('a failed options refresh hides connector features despite a filled cache', async () => {
   // A cached answer must not survive its failed refresh (#291 follow-up): the connector features
