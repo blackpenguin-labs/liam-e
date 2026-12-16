@@ -65,9 +65,10 @@ Without the Studio gateway the app has no login. Proposal:
 - **Trust boundary.** The proxy strips every incoming identity header (and the proxy secret header)
   from client requests, and sets the identity header only after a successful authentication.
 - The app accepts the authenticated user from the configured header **only** when the request also
-  carries the shared proxy secret (or comes from a configured proxy address), and compares the user
-  with a new owner binding `SELFHOST_OWNER`. A missing, empty, repeated or otherwise ambiguous
-  identity header is refused like a wrong one, so a misconfigured proxy fails closed.
+  carries the shared proxy secret and comes from an allowed peer if a proxy address allowlist is
+  configured. It compares the user with a new owner binding `SELFHOST_OWNER`. A missing, empty,
+  repeated or otherwise ambiguous identity header is refused like a wrong one, so a misconfigured
+  proxy fails closed.
 - An `OwnerVerifier` / caller-identity implementation for the self-hosted profile replaces the
   Users API lookup; the Studio implementation stays as is.
 - Outside agent access (`x-api-key` callers) stays **off** in the self-hosted profile at first.
