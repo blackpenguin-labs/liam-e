@@ -46,6 +46,9 @@ _MAX_SECRET_ATTEMPTS = 3  # one try plus two retries while a rotation may be run
 _OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 # ``O_PATH`` needs no read permission on the directory itself, so a searchable but unlistable
 # directory works; where the platform has no ``O_PATH`` the plain directory open is used.
+# Self-hosting requires a Linux server (``docs/self-hosting.md``), so ``O_PATH`` is available
+# wherever the profile is supported; on other platforms a directory that can be searched but
+# not listed is not supported.
 _OPEN_DIRECTORY_FLAGS = os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_PATH", 0)
 
 

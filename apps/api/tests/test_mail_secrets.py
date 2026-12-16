@@ -12,6 +12,10 @@ from api.mail import secrets
 # Root ignores file modes, so a test that denies access through ``chmod`` would not deny anything.
 _RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 _MODE_TESTS_SKIP_REASON = "file modes are not enforced for root"
+# Reading through a searchable but unlistable directory needs ``O_PATH`` (see docs/self-hosting.md:
+# the profile requires a Linux server, so the platform of the tests normally has it).
+_HAS_O_PATH = hasattr(os, "O_PATH")
+_O_PATH_SKIP_REASON = "a searchable but unlistable directory needs O_PATH"
 
 
 def answer_with(monkeypatch, status, body=()):
@@ -392,6 +396,7 @@ async def test_selfhosted_follows_a_link_target_with_many_components(selfhosted)
 
 
 @pytest.mark.anyio
+@pytest.mark.skipif(not _HAS_O_PATH, reason=_O_PATH_SKIP_REASON)
 async def test_selfhosted_reads_through_a_directory_that_cannot_be_listed(selfhosted):
     """A secrets directory that can be searched but not listed still resolves the entry."""
     nested = selfhosted / "..data"
