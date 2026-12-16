@@ -47,7 +47,8 @@ At your identity provider, create a confidential OIDC client (authorization code
 - Note the issuer URL, the client ID and the client secret.
 
 Limit sign-in to yourself at the provider as well, for example with a group that only you are in.
-Name that group in `OIDC_ALLOWED_GROUPS` if your provider sends a `groups` claim.
+Name that group in `OIDC_ALLOWED_GROUPS` and enable the `groups` scope for the client at your
+provider. The stack requests that scope when the setting is filled in.
 
 You also need your own subject, the `sub` claim the provider issues for your account. Many providers
 show it on the user's page. Otherwise start the stack with any placeholder subject, sign in, and
@@ -70,7 +71,10 @@ rand > secrets/postgres_password
 rand > secrets/selfhost_proxy_secret
 key  > secrets/mail_token_encryption_key
 key  > secrets/oauth2_proxy_cookie_secret
-printf '%s' '<client secret from your provider>' > secrets/oidc_client_secret
+IFS= read -rsp 'OIDC client secret: ' oidc_client_secret &&
+  printf '%s' "$oidc_client_secret" > secrets/oidc_client_secret
+printf '\n'
+unset oidc_client_secret
 chmod 0444 secrets/*_*
 ```
 
@@ -99,6 +103,11 @@ docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --bui
 ```
 
 Open `https://<LIAM_DOMAIN>`: you are sent to your provider, and after sign-in the app opens.
+
+For two self-hosted checkouts on the same Docker host, give the second one a distinct
+`COMPOSE_PROJECT_NAME` in `deploy/selfhost/.env`. Use that name for every operation on that
+checkout. Keep the existing project's name to retain access to its volumes. Set distinct
+`LIAM_HTTP_PORT` and `LIAM_HTTPS_PORT` values for the second stack to avoid port conflicts.
 
 The model server settings:
 
@@ -221,16 +230,21 @@ Without the client settings the option stays hidden.
 ## Backups
 
 The database holds the mail index, chat history and encrypted credentials. Write backups to a
-folder **outside the checkout**: files inside it are part of the build context, and a dump there
-would end up in the next API image (`*.dump` is excluded as a fallback, other names are not).
+folder **outside the checkout**: files inside it are part of the build context. Build exclusions
+for `*.dump` and `*.partial` are a fallback for the names used below.
 
 ```bash
-backups=/path/outside/the/checkout   # replace with your backup folder
-mkdir -m 0700 -p "$backups"
-umask 077
-dump="$backups"/liam-e-$(date +%Y%m%dT%H%M%S).dump
-docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml exec -T db \
-  pg_dump -U liam -d liam_e --format=custom > "$dump.partial" && mv "$dump.partial" "$dump"
+(
+  set -e
+  backups=/path/outside/the/checkout   # replace with your backup folder
+  mkdir -m 0700 -p "$backups"
+  umask 077
+  partial=$(mktemp "$backups/liam-e-$(date +%Y%m%dT%H%M%S)-XXXXXXXX.partial")
+  trap 'rm -f -- "$partial"' EXIT
+  docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml exec -T db \
+    pg_dump -U liam -d liam_e --format=custom > "$partial"
+  mv -- "$partial" "${partial%.partial}.dump"
+)
 ```
 
 Restore into an empty stack with `pg_restore -U liam -d liam_e --clean --if-exists` through
@@ -245,7 +259,7 @@ git pull
 docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
 ```
 
-`migrate` applies new migrations before the API starts. Take a backup first. The stack's Compose
+`migrate` applies new migrations before the API starts. Take a backup first. The default Compose
 project is `liam-e-selfhost`, separate from the development stack in `compose.yaml`, so commands
 for one never touch the other's containers or volumes. Images are pinned by
 digest in the compose file; updating them is a change to that file.
@@ -272,8 +286,8 @@ again before using dictation or read-aloud.
 
 ## Checking the stack
 
-`bash tools/selfhost_smoke.sh` starts the stack with a mock OIDC provider and synthetic secrets
-and checks that nothing is reachable without sign-in, that forged identity headers are ignored,
-and that the signed-in owner reaches the API and the web app. CI runs it on every pull request. It
-refuses to run while `deploy/selfhost/secrets/` exists, so it never touches a real setup. It does
-not check a real provider, a real certificate, mail sync or a chat turn.
+`bash tools/selfhost_smoke.sh` starts an isolated Compose project with temporary synthetic secrets
+and mock OIDC and chat servers. It checks the published ports, deep-link sign-in, owner-only API
+access, a chat turn and proxy log filtering. It uses Docker Compose, curl, jq and Python 3. CI runs
+it on ready pull requests. Real identity providers, public certificates and mail sync are outside
+this test.

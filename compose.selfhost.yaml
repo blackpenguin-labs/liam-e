@@ -134,11 +134,17 @@ services:
       OAUTH2_PROXY_COOKIE_SECURE: "true"
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
       OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
-      OAUTH2_PROXY_SCOPE: openid email profile
+      OAUTH2_PROXY_SCOPE: openid email profile${OIDC_ALLOWED_GROUPS:+ groups}
       # Request logs would carry full URIs, such as mail search terms, and authentication logs the
       # signed-in e-mail address; errors are still logged.
       OAUTH2_PROXY_REQUEST_LOGGING: "false"
       OAUTH2_PROXY_AUTH_LOGGING: "false"
+      # v7.15.6 includes the address in the standard log message for a rejected unverified email.
+      OAUTH2_PROXY_STANDARD_LOGGING_FORMAT: >-
+        [{{.Timestamp}}] [{{.File}}] {{if eq
+        (printf "%.*s" (len "Error redeeming code during OAuth2 callback: email not verified:") .Message)
+        "Error redeeming code during OAuth2 callback: email not verified:" -}}
+        Error redeeming code during OAuth2 callback: email not verified{{else}}{{.Message}}{{end}}
     secrets:
       - oidc_client_secret
       - oauth2_proxy_cookie_secret

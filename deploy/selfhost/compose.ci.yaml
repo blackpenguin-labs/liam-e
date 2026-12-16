@@ -1,22 +1,67 @@
-# CI override for compose.selfhost.yaml (tools/selfhost_smoke.sh): a mock OIDC provider with one
-# synthetic owner, Caddy's internal CA for `localhost`, and nothing else changed. Never use it for
-# a real deployment.
+# CI override for compose.selfhost.yaml (tools/selfhost_smoke.sh). All credentials and sessions
+# are synthetic. Caddy uses its internal CA for localhost.
+
+x-smoke-mounts: &smoke-mounts
+  - ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/mail:/run/secrets/mail:ro
+  - ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/optional:/run/secrets/optional:ro
+
+x-upstream: &upstream
+  image: python:3.14-slim
+  command: ["python", "/smoke_upstream.py"]
+  volumes:
+    - ./deploy/selfhost/smoke_upstream.py:/smoke_upstream.py:ro
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - >-
+        import os, urllib.request;
+        urllib.request.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/health', timeout=2).close()
+    interval: 1s
+    timeout: 3s
+    retries: 20
 
 services:
+  api:
+    volumes: *smoke-mounts
+
+  migrate:
+    volumes: *smoke-mounts
+
   mock-oidc:
     image: ghcr.io/navikt/mock-oauth2-server:3.0.1@sha256:4f3660e5f3586b81fe2e0d42d0c9fcd3c8c64268db0d3ade261dadd70d27020b
     environment:
       SERVER_PORT: "8080"
       JSON_CONFIG: >-
-        {"interactiveLogin": false, "tokenCallbacks": [{"issuerId": "default", "tokenExpiry": 3600,
-        "requestMappings": [{"requestParam": "grant_type", "match": "*", "claims": {"sub": "owner-test",
-        "aud": ["liam-e-test"], "email": "owner@example.org", "email_verified": true}}]}]}
+        {"interactiveLogin": true, "tokenCallbacks": [{"issuerId": "default",
+        "requestMappings": [{"requestParam": "grant_type", "match": "*", "claims": {"aud": ["liam-e-test"]}}]}]}
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:0:8080"
 
-  oauth2-proxy:
-    depends_on:
-      mock-oidc:
-        condition: service_started
-    # The mock provider needs a moment before its discovery document answers.
-    restart: on-failure
+  smoke-model:
+    <<: *upstream
+    environment:
+      PORT: "8080"
+
+  # Take over the API's DNS name after it stops so the probe traverses Caddy's real API proxy.
+  broken-upstream:
+    <<: *upstream
+    profiles: [log-probe]
+    environment:
+      PORT: "3000"
+    networks:
+      default:
+        aliases: [api]
+
+secrets:
+  postgres_password:
+    file: ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/postgres_password
+  mail_token_encryption_key:
+    file: ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/mail_token_encryption_key
+  selfhost_proxy_secret:
+    file: ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/selfhost_proxy_secret
+  oidc_client_secret:
+    file: ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/oidc_client_secret
+  oauth2_proxy_cookie_secret:
+    file: ${SMOKE_SECRETS_DIR:?set SMOKE_SECRETS_DIR}/oauth2_proxy_cookie_secret
