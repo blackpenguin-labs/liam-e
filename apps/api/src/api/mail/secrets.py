@@ -14,16 +14,18 @@ secrets, read on every use, so a changed file takes effect without reconnecting)
 environment variable of that name in upper case with underscores (``yahoo-app-password`` reads
 ``YAHOO_APP_PASSWORD`` — every ``*_APP_PASSWORD`` variable in the API process can serve as an IMAP
 password, so pass only variables meant for IMAP accounts). The name allowed by
-:func:`validate_secret_name` has no path separator and no dot. The operating system follows the
-entry's links; the opened descriptor must belong to a regular file inside the directory (proved
-against the resolved entry and directory), so FIFOs, devices and files from outside are refused
-while the rotation layouts of Docker and Kubernetes keep working. The environment is used only
+:func:`validate_secret_name` has no path separator and no dot. The secrets directory is resolved
+once and pinned as a directory descriptor; the entry is resolved once with ``realpath`` (strict)
+and then opened component by component from the pinned descriptors with ``O_NOFOLLOW``, so the
+rotation layouts of Docker and Kubernetes keep working while FIFOs, devices and files from outside
+are refused and nothing follows a link after the one resolution. The environment is used only
 when the entry is really absent; every other lookup failure is the same sanitized "secret not
 found" error, without path or value. Nothing else changes: only the name is stored.
 """
 
 from __future__ import annotations
 
+import errno
 import importlib
 import os
 import pkgutil
@@ -42,6 +44,9 @@ _REFERENCE_PREFIX = "secret:workspace:"
 _MAX_BYTES = 64 * 1024
 _MAX_SECRET_ATTEMPTS = 3  # one try plus two retries while a rotation may be running
 _OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+# ``O_PATH`` needs no read permission on the directory itself, so a searchable but unlistable
+# directory works; where the platform has no ``O_PATH`` the plain directory open is used.
+_OPEN_DIRECTORY_FLAGS = os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_PATH", 0)
 
 
 class WorkspaceSecretNotFoundError(RuntimeError):
@@ -85,32 +90,88 @@ class _SecretRotationError(OSError):
     """The entry changed while it was being opened; a rotation (Docker, Kubernetes) may be running."""
 
 
-def _checked_secret_descriptor(entry: str, directory: str) -> int:
-    """Open ``entry`` and prove the descriptor belongs to a regular file inside ``directory``.
+def _open_component(name: str, flags: int, dir_fd: int) -> int:
+    """Open ``name`` below the held descriptor ``dir_fd``; a link or a vanished component changed.
 
-    The operating system follows the entry's links, so every valid layout that stays inside the
-    directory resolves. The entry must already be a regular file before it is opened, so FIFOs and
-    devices are never opened in the normal case; the opened descriptor must be a regular file too.
-    Afterwards, entry and directory, each resolved with ``realpath`` (strict), must show the
-    descriptor's file: the resolved entry below the resolved directory and ``samestat`` with the
-    descriptor — a file swapped in from outside fails that comparison.
+    ``O_NOFOLLOW`` in ``flags`` turns a link into ``ELOOP``; a component that vanished raises
+    ``FileNotFoundError``. Both mean that something changed while the entry was being opened (a
+    Docker or Kubernetes rotation may be running), so the caller starts the next attempt. Every
+    other failure is the sanitized error in the caller.
     """
-    if not stat.S_ISREG(os.stat(entry).st_mode):
-        raise _UnusableSecretEntryError("entry is not a regular file")
-    fd = os.open(entry, _OPEN_FLAGS)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise _UnusableSecretEntryError("entry is not a regular file")
-        resolved_directory = os.path.realpath(directory, strict=True)
-        resolved_entry = os.path.realpath(entry, strict=True)
-        if not resolved_entry.startswith(resolved_directory + os.sep):
-            raise _SecretRotationError("resolved entry is not inside the secrets directory")
-        if not os.path.samestat(os.fstat(fd), os.stat(resolved_entry, follow_symlinks=False)):
-            raise _SecretRotationError("the opened file is no longer the resolved entry")
-        return fd
-    except BaseException:
-        os.close(fd)
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOENT):
+            raise _SecretRotationError("a component changed while it was being opened") from None
         raise
+
+
+def _pinned_secret_descriptor(key: str, directory: str, absent_possible: bool) -> int | None:
+    """One attempt: the entry's descriptor, opened from a pinned root, or ``None`` when absent.
+
+    The configured directory is resolved once with ``realpath`` (strict) and opened as a
+    directory descriptor; the entry is then resolved once with ``realpath`` (strict) and opened
+    component by component from held descriptors, every component with ``O_NOFOLLOW``, so nothing
+    follows a link after that one resolution and a directory swapped at any moment cannot lead
+    the read outside. ``FileNotFoundError`` for the entry means "absent" only when the configured
+    directory still leads to the same directory as the pinned descriptor (``samestat``) — a root
+    link that rotated makes the caller start the next attempt instead of using the environment.
+    Every descriptor is closed on every path.
+    """
+    try:
+        resolved_directory = os.path.realpath(directory, strict=True)
+    except FileNotFoundError:
+        raise _SecretRotationError("the directory vanished while it was being resolved") from None
+    try:
+        root_fd = os.open(resolved_directory, _OPEN_DIRECTORY_FLAGS)
+    except FileNotFoundError:
+        raise _SecretRotationError("the directory vanished while it was being opened") from None
+    try:
+        try:
+            os.stat(key, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if absent_possible:
+                try:
+                    pinned = os.path.samestat(os.stat(directory), os.fstat(root_fd))
+                except OSError:
+                    pinned = False
+                if pinned:
+                    return None
+            raise _SecretRotationError("the entry vanished while the directory changed") from None
+        try:
+            resolved_entry = os.path.realpath(os.path.join(resolved_directory, key), strict=True)
+        except FileNotFoundError:
+            raise _SecretRotationError("the entry vanished while it was being resolved") from None
+        if not resolved_entry.startswith(resolved_directory + os.sep):
+            raise _UnusableSecretEntryError("resolved entry is not inside the secrets directory")
+        components = resolved_entry[len(resolved_directory) + 1:].split(os.sep)
+        walk_fd = root_fd
+        opened: list[int] = []
+        try:
+            for component in components[:-1]:
+                walk_fd = _open_component(component, _OPEN_DIRECTORY_FLAGS | os.O_NOFOLLOW, walk_fd)
+                opened.append(walk_fd)
+            try:
+                mode = os.stat(components[-1], dir_fd=walk_fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                raise _SecretRotationError("the entry vanished before it was opened") from None
+            if stat.S_ISLNK(mode):
+                raise _SecretRotationError("the entry became a link after it was resolved")
+            if not stat.S_ISREG(mode):
+                raise _UnusableSecretEntryError("entry is not a regular file")
+            fd = _open_component(components[-1], _OPEN_FLAGS | os.O_NOFOLLOW, walk_fd)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise _UnusableSecretEntryError("entry is not a regular file")
+                return fd
+            except BaseException:
+                os.close(fd)
+                raise
+        finally:
+            for opened_fd in opened:
+                os.close(opened_fd)
+    finally:
+        os.close(root_fd)
 
 
 def _read_secret_descriptor(fd: int, key: str) -> str:
@@ -133,27 +194,23 @@ def _local_secret_file(key: str) -> str | None:
     """The value of the file ``key`` in ``SELFHOST_SECRETS_DIR``, or ``None`` only when it is absent.
 
     The configured directory must exist and be usable, but it does not have to be listable. Only a
-    ``FileNotFoundError`` from the entry's own ``lstat`` means "absent" and falls back to the
-    environment in the caller; every other failure — here or later — is the sanitized "cannot be
-    read" error. When the entry changes or a link vanishes while it is being opened (a Docker or
-    Kubernetes rotation may be running), the open and its checks are retried at most twice,
-    without waiting, and the environment is never used in that case.
+    ``FileNotFoundError`` for the entry in the first attempt, while the configured directory still
+    leads to the pinned root descriptor, means "absent" and falls back to the environment in the
+    caller; when something changes while the entry is being opened (a Docker or Kubernetes rotation
+    may be running), the attempt is repeated at most twice, without waiting, and the environment is
+    never used in that case. Every other failure is the sanitized "cannot be read" error.
     """
     directory = selfhost_env.selfhost_secrets_dir.strip()
     if not directory:
         return None
-    entry = os.path.join(directory, key)
     try:
-        os.stat(directory)
-        try:
-            os.lstat(entry)
-        except FileNotFoundError:
-            return None
-        for _ in range(_MAX_SECRET_ATTEMPTS):
+        for attempt in range(_MAX_SECRET_ATTEMPTS):
             try:
-                fd = _checked_secret_descriptor(entry, directory)
-            except (FileNotFoundError, _SecretRotationError):
+                fd = _pinned_secret_descriptor(key, directory, absent_possible=attempt == 0)
+            except _SecretRotationError:
                 continue
+            if fd is None:
+                return None
             try:
                 return _read_secret_descriptor(fd, key)
             finally:
