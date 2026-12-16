@@ -155,14 +155,17 @@ async def test_selfhosted_reads_from_the_checked_descriptor_despite_an_entry_swa
     outside = tmp_path_factory.mktemp("outside") / "other"
     outside.write_text("test-only-outside")
     real_read = secrets._read_secret_descriptor
+    swapped = []
 
     def swap_then_read(fd, key):
+        swapped.append(True)
         entry.unlink()
         entry.symlink_to(outside)
         return real_read(fd, key)
 
     monkeypatch.setattr(secrets, "_read_secret_descriptor", swap_then_read)
     assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-inside"
+    assert swapped
 
 
 @pytest.mark.anyio
@@ -277,15 +280,18 @@ async def test_selfhosted_vanishing_link_is_an_error_not_the_environment(selfhos
     entry.symlink_to("other-name")
     (selfhosted / "other-name").write_text("test-only-inside")
     real_realpath = os.path.realpath
+    vanished = []
 
     def vanishing_realpath(path, **kwargs):
         if os.fspath(path) == str(entry):
+            vanished.append(True)
             entry.unlink()
         return real_realpath(path, **kwargs)
 
     monkeypatch.setattr(os.path, "realpath", vanishing_realpath)
     with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
         await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert vanished
     assert "test-only-stale" not in str(caught.value)
 
 
@@ -363,13 +369,14 @@ async def test_selfhosted_refuses_a_swap_to_an_outside_file_between_check_and_op
     monkeypatch.setattr(os, "open", swapping_open)
     with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
         await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert swapped
     assert "test-only-outside" not in str(caught.value)
     assert "test-only-stale" not in str(caught.value)
 
 
 @pytest.mark.anyio
-async def test_selfhosted_retries_when_a_rotation_flips_the_root_link(selfhosted, monkeypatch):
-    """A root link that rotates between the open and the check succeeds on the second try."""
+async def test_selfhosted_reads_the_flipped_target_when_a_rotation_flips_the_data_link(selfhosted, monkeypatch):
+    """A data link that flips during the entry's resolution is followed to the new target."""
     (selfhosted / "..data_1").mkdir()
     (selfhosted / "..data_1" / "yahoo-app-password").write_text("test-only-rotated-1")
     (selfhosted / "..data_2").mkdir()
@@ -388,6 +395,7 @@ async def test_selfhosted_retries_when_a_rotation_flips_the_root_link(selfhosted
 
     monkeypatch.setattr(os.path, "realpath", rotating_realpath)
     assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-rotated-2"
+    assert rotated
 
 
 @pytest.mark.anyio
@@ -417,6 +425,69 @@ async def test_selfhosted_closes_the_descriptor_when_the_check_fails(selfhosted,
             real_fstat(fd)
 
 
+@pytest.mark.anyio
+async def test_selfhosted_a_failing_close_keeps_the_other_descriptors_closed(selfhosted, monkeypatch):
+    """One failing close neither keeps the other descriptors open nor loses the checked one.
+
+    The intermediate directory's close fails during a successful lookup: the root and the
+    entry descriptors are still closed, and the checked entry descriptor still delivers the
+    secret instead of being lost to the cleanup error.
+    """
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "yahoo-app-password").write_text("test-only")
+    (selfhosted / "yahoo-app-password").symlink_to("..data/yahoo-app-password")
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+    opened, failed = [], []
+
+    def recording_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def failing_close(fd):
+        if fd in opened and not failed:
+            failed.append(fd)
+            raise OSError("close failed")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", failing_close)
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only"
+    assert failed
+    for fd in opened:
+        if fd == failed[0]:
+            continue
+        with pytest.raises(OSError):
+            real_fstat(fd)
+    real_close(failed[0])
+
+
+@pytest.mark.anyio
+async def test_selfhosted_a_failing_close_does_not_lose_the_read_result(selfhosted, monkeypatch):
+    """A close that fails after the read does not cost the secret that was already read."""
+    (selfhosted / "yahoo-app-password").write_text("test-only")
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+    opened = []
+
+    def recording_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def failing_close(fd):
+        if fd in opened and fd == opened[-1]:
+            raise OSError("close failed")
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", failing_close)
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only"
+    for fd in opened[:-1]:
+        with pytest.raises(OSError):
+            real_fstat(fd)
+    real_close(opened[-1])
+
+
 @pytest.fixture
 def rotating_root(selfhosted):
     """A configured secrets directory that is a rotating link: two real targets and a link to the first."""
@@ -433,26 +504,27 @@ def rotating_root(selfhosted):
 async def test_selfhosted_rotated_root_link_is_not_treated_as_absence(selfhosted, rotating_root, monkeypatch):
     """A root link that rotates away between the directory lookup and the entry stat is not absence.
 
-    The old lookup statted the configured directory and then the entry by path; a link that
-    rotated in between made the entry look absent, so a stale environment value was used. The
-    pinned root descriptor keeps the file of the directory that was resolved.
+    The entry is statted against the pinned root descriptor, so a root link that rotates after
+    the directory was resolved cannot make the entry look absent and bring a stale environment
+    value in — a lookup that stats the entry by path would miss it in the new target.
     """
     monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
     linked, first, second = rotating_root
     (first / "yahoo-app-password").write_text("test-only-inside")
     monkeypatch.setattr(secrets.selfhost_env, "selfhost_secrets_dir", str(linked))
-    real_lstat = os.lstat
+    real_stat = os.stat
     rotated = []
 
-    def rotating_lstat(path, *args, **kwargs):
-        if os.fspath(path) == str(linked / "yahoo-app-password") and not rotated:
+    def rotating_stat(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and not rotated:
             rotated.append(True)
             linked.unlink()
             linked.symlink_to(second)
-        return real_lstat(path, *args, **kwargs)
+        return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", rotating_lstat)
+    monkeypatch.setattr(os, "stat", rotating_stat)
     assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-inside"
+    assert rotated
 
 
 @pytest.mark.anyio
@@ -479,6 +551,7 @@ async def test_selfhosted_reads_the_rotated_target_when_the_root_link_flips_duri
 
     monkeypatch.setattr(os, "stat", rotating_stat)
     assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-rotated"
+    assert rotated
 
 
 @pytest.mark.anyio
@@ -500,46 +573,64 @@ async def test_selfhosted_rotated_root_link_without_the_entry_is_an_error_not_th
     monkeypatch.setattr(os, "stat", rotating_stat)
     with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
         await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert rotated
+    assert "test-only-stale" not in str(caught.value)
+
+
+async def test_selfhosted_a_root_link_removed_without_replacement_is_an_error_not_the_environment(selfhosted, rotating_root, monkeypatch):
+    """A configured root link that is removed without replacement during the lookup never reaches the environment.
+
+    The entry is absent from the pinned directory, and the configured path no longer leads
+    anywhere: that is a change during the lookup, so after the attempts the sanitized error
+    remains — a stale environment value is never used.
+    """
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    linked, first, second = rotating_root
+    monkeypatch.setattr(secrets.selfhost_env, "selfhost_secrets_dir", str(linked))
+    real_stat = os.stat
+    removed = []
+
+    def removing_stat(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and not removed:
+            removed.append(True)
+            linked.unlink()
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", removing_stat)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert removed
     assert "test-only-stale" not in str(caught.value)
 
 
 @pytest.mark.anyio
 async def test_selfhosted_a_swapped_ancestor_cannot_make_an_outside_file_look_inside(selfhosted, tmp_path_factory, monkeypatch):
-    """A directory swapped after the entry's resolution cannot smuggle an outside file in.
+    """A directory swapped after the entry's resolution cannot redirect the read outside.
 
-    The entry is opened while ``sub`` leads outside; for the check that follows the path again,
-    ``sub`` becomes a real directory inside, and before the final comparison it leads outside
-    once more. Opening component by component from pinned descriptors, following no link after
-    the one resolution, reads the inside file; a check that walks the path again reads the
-    outside file.
+    The ancestor directory is swapped for a link outside right after its descriptor has been
+    opened; the remaining components are opened through the held descriptors, so the read
+    stays with the inside file — a lookup that follows the path again would reach the outside
+    file through the swapped ancestor.
     """
     monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
     outside_dir = tmp_path_factory.mktemp("outside")
     (outside_dir / "other-name").write_text("test-only-outside")
-    inside = selfhosted / "inside"
-    inside.mkdir()
-    (inside / "other-name").write_text("test-only-inside")
     sub = selfhosted / "sub"
-    sub.symlink_to(outside_dir)
+    sub.mkdir()
+    (sub / "other-name").write_text("test-only-inside")
     entry = selfhosted / "yahoo-app-password"
     entry.symlink_to("sub/other-name")
-    real_realpath, real_stat = os.path.realpath, os.stat
+    real_open = os.open
     swapped = []
 
-    def inside_for_the_resolution(path, **kwargs):
-        if os.fspath(path) == str(entry) and not swapped:
-            swapped.append("resolved")
-            sub.unlink()
-            inside.rename(sub)
-        return real_realpath(path, **kwargs)
-
-    def outside_for_the_comparison(path, *args, **kwargs):
-        if kwargs.get("follow_symlinks") is False and kwargs.get("dir_fd") is None and "resolved" in swapped and "compared" not in swapped:
-            swapped.append("compared")
-            sub.rename(inside)
+    def swapping_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None and os.fspath(path) == "sub" and not swapped:
+            swapped.append(True)
+            sub.rename(selfhosted / "moved-away")
             sub.symlink_to(outside_dir)
-        return real_stat(path, *args, **kwargs)
+        return fd
 
-    monkeypatch.setattr(os.path, "realpath", inside_for_the_resolution)
-    monkeypatch.setattr(os, "stat", outside_for_the_comparison)
+    monkeypatch.setattr(os, "open", swapping_open)
     assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-inside"
+    assert swapped

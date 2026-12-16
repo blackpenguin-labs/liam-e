@@ -90,6 +90,19 @@ class _SecretRotationError(OSError):
     """The entry changed while it was being opened; a rotation (Docker, Kubernetes) may be running."""
 
 
+def _close_quietly(fd: int) -> None:
+    """Close ``fd``, ignoring a failure so that the other descriptors are still closed.
+
+    A failing ``close`` must neither keep the remaining descriptors open nor cost the caller
+    its already checked file descriptor: swallowing the error keeps the loop over the held
+    descriptors going and keeps a successful return value from being replaced by the error.
+    """
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def _open_component(name: str, flags: int, dir_fd: int) -> int:
     """Open ``name`` below the held descriptor ``dir_fd``; a link or a vanished component changed.
 
@@ -165,13 +178,13 @@ def _pinned_secret_descriptor(key: str, directory: str, absent_possible: bool) -
                     raise _UnusableSecretEntryError("entry is not a regular file")
                 return fd
             except BaseException:
-                os.close(fd)
+                _close_quietly(fd)
                 raise
         finally:
             for opened_fd in opened:
-                os.close(opened_fd)
+                _close_quietly(opened_fd)
     finally:
-        os.close(root_fd)
+        _close_quietly(root_fd)
 
 
 def _read_secret_descriptor(fd: int, key: str) -> str:
@@ -199,6 +212,10 @@ def _local_secret_file(key: str) -> str | None:
     caller; when something changes while the entry is being opened (a Docker or Kubernetes rotation
     may be running), the attempt is repeated at most twice, without waiting, and the environment is
     never used in that case. Every other failure is the sanitized "cannot be read" error.
+
+    The path in ``SELFHOST_SECRETS_DIR`` and the directories above it belong to the operator and
+    are trusted — a process that can redirect them can replace the whole secrets directory
+    anyway — while everything below the resolved directory is what this lookup checks.
     """
     directory = selfhost_env.selfhost_secrets_dir.strip()
     if not directory:
@@ -214,7 +231,7 @@ def _local_secret_file(key: str) -> str | None:
             try:
                 return _read_secret_descriptor(fd, key)
             finally:
-                os.close(fd)
+                _close_quietly(fd)
         raise _UnusableSecretEntryError("entry keeps changing while it is being opened")
     except OSError:
         raise WorkspaceSecretNotFoundError(f"Secret {key!r} cannot be read.") from None
