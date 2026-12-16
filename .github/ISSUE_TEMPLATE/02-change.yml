@@ -45,7 +45,7 @@ body:
     id: verification
     attributes:
       label: Verification
-      description: Tests or commands proving the criteria; explicitly identify what can only be verified live.
+      description: "Tests or commands proving the criteria; explicitly identify what can only be verified live. Name the smallest regression fixture and command, the expected result, and when to stop and report a blocker instead of substituting a weaker check."
     validations:
       required: true
   - type: markdown
