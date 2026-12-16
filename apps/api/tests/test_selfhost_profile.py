@@ -322,7 +322,9 @@ def test_a_backslash_ambiguous_telemetry_endpoint_counts_as_nowhere(monkeypatch)
     "https://evil.com\t@api.mistral.ai/telemetry/v1/logs",  # a tab some parsers strip
     "https://api.mistral.ai\t/telemetry/v1/logs",
     " https://api.mistral.ai/telemetry/v1/logs",  # leading whitespace
-    "https://api.mistral.ai\x01@api.mistral.ai/telemetry/v1/logs",  # a control character
+    # A control character. Split so that the source text holds no local part before the "@"
+    # (an escape such as \x01 directly before it reads like a personal mail address).
+    "https://api.mistral.ai\x01" + "@api.mistral.ai/telemetry/v1/logs",
 ])
 def test_an_ambiguous_telemetry_endpoint_is_refused_whatever_the_client_prepares(monkeypatch, url):
     """Spellings that ``urlsplit`` reads as Mistral's origin are refused (#291 follow-up): the
