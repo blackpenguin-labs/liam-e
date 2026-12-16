@@ -6,15 +6,14 @@
 	# Caddy logs the request in error records (a 502 while the API or oauth2-proxy restarts) and the
 	# upstream request with all its headers when a streamed response breaks off ("aborting with
 	# incomplete response", level warn). Its own redaction covers only cookies and authorization
-	# headers. Drop the proxy secret and the signed-in subject, and strip query strings (mail search
-	# terms, OAuth code and state) from the URI and from URL-bearing headers, as
-	# docs/agents/agent-read-facade.md requires for proxy logs. Access logs stay off; an access log
-	# or debug logging would also need its response headers (X-Auth-Request-User) filtered.
+	# headers. Drop the proxy secret, the signed-in subject and URIs that can contain message IDs,
+	# mail search terms or OAuth code and state (docs/agents/agent-read-facade.md). Access logs stay
+	# off. Access or debug logging would also need to filter X-Auth-Request-User in response headers.
 	log default {
 		output stderr
 		format filter {
 			fields {
-				request>uri regexp \?.*$ ?redacted
+				request>uri delete
 				request>headers>X-Liam-Proxy-Secret delete
 				request>headers>X-Auth-Request-User delete
 				request>headers>X-Forwarded-Uri delete

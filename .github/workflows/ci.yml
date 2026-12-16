@@ -219,8 +219,8 @@ jobs:
         run: docker compose down --volumes
 
   # The self-hosted production stack (compose.selfhost.yaml, docs/self-hosting.md) with a mock OIDC
-  # provider and synthetic secrets generated per run: nothing is reachable without sign-in, forged
-  # identity headers are ignored, and the signed-in owner reaches the API and the UI.
+  # provider, model and synthetic secrets. Covers browser sign-in, owner-only API calls, a chat
+  # turn, published ports and proxy log filtering.
   selfhost:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: ${{ github.event.pull_request.draft && 'Self-hosted stack (draft, not run)' || 'Self-hosted stack' }}

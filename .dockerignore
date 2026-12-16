@@ -51,6 +51,8 @@ ingest/
 # Self-hosting secrets never enter an image.
 deploy/selfhost/.env
 deploy/selfhost/secrets
+deploy/selfhost/secrets.*
 
 # Database dumps never enter Git or an image (docs/self-hosting.md#backups).
 **/*.dump
+**/*.partial

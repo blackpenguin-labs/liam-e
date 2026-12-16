@@ -31,7 +31,8 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 MIGRATION_LOCK_KEY = int.from_bytes(b"migrate")
 
 config = context.config
-config.set_main_option("sqlalchemy.url", env.async_database_url)
+# ConfigParser must unescape literal percent signs before SQLAlchemy decodes the URL.
+config.set_main_option("sqlalchemy.url", env.async_database_url.replace("%", "%%"))
 
 # Not `fileConfig`'s default, which disables every logger that exists already: `cli migrations` and
 # the migration tests run this in a process whose own loggers would then go silent.
