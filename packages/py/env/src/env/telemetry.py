@@ -44,10 +44,14 @@ env = Env()
 def _unambiguous(url: str) -> bool:
     """Whether ``url`` has one reading only: no backslash (``urlsplit`` counts it as user info,
     the exporter's HTTP client as a path separator), no whitespace or control characters (some
-    readers strip them) and no user info."""
+    readers strip them) and no user info. A URL ``urlsplit`` cannot parse at all, such as an
+    unmatched IPv6 bracket, has no reading either and is simply not Mistral's."""
     if any(char == "\\" or char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in url):
         return False
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:  # urlsplit raises on an unmatched IPv6 bracket and the like
+        return False
     return parsed.username is None and parsed.password is None
 
 
@@ -78,20 +82,25 @@ def _client_origin(url: str) -> tuple[str, str, int] | None:
 
 
 def is_mistral_endpoint(url: str) -> bool:
-    """Whether ``url`` is Mistral's API origin (``MISTRAL_BASE_URL`` or the public one).
+    """Whether ``url`` is one of Mistral's API origins (``MISTRAL_BASE_URL`` or the public one).
 
     Only such an endpoint may receive the Mistral key as a bearer (#291 follow-up), and only over
     ``https``: scheme, host and port must all match the origin as the exporter's HTTP client
     prepares it, so neither another origin, another port nor plain ``http`` is sent the key — and
     an ambiguous URL, which ``urlsplit`` and the client could read as two different hosts, never
-    counts. A collector of your own never does, and it needs no credential, so export there works
-    without a key.
+    counts. The public API origin always counts, so with ``MISTRAL_BASE_URL`` set to another origin
+    the default endpoint still receives the key as before this pull request. A collector of your
+    own never does, and it needs no credential, so export there works without a key.
     """
-    base = mistral_env.mistral_base_url or _PUBLIC_API
-    if not _unambiguous(url) or not _unambiguous(base):
+    if not _unambiguous(url):
         return False
     origin = _client_origin(url)
-    return origin is not None and origin == _client_origin(base) and origin[0] == "https"
+    if origin is None or origin[0] != "https":
+        return False
+    for base in (mistral_env.mistral_base_url, _PUBLIC_API):
+        if base and _unambiguous(base) and origin == _client_origin(base):
+            return True
+    return False
 
 
 def export_enabled() -> bool:

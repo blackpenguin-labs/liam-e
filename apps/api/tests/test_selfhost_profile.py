@@ -300,7 +300,10 @@ def test_only_the_mistral_api_origin_over_https_counts_as_mistral_telemetry_endp
     assert telemetry.is_mistral_endpoint("https://models.example/telemetry/v1/logs") is True
     assert telemetry.is_mistral_endpoint("https://models.example:8443/telemetry/v1/logs") is False
     assert telemetry.is_mistral_endpoint("http://models.example/telemetry/v1/logs") is False
-    assert telemetry.is_mistral_endpoint("https://api.mistral.ai/telemetry/v1/logs") is False
+    # The public API origin always counts as Mistral's, so the default endpoint keeps the key
+    # even with `MISTRAL_BASE_URL` set to another origin.
+    assert telemetry.is_mistral_endpoint("https://api.mistral.ai/telemetry/v1/logs") is True
+    assert telemetry.is_mistral_endpoint("https://api.mistral.ai:8443/telemetry/v1/logs") is False
 
 
 def test_a_backslash_ambiguous_telemetry_endpoint_counts_as_nowhere(monkeypatch):
@@ -362,6 +365,46 @@ def test_telemetry_sends_the_mistral_key_only_to_mistral(selfhosted, monkeypatch
         assert calls == []
     else:
         assert calls[0]["api_key"] is expected
+
+
+@pytest.mark.parametrize("key,expected", [("test-only-key", "test-only-key"), (None, "inert")])
+def test_the_default_telemetry_endpoint_keeps_the_key_with_another_base_url(selfhosted, monkeypatch, key, expected):
+    """With ``MISTRAL_BASE_URL`` set to another origin, the default endpoint still counts as
+    Mistral's (#291 follow-up): the key goes there as before this pull request, and without a
+    key the export stays idle."""
+    from api import main
+
+    calls = []
+    monkeypatch.setattr(telemetry.env, "telemetry_enabled", True)
+    monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", "https://models.example")
+    monkeypatch.setattr(main, "configure_telemetry", lambda **kwargs: calls.append(kwargs) or True)
+    monkeypatch.setattr(main.mistral_env, "mistral_api_key", key)
+    main.create_app()
+    if expected == "inert":
+        assert calls == []
+    else:
+        assert calls[0]["api_key"] is expected
+
+
+@pytest.mark.parametrize("setting", ["telemetry_endpoint", "mistral_base_url"])
+def test_an_unmatched_ipv6_bracket_in_a_setting_does_not_stop_the_app(selfhosted, monkeypatch, setting):
+    """``urlsplit`` raises ``ValueError`` for an unmatched IPv6 bracket, so a mistyped optional
+    setting must not keep the API from starting (#291 follow-up): such a URL is simply not
+    Mistral's, no key is attached, and ``create_app`` starts."""
+    bad = "https://[::1"
+    assert telemetry.is_mistral_endpoint(bad) is False
+    from api import main
+
+    calls = []
+    monkeypatch.setattr(telemetry.env, "telemetry_enabled", True)
+    monkeypatch.setattr(main, "configure_telemetry", lambda **kwargs: calls.append(kwargs) or True)
+    if setting == "telemetry_endpoint":
+        monkeypatch.setattr(telemetry.env, "telemetry_endpoint", bad)
+    else:
+        monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", bad)
+        monkeypatch.setattr(telemetry.env, "telemetry_endpoint", "https://collector.example/v1/logs")
+    main.create_app()
+    assert calls[0]["api_key"] is None
 
 
 def test_the_exporter_sends_no_authorization_header_without_a_key(monkeypatch):

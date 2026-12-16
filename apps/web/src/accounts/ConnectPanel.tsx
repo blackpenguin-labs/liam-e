@@ -22,6 +22,10 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   // a retry; its connect stays disabled until a list has arrived.
   const options = useQuery(accountOptionsQuery())
   const available = options.isError ? undefined : options.data
+  // The IMAP presets are static configuration and no Studio service (#291 follow-up): a failed
+  // refresh keeps serving the cached presets, while the connector features count only after a
+  // successful answer.
+  const presets = options.data?.imap_presets ?? noPresets
   const connectors = useQuery({ ...connectorsQuery(), enabled: available !== undefined && available.studio_connectors !== false })
   const [choice, setChoice] = useState<Choice>(), [initialAddress, setInitialAddress] = useState(''), [reconnectKey, setReconnectKey] = useState(0)
   const [pending, setPending] = useState(false), [error, setError] = useState<string>()
@@ -74,7 +78,7 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
     {/* The connector list may fail while the options arrived: offer the same notice with a retry that reloads the list. */}
     {connectors.isError && (available?.gmail_connector || available?.outlook_connector) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void connectors.refetch() } }}>{texts.accounts.providersError}</Notice>}
     <div className="le-connect-options" role="group" aria-label={texts.accounts.providersLabel}>{rows.map(row => <Button key={row.key} data-choice={row.key} variant="secondary" className="le-connect-option" aria-pressed={choice === row.key} disabled={pending} onClick={() => choose(row.key)}><span className="le-connect-icon"><Icon name={row.key === 'other' ? 'at-sign' : 'mail-open'} /></span><span className="le-connect-option-text"><strong>{row.title}</strong><small className="le-muted">{row.sub}</small></span></Button>)}</div>
-    {choice === 'other' ? <ImapForm key={reconnectKey} presets={available?.imap_presets ?? noPresets} initialAddress={initialAddress} focusSecret={Boolean(reconnectKey)} onBusyChange={setPending} onCancel={cancel} onConnected={account => { setChoice(undefined); onConnected(account) }} /> : choice && <div className="le-connect-detail">{available === undefined
+    {choice === 'other' ? <ImapForm key={reconnectKey} presets={presets} initialAddress={initialAddress} focusSecret={Boolean(reconnectKey)} onBusyChange={setPending} onCancel={cancel} onConnected={account => { setChoice(undefined); onConnected(account) }} /> : choice && <div className="le-connect-detail">{available === undefined
       // Without current options the open provider detail must not offer the own OAuth either
       // (#291 follow-up): the error with its retry stands in until options arrive again.
       ? providersError

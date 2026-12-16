@@ -440,6 +440,24 @@ test('a failed options refresh hides connector features despite a filled cache',
   expect(screen.getByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
   expect(screen.getByRole('button', { name: /Anderer Anbieter/ })).toBeTruthy()
 })
+test('a failed options refresh keeps the cached IMAP presets', async () => {
+  // The IMAP presets are static configuration and do not depend on Studio (#291 follow-up): after
+  // a failed refresh over a filled cache the form still fills them, and it submits without the
+  // servers because the preset still matches.
+  const connect = spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ data: account })) as never)
+  const { client, optionList } = setup('empty')
+  await openImap()
+  optionList.mockRejectedValue(new Error('offline'))
+  await act(async () => { await client.refetchQueries({ queryKey: ['account-options'] }) })
+  await waitFor(() => expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  await openImap(); fillImap()
+  expect((screen.getByLabelText('IMAP-Server') as HTMLInputElement).value).toBe('imap.mail.yahoo.com')
+  expect((screen.getByLabelText('SMTP-Server') as HTMLInputElement).value).toBe('smtp.mail.yahoo.com')
+  fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
+  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', password_secret: 'yahoo-app-password' })
+})
 test('provider loading and failure offer retry and IMAP fallback', async () => {
   const loading = setup('empty', '/accounts', account, [], options, [], 'loading')
   await screen.findByText('Anbieter werden geladen …'); expect(loading.view.container.querySelectorAll('.le-connect-placeholder')).toHaveLength(3)
