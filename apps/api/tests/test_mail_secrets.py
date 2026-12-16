@@ -271,21 +271,113 @@ async def test_selfhosted_refuses_relative_links_with_parent_components_that_lea
 
 @pytest.mark.anyio
 async def test_selfhosted_vanishing_link_is_an_error_not_the_environment(selfhosted, monkeypatch):
-    """A link that disappears between open and readlink is an error, not an absent entry."""
+    """A link that disappears between the entry's lstat and its open is an error, not absence."""
     monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
     entry = selfhosted / "yahoo-app-password"
     entry.symlink_to("other-name")
     (selfhosted / "other-name").write_text("test-only-inside")
-    real_readlink = os.readlink
+    real_open = os.open
 
-    def vanishing_readlink(path, *, dir_fd=None):
-        entry.unlink()
-        return real_readlink(path, dir_fd=dir_fd)
+    def vanishing_open(path, flags, *args, **kwargs):
+        if path == str(entry):
+            entry.unlink()
+        return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(os, "readlink", vanishing_readlink)
+    monkeypatch.setattr(os, "open", vanishing_open)
     with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
         await secrets.resolve_workspace_secret("yahoo-app-password")
     assert "test-only-stale" not in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_follows_a_link_through_an_alias_directory(selfhosted):
+    """A relative link that walks through an alias directory and back up stays readable."""
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "yahoo-app-password").write_text("test-only-alias")
+    (selfhosted / "alias").symlink_to("..data")
+    (selfhosted / "yahoo-app-password").symlink_to("alias/../..data/yahoo-app-password")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-alias"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_follows_a_link_through_an_alias_to_the_directory_itself(selfhosted):
+    """A relative link through an alias that points at ``.`` stays readable."""
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "other-name").write_text("test-only-dot-alias")
+    (selfhosted / "alias").symlink_to(".")
+    (selfhosted / "yahoo-app-password").symlink_to("alias/..data/other-name")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-dot-alias"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_follows_a_link_target_with_many_components(selfhosted):
+    """A link target with many components, including ``.`` and ``..``, stays readable."""
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "sub").mkdir()
+    (selfhosted / "..data" / "yahoo-app-password").write_text("test-only-many")
+    (selfhosted / "alias").symlink_to("..data")
+    (selfhosted / "yahoo-app-password").symlink_to("alias/.././..data/sub/../yahoo-app-password")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-many"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_reads_through_a_directory_that_cannot_be_listed(selfhosted):
+    """A secrets directory that can be searched but not listed still resolves the entry."""
+    nested = selfhosted / "..data"
+    nested.mkdir()
+    (nested / "yahoo-app-password").write_text("test-only-searched")
+    nested.chmod(0o111)
+    try:
+        (selfhosted / "yahoo-app-password").symlink_to("..data/yahoo-app-password")
+        assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-searched"
+    finally:
+        nested.chmod(0o700)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_refuses_a_swap_to_an_outside_file_between_check_and_open(selfhosted, tmp_path_factory, monkeypatch):
+    """A swap for a link outside between the stat check and the open is refused, without the value."""
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    entry = selfhosted / "yahoo-app-password"
+    entry.write_text("test-only-inside")
+    outside = tmp_path_factory.mktemp("outside") / "other"
+    outside.write_text("test-only-outside")
+    real_open = os.open
+
+    def swapping_open(path, flags, *args, **kwargs):
+        if path == str(entry):
+            entry.unlink()
+            entry.symlink_to(outside)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert "test-only-outside" not in str(caught.value)
+    assert "test-only-stale" not in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_retries_when_a_rotation_flips_the_root_link(selfhosted, monkeypatch):
+    """A root link that rotates between the open and the check succeeds on the second try."""
+    (selfhosted / "..data_1").mkdir()
+    (selfhosted / "..data_1" / "yahoo-app-password").write_text("test-only-rotated-1")
+    (selfhosted / "..data_2").mkdir()
+    (selfhosted / "..data_2" / "yahoo-app-password").write_text("test-only-rotated-2")
+    (selfhosted / "..data").symlink_to("..data_1")
+    (selfhosted / "yahoo-app-password").symlink_to("..data/yahoo-app-password")
+    real_realpath = os.path.realpath
+    rotated = []
+
+    def rotating_realpath(path, **kwargs):
+        if path == str(selfhosted / "yahoo-app-password") and not rotated:
+            rotated.append(True)
+            (selfhosted / "..data").unlink()
+            (selfhosted / "..data").symlink_to("..data_2")
+        return real_realpath(path, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", rotating_realpath)
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-rotated-2"
 
 
 @pytest.mark.anyio
