@@ -9,7 +9,7 @@ successful sign-in, and adds the shared secret to every request it forwards. See
 ``SELFHOST_OWNER`` binds the owner as JSON: ``{"subject": "<OIDC subject>", "origin":
 "https://<host>"}``. The subject is compared with the identity header; the origin plays the role of
 the browser origin in ``AUDIO_STUDIO_OWNER`` (owner-only writes, Google OAuth callbacks, live voice).
-A missing or malformed binding refuses every ``/api/v1`` request.
+A missing or malformed binding refuses access to ``/api/v1`` routes.
 
 ``SELFHOST_PROXY_SECRET`` is the shared secret the proxy sends in ``SELFHOST_PROXY_SECRET_HEADER``
 (default ``x-liam-proxy-secret``); at least 32 characters, or every request is refused. It is a
@@ -30,6 +30,7 @@ from typing import Annotated
 
 from env._base import BaseEnv
 from env._mistral_secrets import WorkspaceSecret
+from env.deployment import env as deployment_env
 
 
 class Env(BaseEnv):
@@ -41,4 +42,5 @@ class Env(BaseEnv):
     selfhost_secrets_dir: str = ""
 
 
-env = Env()
+# Keep the default fields available to importers in Studio without running any settings sources.
+env = Env() if deployment_env.deployment_profile == "selfhosted" else Env.model_construct()
