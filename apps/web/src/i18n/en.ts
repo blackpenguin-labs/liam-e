@@ -697,6 +697,7 @@ export const en = {
       inferenceRunning: 'Running the model check …',
       checkedAt: time => `Checked ${time}.`,
       sttPassed: (model, reported, duration) => `Speech recognition passed: ${model} (reported: ${reported}), ${duration}.`,
+      sttNoLanguage: (model, reported, duration) => `Speech recognition: the server answered (${model}, reported: ${reported}, ${duration}), but no language was recognized well enough.`,
       sttMatches: 'The recognized text matches the sample sentence.',
       sttDiffers: 'The recognized text differs from the sample sentence, so speech recognition doesn’t count as passed.',
       stored: 'Result saved. You can see it in the audio settings.',
