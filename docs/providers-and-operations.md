@@ -91,9 +91,16 @@ never read a file. In the `selfhosted` profile an IMAP account's reference, such
 `yahoo-app-password`, resolves locally instead of through Studio: first the file of that name in
 `SELFHOST_SECRETS_DIR`, read on every use so a changed file takes effect without reconnecting, then
 the environment variable `YAHOO_APP_PASSWORD` (upper case, hyphens as underscores; a change needs a
-restart). The reference must end in `-app-password` and contain only lowercase letters, digits and
-hyphens, so it cannot name a path; a link that leads out of the directory is refused. A missing
-value gives the usual "secret not found" error, and only the reference is stored.
+restart) — the fallback matches the reference's name, so every `*_APP_PASSWORD` variable passed to
+the API process can serve as an IMAP password (for example `BACKUP_APP_PASSWORD` for
+`backup-app-password`); pass only variables meant for IMAP accounts. The reference must end in
+`-app-password` and contain only lowercase letters, digits and hyphens, so it cannot name a path.
+The entry is opened relative to the secrets directory, checked as a regular file and read from that
+same descriptor, so it cannot be swapped for something else between check and read; links that stay
+inside the directory keep working (Docker and Kubernetes rotate secrets that way), and a link that
+leads out is refused. The environment is used only when the entry is absent; every other lookup
+failure is the usual "secret not found" error, without path or value, and only the reference is
+stored.
 [Secret files](../packages/py/env/src/env/_secret_files.py),
 [Mail settings](../packages/py/env/src/env/mail.py),
 [Configuration order](../packages/py/env/src/env/_base.py),

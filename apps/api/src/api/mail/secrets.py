@@ -12,28 +12,38 @@ In the ``selfhosted`` deployment profile (#254) there is no Studio, so the same 
 resolves locally instead: first the file of that name in ``SELFHOST_SECRETS_DIR`` (Docker or Podman
 secrets, read on every use, so a changed file takes effect without reconnecting), then the
 environment variable of that name in upper case with underscores (``yahoo-app-password`` reads
-``YAHOO_APP_PASSWORD``). The name allowed by :func:`validate_secret_name` has no path separator and
-no dot, and the file must still lie inside the directory after following links. Nothing else
-changes: only the name is stored, and a missing value is the same "secret not found" error.
+``YAHOO_APP_PASSWORD`` — every ``*_APP_PASSWORD`` variable in the API process can serve as an IMAP
+password, so pass only variables meant for IMAP accounts). The name allowed by
+:func:`validate_secret_name` has no path separator and no dot. The directory is opened once and each
+entry is opened relative to that descriptor, non-blocking, checked with ``fstat`` (a regular file
+only) and read from that same descriptor, so the entry cannot be swapped between check and read;
+links that stay inside the directory keep working (Docker and Kubernetes rotate secrets that way),
+links and entries that lead outside or are not regular files are refused. The environment is used
+only when the entry is really absent; every other lookup failure is the same sanitized "secret not
+found" error, without path or value. Nothing else changes: only the name is stored.
 """
 
 from __future__ import annotations
 
+import errno
 import importlib
 import os
 import pkgutil
 import re
-from pathlib import Path
+import stat
 
 import env
 import httpx
 from env import BaseEnv, WorkspaceSecret
-from env._secret_files import SecretFileError, read_secret_file
 from env.deployment import env as deployment_env
 from env.selfhost import env as selfhost_env
 from utils.mistral import mistral_api_url, mistral_app_token
 
 _REFERENCE_PREFIX = "secret:workspace:"
+
+_MAX_BYTES = 64 * 1024
+_MAX_LINK_HOPS = 40
+_OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class WorkspaceSecretNotFoundError(RuntimeError):
@@ -69,26 +79,115 @@ def validate_secret_name(name: str) -> str:
     return key
 
 
+class _UnusableSecretEntryError(OSError):
+    """The entry exists but cannot be used as a secret file (outside link, FIFO, directory, …)."""
+
+
+def _link_parts(target: str, root: str) -> list[str]:
+    """The components of a link ``target`` under ``root``, or an error when it leads outside it."""
+    if os.path.isabs(target):
+        target = os.path.normpath(target)
+        if target != root and not target.startswith(root + os.sep):
+            raise _UnusableSecretEntryError("link leads outside the secrets directory")
+        target = target[len(root):]
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts:
+        raise _UnusableSecretEntryError("link leads outside the secrets directory")
+    return parts
+
+
+def _open_secret_entry(dir_fd: int, key: str, root: str) -> int:
+    """Open the regular file ``key`` under ``dir_fd``, following only links that stay inside it.
+
+    Every component is opened relative to a directory descriptor without following it, so a
+    process that can change the directory cannot swap an entry for a link outside or a
+    non-regular file between the check and the read. Relative links (the Docker and Kubernetes
+    rotation pattern) and absolute links that name a path under ``root`` keep working.
+    """
+    pending = key.split("/")
+    opened: list[int] = []
+    current = dir_fd
+    try:
+        for hop in range(1, _MAX_LINK_HOPS + 1):
+            part = pending.pop(0)
+            try:
+                fd = os.open(part, _OPEN_FLAGS, dir_fd=current)
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    pending = _link_parts(os.readlink(part, dir_fd=current), root) + pending
+                    continue
+                if error.errno == errno.ENOENT and hop == 1:
+                    raise  # the entry itself is absent; the caller decides what that means
+                raise _UnusableSecretEntryError("entry cannot be opened") from error
+            if pending:
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    raise _UnusableSecretEntryError("link target is not a directory")
+                opened.append(fd)
+                current = fd
+                continue
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise _UnusableSecretEntryError("entry is not a regular file")
+            while opened:
+                os.close(opened.pop())
+            return fd
+        raise _UnusableSecretEntryError("link chain too long")
+    finally:
+        for handle in opened:
+            os.close(handle)
+
+
+def _read_secret_descriptor(fd: int, key: str) -> str:
+    """The secret in the already checked descriptor ``fd``, without trailing line breaks."""
+    data = b""
+    while len(data) <= _MAX_BYTES:
+        chunk = os.read(fd, _MAX_BYTES + 1 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    if len(data) > _MAX_BYTES:
+        raise _UnusableSecretEntryError(f"Secret {key!r} is larger than {_MAX_BYTES} bytes.")
+    try:
+        return data.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        raise _UnusableSecretEntryError(f"Secret {key!r} is not UTF-8.") from None
+
+
 def _local_secret_file(key: str) -> str | None:
-    """The value of the file ``key`` in ``SELFHOST_SECRETS_DIR``, or ``None`` when there is none."""
+    """The value of the file ``key`` in ``SELFHOST_SECRETS_DIR``, or ``None`` only when it is absent.
+
+    An absent entry (and only an absent entry — an unreadable directory or entry never pretends to
+    be one) falls back to the environment in the caller; every other failure is the sanitized
+    "cannot be read" error, without path or value.
+    """
     directory = selfhost_env.selfhost_secrets_dir.strip()
     if not directory:
         return None
-    root = Path(directory).resolve()
-    candidate = root / key
-    if not candidate.exists():
-        return None
-    if not candidate.resolve().is_relative_to(root):
-        raise WorkspaceSecretNotFoundError(f"Secret {key!r} is outside the secrets directory.")
     try:
-        return read_secret_file(key, str(candidate))
-    except SecretFileError:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
         raise WorkspaceSecretNotFoundError(f"Secret {key!r} cannot be read.") from None
+    try:
+        try:
+            fd = _open_secret_entry(dir_fd, key, os.path.abspath(directory))
+        except FileNotFoundError:
+            return None
+        try:
+            return _read_secret_descriptor(fd, key)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise WorkspaceSecretNotFoundError(f"Secret {key!r} cannot be read.") from None
+    finally:
+        os.close(dir_fd)
 
 
 def resolve_local_secret(key: str) -> str:
     """The value of the validated reference ``key`` in the self-hosted profile, from a file or the environment."""
-    value = _local_secret_file(key) or os.environ.get(key.upper().replace("-", "_"), "")
+    value = _local_secret_file(key)
+    if value is None:
+        value = os.environ.get(key.upper().replace("-", "_"), "")
     if not value.strip():
         raise WorkspaceSecretNotFoundError(f"Secret {key!r} not found in the secrets directory or the environment.")
     return value
