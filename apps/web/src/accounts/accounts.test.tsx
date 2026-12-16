@@ -22,7 +22,7 @@ function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/acc
   const list = spyOn(sdk, 'mailAccountsList').mockImplementation((async () => { if (mode === 'loading') return await new Promise(() => {}); if (mode === 'error') throw new Error('offline'); return { data: mode === 'empty' ? [] : [item, ...extra] } }) as never)
   const optionList = spyOn(sdk, 'mailAccountOptions').mockImplementation((async () => { if (optionsMode === 'loading') return await new Promise(() => {}); if (optionsMode === 'error') throw new Error('offline'); return { data: available } }) as never)
   let releaseConnectors!: (names: string[]) => void
-  spyOn(sdk, 'mailConnectorsList').mockImplementation((async () => {
+  const connectorList = spyOn(sdk, 'mailConnectorsList').mockImplementation((async () => {
     if (connectorsMode === 'loading') return await new Promise(resolve => { releaseConnectors = names => resolve({ data: names.map(name => ({ id: name, name })) }) })
     if (connectorsMode === 'error') throw new Error('offline')
     return { data: connectorNames.map(name => ({ id: name, name })) }
@@ -34,7 +34,7 @@ function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/acc
   const view = render(<RouterProvider router={router} />)
   // `releaseConnectors` is assigned only when the panel requests the connector list, so hand out a
   // function that reads the current value instead of the value at setup time.
-  return { router, list, view, client, optionList, releaseConnectors: (names: string[]) => releaseConnectors(names) }
+  return { router, list, view, client, optionList, connectorList, releaseConnectors: (names: string[]) => releaseConnectors(names) }
 }
 
 test('accounts hold only mail accounts: no calendar heading, source or request', async () => {
@@ -400,18 +400,33 @@ test('gmail connector connect stays disabled while the connector list is loading
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
   expect(connect.mock.calls[0]?.[0]?.path).toEqual({ name: 'google_mail' })
 })
-test('a failed connector list shows the panel error with a retry and connect stays disabled', async () => {
+test('a failed connector list shows the panel error, connects with the canonical name and disables for a retry', async () => {
   // The options arrived, but their connector list did not (#291 follow-up): Gmail and Outlook
   // must not stay disabled without a word. The panel shows the error notice with a retry that
-  // loads the list again, and connect stays disabled until a list has arrived.
-  setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, [], 'ready', 'error')
+  // loads the list again. Connect stays disabled only while a list is on its way: after a
+  // failure it submits the canonical name, as `main` did, and a retry disables connect again
+  // until it has answered.
+  const connect = spyOn(sdk, 'mailAccountConnectConnector').mockImplementation((async () => ({ data: account })) as never)
+  spyOn(sdk, 'mailAccountSync').mockImplementation((async () => ({ response: { ok: true } })) as never)
+  const { connectorList } = setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, [], 'ready', 'error')
   fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
   expect(await screen.findByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
-  const connect = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
-  expect(connect.disabled).toBe(true)
+  const button = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
+  await waitFor(() => expect(button.disabled).toBe(false))
+  fireEvent.click(button)
+  await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
+  expect(connect.mock.calls[0]?.[0]?.path).toEqual({ name: 'gmail' })
+  let release!: (names: string[]) => void
+  connectorList.mockImplementation((async () => await new Promise(resolve => { release = names => resolve({ data: names.map(name => ({ id: name, name })) }) })) as never)
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
+  const retrying = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
   fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' }))
-  await waitFor(() => expect(sdk.mailConnectorsList).toHaveBeenCalledTimes(2))
-  expect(connect.disabled).toBe(true)
+  await waitFor(() => expect(retrying.disabled).toBe(true))
+  release(['google_mail'])
+  await waitFor(() => expect(retrying.disabled).toBe(false))
+  fireEvent.click(retrying)
+  await waitFor(() => expect(connect).toHaveBeenCalledTimes(2))
+  expect(connect.mock.calls[1]?.[0]?.path).toEqual({ name: 'google_mail' })
 })
 test('a failed options refresh while a provider is open replaces its connect with the error', async () => {
   // Without current options no provider that depends on them may be submitted (#291 follow-up):

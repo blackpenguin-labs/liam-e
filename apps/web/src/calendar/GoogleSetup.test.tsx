@@ -78,9 +78,11 @@ test('CalendarSetup shows no Google entry while the account options are pending'
 })
 
 test('CalendarSetup shows no Google entry when the account options fail', async () => {
-  const options = spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CalendarSetup /></QueryClientProvider>)
-  await waitFor(() => expect(options).toHaveBeenCalled())
+  spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  // The button is hidden from the start, so only the settled query state says that the failure hides it.
+  await waitFor(() => expect(query.getQueryState(['account-options'])?.status).toBe('error'))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
   expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
@@ -100,10 +102,13 @@ test('CalendarSetup hides the Google entry when a refresh over a filled cache fa
 })
 
 test('CalendarSetup hides the Google connector when self-hosted', async () => {
-  const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: false } } as never)
-  render(<QueryClientProvider client={new QueryClient()}><CalendarSetup /></QueryClientProvider>)
-  await waitFor(() => expect(options).toHaveBeenCalled())
-  await waitFor(() => expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull())
+  spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: false } } as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  // The button is hidden from the start, so only the settled query state says that the answer hides it.
+  await waitFor(() => expect(query.getQueryState(['account-options'])?.status).toBe('success'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
   expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })
 

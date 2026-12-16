@@ -19,7 +19,8 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   // failed refresh leaves the cache filled but must not serve it: the features count as available
   // only after a successful answer — and no provider that depends on them may be submitted
   // without it, not even through the own OAuth. A connector list that fails loading says so with
-  // a retry; its connect stays disabled until a list has arrived.
+  // a retry; connect stays disabled only while a list is on its way and submits the canonical
+  // name after a failure, as `main` did.
   const options = useQuery(accountOptionsQuery())
   const available = options.isError ? undefined : options.data
   // The IMAP presets are static configuration and no Studio service (#291 follow-up): a failed
@@ -27,6 +28,10 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
   // successful answer.
   const presets = options.data?.imap_presets ?? noPresets
   const connectors = useQuery({ ...connectorsQuery(), enabled: available !== undefined && available.studio_connectors !== false })
+  // A connector connect may leave only while the connector list is on its way (#291 follow-up):
+  // loading must not submit the `gmail` default into an installation that offers only
+  // `google_mail`, and a retry after a failure disables connect again until it has answered.
+  const connectorsLoading = connectors.isPending || (connectors.isError && connectors.isFetching)
   const [choice, setChoice] = useState<Choice>(), [initialAddress, setInitialAddress] = useState(''), [reconnectKey, setReconnectKey] = useState(0)
   const [pending, setPending] = useState(false), [error, setError] = useState<string>()
   const pendingRef = useRef(false), panelRef = useRef<HTMLElement>(null)
@@ -45,9 +50,10 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
     // Without current account options no provider that depends on them may be submitted
     // (#291 follow-up): a failed refresh must not fall through to the own OAuth.
     if (!available) return
-    // A connector connect may leave only once the connector list has arrived (#291 follow-up):
-    // an installation that offers only `google_mail` would otherwise submit `gmail` and fail.
-    if (connector && connectors.data === undefined) return
+    // A connector connect may leave only while the connector list is on its way (#291 follow-up):
+    // loading must not submit the `gmail` default into an installation that offers only
+    // `google_mail`. A failed list connects with the canonical name, as `main` did.
+    if (connector && connectorsLoading) return
     pendingRef.current = true; setPending(true); setError(undefined)
     try {
       if (connector) {
@@ -82,6 +88,6 @@ export function ConnectPanel({ headingRef, reconnect, onConnected }: { headingRe
       // Without current options the open provider detail must not offer the own OAuth either
       // (#291 follow-up): the error with its retry stands in until options arrive again.
       ? providersError
-      : <><p>{gmailConnector ? texts.accounts.gmailConnectorLogin : connector ? texts.accounts.connectorDescription(provider, company) : texts.accounts.loginDescription(company)}</p>{gmailConnector && <GmailCapabilitiesNotice />}{error && <Notice tone="danger">{error}</Notice>}<div className="le-connect-actions"><Tooltip content={connector ? texts.accounts.connectorTip(provider) : texts.accounts.loginTip(company)}><Button variant="primary" disabled={pending || (connector && connectors.data === undefined)} aria-busy={pending} onClick={() => { void connect() }}>{connector ? texts.accounts.connectProvider(provider) : texts.accounts.loginProvider(company)}</Button></Tooltip><Button variant="ghost" disabled={pending} onClick={cancel}>{texts.controls.cancel}</Button></div></>}</div>}
+      : <><p>{gmailConnector ? texts.accounts.gmailConnectorLogin : connector ? texts.accounts.connectorDescription(provider, company) : texts.accounts.loginDescription(company)}</p>{gmailConnector && <GmailCapabilitiesNotice />}{error && <Notice tone="danger">{error}</Notice>}<div className="le-connect-actions"><Tooltip content={connector ? texts.accounts.connectorTip(provider) : texts.accounts.loginTip(company)}><Button variant="primary" disabled={pending || (connector && connectorsLoading)} aria-busy={pending} onClick={() => { void connect() }}>{connector ? texts.accounts.connectProvider(provider) : texts.accounts.loginProvider(company)}</Button></Tooltip><Button variant="ghost" disabled={pending} onClick={cancel}>{texts.controls.cancel}</Button></div></>}</div>}
   </section>
 }
