@@ -88,10 +88,13 @@ def _service_account_lookup() -> str | None:
     A deployed Studio worker gets its credential as a token file in ``MISTRAL_SA_TOKEN_PATH`` where
     the platform reserves ``MISTRAL_API_KEY``, so the secrets source (which needs the key) reads
     nothing there. Only this one secret is read this way; the file is read on each lookup because the
-    platform rotates it."""
+    platform rotates it. Self-hosted (#255) the app reaches no Studio service, so the profile turns
+    this fallback off there, whatever ``MISTRAL_SECRETS_ENABLED`` says."""
     token_path = os.environ.get("MISTRAL_SA_TOKEN_PATH", "").strip()
     enabled = os.environ.get("MISTRAL_SECRETS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
     if not token_path or not enabled or os.environ.get("MISTRAL_API_KEY", "").strip():
+        return None
+    if _mistral_secrets._bootstrap_profile() == "selfhosted":
         return None
     try:
         token = Path(token_path).read_text(encoding="utf-8").strip()

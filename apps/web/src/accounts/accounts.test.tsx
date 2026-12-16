@@ -16,18 +16,22 @@ afterEach(() => { cleanup(); mock.restore(); window.matchMedia = originalMatchMe
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 const props = { onSync: () => {}, onReconnect: () => {}, onRename: () => {}, onRemove: () => {} }
 const options: AccountOptionsOut = { gmail_connector: false, outlook_connector: false, google_oauth: true, microsoft_oauth: false, imap_presets: [{ domain: 'yahoo.com', imap_host: 'imap.mail.yahoo.com', smtp_host: 'smtp.mail.yahoo.com' }] }
-function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/accounts', item = account, extra: AccountOut[] = [], available = options, connectorNames: string[] = [], optionsMode: 'ready' | 'error' | 'loading' = 'ready') {
+function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/accounts', item = account, extra: AccountOut[] = [], available = options, connectorNames: string[] = [], optionsMode: 'ready' | 'error' | 'loading' = 'ready', connectorsMode: 'ready' | 'loading' = 'ready') {
   window.matchMedia = (() => ({ matches: true, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [] } as never)
   const list = spyOn(sdk, 'mailAccountsList').mockImplementation((async () => { if (mode === 'loading') return await new Promise(() => {}); if (mode === 'error') throw new Error('offline'); return { data: mode === 'empty' ? [] : [item, ...extra] } }) as never)
   const optionList = spyOn(sdk, 'mailAccountOptions').mockImplementation((async () => { if (optionsMode === 'loading') return await new Promise(() => {}); if (optionsMode === 'error') throw new Error('offline'); return { data: available } }) as never)
-  spyOn(sdk, 'mailConnectorsList').mockImplementation((async () => ({ data: connectorNames.map(name => ({ id: name, name })) })) as never)
+  let releaseConnectors!: (names: string[]) => void
+  spyOn(sdk, 'mailConnectorsList').mockImplementation((async () => {
+    if (connectorsMode === 'loading') return await new Promise(resolve => { releaseConnectors = names => resolve({ data: names.map(name => ({ id: name, name })) }) })
+    return { data: connectorNames.map(name => ({ id: name, name })) }
+  }) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={client}><Outlet /></QueryClientProvider> })
   const page = createRoute({ getParentRoute: () => root, path: '/accounts', validateSearch: (search: Record<string, unknown>) => search, component: AccountsPage })
   const router = createRouter({ routeTree: root.addChildren([page]), history: createMemoryHistory({ initialEntries: [path] }) })
   const view = render(<RouterProvider router={router} />)
-  return { router, list, view, client, optionList }
+  return { router, list, view, client, optionList, releaseConnectors }
 }
 
 test('accounts hold only mail accounts: no calendar heading, source or request', async () => {
@@ -289,12 +293,12 @@ test('gmail connector suppresses own Google login', async () => {
 test('pending or failed account options fetch no connector list', async () => {
   // Connector features wait for the account options (#291 follow-up): a self-hosted refusal (503)
   // must not be requested while they are pending, and a failed answer offers no connectors either.
-  setup('empty', '/accounts', account, [], [], [], 'loading')
+  setup('empty', '/accounts', account, [], options, [], 'loading')
   await settle()
   expect(sdk.mailConnectorsList).not.toHaveBeenCalled()
   expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
   cleanup(); mock.restore()
-  setup('empty', '/accounts', account, [], [], [], 'error')
+  setup('empty', '/accounts', account, [], options, [], 'error')
   expect(await screen.findByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
   await settle()
   expect(sdk.mailConnectorsList).not.toHaveBeenCalled()
@@ -370,8 +374,39 @@ test('Gmail connector uses listed google_mail name', async () => {
   const connect = spyOn(sdk, 'mailAccountConnectConnector').mockImplementation((async () => ({ data: account })) as never)
   spyOn(sdk, 'mailAccountSync').mockImplementation((async () => ({ response: { ok: true } })) as never)
   setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, ['google_mail'])
-  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ })); fireEvent.click(screen.getByRole('button', { name: 'Gmail verbinden' }))
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
+  // The connect action leaves only once the connector list has arrived (#291 follow-up).
+  const button = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
+  await waitFor(() => expect(button.disabled).toBe(false))
+  fireEvent.click(button)
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1)); expect(connect.mock.calls[0]?.[0]?.path).toEqual({ name: 'google_mail' }); expect(await screen.findByText('Konto verbunden.')).toBeTruthy()
+})
+test('gmail connector connect stays disabled while the connector list is loading', async () => {
+  // An installation that offers only `google_mail` must not be submitted the `gmail` default
+  // (#291 follow-up): the connect action leaves only with the arrived list, then uses its name.
+  const connect = spyOn(sdk, 'mailAccountConnectConnector').mockImplementation((async () => ({ data: account })) as never)
+  const { releaseConnectors } = setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, [], 'ready', 'loading')
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
+  const button = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
+  expect(button.disabled).toBe(true)
+  fireEvent.click(button)
+  expect(connect).not.toHaveBeenCalled()
+  releaseConnectors(['google_mail'])
+  await waitFor(() => expect(button.disabled).toBe(false))
+  fireEvent.click(button)
+  await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
+  expect(connect.mock.calls[0]?.[0]?.path).toEqual({ name: 'google_mail' })
+})
+test('a failed options refresh hides connector features despite a filled cache', async () => {
+  // A cached answer must not survive its failed refresh (#291 follow-up): the connector features
+  // count only after a successful answer, so the provider rows vanish and IMAP stays.
+  const { client, optionList } = setup('empty', '/accounts', account, [], { ...options, gmail_connector: true }, ['gmail'])
+  await screen.findByRole('button', { name: /Gmail/ })
+  optionList.mockRejectedValue(new Error('offline'))
+  await act(async () => { await client.refetchQueries({ queryKey: ['account-options'] }) })
+  expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
+  expect(screen.getByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Anderer Anbieter' })).toBeTruthy()
 })
 test('provider loading and failure offer retry and IMAP fallback', async () => {
   const loading = setup('empty', '/accounts', account, [], options, [], 'loading')
@@ -402,6 +437,8 @@ test('connector refusal remains in panel and pending requests cannot be repeated
   setup('empty', '/accounts', account, [], { ...options, gmail_connector: true })
   fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
   const button = screen.getByRole('button', { name: 'Gmail verbinden' }) as HTMLButtonElement
+  // Wait for the connector list, then a pending request disables the button again.
+  await waitFor(() => expect(button.disabled).toBe(false))
   fireEvent.click(button); expect(button.disabled).toBe(true); expect(button.getAttribute('aria-busy')).toBe('true'); fireEvent.click(button); expect(connect).toHaveBeenCalledTimes(1)
   finish({ error: { detail: { code: 'connector_auth_required' } } }); expect(await screen.findByText('Der Connector ist in Mistral Studio nicht angemeldet. Melde ihn dort unter Connector → Auth an und versuch es dann noch mal.')).toBeTruthy()
 })
@@ -427,7 +464,7 @@ test('Gmail connector limitations are visible on the account and before connecti
   expect(limits.open).toBe(false)
   expect(limits.closest('.le-account')).toBeTruthy()
   expect(limits.querySelector('summary')?.textContent).toBe('Was über den Gmail-Connector geht')
-  fireEvent.click(screen.getByRole('button', { name: /Gmail/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
   expect(await screen.findAllByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).toHaveLength(2)
   expect(screen.getAllByText(/Spam sowie andere Ordner und Labels beim Anbieter/)).toHaveLength(2)
 })

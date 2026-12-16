@@ -1,10 +1,12 @@
 """Settings for optional OTLP log export.
 
 Export to Mistral's own endpoint uses the application credential and stays inert when no
-credential is present. A ``TELEMETRY_ENDPOINT`` of your own receives no credential — the Mistral
-key never leaves for a collector that is not Mistral's — and export there works without one.
-``TELEMETRY_ENABLED`` unset means on in the ``studio`` deployment profile and off in ``selfhosted``
-(#255), so a self-hosted app never sends logs to Mistral unless asked; see :func:`export_enabled`.
+credential is present. The key may leave only for Mistral's API origin itself and only over
+``https``, scheme, host and port all matching — so neither another origin nor plain ``http``
+is ever sent it — while a ``TELEMETRY_ENDPOINT`` of your own receives no credential and export
+there works without one. ``TELEMETRY_ENABLED`` unset means on in the ``studio`` deployment profile
+and off in ``selfhosted`` (#255), so a self-hosted app never sends logs to Mistral unless asked;
+see :func:`export_enabled`.
 """
 
 from urllib.parse import urlsplit
@@ -36,15 +38,29 @@ class Env(BaseEnv):
 env = Env()
 
 
-def is_mistral_endpoint(url: str) -> bool:
-    """Whether ``url`` is served by the Mistral API host (``MISTRAL_BASE_URL`` or the public one).
+def _origin(url: str) -> tuple[str, str, int]:
+    """``(scheme, host, port)`` of ``url`` with the scheme's default port filled in.
 
-    Only such an endpoint may receive the Mistral key as a bearer (#291 follow-up): a collector of
-    your own never does, and it needs no credential, so export there works without a key.
+    A port that is not a number cannot be an origin anyone shares, so it stays a value of its own.
     """
-    host = (urlsplit(url).hostname or "").lower()
-    base = urlsplit(mistral_env.mistral_base_url or _PUBLIC_API).hostname or ""
-    return host == base.lower()
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    return scheme, (parsed.hostname or "").lower(), port if port is not None else {"https": 443, "http": 80}.get(scheme, -1)
+
+
+def is_mistral_endpoint(url: str) -> bool:
+    """Whether ``url`` is Mistral's API origin (``MISTRAL_BASE_URL`` or the public one).
+
+    Only such an endpoint may receive the Mistral key as a bearer (#291 follow-up), and only over
+    ``https``: scheme, host and port must all match the origin, so neither another origin, another
+    port nor plain ``http`` is sent the key. A collector of your own never does, and it needs no
+    credential, so export there works without a key.
+    """
+    return _origin(url) == _origin(mistral_env.mistral_base_url or _PUBLIC_API) and _origin(url)[0] == "https"
 
 
 def export_enabled() -> bool:

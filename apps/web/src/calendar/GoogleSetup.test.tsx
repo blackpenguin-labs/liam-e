@@ -86,6 +86,19 @@ test('CalendarSetup shows no Google entry when the account options fail', async 
   expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })
 
+test('CalendarSetup hides the Google entry when a refresh over a filled cache fails', async () => {
+  // A cached answer must not survive its failed refresh (#291 follow-up): the connector feature
+  // counts only after a successful answer, so the button disappears despite the cache.
+  const options = spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  query.setQueryData(['account-options'], { gmail_connector: true, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: true })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  await waitFor(() => expect(options).toHaveBeenCalled())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
+})
+
 test('CalendarSetup hides the Google connector when self-hosted', async () => {
   const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: false } } as never)
   render(<QueryClientProvider client={new QueryClient()}><CalendarSetup /></QueryClientProvider>)

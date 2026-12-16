@@ -84,9 +84,11 @@ export function CalendarSetup({ primary = false }: { primary?: boolean }) {
   const { texts } = useI18n()
   const [open, setOpen] = useState<'ics' | 'google'>(), client = useQueryClient()
   // Connector features wait for the account options (#291 follow-up): while they are pending or
-  // failed, the Google Calendar button shows for neither deployment. Once they arrived, the
-  // Studio connector and the app's own sign-in (#259) are offered exactly as the options say.
-  const options = useQuery(accountOptionsQuery()).data
+  // failed, the Google Calendar button shows for neither deployment. A failed refresh leaves the
+  // cache filled but must not serve it, so the options count only after a successful answer. Once
+  // they arrived, the Studio connector and the app's own sign-in (#259) are offered as they say.
+  const optionsQuery = useQuery(accountOptionsQuery())
+  const options = optionsQuery.isError ? undefined : optionsQuery.data
   const google = options !== undefined && (options.studio_connectors !== false || options.google_calendar_oauth === true)
   const close = () => setOpen(undefined)
   const saved = () => { close(); void client.invalidateQueries({ queryKey: ['calendar'] }) }

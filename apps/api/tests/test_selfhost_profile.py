@@ -6,10 +6,14 @@ pass means no request left the process, even with a Mistral key configured for t
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -98,14 +102,72 @@ print(Settings().liam_test_secret or "unset")
     ("selfhosted", (0, "unset")),
     ("studio", (2, "")),
 ])
-def test_workspace_secrets_follow_the_deployment_profile_in_a_fresh_process(profile, expected):
-    """``MISTRAL_SECRETS_ENABLED`` is ignored when self-hosted; the studio profile asks as before."""
+@pytest.mark.parametrize("name", ["DEPLOYMENT_PROFILE", "deployment_profile"])
+def test_workspace_secrets_follow_the_deployment_profile_in_a_fresh_process(name, profile, expected):
+    """``MISTRAL_SECRETS_ENABLED`` is ignored when self-hosted, whatever case the settings accept;
+    the studio profile asks as before."""
     result = subprocess.run(
         [sys.executable, "-c", SECRETS_CHILD], capture_output=True, text=True, timeout=30, check=False,
-        env={"DEPLOYMENT_PROFILE": profile, "MISTRAL_SECRETS_ENABLED": "true", "MISTRAL_API_KEY": "test-only-key",
+        env={name: profile, "MISTRAL_SECRETS_ENABLED": "true", "MISTRAL_API_KEY": "test-only-key",
              "MISTRAL_BASE_URL": "http://127.0.0.1:9"},
     )
     assert (result.returncode, result.stdout.strip()) == expected
+
+
+def test_workspace_secrets_follow_the_deployment_profile_from_the_env_file(tmp_path):
+    """The profile in the ``.env`` file binds the secrets source the same way it binds the settings,
+    in either case of the name: the source must see the profile the settings see."""
+    root = tmp_path / "fake-root"
+    shutil.copytree(Path(__file__).resolve().parents[3] / "packages/py/env/src/env", root / "env",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (root / "package.json").write_text('{"name": "fake-root"}', encoding="utf-8")
+    (root / "pyproject.toml").write_text("[project]\nname = 'fake-root'\n", encoding="utf-8")
+    for name in ("DEPLOYMENT_PROFILE", "deployment_profile"):
+        (root / ".env").write_text(f"{name}=selfhosted\n", encoding="utf-8")
+        # The guard inside the child proves the copy is the loaded one: a wrong import fails loudly.
+        child = SECRETS_CHILD + (
+            "\nimport env._base\n"
+            f"assert env._base.__file__.startswith({str(root)!r}), env._base.__file__\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", child], capture_output=True, text=True, timeout=30, check=False,
+            env={"MISTRAL_SECRETS_ENABLED": "true", "MISTRAL_API_KEY": "test-only-key",
+                 "MISTRAL_BASE_URL": "http://127.0.0.1:9", "PYTHONPATH": str(root)},
+        )
+        assert (result.returncode, result.stdout.strip()) == (0, "unset"), result.stderr
+
+
+# The chat key fallback over a service-account token, also in a fresh process with the guard before
+# the import: without the profile check it asks Studio for ``llm_api_key`` and the child ends with 2.
+SA_CHILD = """
+import asyncio
+import socket
+
+
+def refused(*args, **kwargs):
+    raise SystemExit(2)
+
+
+socket.socket.connect = refused
+from env import llm
+
+print(asyncio.run(llm.api_key()) or "unset")
+"""
+
+
+@pytest.mark.parametrize("name", ["DEPLOYMENT_PROFILE", "deployment_profile"])
+def test_the_service_account_chat_key_fallback_is_closed_when_selfhosted(name, tmp_path):
+    """Without a local chat key and with a service-account token, self-hosted never asks Studio for
+    ``llm_api_key``, whatever case the settings accept; the studio profile asks as before."""
+    token = tmp_path / "sa-token"
+    token.write_text("test-only-token", encoding="utf-8")
+    for profile, expected in (("selfhosted", (0, "unset")), ("studio", (2, ""))):
+        result = subprocess.run(
+            [sys.executable, "-c", SA_CHILD], capture_output=True, text=True, timeout=30, check=False,
+            env={name: profile, "MISTRAL_SECRETS_ENABLED": "true", "MISTRAL_SA_TOKEN_PATH": str(token),
+                 "MISTRAL_BASE_URL": "http://127.0.0.1:9"},
+        )
+        assert (result.returncode, result.stdout.strip()) == expected, result.stderr
 
 
 @pytest.mark.anyio
@@ -166,6 +228,54 @@ async def test_google_calendar_write_certainly_not_applied(selfhosted, no_google
     assert (result.kind, result.reason) == ("failed", "connectors_unavailable")
 
 
+@pytest.mark.anyio
+async def test_a_refused_google_calendar_write_answers_503_over_http(selfhosted, no_google_client, monkeypatch):
+    """A write proposal on a Google source left in the database answers the connector refusal as
+    503 ``connectors_unavailable`` over HTTP, not a definite 404 ``calendar_unavailable``.
+
+    The proxy is played by the client's headers, as in the sign-in tests."""
+    import json
+
+    from db.accessors import calendar_source, calendar_write
+    from db.models.calendar_source import CalendarSource
+    from env.selfhost import env as selfhost_env
+
+    origin = "https://mail.example.test"
+    secret = "proxy-secret-test-only-0123456789abcdef"
+    subject = "owner-subject-test-only"
+    for name, value in (("selfhost_owner", json.dumps({"subject": subject, "origin": origin})),
+                       ("selfhost_proxy_secret", secret), ("selfhost_proxy_secret_header", "x-liam-proxy-secret"),
+                       ("selfhost_user_header", "x-auth-request-user"), ("selfhost_proxy_addresses", "")):
+        monkeypatch.setattr(selfhost_env, name, value)
+    ref = "google_calendar#" + hashlib.sha256(b"google_calendar:synthetic-primary").hexdigest()[:16]
+    source = CalendarSource(id="synthetic-source", provider="google", connection_ref=ref,
+        external_id="synthetic-calendar", name="Example", timezone="UTC", capabilities_json='["read","write"]')
+    records: dict = {}
+
+    async def get(_): return source
+
+    async def claim(row):
+        records[row.id] = row
+        return row, True
+
+    async def finish(identifier, **values):
+        row = records[identifier]
+        for key, value in values.items(): setattr(row, key, value)
+        return row
+
+    monkeypatch.setattr(calendar_source, "get", get)
+    monkeypatch.setattr(calendar_write, "get", AsyncMock(return_value=None))
+    monkeypatch.setattr(calendar_write, "claim", claim)
+    monkeypatch.setattr(calendar_write, "finish", finish)
+    with TestClient(build_app(), base_url="http://localhost:3000") as client:
+        response = client.post("/api/v1/calendar/events", headers={"x-liam-proxy-secret": secret,
+            "x-auth-request-user": subject, "origin": origin}, json={"write_id": str(uuid4()),
+            "source_id": "synthetic-source", "title": "Example", "start_local": "2026-12-05T09:00",
+            "end_local": "2026-12-05T10:00", "timezone": "UTC"})
+    assert response.status_code == 503
+    assert response.json()["detail"]["error_code"] == "connectors_unavailable"
+
+
 @pytest.mark.parametrize("profile,setting,expected", [
     ("studio", None, True), ("selfhosted", None, False), ("selfhosted", True, True), ("studio", False, False),
 ])
@@ -175,12 +285,19 @@ def test_telemetry_follows_the_profile_unless_set(monkeypatch, profile, setting,
     assert telemetry.export_enabled() is expected
 
 
-def test_only_the_mistral_api_host_counts_as_mistral_telemetry_endpoint(monkeypatch):
+def test_only_the_mistral_api_origin_over_https_counts_as_mistral_telemetry_endpoint(monkeypatch):
     monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", None)
     assert telemetry.is_mistral_endpoint(telemetry.env.telemetry_endpoint) is True
     assert telemetry.is_mistral_endpoint("https://collector.example/v1/logs") is False
+    # The key may go out only over https and when scheme, host and port all match the API origin,
+    # so another scheme, port or explicit default port never receives it.
+    assert telemetry.is_mistral_endpoint("http://api.mistral.ai/telemetry/v1/logs") is False
+    assert telemetry.is_mistral_endpoint("https://api.mistral.ai:8443/telemetry/v1/logs") is False
+    assert telemetry.is_mistral_endpoint("https://api.mistral.ai:443/telemetry/v1/logs") is True
     monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", "https://models.example")
     assert telemetry.is_mistral_endpoint("https://models.example/telemetry/v1/logs") is True
+    assert telemetry.is_mistral_endpoint("https://models.example:8443/telemetry/v1/logs") is False
+    assert telemetry.is_mistral_endpoint("http://models.example/telemetry/v1/logs") is False
     assert telemetry.is_mistral_endpoint("https://api.mistral.ai/telemetry/v1/logs") is False
 
 
