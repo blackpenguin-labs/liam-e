@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { accountOptionsQuery } from '../api/queries'
 import { calendarFeedSubscribe, calendarFeedValidate, calendarFeedValidationDiscard } from '../api/generated/sdk.gen'
-import type { CalendarFeedValidateResponse, SourceOut } from '../api/generated/types.gen'
+import type { AccountOptionsOut, CalendarFeedValidateResponse, SourceOut } from '../api/generated/types.gen'
 import { Button, Notice, TextField } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
@@ -83,13 +83,21 @@ export function FeedSetup({ source, close, saved }: { source?: SourceOut; close:
 export function CalendarSetup({ primary = false }: { primary?: boolean }) {
   const { texts } = useI18n()
   const [open, setOpen] = useState<'ics' | 'google'>(), client = useQueryClient()
-  // Self-hosted deployments have no Studio connector (#255); Google then needs the app's own OAuth client (#259).
-  const options = useQuery(accountOptionsQuery()).data
-  const google = options?.studio_connectors !== false || options.google_calendar_oauth === true
+  // Connector features wait for the account options (#291 follow-up): while they are pending or
+  // failed, the Google Calendar button shows for neither deployment. A failed refresh leaves the
+  // cache filled but must not serve it, so the options count only after a successful answer. Once
+  // they arrived, the Studio connector and the app's own sign-in (#259) are offered as they say.
+  // A failed refresh hides the button but unmounts no dialog that is already open: it keeps the
+  // options the dialog was opened with, so an in-progress selection survives the failure and the
+  // recovery after it.
+  const optionsQuery = useQuery(accountOptionsQuery())
+  const options = optionsQuery.isError ? undefined : optionsQuery.data
+  const [openOptions, setOpenOptions] = useState<AccountOptionsOut | undefined>(undefined)
+  const google = options !== undefined && (options.studio_connectors !== false || options.google_calendar_oauth === true)
   const close = () => setOpen(undefined)
   const saved = () => { close(); void client.invalidateQueries({ queryKey: ['calendar'] }) }
   return <><Button variant={primary ? 'primary' : 'secondary'} onClick={() => setOpen('ics')}>{texts.calendar.subscribe}</Button>
-    {google && <Button variant="secondary" onClick={() => setOpen('google')}>{texts.calendar.googleConnect}</Button>}
+    {google && <Button variant="secondary" onClick={() => { setOpenOptions(options); setOpen('google') }}>{texts.calendar.googleConnect}</Button>}
     {open === 'ics' && <FeedSetup close={close} saved={saved} />}
-    {google && open === 'google' && <GoogleSetup close={close} saved={saved} ownSignIn={options?.google_calendar_oauth === true} />}</>
+    {open === 'google' && <GoogleSetup close={close} saved={saved} ownSignIn={(options ?? openOptions)?.google_calendar_oauth === true} />}</>
 }

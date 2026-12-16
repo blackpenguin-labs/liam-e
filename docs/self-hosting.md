@@ -209,7 +209,11 @@ Without the client settings the option stays hidden.
 ## What is different from Studio
 
 - No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
-  export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own.
+  export unless you set `TELEMETRY_ENABLED=true`. Without a `TELEMETRY_ENDPOINT` of your own the
+  export then goes to Mistral's public endpoint, where it stays idle without a `MISTRAL_API_KEY`.
+  With the key set it travels as the bearer, and only to the API origin that `MISTRAL_BASE_URL`
+  names — or, for the default endpoint, Mistral's public API origin, which always counts as
+  Mistral's; a `TELEMETRY_ENDPOINT` of your own receives no credential.
 - Dictation and read-aloud need your own speech server (see "Speech"); live voice mode also needs a
   streaming recognizer (see "Voice mode").
 - Model prices are not shown; the model list holds exactly `LLM_CHAT_MODELS`.

@@ -26,25 +26,24 @@ _provider: LoggerProvider | None = None
 def configure_telemetry(
     *,
     endpoint: str,
-    api_key: str | None,
+    api_key: str | None = None,
     service_name: str,
     export_timeout_seconds: float = 5.0,
 ) -> bool:
     """Install the exporter, returning whether telemetry is now live.
 
-    Answers ``False`` rather than raising when there is no API key: a deployment without one
-    is un-instrumented, not broken, and every emitter below is inert in that state.
+    ``api_key`` is the bearer the endpoint expects, if any: an OTLP collector of your own
+    typically wants none, and the exporter then sends no Authorization header at all. The caller
+    decides which credential fits the endpoint, and whether export may start without one.
     """
     global _provider
     if _provider is not None:
         return True
-    if not api_key:
-        return False
 
     _provider = LoggerProvider(resource=Resource.create({"service.name": service_name}))
     _provider.add_log_record_processor(
         BatchLogRecordProcessor(
-            OTLPLogExporter(endpoint=endpoint, headers={"Authorization": f"Bearer {api_key}"}),
+            OTLPLogExporter(endpoint=endpoint, headers={"Authorization": f"Bearer {api_key}"} if api_key else {}),
             export_timeout_millis=int(export_timeout_seconds * _MILLISECONDS),
         )
     )

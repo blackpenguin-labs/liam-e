@@ -29,3 +29,10 @@ targetRules = ["home-directory-path"]
 condition = "AND"
 paths = ['''^tests/test_public_repo_hygiene\.py$''']
 regexes = ['''^someone$''']
+
+[[allowlists]]
+description = "Port and path of the synthetic telemetry test URLs in test_selfhost_profile.py, which the generic-api-key rule reads as a key; both are public path literals of the API's own exporter tests, not credentials."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^apps/api/tests/test_selfhost_profile\.py$''']
+regexes = ['''^(?:443|8443)/telemetry/v1/logs$''']

@@ -19,6 +19,13 @@ wait out their own timeout, then asks again. A secret listed but not readable, s
 latest version was deleted, is skipped for a minute and then asked again. A key that can list the secrets but not read their values
 raises :class:`WorkspaceSecretsForbiddenError`, since the settings it would fill silently fall back.
 
+The source is also off in the ``selfhosted`` deployment profile, whatever ``MISTRAL_SECRETS_ENABLED``
+says: the self-hosted app calls no Studio service (#255), so a leftover flag and key cannot make
+startup reach the secrets API. The profile is resolved through the same sources the settings use,
+minus this source itself — any case of the name, the ``.env`` below the environment, a blank
+counting as unset — because every settings class, ``env.deployment`` included, is built through
+this source and cannot be asked (see :func:`_bootstrap_profile`).
+
 The bootstrap reads ``os.environ`` directly rather than ``env.mistral``, which is itself a settings
 class built through this source. Requests use ``urllib`` so the ``env`` package stays a leaf; it
 honours ``HTTPS_PROXY``, ``NO_PROXY`` and ``SSL_CERT_FILE`` as the Mistral SDK clients do, and follows
@@ -33,7 +40,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from functools import cache
 from http import HTTPStatus
 from itertools import batched
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -59,6 +66,29 @@ _FAILURES = (OSError, ValueError, KeyError, TypeError)
 def _env(name: str) -> str | None:
     value = os.environ.get(name, "").strip()
     return value or None
+
+
+def _bootstrap_profile() -> str:
+    """The deployment profile exactly as the settings resolve it (#255), without this source.
+
+    The settings accept the name in any case, take the ``.env`` below the environment and count a
+    blank as unset; this asks those same sources, except the workspace source itself, so the guard
+    sees the profile every settings class sees. It cannot read ``env.deployment`` for this: that
+    class is built through this source, so asking it here would recurse.
+    """
+    from env._base import BaseEnv
+
+    class Profile(BaseEnv):
+        deployment_profile: Literal["studio", "selfhosted"] = "studio"
+
+        @classmethod
+        def settings_customise_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings,
+                                       file_secret_settings):
+            sources = BaseEnv.settings_customise_sources(settings_cls, init_settings, env_settings,
+                                                        dotenv_settings, file_secret_settings)
+            return tuple(source for source in sources if not isinstance(source, MistralSecretsSettingsSource))
+
+    return Profile().deployment_profile
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -217,6 +247,9 @@ class MistralSecretsSettingsSource(EnvSettingsSource):
         api_key = _env("MISTRAL_API_KEY")
         enabled = (_env("MISTRAL_SECRETS_ENABLED") or "").lower() in {"1", "true", "yes", "on"}
         if api_key is None or not enabled:
+            return {}
+        # Self-hosted (#255) the app reaches no Studio service, so the flag is ignored there.
+        if _bootstrap_profile() == "selfhosted":
             return {}
         already_set = {key.lower() for key in self.current_state}
         unset: set[str] = set()

@@ -54,11 +54,14 @@ test('selection count excludes existing connections and sends only explicitly se
 })
 
 test('connect success from CalendarSetup invalidates the calendar group and closes', async () => {
+  const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: true } } as never)
   spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ data: { calendars } } as never)
   spyOn(sdk, 'calendarGoogleConnect').mockResolvedValue({ data: [] } as never)
   const query = new QueryClient()
   const invalidated = spyOn(query, 'invalidateQueries')
   render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  expect(await screen.findByRole('button', { name: de.calendar.googleConnect })).toBeTruthy()
+  expect(options).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnect }))
   fireEvent.click(await screen.findByRole('checkbox', { name: 'Werkstatt' }))
   fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
@@ -66,11 +69,46 @@ test('connect success from CalendarSetup invalidates the calendar group and clos
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
-test('CalendarSetup hides the Google connector when self-hosted', async () => {
-  const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: false } } as never)
+test('CalendarSetup shows no Google entry while the account options are pending', async () => {
+  spyOn(sdk, 'mailAccountOptions').mockImplementation((async () => await new Promise(() => {})) as never)
   render(<QueryClientProvider client={new QueryClient()}><CalendarSetup /></QueryClientProvider>)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
+})
+
+test('CalendarSetup shows no Google entry when the account options fail', async () => {
+  spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  // The button is hidden from the start, so only the settled query state says that the failure hides it.
+  await waitFor(() => expect(query.getQueryState(['account-options'])?.status).toBe('error'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
+})
+
+test('CalendarSetup hides the Google entry when a refresh over a filled cache fails', async () => {
+  // A cached answer must not survive its failed refresh (#291 follow-up): the connector feature
+  // counts only after a successful answer, so the button disappears despite the cache.
+  const options = spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  query.setQueryData(['account-options'], { gmail_connector: true, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: true })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
   await waitFor(() => expect(options).toHaveBeenCalled())
-  await waitFor(() => expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
+})
+
+test('CalendarSetup hides the Google connector when self-hosted', async () => {
+  spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: false } } as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  // The button is hidden from the start, so only the settled query state says that the answer hides it.
+  await waitFor(() => expect(query.getQueryState(['account-options'])?.status).toBe('success'))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
   expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })
 
@@ -81,6 +119,42 @@ test('CalendarSetup offers Google self-hosted when the own sign-in is configured
   fireEvent.click(await screen.findByRole('button', { name: de.calendar.googleConnect }))
   expect(await screen.findByText(de.calendar.googleNotSignedIn)).toBeTruthy()
   expect(screen.queryByText(de.calendar.googleNotConnected)).toBeNull()
+})
+
+test('a failed options refresh keeps an open dialog mounted, its selection and the sign-in state', async () => {
+  // A failed background refresh hides the button but unmounts no dialog that is already open
+  // (#291 follow-up): the selection survives the failure and the recovery after it, and the
+  // dialog keeps the last known value of the own sign-in.
+  const available = { gmail_connector: false, outlook_connector: false, google_oauth: true, microsoft_oauth: false, imap_presets: [], studio_connectors: false, google_calendar_oauth: true }
+  const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: available } as never)
+  spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ data: { calendars } } as never)
+  const connect = spyOn(sdk, 'calendarGoogleConnect').mockResolvedValue({ data: [] } as never)
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  fireEvent.click(await screen.findByRole('button', { name: de.calendar.googleConnect }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Werkstatt' }))
+  options.mockRejectedValue(new Error('offline') as never)
+  await act(async () => { await query.refetchQueries({ queryKey: ['account-options'] }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  // The button hides, the open dialog stays mounted with its selection ...
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  const dialog = screen.getByRole('dialog', { name: de.calendar.googleConnect })
+  expect((within(dialog).getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
+  // ... and after the recovery the same selection is still there without selecting anew.
+  options.mockResolvedValue({ data: available } as never)
+  await act(async () => { await query.refetchQueries({ queryKey: ['account-options'] }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(await screen.findByRole('button', { name: de.calendar.googleConnect })).toBeTruthy()
+  expect((within(screen.getByRole('dialog', { name: de.calendar.googleConnect })).getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
+  // The dialog still words a 409 for the app's own sign-in, and the second submit connects
+  // exactly the calendar selected at the start.
+  connect.mockResolvedValueOnce({ error: {}, response: { status: 409 } } as never)
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
+  expect(await screen.findByText(de.calendar.googleNotSignedIn)).toBeTruthy()
+  expect(screen.queryByText(de.calendar.googleNotConnected)).toBeNull()
+  expect((screen.getByRole('checkbox', { name: 'Werkstatt' }) as HTMLInputElement).checked).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
+  await waitFor(() => expect(connect).toHaveBeenLastCalledWith({ body: { calendar_ids: ['work@example.org'] } }))
 })
 
 test.each([409, 502])('discovery status %s shows a fixed error and retry rereads the provider', async status => {
