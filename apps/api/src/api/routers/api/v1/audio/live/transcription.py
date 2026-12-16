@@ -10,8 +10,9 @@ class (#232); never the close reason text, transcripts or identifiers.
 """
 import asyncio
 import logging
+import sys
 from collections.abc import Coroutine
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -27,6 +28,8 @@ _LOG = logging.getLogger(__name__)
 _slot = asyncio.Semaphore(1)
 _MAX_SESSION_SECONDS = 600
 _SLOT_WAIT_SECONDS = 4
+# Slightly longer than the provider WebSocket's 3-second close timeout.
+_SHUTDOWN_WAIT_SECONDS = 4
 _SWITCH_RECHECK_SECONDS = 5
 
 
@@ -49,27 +52,42 @@ async def _first_completed(*steps: Coroutine[Any, Any, None]) -> None:
     finally:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Cancelling the gather would cancel its children again, potentially
+        # interrupting an already-running provider context exit.
+        cleanup = asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await asyncio.shield(cleanup)
+            raise
 
 
 @router.websocket('')
 async def transcribe(websocket: WebSocket) -> None:
-    # A test client cancels the surrounding scope the moment the connect block is left, while this
-    # handler can still be unwinding the provider session. A cancellation arriving inside that
-    # cleanup then surfaces as a CancelledError that escapes the session future. Running the
-    # session as its own task keeps the cancellation out of the cleanup: it is forwarded (a
-    # session really cut short still logs ``failed``), the cleanup always runs to completion, and
-    # only then does the cancellation propagate to the caller.
+    # Keep provider teardown owned by the session, not the caller's cancel scope.
     session = asyncio.create_task(_transcribe(websocket))
     try:
         await asyncio.shield(session)
     except asyncio.CancelledError:
         session.cancel()
+        deadline = asyncio.get_running_loop().time() + _SHUTDOWN_WAIT_SECONDS
         while not session.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(session)
-        raise
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                # wait observes completion without cancelling the session at the deadline.
+                await asyncio.wait({session}, timeout=remaining)
+            except asyncio.CancelledError:
+                continue
+        # On timeout the session still owns the slot until its provider exits.
+        # Consume any eventual exception without attaching it to a new session.
+        def observe_result(done):
+            if not done.cancelled():
+                done.exception()
 
+        session.add_done_callback(observe_result)
+        raise
 
 async def _transcribe(websocket: WebSocket) -> None:
     if not await live_voice_allowed(websocket):
@@ -99,12 +117,23 @@ async def _transcribe(websocket: WebSocket) -> None:
                 raise _VoiceModeOff
 
     async def relay(locale):
-        async with mistral_live('transcription', locale=locale) as session:
+        stack = AsyncExitStack()
+        try:
+            session = await stack.enter_async_context(mistral_live('transcription', locale=locale))
             # The handshake can outlast a recheck interval; never forward a frame the browser
             # queued meanwhile once voice mode is off.
             if not await live_voice_allowed(websocket):
                 raise _VoiceModeOff
             await _first_completed(upload(session), download(session))
+        finally:
+            # A disconnect can already be closing the provider when the app is
+            # cancelled. Let that exit finish before the session releases its slot.
+            cleanup = asyncio.create_task(stack.__aexit__(*sys.exc_info()))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await asyncio.shield(cleanup)
+                raise
 
     end, close, failure, limit = 'failed', 1011, None, None
     try:

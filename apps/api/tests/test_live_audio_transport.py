@@ -130,6 +130,66 @@ async def test_a_session_cancelled_mid_flight_still_logs_failed(monkeypatch, cap
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("outlasts_budget", [False, True])
+async def test_cancel_during_provider_exit_preserves_slot(monkeypatch, outlasts_budget):
+    from api.routers.api.v1.audio.live import transcription
+
+    slot = asyncio.Semaphore(1)
+    closing, finish, closed, ended = (asyncio.Event() for _ in range(4))
+    ends = []
+
+    class Socket:
+        async def accept(self): pass
+        async def close(self, code): pass
+        async def receive_bytes(self): raise WebSocketDisconnect(1000)
+        async def send_json(self, value): pass
+
+    class Provider:
+        async def receive(self): await asyncio.Future()
+        async def append(self, value): pass
+
+    @asynccontextmanager
+    async def fake_live(*args, **kwargs):
+        try:
+            yield Provider()
+        finally:
+            closing.set()
+            await finish.wait()
+            closed.set()
+
+    def log_end(*args):
+        ends.append(args)
+        ended.set()
+
+    for name, value in {
+        "_slot": slot, "_SHUTDOWN_WAIT_SECONDS": 0.02 if outlasts_budget else 1,
+        "_log_end": log_end, "mistral_live": fake_live,
+        "live_voice_allowed": AsyncMock(return_value=True), "resolve_locale": AsyncMock(return_value="de"),
+        "prewarm_catalog": lambda: None, "prewarm_voices": lambda: None,
+    }.items():
+        monkeypatch.setattr(transcription, name, value)
+
+    task = asyncio.create_task(transcription.transcribe(Socket()))
+    try:
+        await asyncio.wait_for(closing.wait(), 1)
+        task.cancel()
+        if outlasts_budget:
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+        else:
+            await asyncio.sleep(0)
+            assert not task.done()
+        assert slot.locked() and not closed.is_set() and not ends
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(ended.wait(), 1)
+    assert closed.is_set() and not slot.locked()
+    assert len(ends) == 1 and ends[0][0] == "failed"
+
+
+@pytest.mark.anyio
 async def test_reconnect_waits_for_previous_provider_cleanup(monkeypatch):
     from api.routers.api.v1.audio.live import transcription
 
