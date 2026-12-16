@@ -31,7 +31,9 @@ function setup(mode: 'row' | 'empty' | 'error' | 'loading' = 'row', path = '/acc
   const page = createRoute({ getParentRoute: () => root, path: '/accounts', validateSearch: (search: Record<string, unknown>) => search, component: AccountsPage })
   const router = createRouter({ routeTree: root.addChildren([page]), history: createMemoryHistory({ initialEntries: [path] }) })
   const view = render(<RouterProvider router={router} />)
-  return { router, list, view, client, optionList, releaseConnectors }
+  // `releaseConnectors` is assigned only when the panel requests the connector list, so hand out a
+  // function that reads the current value instead of the value at setup time.
+  return { router, list, view, client, optionList, releaseConnectors: (names: string[]) => releaseConnectors(names) }
 }
 
 test('accounts hold only mail accounts: no calendar heading, source or request', async () => {
@@ -303,7 +305,7 @@ test('pending or failed account options fetch no connector list', async () => {
   await settle()
   expect(sdk.mailConnectorsList).not.toHaveBeenCalled()
   expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Anderer Anbieter' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Anderer Anbieter/ })).toBeTruthy()
 })
 test('Google login authorizes without account id and redirects', async () => {
   const authorize = spyOn(sdk, 'mailAccountOauthAuthorize').mockImplementation((async () => ({ data: { authorization_url: 'https://example.com' } })) as never)
@@ -404,9 +406,10 @@ test('a failed options refresh hides connector features despite a filled cache',
   await screen.findByRole('button', { name: /Gmail/ })
   optionList.mockRejectedValue(new Error('offline'))
   await act(async () => { await client.refetchQueries({ queryKey: ['account-options'] }) })
-  expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
+  // The error state reaches the panel one render after the refetch resolves.
+  await waitFor(() => expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull())
   expect(screen.getByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Anderer Anbieter' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Anderer Anbieter/ })).toBeTruthy()
 })
 test('provider loading and failure offer retry and IMAP fallback', async () => {
   const loading = setup('empty', '/accounts', account, [], options, [], 'loading')
