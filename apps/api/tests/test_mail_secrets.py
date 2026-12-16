@@ -219,3 +219,97 @@ async def test_selfhosted_empty_or_broken_entry_does_not_fall_back_to_the_enviro
     entry.symlink_to("..data/yahoo-app-password")
     with pytest.raises(secrets.WorkspaceSecretNotFoundError):
         await secrets.resolve_workspace_secret("yahoo-app-password")
+
+
+@pytest.mark.anyio
+async def test_selfhosted_symlinked_directory_accepts_absolute_links_to_the_resolved_directory(selfhosted, monkeypatch):
+    """A symlinked secrets directory accepts absolute links that name the resolved directory."""
+    real = selfhosted / "real-secrets"
+    real.mkdir()
+    (real / "other-name").write_text("test-only-resolved")
+    linked = selfhosted / "linked-secrets"
+    linked.symlink_to(real)
+    monkeypatch.setattr(secrets.selfhost_env, "selfhost_secrets_dir", str(linked))
+    (linked / "yahoo-app-password").symlink_to(real / "other-name")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-resolved"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_absolute_link_below_the_root_starts_again_at_the_root(selfhosted):
+    """An absolute link found in a nested directory resolves from the root, not from the nest."""
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "other-name").write_text("test-only-nested")
+    (selfhosted / "sub").mkdir()
+    (selfhosted / "sub" / "yahoo-app-password").symlink_to(selfhosted / "..data" / "other-name")
+    (selfhosted / "yahoo-app-password").symlink_to("sub/yahoo-app-password")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-nested"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_follows_relative_links_with_parent_components_that_stay_inside(selfhosted):
+    """Relative links with ``..`` keep working as long as they stay inside the directory."""
+    (selfhosted / "..data").mkdir()
+    (selfhosted / "..data" / "yahoo-app-password").write_text("test-only-up")
+    (selfhosted / "sub").mkdir()
+    (selfhosted / "sub" / "yahoo-app-password").symlink_to("../..data/yahoo-app-password")
+    (selfhosted / "yahoo-app-password").symlink_to("sub/yahoo-app-password")
+    assert await secrets.resolve_workspace_secret("yahoo-app-password") == "test-only-up"
+
+
+@pytest.mark.anyio
+async def test_selfhosted_refuses_relative_links_with_parent_components_that_leave(selfhosted, tmp_path_factory, monkeypatch):
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    outside = tmp_path_factory.mktemp("outside") / "yahoo-app-password"
+    outside.write_text("test-only-outside")
+    (selfhosted / "sub").mkdir()
+    (selfhosted / "sub" / "yahoo-app-password").symlink_to(os.path.relpath(outside, selfhosted / "sub"))
+    (selfhosted / "yahoo-app-password").symlink_to("sub/yahoo-app-password")
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert "test-only-outside" not in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_vanishing_link_is_an_error_not_the_environment(selfhosted, monkeypatch):
+    """A link that disappears between open and readlink is an error, not an absent entry."""
+    monkeypatch.setenv("YAHOO_APP_PASSWORD", "test-only-stale")
+    entry = selfhosted / "yahoo-app-password"
+    entry.symlink_to("other-name")
+    (selfhosted / "other-name").write_text("test-only-inside")
+    real_readlink = os.readlink
+
+    def vanishing_readlink(path, *, dir_fd=None):
+        entry.unlink()
+        return real_readlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "readlink", vanishing_readlink)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError) as caught:
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert "test-only-stale" not in str(caught.value)
+
+
+@pytest.mark.anyio
+async def test_selfhosted_closes_the_descriptor_when_the_check_fails(selfhosted, monkeypatch):
+    """No descriptor is left open when the fstat check of an opened entry raises."""
+    (selfhosted / "yahoo-app-password").write_text("test-only")
+    real_fstat, real_open = os.fstat, os.open
+    opened_fds = []
+
+    def recording_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def failing_fstat(fd):
+        if fd in opened_fds:
+            raise OSError("check failed")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "fstat", failing_fstat)
+    with pytest.raises(secrets.WorkspaceSecretNotFoundError):
+        await secrets.resolve_workspace_secret("yahoo-app-password")
+    assert opened_fds
+    for fd in opened_fds:
+        with pytest.raises(OSError):
+            real_fstat(fd)

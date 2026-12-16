@@ -17,8 +17,10 @@ password, so pass only variables meant for IMAP accounts). The name allowed by
 :func:`validate_secret_name` has no path separator and no dot. The directory is opened once and each
 entry is opened relative to that descriptor, non-blocking, checked with ``fstat`` (a regular file
 only) and read from that same descriptor, so the entry cannot be swapped between check and read;
-links that stay inside the directory keep working (Docker and Kubernetes rotate secrets that way),
-links and entries that lead outside or are not regular files are refused. The environment is used
+links that stay inside the directory keep working (Docker and Kubernetes rotate secrets that way) —
+relative links may walk up with ``..`` against the opened descriptors, absolute links must name a
+path under the directory or its resolved form and start again at its root — links and entries that
+lead outside or are not regular files are refused. The environment is used
 only when the entry is really absent; every other lookup failure is the same sanitized "secret not
 found" error, without path or value. Nothing else changes: only the name is stored.
 """
@@ -83,50 +85,87 @@ class _UnusableSecretEntryError(OSError):
     """The entry exists but cannot be used as a secret file (outside link, FIFO, directory, …)."""
 
 
-def _link_parts(target: str, root: str) -> list[str]:
-    """The components of a link ``target`` under ``root``, or an error when it leads outside it."""
+def _link_parts(target: str, roots: tuple[str, ...]) -> tuple[list[str], bool]:
+    """The components of a link ``target`` and whether they resolve again from the root.
+
+    An absolute target must name a path under one of ``roots`` — the secrets directory and its
+    resolved form, which differ when the directory itself is a symlink; its parts start again
+    from the root descriptor. A relative target keeps its ``..`` components: the caller resolves
+    them against the descriptors it already holds, so a link that stays inside keeps working.
+    Anything else leaves the secrets directory and is refused.
+    """
     if os.path.isabs(target):
         target = os.path.normpath(target)
-        if target != root and not target.startswith(root + os.sep):
-            raise _UnusableSecretEntryError("link leads outside the secrets directory")
-        target = target[len(root):]
-    parts = [part for part in target.split("/") if part not in ("", ".")]
-    if not parts or ".." in parts:
+        for root in roots:
+            if target == root or target.startswith(root + os.sep):
+                parts = [part for part in target[len(root):].split("/") if part not in ("", ".")]
+                if not parts:
+                    raise _UnusableSecretEntryError("link points at the secrets directory itself")
+                return parts, True
         raise _UnusableSecretEntryError("link leads outside the secrets directory")
-    return parts
+    parts = [part for part in target.split("/") if part not in ("", ".")]
+    if not parts:
+        raise _UnusableSecretEntryError("link points at the secrets directory itself")
+    return parts, False
 
 
-def _open_secret_entry(dir_fd: int, key: str, root: str) -> int:
+def _open_secret_entry(dir_fd: int, key: str, roots: tuple[str, ...]) -> int:
     """Open the regular file ``key`` under ``dir_fd``, following only links that stay inside it.
 
     Every component is opened relative to a directory descriptor without following it, so a
     process that can change the directory cannot swap an entry for a link outside or a
     non-regular file between the check and the read. Relative links (the Docker and Kubernetes
-    rotation pattern) and absolute links that name a path under ``root`` keep working.
+    rotation pattern) resolve against the descriptors already opened — ``..`` walks back up that
+    chain, so a link that stays inside keeps working and only one that would leave ``dir_fd`` is
+    refused. Absolute links that name a path under ``roots`` start again from ``dir_fd``. A link
+    that disappears after its failed open is an error, not an absent entry: only the named entry
+    itself missing at the first open means "absent"; the caller decides what that means.
     """
     pending = key.split("/")
     opened: list[int] = []
     current = dir_fd
     try:
         for hop in range(1, _MAX_LINK_HOPS + 1):
+            if not pending:
+                raise _UnusableSecretEntryError("link target is not a regular file")
             part = pending.pop(0)
+            if part == "..":
+                if not opened:
+                    raise _UnusableSecretEntryError("link leads outside the secrets directory")
+                os.close(opened.pop())
+                current = opened[-1] if opened else dir_fd
+                continue
             try:
                 fd = os.open(part, _OPEN_FLAGS, dir_fd=current)
             except OSError as error:
                 if error.errno == errno.ELOOP:
-                    pending = _link_parts(os.readlink(part, dir_fd=current), root) + pending
+                    try:
+                        target = os.readlink(part, dir_fd=current)
+                    except OSError as read_error:
+                        raise _UnusableSecretEntryError("entry cannot be opened") from read_error
+                    parts, from_root = _link_parts(target, roots)
+                    if from_root:
+                        while opened:
+                            os.close(opened.pop())
+                        current = dir_fd
+                    pending = parts + pending
                     continue
                 if error.errno == errno.ENOENT and hop == 1:
                     raise  # the entry itself is absent; the caller decides what that means
                 raise _UnusableSecretEntryError("entry cannot be opened") from error
+            try:
+                mode = os.fstat(fd).st_mode
+            except OSError as error:
+                os.close(fd)
+                raise _UnusableSecretEntryError("entry cannot be checked") from error
             if pending:
-                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                if not stat.S_ISDIR(mode):
                     os.close(fd)
                     raise _UnusableSecretEntryError("link target is not a directory")
                 opened.append(fd)
                 current = fd
                 continue
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if not stat.S_ISREG(mode):
                 os.close(fd)
                 raise _UnusableSecretEntryError("entry is not a regular file")
             while opened:
@@ -169,8 +208,9 @@ def _local_secret_file(key: str) -> str | None:
     except OSError:
         raise WorkspaceSecretNotFoundError(f"Secret {key!r} cannot be read.") from None
     try:
+        roots = (os.path.abspath(directory), os.path.realpath(directory))
         try:
-            fd = _open_secret_entry(dir_fd, key, os.path.abspath(directory))
+            fd = _open_secret_entry(dir_fd, key, roots)
         except FileNotFoundError:
             return None
         try:
