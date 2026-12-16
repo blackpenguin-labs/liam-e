@@ -9,6 +9,12 @@ export function failedLanguages(locales: Checked): Locale[] {
   return locales ? LOCALES.filter(locale => !locales.includes(locale)) : []
 }
 
+/** Names the spoken languages that live playback could not decode; empty when voice mode can play them all. */
+export function unplayableLine(spoken: Checked, playable: readonly Locale[], texts: Catalogue): string {
+  const missing = (spoken ?? []).filter(locale => !playable.includes(locale))
+  return missing.length ? texts.audio.checkedLanguages.notPlayable(missing.map(locale => texts.voiceSelection.languages[locale]).join(', ')) : ''
+}
+
 /** Names a check's passed and failed languages; empty for a check that was not run per language. */
 export function languagesLine(kind: 'stt' | 'tts', locales: Checked, texts: Catalogue): string {
   if (!locales) return ''

@@ -540,6 +540,10 @@ export const en = {
     ttsPassed: (model, when) => `Speech synthesis check passed (${model}) · As of ${when}`,
     ttsFailed: when => `Speech synthesis check didn’t pass · As of ${when}`,
     ttsNotRun: 'The speech synthesis check hasn’t run yet.',
+    livePassed: (model, when) => `Live recognition check passed (${model}) · As of ${when}`,
+    liveFailed: when => `Live recognition check didn’t pass · As of ${when}`,
+    liveNotRun: 'The live recognition check hasn’t run yet.',
+    liveNoCommonLanguage: 'Voice mode needs a language that passed both live recognition and speech synthesis.',
     modelChanged: (probed, current) => `The model changed: ${probed} was checked, ${current} is set now. Run the model check again.`,
     serverChanged: 'The speech server changed since the last check. Run the model check again.',
     invalidModel: 'The configured model isn’t a valid Voxtral ID.',
@@ -559,7 +563,7 @@ export const en = {
     errorUnbound: 'Turning this on isn’t set up yet: Studio doesn’t say who owns this app.',
     errorConflict: 'The audio settings changed in the meantime. Reload them and check where things stand.',
     errorCheckRequired: 'This works only once the device check has passed for the configured model. The current state is loaded.',
-    voiceModeUnsupported: 'Voice mode needs Mistral’s live speech, which this speech server doesn’t offer. Dictation and read-aloud still work.',
+    voiceModeUnsupported: 'Voice mode needs a live recognition server beside your speech server. AUDIO_REALTIME_BASE_URL or AUDIO_REALTIME_MODEL is missing or invalid. Dictation and read-aloud still work.',
     errorUnavailable: 'The current state can’t be loaded right now. Until then, audio stays off.',
   },
   mcpAccounts: {
@@ -651,6 +655,7 @@ export const en = {
       passed: languages => `Passed: ${languages}.`,
       sttFailed: languages => `Not passed: ${languages}.`,
       ttsFailed: languages => `Not passed or no voice configured: ${languages}.`,
+      notPlayable: languages => `Voice mode can’t play the speech output: ${languages}.`,
     },
     deviceTest: {
       title: 'Audio device check',
@@ -686,7 +691,7 @@ export const en = {
       inferenceIntro: 'Sends the bundled synthetic recording to speech recognition and the sample sentence to speech synthesis at the speech service (Mistral, or your own speech server when self-hosted), using the app’s credential. Each run may cost a little. liam-e stores only the result per model, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings.',
       inferenceIntroFor: {
         mistral: 'Sends the bundled synthetic recording to speech recognition and the sample sentence to speech synthesis at Mistral, using the app’s credential. Each run may cost a little. liam-e stores only the result per model, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings.',
-        openai_compatible: 'Sends bundled synthetic recordings in German and English to speech recognition and sample sentences to speech synthesis on your own speech server. liam-e stores only the result per model and language, never text or audio. After a passed check you can turn on dictation and read-aloud in the settings, for the languages that passed.',
+        openai_compatible: 'Sends bundled synthetic recordings in German and English to speech recognition and sample sentences to speech synthesis on your own speech server. liam-e stores only the result per model and language, never text or audio. If a live recognition server is configured, the recordings go there too. After a passed check you can turn on dictation, read-aloud and voice mode in the settings, for the languages that passed.',
       },
       inferenceRun: 'Run the model check',
       inferenceRunning: 'Running the model check …',
@@ -699,6 +704,9 @@ export const en = {
       ttsPassed: (model, duration, size) => `Speech synthesis passed: ${model}, ${duration}, ${size}.`,
       sttFailed: code => `Speech recognition failed (${code}).`,
       ttsFailed: code => `Speech synthesis failed (${code}).`,
+      livePassed: (model, duration) => `Live recognition answered: ${model}, ${duration}.`,
+      liveDiffers: 'The recognized text differs from the sample sentence, so live recognition doesn’t count as passed.',
+      liveFailed: code => `Live recognition failed (${code}).`,
       reasons: {
         invalid_model_configuration: 'The configured model is not a valid Voxtral ID.',
         recording_rejected: 'The bundled recording failed the check in the app container. Check that FFmpeg is in the image.',

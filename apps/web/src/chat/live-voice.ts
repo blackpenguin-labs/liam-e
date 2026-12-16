@@ -15,6 +15,8 @@ type Options = {
   stopChat: () => void
   /** A failed turn passes the `send` rejection as `cause`, so the caller can say why voice mode ended. */
   onState: (state: State, cause?: unknown) => void
+  /** What was recognized of the current turn so far; empty when a turn begins. */
+  onWords?: (text: string) => void
 }
 
 export function createLiveVoice(options: Options) {
@@ -89,10 +91,10 @@ export function createLiveVoice(options: Options) {
       if (!enabled || !listening) return
       if (event.type === 'turn.start') {
         if (cancelTimer) { cancelTimer(); cancelTimer = undefined; inTurn = true; return }
-        transcript = ''; inTurn = true; options.onState('listening')
+        transcript = ''; inTurn = true; options.onWords?.(''); options.onState('listening')
       } else if (event.type === 'transcription.text.delta') {
         if (inTurn && transcript.length + event.text.length > 8000) throw new Error('audio_unavailable')
-        if (inTurn) transcript += event.text
+        if (inTurn) { transcript += event.text; options.onWords?.(transcript) }
       } else if (event.type === 'turn.end' && inTurn && !cancelTimer) {
         endTime = performance.now()
         cancelTimer = options.schedule(submit)

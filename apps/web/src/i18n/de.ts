@@ -530,6 +530,10 @@ export const de = {
     ttsPassed: (model: string, when: string) => `Modellprobe der Sprachausgabe bestanden (${model}) · Stand ${when}`,
     ttsFailed: (when: string) => `Modellprobe der Sprachausgabe nicht bestanden · Stand ${when}`,
     ttsNotRun: 'Die Modellprobe der Sprachausgabe ist noch nicht gelaufen.',
+    livePassed: (model: string, when: string) => `Modellprobe der Live-Erkennung bestanden (${model}) · Stand ${when}`,
+    liveFailed: (when: string) => `Modellprobe der Live-Erkennung nicht bestanden · Stand ${when}`,
+    liveNotRun: 'Die Modellprobe der Live-Erkennung ist noch nicht gelaufen.',
+    liveNoCommonLanguage: 'Der Sprachmodus braucht eine Sprache, die Live-Erkennung und Sprachausgabe beide bestanden haben.',
     modelChanged: (probed: string, current: string) => `Das Modell wurde geändert: geprüft ist ${probed}, eingestellt ist ${current}. Starte die Modellprobe noch mal.`,
     serverChanged: 'Der Sprachserver wurde seit der letzten Prüfung geändert. Starte die Modellprobe noch mal.',
     invalidModel: 'Das eingestellte Modell ist keine gültige Voxtral-Kennung.',
@@ -549,7 +553,7 @@ export const de = {
     errorUnbound: 'Einschalten ist noch nicht eingerichtet: In Studio fehlt die Angabe, wem diese App gehört.',
     errorConflict: 'Die Audio-Einstellungen wurden inzwischen geändert. Lade sie neu und prüf den Stand.',
     errorCheckRequired: 'Das geht erst, wenn die Prüfungen in der Geräteprobe für das eingestellte Modell bestanden sind. Der aktuelle Stand ist geladen.',
-    voiceModeUnsupported: 'Der Sprachmodus braucht die Live-Sprache von Mistral, und die bietet dieser Sprachserver nicht. Diktieren und Vorlesen gehen trotzdem.',
+    voiceModeUnsupported: 'Der Sprachmodus braucht neben deinem Sprachserver einen Server für die Live-Erkennung. AUDIO_REALTIME_BASE_URL oder AUDIO_REALTIME_MODEL fehlt oder ist ungültig. Diktieren und Vorlesen gehen trotzdem.',
     errorUnavailable: 'Der Stand ist gerade nicht abrufbar. So lange bleibt Audio aus.',
   },
   mcpAccounts: {
@@ -641,6 +645,7 @@ export const de = {
       passed: (languages: string) => `Bestanden: ${languages}.`,
       sttFailed: (languages: string) => `Nicht bestanden: ${languages}.`,
       ttsFailed: (languages: string) => `Nicht bestanden oder keine Stimme eingestellt: ${languages}.`,
+      notPlayable: (languages: string) => `Der Sprachmodus kann die Sprachausgabe nicht abspielen: ${languages}.`,
     },
     deviceTest: {
       title: 'Audio-Geräteprobe',
@@ -676,7 +681,7 @@ export const de = {
       inferenceIntro: 'Schickt die mitgelieferte synthetische Aufnahme an die Spracherkennung und den Beispielsatz an die Sprachausgabe des Sprachdiensts (Mistral oder, selbst gehostet, deines eigenen Sprachservers), mit dem Zugang der App. Jeder Lauf kann etwas kosten. liam-e speichert nur das Ergebnis je Modell, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten.',
       inferenceIntroFor: {
         mistral: 'Schickt die mitgelieferte synthetische Aufnahme an die Spracherkennung und den Beispielsatz an die Sprachausgabe von Mistral, mit dem Zugang der App. Jeder Lauf kann etwas kosten. liam-e speichert nur das Ergebnis je Modell, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten.',
-        openai_compatible: 'Schickt mitgelieferte synthetische Aufnahmen auf Deutsch und Englisch an die Spracherkennung und Beispielsätze an die Sprachausgabe deines eigenen Sprachservers. liam-e speichert nur das Ergebnis je Modell und Sprache, nie Text oder Audio. Mit einer bestandenen Probe kannst du Diktieren und Vorlesen in den Einstellungen einschalten, für die Sprachen, die sie bestanden haben.',
+        openai_compatible: 'Schickt mitgelieferte synthetische Aufnahmen auf Deutsch und Englisch an die Spracherkennung und Beispielsätze an die Sprachausgabe deines eigenen Sprachservers. liam-e speichert nur das Ergebnis je Modell und Sprache, nie Text oder Audio. Ist ein Server für die Live-Erkennung eingestellt, gehen die Aufnahmen auch dorthin. Mit einer bestandenen Probe kannst du Diktieren, Vorlesen und den Sprachmodus in den Einstellungen einschalten, für die Sprachen, die sie bestanden haben.',
       },
       inferenceRun: 'Modellprobe starten',
       inferenceRunning: 'Modellprobe läuft …',
@@ -689,6 +694,9 @@ export const de = {
       ttsPassed: (model: string, duration: string, size: string) => `Sprachausgabe bestanden: ${model}, ${duration}, ${size}.`,
       sttFailed: (code: string) => `Spracherkennung fehlgeschlagen (${code}).`,
       ttsFailed: (code: string) => `Sprachausgabe fehlgeschlagen (${code}).`,
+      livePassed: (model: string, duration: string) => `Live-Erkennung hat geantwortet: ${model}, ${duration}.`,
+      liveDiffers: 'Der erkannte Text weicht vom Beispielsatz ab. Deshalb gilt die Live-Erkennung nicht als bestanden.',
+      liveFailed: (code: string) => `Live-Erkennung fehlgeschlagen (${code}).`,
       reasons: {
         invalid_model_configuration: 'Das eingestellte Modell ist keine gültige Voxtral-Kennung.',
         recording_rejected: 'Die mitgelieferte Aufnahme hat die Prüfung im App-Container nicht bestanden. Prüf, ob FFmpeg im Image vorhanden ist.',

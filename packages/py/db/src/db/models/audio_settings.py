@@ -13,7 +13,8 @@ records the last change of a switch.
 probe for speech recognition and speech synthesis and of its upload-limit check: models, time,
 outcome, a fixed failure code, formats and limits. They never hold audio, transcript text or
 request data, and writing them leaves ``revision`` unchanged. The API validates them on every read
-(``api.audio.capabilities``), so a malformed value counts as a check that has not run.
+(``api.audio.capabilities``), so a malformed value counts as a check that has not run. ``live_probe``
+is the same for the streaming recognizer behind voice mode on the owner's own servers.
 """
 
 from datetime import datetime
@@ -37,4 +38,5 @@ class AudioSettings(SQLModel, table=True):
     changed_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
     stt_probe: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
     tts_probe: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    live_probe: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
     upload_limit: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))

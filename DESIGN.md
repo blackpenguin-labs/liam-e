@@ -941,7 +941,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   geändert …“, the upload limit for dictation). A switch reads „an“ only once the API answers;
   turning on needs no dialog and is disabled until the checks have passed or without a bound owner,
   with the reason as hint; turning off always acts at once. A switch that is on although its check
-  no longer counts stays on and says „Ist an, wirkt aber erst, wenn …“. While the state cannot load,
+  no longer counts stays on and says „Ist an, wirkt aber erst, wenn …“. On own servers „Sprachmodus“
+  also shows where the checks of live recognition and speech stand and in which languages, or which
+  setting is missing. While the state cannot load,
   the cards give way to the error with „Audio ausschalten“ as a button. „Geräteprobe öffnen“ leads
   to `/audio-device-test`, which links back with „Zu den Audio-Einstellungen“.
 - The library shows name, short preview, version and, if known, modification date. Create and edit

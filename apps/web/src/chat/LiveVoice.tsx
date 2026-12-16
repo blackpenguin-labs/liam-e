@@ -174,6 +174,9 @@ export function liveAudio(context: AudioContext, signal: AbortSignal, onPlaying:
 export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat, registerStop, onStart, onActiveChange }: Props) {
   const { texts, locale, browserLocale } = useI18n()
   const [available, setAvailable] = useState(false)
+  // Only an own recognizer asks for its words on screen; Mistral's mode shows none.
+  const [showsWords, setShowsWords] = useState(false)
+  const [words, setWords] = useState('')
   const [state, setState] = useState<'idle' | 'starting' | 'listening' | 'answering' | 'speaking' | 'resuming' | 'error'>('idle')
   // Refused model access ends voice mode with a short form of the chat's reason (the chat notice
   // says it in full); every other failure keeps the generic status.
@@ -188,6 +191,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     active.current = null
     session?.stop()
     setModelAccess(false)
+    setWords('')
     setState('idle')
     current.current.onActiveChange?.(false)
   }, [])
@@ -195,9 +199,10 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
   useEffect(() => {
     if (!globalThis.isSecureContext || typeof AudioContext === 'undefined' || !navigator.mediaDevices?.getUserMedia) return
     const controller = new AbortController()
-    void unwrap(audioLiveStatus({ signal: controller.signal, throwOnError: true })).then(result => { if (!controller.signal.aborted) setAvailable(result.available === true) }).catch(() => {})
+    // Own servers offer voice mode only in the languages their check passed for.
+    void unwrap(audioLiveStatus({ query: { locale: browserLocale }, signal: controller.signal, throwOnError: true })).then(result => { if (!controller.signal.aborted) { setAvailable(result.available === true); setShowsWords(result.shows_words === true) } }).catch(() => {})
     return () => controller.abort()
-  }, [])
+  }, [locale, browserLocale])
   useEffect(() => () => stop(), [contextKey, stop, locale, browserLocale])
   useEffect(() => { const hidden = () => { if (document.hidden) stop() }; document.addEventListener('visibilitychange', hidden); return () => document.removeEventListener('visibilitychange', hidden) }, [stop])
   const shown = state !== 'idle' && state !== 'error'
@@ -247,7 +252,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       },
       startLiveAudio: signal => liveAudio(context!, signal, () => { if (!signal.aborted) setState('speaking') }),
       speak: (reply, signal) => playReply(context!, reply, signal, browserLocale), stopChat: () => current.current.stopChat(),
-      onState: (next, cause) => { if (next === 'error') { stop(); setModelAccess(!(cause instanceof ChatTurnFailed) ? false : cause.code === 'model_access' ? 'mistral' : cause.code === 'model_server_access' ? 'server' : false); setState('error') } else setState(next) } })
+      onWords: setWords,
+      onState: (next, cause) => { if (next === 'resuming') setWords(''); if (next === 'error') { stop(); setModelAccess(!(cause instanceof ChatTurnFailed) ? false : cause.code === 'model_access' ? 'mistral' : cause.code === 'model_server_access' ? 'server' : false); setState('error') } else setState(next) } })
     active.current = session
     try {
       // One context and one microphone track serve the whole session; between turns only the
@@ -275,6 +281,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     {shown && createPortal(<div className="le-voice-overlay"><div ref={trap} tabIndex={-1} className="le-voice-panel" role="dialog" aria-modal="true" aria-label={texts.audio.liveTitle}>
       <h2 className="heading">{texts.audio.liveTitle}</h2><div className={`le-voice-indicator le-voice-indicator--${state}`} aria-hidden="true"><span /><span /><span /><span /><span /></div>
       <p className="le-voice-state" role="status" aria-live="polite">{status}</p><p className="le-voice-hint">{texts.audio.liveHint}</p>
+      {showsWords && words.trim() && (state === 'listening' || state === 'answering') && <p className="le-voice-words">{words.trim()}</p>}
       {(state === 'answering' || state === 'speaking') && <button type="button" className="le-btn le-btn--secondary" onClick={() => { active.current?.interrupt(); endButton.current?.focus() }}>{texts.audio.liveInterrupt}</button>}
       <button ref={endButton} type="button" className="le-btn le-btn--primary" aria-label={texts.audio.liveStop} onClick={finish}>{texts.audio.liveStop}</button>
     </div></div>, document.body)}</div>

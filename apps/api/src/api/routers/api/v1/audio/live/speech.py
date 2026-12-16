@@ -8,9 +8,11 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.audio.errors import NO_STORE, audio_error
-from api.audio.live_access import live_voice_allowed
+from api.audio.live_access import live_voice_allowed, live_voice_covers
+from api.audio.live_own import own_live
 from api.audio.live_provider import LiveAudioError, mistral_live
 from api.audio.pace import paced_text
+from api.audio.server import own_server
 from api.locales import resolve_locale
 from db.accessors import ui_settings
 from api.routers.api.v1.audio.speech import SpeechReference, _speech_reference, _visible_reply
@@ -40,16 +42,26 @@ async def synthesize(request: Request) -> StreamingResponse:
         raise audio_error('audio_text_too_long')
 
     locale = await resolve_locale(reference.locale)
+    if not await live_voice_covers(locale):
+        raise audio_error('audio_unavailable')
     pace = (await ui_settings.get_or_create()).speech_pace
+    own = own_server()
     try:
-        text = paced_text(text, pace, 8000)
+        # An own server would read Mistral's pace tags aloud; it gets the pace itself.
+        text = paced_text(text, 'normal' if own else pace, 8000)
     except ValueError:
         raise audio_error("audio_text_too_long") from None
+
+    async def allowed() -> bool:
+        # An own server gets the reply piece by piece, so turning voice mode off stops the rest.
+        return await live_voice_allowed(request)
 
     async def frames() -> AsyncIterator[bytes]:
         total = 0
         try:
-            async with asyncio.timeout(60), mistral_live('speech', locale=locale) as session:
+            live = (own_live('speech', locale=locale, pace=pace, allowed=allowed) if own
+                    else mistral_live('speech', locale=locale))
+            async with asyncio.timeout(60), live as session:
                 await session.append(text)
                 await session.finish()
                 # StreamingResponse owns disconnect detection and cancels this iterator.

@@ -352,8 +352,8 @@ requires the Studio owner binding, and nothing expires.
 
 The page uses the chat recorder's actual WebM/Opus output and the same multipart upload limits
 and FFmpeg checks as transcription. The API releases the temporary file and returns a fixed
-editable test draft. Playback uses a bundled German MP3 generated offline with eSpeak NG
-and FFmpeg. Recording and playback use no audio model, chat turn or connector. The whole
+editable test draft. Playback uses a bundled German MP3 generated offline with Piper
+and FFmpeg's libraries. Recording and playback use no audio model, chat turn or connector. The whole
 check stores only the results described in the two sections below; the switches stay as the
 owner set them.
 
@@ -391,16 +391,17 @@ no transcript text and no audio. The app stores only each capability's result (m
 model, time, outcome, code, formats and limits) and reports `stored`; an STT run counts as passed
 only when the transcript matched the sample. Each run is a paid provider call. The tests replace the provider, so CI never calls Mistral.
 
-The WebM fixture is the bundled MP3's eSpeak NG utterance, transcoded once:
+Both German fixtures hold the same synthetic utterance. Until December 2026 it came from eSpeak NG,
+whose robotic voice made a streaming recognizer switch to English (#258). It now comes from Piper
+(`piper-tts` 1.9.1) with the voice `de_DE-thorsten-medium` of `rhasspy/piper-voices`, whose model
+card names the Thorsten-Voice dataset and its CC0 licence. The model file's SHA-256 is
+`fd270eb3d1ebf91d763f8a0f949b1b1bebdfefaea18c3aaf8577dd34536e064f`. The sentence „Eine gelbe Ente
+schwimmt im Teich.“ was synthesized with `noise_scale` and `noise_w_scale` 0, then encoded from the
+22,050 Hz WAV through PyAV with bit-exact flags:
 
-```bash
-ffmpeg -v error -nostdin -i apps/api/src/api/audio/device-sample.mp3 -map 0:a:0 -ac 1 -ar 48000 \
-  -c:a libopus -b:a 32k -fflags +bitexact -flags:a +bitexact -map_metadata -1 -f webm \
-  apps/api/src/api/audio/device-sample.webm
-```
-
-With FFmpeg n9.1, two runs produced the same 9,449-byte file. The production validator accepted
-it with 2.064 seconds of decoded audio.
+- `device-sample.mp3`: libmp3lame, 22,050 Hz mono, 48 kbit/s, 11,800 bytes.
+- `device-sample.webm`: libopus, 48,000 Hz mono, 32 kbit/s, application `voip`, 8,271 bytes, 1.858
+  seconds of decoded audio.
 
 The English fixture `apps/api/src/api/audio/device-sample-en.webm` (#298) is Flite 2.2's CMU US SLT
 voice reading "A yellow duck swims in the pond." to WAV, transcoded with the same flags:

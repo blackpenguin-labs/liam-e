@@ -1,4 +1,7 @@
-"""Relay bounded PCM frames to Mistral after the inherited owner check, while voice mode is on.
+"""Relay bounded PCM frames to the recognizer after the inherited owner check, while voice mode is on.
+
+The recognizer is Mistral's or the owner's own server (:mod:`api.audio.live_own`); an own one needs
+a passed device check for the session's language.
 
 The voice-mode switch is checked before the socket is accepted, every few seconds from the accept
 on (also while the provider connection is still being set up), and once more after the provider
@@ -17,8 +20,10 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from api.audio.live_access import live_voice_allowed
+from api.audio.live_access import live_voice_allowed, live_voice_covers
+from api.audio.live_own import own_live
 from api.audio.live_provider import mistral_live
+from api.audio.server import own_server
 from api.audio.voices import prewarm as prewarm_voices
 from api.locales import resolve_locale
 from api.mail.models_catalog import prewarm_catalog
@@ -137,7 +142,8 @@ async def _transcribe(websocket: WebSocket) -> None:
     async def relay(locale):
         stack = AsyncExitStack()
         try:
-            session = await stack.enter_async_context(mistral_live('transcription', locale=locale))
+            live = own_live if own_server() else mistral_live
+            session = await stack.enter_async_context(live('transcription', locale=locale))
             # The handshake can outlast a recheck interval; never forward a frame the browser
             # queued meanwhile once voice mode is off.
             if not await live_voice_allowed(websocket):
@@ -157,7 +163,7 @@ async def _transcribe(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
         locale = await resolve_locale(hint)
-        if not await live_voice_allowed(websocket):
+        if not await live_voice_allowed(websocket) or not await live_voice_covers(locale):
             end, close = 'refused', 1008
             await websocket.close(code=1008)
             return

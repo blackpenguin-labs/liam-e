@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
-import type { AudioSettingsOut, ProbeOut } from '../api/generated/types.gen'
+import type { AudioSettingsOut, LiveProbeOut, ProbeOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { formatStamp } from '../i18n/format'
@@ -34,6 +34,7 @@ const off = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => ({
   read_aloud: { enabled: false, ready: false },
   stt: probe(STT),
   tts: probe(TTS),
+  live: null,
   upload_limit: { status: 'not_run', max_upload_bytes: 10_485_760, checked_at: null },
   ...over,
 })
@@ -247,13 +248,52 @@ test('the languages of an outdated check are not shown', async () => {
   expect(description(await toggle('dictation'))).not.toContain(de.audio.checkedLanguages.passed(de.voiceSelection.languages.en))
 })
 
-test('without a live speech server voice mode says why and cannot turn on, but can still turn off', async () => {
-  setup({ initial: checked({ voice_mode_supported: false, voice_mode: { enabled: false, ready: false } }) })
-  const voice = await toggle('voice_mode')
+test.each(['de', 'en'] as const)('without a live speech server voice mode says why and cannot turn on, but can still turn off (%s)', async locale => {
+  const texts = { de, en }[locale]
+  setup({ locale, initial: checked({ voice_mode_supported: false, voice_mode: { enabled: false, ready: false } }) })
+  const voice = await toggle('voice_mode', texts)
   expect(isDisabled(voice)).toBe(true)
-  expect(description(voice)).toContain(de.audioSettings.voiceModeUnsupported)
-  expect(description(voice)).not.toContain(de.audioSettings.blocked)
-  expect(isDisabled(await toggle('dictation'))).toBe(false)
+  expect(description(voice)).toContain(texts.audioSettings.voiceModeUnsupported)
+  expect(description(voice)).toContain('AUDIO_REALTIME_BASE_URL')
+  expect(description(voice)).not.toContain(texts.audioSettings.blocked)
+  expect(isDisabled(await toggle('dictation', texts))).toBe(false)
+})
+
+const LIVE = 'voxtral-realtime-test'
+test.each(['de', 'en'] as const)('voice mode on own servers names what its checks are missing (%s)', async locale => {
+  const texts = { de, en }[locale]
+  const { languages } = texts.voiceSelection
+  const t = texts.audioSettings
+  const live = (over: Partial<LiveProbeOut>): LiveProbeOut => ({ ...probe(LIVE, { probed_model: LIVE, checked_at: CHECKED }), playable_locales: ['de', 'en'], ...over })
+  const speech = probe(TTS, { status: 'passed', probed_model: TTS, checked_at: CHECKED, locales: ['en'] })
+  const shown = async (state: Partial<AudioSettingsOut>) => {
+    cleanup()
+    setup({ locale, initial: checked({ voice_mode: { enabled: false, ready: false }, tts: speech, ...state }) })
+    const voice = await toggle('voice_mode', texts)
+    return { text: description(voice), disabled: isDisabled(voice) }
+  }
+
+  const notRun = await shown({ live: probe(LIVE) })
+  expect(notRun.disabled).toBe(true)
+  expect(notRun.text).toContain(t.liveNotRun)
+
+  const failed = await shown({ live: live({ status: 'failed', code: 'transcript_mismatch', locales: [] }) })
+  expect(failed.disabled).toBe(true)
+  expect(failed.text).toContain(texts.audio.checkedLanguages.sttFailed(`${languages.de}, ${languages.en}`))
+
+  const apart = await shown({ live: live({ status: 'passed', locales: ['de'] }) })
+  expect(apart.disabled).toBe(true)
+  expect(apart.text).toContain(t.liveNoCommonLanguage)
+
+  const unplayable = await shown({ live: live({ status: 'passed', locales: ['en'], playable_locales: [] }) })
+  expect(unplayable.disabled).toBe(true)
+  expect(unplayable.text).toContain(texts.audio.checkedLanguages.notPlayable(languages.en))
+  expect(unplayable.text).not.toContain(t.liveNoCommonLanguage)
+
+  const ready = await shown({ voice_mode: { enabled: false, ready: true }, live: live({ status: 'passed', locales: ['en'] }) })
+  expect(ready.disabled).toBe(false)
+  expect(ready.text).toContain(`${texts.audio.checkedLanguages.passed(languages.en)} ${texts.audio.checkedLanguages.sttFailed(languages.de)}`)
+  expect(ready.text).not.toContain(t.liveNoCommonLanguage)
 })
 
 test.each([

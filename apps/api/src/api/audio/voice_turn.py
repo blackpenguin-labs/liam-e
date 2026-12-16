@@ -12,10 +12,12 @@ from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import InvalidStatus
 
 from api.audio.live_access import live_voice_allowed
+from api.audio.live_own import own_live
 from api.audio.live_provider import LiveAudioError, mistral_live
 from api.audio.pace import paced_text
 from api.audio.metrics import VoiceMetrics
 from api.audio.filler import FILLER_DELAY_SECONDS, phrase
+from api.audio.server import own_server
 from api.audio.spoken_text import spoken_text
 from api.mail.chat_events import ChatEvent
 
@@ -103,6 +105,13 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
     playback = ('none', 'none')
     partial_samples = audio_samples = 0
     first_sent_at = acked_at = playback_end = None
+    own = own_server()
+
+    def open_speech():
+        options = {'voice': voice} if voice else {}
+        if own:
+            return own_live('speech', locale=locale, pace=pace, **options)
+        return mistral_live('speech', locale=locale, **options)
 
     async def send(event: dict) -> None:
         async with send_lock:
@@ -178,7 +187,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                 connect_started = time.monotonic()
                 try:
                     async with asyncio.timeout(15):
-                        session = await stack.enter_async_context(mistral_live('speech', locale=locale, **({'voice': voice} if voice else {})))
+                        session = await stack.enter_async_context(open_speech())
                 finally:
                     metrics.tts_connect_ms = round((time.monotonic() - connect_started) * 1000)
                 item = await sentences.get()
@@ -191,7 +200,8 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                             if not text.strip():
                                 item = await sentences.get()
                                 continue
-                            text = paced_text(text, pace, 8000)
+                            # An own server would read Mistral's pace tags aloud; it gets the pace itself.
+                            text = paced_text(text, 'normal' if own else pace, 8000)
                             while True:
                                 try:
                                     await provider_call(session.append, text)
@@ -243,7 +253,7 @@ async def run_voice_turn(socket: WebSocket, events: AsyncIterator[ChatEvent], co
                                     await stack.aclose()
                                     await check()
                                     async with asyncio.timeout(15):
-                                        session = await stack.enter_async_context(mistral_live('speech', locale=locale, **({'voice': voice} if voice else {})))
+                                        session = await stack.enter_async_context(open_speech())
                         item = await sentences.get()
         except VoiceRevoked:
             raise

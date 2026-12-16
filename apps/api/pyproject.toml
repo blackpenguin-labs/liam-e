@@ -29,6 +29,9 @@ dependencies = [
     "markdown-it-py==4.3.0",
     # Native MCP Streamable HTTP transport (v2 supports both handshake and 2026-07-28 protocol eras).
     "mcp==2.3.0",
+    # Pause detection for voice mode on own servers: Silero VAD on the CPU, weights included, no
+    # further dependencies (MIT, both the package and Silero's model).
+    "pysilero-vad>=3.4.1,<4",
 ]
 
 [build-system]

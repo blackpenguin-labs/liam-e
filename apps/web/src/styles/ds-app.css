@@ -66,6 +66,8 @@
 .le-voice-indicator--speaking span:nth-child(even) { animation-delay: var(--le-dur); }
 .le-voice-state { font-weight: 700; }
 .le-voice-hint { color: var(--ink-muted); max-width: 30ch; }
+/* column-reverse keeps the newest words in view once the text is taller than its box. */
+.le-voice-words { display: flex; flex-direction: column-reverse; max-width: 40ch; max-height: 25vh; overflow-y: auto; overflow-wrap: anywhere; }
 .le-voice-panel .le-btn { margin-top: var(--space-4); }
 @keyframes le-voice-wave { to { transform: scaleY(.45); } }
 @media (prefers-reduced-motion: reduce) { .le-voice-indicator span { animation: none; } }
