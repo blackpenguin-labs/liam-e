@@ -8,6 +8,7 @@ from env.logging import env as logging_env
 from env.mistral import env as mistral_env
 from env.telemetry import env as telemetry_env
 from env.telemetry import export_enabled as telemetry_export_enabled
+from env.telemetry import is_mistral_endpoint
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from mistralai_capabilities.fastapi.hooks import FastAPIHooks
@@ -21,12 +22,17 @@ def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     configure_logging(log_level=logging_env.log_level, log_format=logging_env.log_format)
     install_access_log_filter()
     if telemetry_export_enabled():
-        configure_telemetry(
-            endpoint=telemetry_env.telemetry_endpoint,
-            api_key=mistral_env.mistral_api_key,
-            service_name=telemetry_env.telemetry_service_name,
-            export_timeout_seconds=telemetry_env.telemetry_export_timeout_seconds,
-        )
+        endpoint = telemetry_env.telemetry_endpoint
+        # Only Mistral's own endpoint may receive the Mistral key; a collector of your own never
+        # does and needs no credential. Mistral's endpoint without a key stays inert, as before.
+        mistral_endpoint = is_mistral_endpoint(endpoint)
+        if not mistral_endpoint or mistral_env.mistral_api_key:
+            configure_telemetry(
+                endpoint=endpoint,
+                api_key=mistral_env.mistral_api_key if mistral_endpoint else None,
+                service_name=telemetry_env.telemetry_service_name,
+                export_timeout_seconds=telemetry_env.telemetry_export_timeout_seconds,
+            )
 
     manager = hooks if hooks is not None else FastAPIHooks.discover()
 

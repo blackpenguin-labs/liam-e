@@ -209,7 +209,8 @@ Without the client settings the option stays hidden.
 ## What is different from Studio
 
 - No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
-  export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own.
+  export unless you set `TELEMETRY_ENABLED=true` and a `TELEMETRY_ENDPOINT` of your own, which the
+  app sends no credential to.
 - Dictation and read-aloud need your own speech server (see "Speech"); live voice mode also needs a
   streaming recognizer (see "Voice mode").
 - Model prices are not shown; the model list holds exactly `LLM_CHAT_MODELS`.

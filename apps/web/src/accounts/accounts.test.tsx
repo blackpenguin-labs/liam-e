@@ -286,6 +286,21 @@ test('gmail connector suppresses own Google login', async () => {
   expect(screen.queryByRole('button', { name: 'Bei Google anmelden' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Gmail verbinden' })).toBeTruthy()
 })
+test('pending or failed account options fetch no connector list', async () => {
+  // Connector features wait for the account options (#291 follow-up): a self-hosted refusal (503)
+  // must not be requested while they are pending, and a failed answer offers no connectors either.
+  setup('empty', '/accounts', account, [], [], [], 'loading')
+  await settle()
+  expect(sdk.mailConnectorsList).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
+  cleanup(); mock.restore()
+  setup('empty', '/accounts', account, [], [], [], 'error')
+  expect(await screen.findByText('Die Anbieter konnten nicht geladen werden. Versuch es gleich noch mal.')).toBeTruthy()
+  await settle()
+  expect(sdk.mailConnectorsList).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: /Gmail/ })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Anderer Anbieter' })).toBeTruthy()
+})
 test('Google login authorizes without account id and redirects', async () => {
   const authorize = spyOn(sdk, 'mailAccountOauthAuthorize').mockImplementation((async () => ({ data: { authorization_url: 'https://example.com' } })) as never)
   const go = spyOn(redirect, 'to').mockImplementation(() => {})

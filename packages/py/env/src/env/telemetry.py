@@ -1,17 +1,27 @@
 """Settings for optional OTLP log export.
 
-Export uses the configured application credential and remains inert when no credential is present.
+Export to Mistral's own endpoint uses the application credential and stays inert when no
+credential is present. A ``TELEMETRY_ENDPOINT`` of your own receives no credential — the Mistral
+key never leaves for a collector that is not Mistral's — and export there works without one.
 ``TELEMETRY_ENABLED`` unset means on in the ``studio`` deployment profile and off in ``selfhosted``
 (#255), so a self-hosted app never sends logs to Mistral unless asked; see :func:`export_enabled`.
 """
 
+from urllib.parse import urlsplit
+
 from env._base import BaseEnv
 from env.deployment import env as deployment_env
+from env.mistral import env as mistral_env
+
+# Public OTLP ingestion endpoint; override for another compatible collector.
+_DEFAULT_ENDPOINT = "https://api.mistral.ai/telemetry/v1/logs"
+# The public Mistral API, whose host also serves the default OTLP endpoint.
+_PUBLIC_API = "https://api.mistral.ai"
 
 
 class Env(BaseEnv):
     # Public OTLP ingestion endpoint; override for another compatible collector.
-    telemetry_endpoint: str = "https://api.mistral.ai/telemetry/v1/logs"
+    telemetry_endpoint: str = _DEFAULT_ENDPOINT
 
     # Name shown for this exporting service.
     telemetry_service_name: str = "app-workspace"
@@ -24,6 +34,17 @@ class Env(BaseEnv):
 
 
 env = Env()
+
+
+def is_mistral_endpoint(url: str) -> bool:
+    """Whether ``url`` is served by the Mistral API host (``MISTRAL_BASE_URL`` or the public one).
+
+    Only such an endpoint may receive the Mistral key as a bearer (#291 follow-up): a collector of
+    your own never does, and it needs no credential, so export there works without a key.
+    """
+    host = (urlsplit(url).hostname or "").lower()
+    base = urlsplit(mistral_env.mistral_base_url or _PUBLIC_API).hostname or ""
+    return host == base.lower()
 
 
 def export_enabled() -> bool:

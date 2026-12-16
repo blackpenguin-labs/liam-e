@@ -54,16 +54,36 @@ test('selection count excludes existing connections and sends only explicitly se
 })
 
 test('connect success from CalendarSetup invalidates the calendar group and closes', async () => {
+  const options = spyOn(sdk, 'mailAccountOptions').mockResolvedValue({ data: { gmail_connector: false, outlook_connector: false, google_oauth: false, microsoft_oauth: false, imap_presets: [], studio_connectors: true } } as never)
   spyOn(sdk, 'calendarGoogleCalendarsList').mockResolvedValue({ data: { calendars } } as never)
   spyOn(sdk, 'calendarGoogleConnect').mockResolvedValue({ data: [] } as never)
   const query = new QueryClient()
   const invalidated = spyOn(query, 'invalidateQueries')
   render(<QueryClientProvider client={query}><CalendarSetup /></QueryClientProvider>)
+  expect(await screen.findByRole('button', { name: de.calendar.googleConnect })).toBeTruthy()
+  expect(options).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnect }))
   fireEvent.click(await screen.findByRole('checkbox', { name: 'Werkstatt' }))
   fireEvent.click(screen.getByRole('button', { name: de.calendar.googleConnectCount(1) }))
   await waitFor(() => expect(invalidated).toHaveBeenCalledWith({ queryKey: ['calendar'] }))
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('CalendarSetup shows no Google entry while the account options are pending', async () => {
+  spyOn(sdk, 'mailAccountOptions').mockImplementation((async () => await new Promise(() => {})) as never)
+  render(<QueryClientProvider client={new QueryClient()}><CalendarSetup /></QueryClientProvider>)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
+})
+
+test('CalendarSetup shows no Google entry when the account options fail', async () => {
+  const options = spyOn(sdk, 'mailAccountOptions').mockRejectedValue(new Error('offline') as never)
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><CalendarSetup /></QueryClientProvider>)
+  await waitFor(() => expect(options).toHaveBeenCalled())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: de.calendar.googleConnect })).toBeNull()
+  expect(screen.getByRole('button', { name: de.calendar.subscribe })).toBeTruthy()
 })
 
 test('CalendarSetup hides the Google connector when self-hosted', async () => {

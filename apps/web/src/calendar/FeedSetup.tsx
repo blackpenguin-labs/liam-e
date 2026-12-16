@@ -83,9 +83,11 @@ export function FeedSetup({ source, close, saved }: { source?: SourceOut; close:
 export function CalendarSetup({ primary = false }: { primary?: boolean }) {
   const { texts } = useI18n()
   const [open, setOpen] = useState<'ics' | 'google'>(), client = useQueryClient()
-  // Self-hosted deployments have no Studio connector (#255); Google then needs the app's own OAuth client (#259).
+  // Connector features wait for the account options (#291 follow-up): while they are pending or
+  // failed, the Google Calendar button shows for neither deployment. Once they arrived, the
+  // Studio connector and the app's own sign-in (#259) are offered exactly as the options say.
   const options = useQuery(accountOptionsQuery()).data
-  const google = options?.studio_connectors !== false || options.google_calendar_oauth === true
+  const google = options !== undefined && (options.studio_connectors !== false || options.google_calendar_oauth === true)
   const close = () => setOpen(undefined)
   const saved = () => { close(); void client.invalidateQueries({ queryKey: ['calendar'] }) }
   return <><Button variant={primary ? 'primary' : 'secondary'} onClick={() => setOpen('ics')}>{texts.calendar.subscribe}</Button>

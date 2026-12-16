@@ -19,6 +19,11 @@ wait out their own timeout, then asks again. A secret listed but not readable, s
 latest version was deleted, is skipped for a minute and then asked again. A key that can list the secrets but not read their values
 raises :class:`WorkspaceSecretsForbiddenError`, since the settings it would fill silently fall back.
 
+The source is also off in the ``selfhosted`` deployment profile, whatever ``MISTRAL_SECRETS_ENABLED``
+says: the self-hosted app calls no Studio service (#255), so a leftover flag and key cannot make
+startup reach the secrets API. Like the rest of the bootstrap, the profile is read from ``os.environ``
+directly, because every settings class, ``env.deployment`` included, is built through this source.
+
 The bootstrap reads ``os.environ`` directly rather than ``env.mistral``, which is itself a settings
 class built through this source. Requests use ``urllib`` so the ``env`` package stays a leaf; it
 honours ``HTTPS_PROXY``, ``NO_PROXY`` and ``SSL_CERT_FILE`` as the Mistral SDK clients do, and follows
@@ -217,6 +222,9 @@ class MistralSecretsSettingsSource(EnvSettingsSource):
         api_key = _env("MISTRAL_API_KEY")
         enabled = (_env("MISTRAL_SECRETS_ENABLED") or "").lower() in {"1", "true", "yes", "on"}
         if api_key is None or not enabled:
+            return {}
+        # Self-hosted (#255) the app reaches no Studio service, so the flag is ignored there.
+        if _env("DEPLOYMENT_PROFILE") == "selfhosted":
             return {}
         already_set = {key.lower() for key in self.current_state}
         unset: set[str] = set()

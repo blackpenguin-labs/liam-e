@@ -1,4 +1,4 @@
-"""The selfhosted profile reaches no Studio service (#255): connectors, telemetry and MCP.
+"""The selfhosted profile reaches no Studio service (#255): connectors, telemetry, MCP and secrets.
 
 Every test denies the network: an ``httpx`` client or a socket connection fails the test, so a
 pass means no request left the process, even with a Mistral key configured for the chat model.
@@ -7,6 +7,8 @@ pass means no request left the process, even with a Mistral key configured for t
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 from unittest.mock import AsyncMock
 
 import httpx
@@ -65,6 +67,45 @@ def test_sync_reports_a_final_connector_error():
     code = sync._error_code(connectors.ConnectorsUnavailableError("x"))
     assert code == "connectors_unavailable"
     assert code in jobs._SYNC_FINAL_ERRORS
+
+
+# A fresh process, because the workspace source caches its reader per process: the guard is
+# installed before the import, so a lookup the profile should have prevented ends the child with
+# a non-zero status instead of degrading to unset values behind a warning.
+SECRETS_CHILD = """
+import socket
+
+
+def refused(*args, **kwargs):
+    raise SystemExit(2)
+
+
+socket.socket.connect = refused
+from typing import Annotated
+
+from env import BaseEnv, WorkspaceSecret
+
+
+class Settings(BaseEnv):
+    liam_test_secret: Annotated[str | None, WorkspaceSecret()] = None
+
+
+print(Settings().liam_test_secret or "unset")
+"""
+
+
+@pytest.mark.parametrize("profile,expected", [
+    ("selfhosted", (0, "unset")),
+    ("studio", (2, "")),
+])
+def test_workspace_secrets_follow_the_deployment_profile_in_a_fresh_process(profile, expected):
+    """``MISTRAL_SECRETS_ENABLED`` is ignored when self-hosted; the studio profile asks as before."""
+    result = subprocess.run(
+        [sys.executable, "-c", SECRETS_CHILD], capture_output=True, text=True, timeout=30, check=False,
+        env={"DEPLOYMENT_PROFILE": profile, "MISTRAL_SECRETS_ENABLED": "true", "MISTRAL_API_KEY": "test-only-key",
+             "MISTRAL_BASE_URL": "http://127.0.0.1:9"},
+    )
+    assert (result.returncode, result.stdout.strip()) == expected
 
 
 @pytest.mark.anyio
@@ -132,6 +173,80 @@ def test_telemetry_follows_the_profile_unless_set(monkeypatch, profile, setting,
     monkeypatch.setattr(deployment_env, "deployment_profile", profile)
     monkeypatch.setattr(telemetry.env, "telemetry_enabled", setting)
     assert telemetry.export_enabled() is expected
+
+
+def test_only_the_mistral_api_host_counts_as_mistral_telemetry_endpoint(monkeypatch):
+    monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", None)
+    assert telemetry.is_mistral_endpoint(telemetry.env.telemetry_endpoint) is True
+    assert telemetry.is_mistral_endpoint("https://collector.example/v1/logs") is False
+    monkeypatch.setattr(telemetry.mistral_env, "mistral_base_url", "https://models.example")
+    assert telemetry.is_mistral_endpoint("https://models.example/telemetry/v1/logs") is True
+    assert telemetry.is_mistral_endpoint("https://api.mistral.ai/telemetry/v1/logs") is False
+
+
+@pytest.mark.parametrize("endpoint,key,expected", [
+    ("https://api.mistral.ai/telemetry/v1/logs", "test-only-key", "test-only-key"),
+    ("https://collector.example/v1/logs", "test-only-key", None),
+    ("https://api.mistral.ai/telemetry/v1/logs", None, "inert"),
+    ("https://collector.example/v1/logs", None, None),
+])
+def test_telemetry_sends_the_mistral_key_only_to_mistral(selfhosted, monkeypatch, endpoint, key, expected):
+    """A collector of your own never receives the Mistral key and needs no credential; Mistral's
+    endpoint keeps requiring the key, so without one export stays inert."""
+    from api import main
+
+    calls = []
+    monkeypatch.setattr(telemetry.env, "telemetry_enabled", True)
+    monkeypatch.setattr(telemetry.env, "telemetry_endpoint", endpoint)
+    monkeypatch.setattr(main, "configure_telemetry", lambda **kwargs: calls.append(kwargs) or True)
+    monkeypatch.setattr(main.mistral_env, "mistral_api_key", key)
+    main.create_app()
+    if expected == "inert":
+        assert calls == []
+    else:
+        assert calls[0]["api_key"] is expected
+
+
+def test_the_exporter_sends_no_authorization_header_without_a_key(monkeypatch):
+    from utils import telemetry as telemetry_utils
+
+    captured = {}
+
+    class Exporter:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    class Processor:
+        def __init__(self, exporter, **kwargs):
+            pass
+
+    class Provider:
+        def __init__(self, resource=None):
+            pass
+
+        def add_log_record_processor(self, processor):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(telemetry_utils, "OTLPLogExporter", Exporter)
+    monkeypatch.setattr(telemetry_utils, "BatchLogRecordProcessor", Processor)
+    monkeypatch.setattr(telemetry_utils, "LoggerProvider", Provider)
+    monkeypatch.setattr(telemetry_utils, "set_logger_provider", lambda provider: None)
+    telemetry_utils.shutdown_telemetry()
+    try:
+        configured = telemetry_utils.configure_telemetry(
+            endpoint="https://collector.example/v1/logs", api_key=None, service_name="app-test")
+        assert configured is True
+        assert captured["headers"] == {}
+        telemetry_utils.shutdown_telemetry()
+        configured = telemetry_utils.configure_telemetry(
+            endpoint="https://collector.example/v1/logs", api_key="test-only-key", service_name="app-test")
+        assert configured is True
+        assert captured["headers"] == {"Authorization": "Bearer test-only-key"}
+    finally:
+        telemetry_utils.shutdown_telemetry()
 
 
 def test_verifier_denies_even_with_a_studio_owner(selfhosted, monkeypatch):
