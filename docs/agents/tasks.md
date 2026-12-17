@@ -108,7 +108,7 @@ A removed source mail is not replaced. “Weitere Aktionen → Aufgabe vorschlag
 starts a new conversation with explicit mail and task account scope; mail text is not copied as a
 task description. After confirm the card invalidates the `tasks` query group.
 
-## Google Tasks connection and read-only source
+## Google Tasks connection and selected lists
 
 Settings → Tasks manages a separate OAuth grant and list selection. The API requires the bound
 Studio owner, uses a PKCE challenge and a short-lived callback cookie, and refuses a reconnect
@@ -122,6 +122,21 @@ assigned tasks. A failed refresh retains the last complete snapshot. List discov
 export destination reads, and export checks each allow one access-token renewal and retry the
 GET that returned `401`. A rejected refresh grant requires reconnecting. External items do not create task series or occurrences. All Google Tasks
 endpoints remain browser-only and outside the Studio HTTP import and native MCP registries.
+
+The owner can complete, reopen, edit or delete a task in a selected list. The browser sends the
+displayed task's `etag`, list and task IDs, binding, revision and a new write UUID. Deletion also
+requires `confirm_delete: true`. The app commits the claim before dispatch, then locks the
+connection again and verifies the binding and Google subject. A live GET must match the displayed
+version and cached fields. A conflict returns the current values for review. PATCH sends only
+changed fields, with due dates at midnight UTC or null to clear them. The app also sends
+`If-Match`, but Google Tasks enforcement and error responses still need a live check. A concurrent
+change between comparison and dispatch can be overwritten.
+
+The snapshot lists pending writes even when a task has disappeared. Only the original claimant
+can send a write. Reusing the UUID with different inputs returns 409. A check reads the exact
+task and verifies a changed version and all intended fields, or verifies absence in an accessible
+list for deletion. Unproven outcomes stay open and block further writes to the task. Confirmed
+changes update the snapshot and receipt together without changing local task series.
 
 The Google export preview resumes local occurrence materialization for the next 30 days.
 It shows open overdue occurrences as unselected and marks timed occurrences as skipped.
