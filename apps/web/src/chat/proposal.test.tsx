@@ -780,3 +780,29 @@ test('a failed archive confirmation shows reconnection guidance when the second 
   expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined }, throwOnError: true })
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
+
+test.each([
+  ['move', '1 Mail in Gmail verschieben?', '1 verschieben', ['Aus dem Gmail-Posteingang nach „Projekte“ verschieben']],
+  ['label', 'Gmail-Labels für 1 Mail ändern?', 'Labels für 1 ändern', ['Gmail-Label „Projekte“ hinzufügen', 'Gmail-Label „Entwürfe 2025“ entfernen']],
+] as const)('shows exact provider changes and excluded accounts for %s', async (kind, title, button, details) => {
+  const initial = message()
+  initial.proposal = {
+    kind, reason: 'Projektpost sortieren',
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+    provider_changes: { work: { add: { ProjectsId: 'Projekte' }, remove: kind === 'label' ? { OldId: 'Entwürfe 2025' } : {} } },
+    excluded_accounts: ['studio@example.org'],
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
+    data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
+  } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+  expect(screen.getByText('Kim · work@example.org')).toBeTruthy()
+  expect(screen.getByText(/Aktion für diese Konten nicht verfügbar: studio@example.org/)).toBeTruthy()
+  for (const detail of details) expect(screen.getByText(text => text.includes(detail))).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: button }))
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+  expect(confirm.mock.calls[0]?.[0]?.body).toMatchObject({ selected_ids: ['m'] })
+})

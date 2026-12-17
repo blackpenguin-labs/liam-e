@@ -33,6 +33,8 @@ def gmail_studio(account: "MailAccount") -> bool:
 
 
 def provider_action_state(account: "MailAccount", state: MailSyncState | None, action: str) -> str:
+    if action in {"move", "label"}:
+        return "available" if account.is_active and account.provider == "google" and account.auth_type == "oauth2" else "unsupported"
     if not gmail_studio(account):
         return "available"
     evidence = state.write_evidence() if state else None
