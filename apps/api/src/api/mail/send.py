@@ -19,7 +19,8 @@ import httpx
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import connectors, providers, service, transport
+from api.mail import attachments as attachments_module, connectors, providers, service, transport
+from api.mail.attachments import ResolvedAttachment
 from api.mail.headers import plain_address
 from api.mail.seed_ids import is_seed_account
 
@@ -66,7 +67,7 @@ def quote_original(message: MailMessage, *, tz: str = "Europe/Berlin") -> str:
     return "\n".join([first, *("> " + line if line else ">" for line in message.body_text.splitlines())])
 
 
-def _message(account: MailAccount, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None) -> EmailMessage:
+def _message(account: MailAccount, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> EmailMessage:
     message = EmailMessage()
     message["From"] = account.email_address
     message["To"] = ", ".join(to)
@@ -81,12 +82,14 @@ def _message(account: MailAccount, *, to: list[str], cc: Sequence[str], subject:
         message["In-Reply-To"] = reference
         message["References"] = f"{reply_to.references} {reference}".strip()
     message.set_content(body)
+    if attachments:
+        attachments_module.attach_to_message(message, list(attachments))
     return message
 
 
-def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None) -> dict[str, Any]:
+def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
     """Blocking SMTP send; runs in a worker thread."""
-    message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to)
+    message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     server = transport.open_smtp(credentials["smtp_host"], int(credentials.get("smtp_port", 465)), starttls=bool(credentials.get("smtp_starttls")))
     try:
         server.login(account.email_address, credentials["password"])
@@ -96,18 +99,18 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
     return {"status": "sent", "via": "smtp"}
 
 
-async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None) -> dict[str, Any]:
-    message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to)
+async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
+    message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     payload = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode().rstrip("=")}
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
-    async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
+    async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         response = await client.post("/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
         response.raise_for_status()
         return {"status": "sent", "via": "gmail", "id": response.json().get("id")}
 
 
-async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool) -> dict[str, Any]:
+async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
     payload = {
         "subject": subject, "body": {"contentType": "Text", "content": body},
         "toRecipients": [{"emailAddress": {"address": address}} for address in to],
@@ -115,8 +118,10 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
         # Graph reply drafts copy the original's recipients; only the confirmed ones may remain.
         "bccRecipients": [],
     }
+    if attachments:
+        payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API) as client:
+    async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
         original = reply_to or forward_of
         if original:
             operation = ("createReplyAll" if reply_all else "createReply") if reply_to else "createForward"
@@ -125,6 +130,24 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
             draft_id = quote(response.json()["id"], safe="")
             response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
             response.raise_for_status()
+            # A forward draft already carries the original's files: drop the deselected ones and
+            # add the confirmed browser uploads, so exactly the selected set is sent.
+            if attachments:
+                response = await client.get(f"/me/messages/{draft_id}/attachments", headers=headers)
+                response.raise_for_status()
+                existing = response.json().get("value", [])
+                wanted = {attachment.name for attachment in attachments}
+                present = set()
+                for item in existing:
+                    if item.get("name") in wanted:
+                        present.add(item.get("name"))
+                    elif item.get("id"):
+                        response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item['id']), safe='')}", headers=headers)
+                        response.raise_for_status()
+                for attachment in attachments:
+                    if attachment.name not in present:
+                        response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
+                        response.raise_for_status()
             response = await client.post(f"/me/messages/{draft_id}/send", headers=headers)
         else:
             response = await client.post("/me/sendMail", json={"message": payload}, headers=headers)
@@ -136,6 +159,7 @@ async def send_message(
     account: MailAccount, *, to: list[str], cc: Sequence[str] = (), subject: str,
     body: str, reply_to: MailMessage | None = None, forward_of: MailMessage | None = None,
     reply_all: bool = False, credentials: dict[str, Any] | None = None,
+    attachments: Sequence[ResolvedAttachment] = (),
 ) -> dict[str, Any]:
     """Send one confirmed message; provider failures are mapped by the caller."""
     if is_seed_account(account.id):
@@ -150,17 +174,21 @@ async def send_message(
             payload["cc"] = list(cc)
         if reply_to:
             payload["replyToMessageId"] = reply_to.provider_uid
+        if attachments:
+            if not await attachments_module.connector_offers_attachments(account.provider):
+                raise attachments_module.AttachmentsUnsupportedError()
+            payload["attachments"] = [attachments_module.connector_attachment(attachment) for attachment in attachments]
         await connectors.call_write_tool(account, "send_email", payload)
         return {"status": "sent", "via": f"connector:{account.provider}"}
     credentials = credentials if credentials is not None else await service.load_credentials(account)
     if account.provider == providers.IMAP:
         await transport.check_mail_host(credentials["smtp_host"])
         password = await service.imap_password(credentials)
-        return await asyncio.to_thread(_send_smtp, account, {**credentials, "password": password}, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to)
+        return await asyncio.to_thread(_send_smtp, account, {**credentials, "password": password}, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return await _send_gmail(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to)
+        return await _send_gmail(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
-        return await _send_graph(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all)
+        return await _send_graph(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
     raise ValueError("unknown provider")

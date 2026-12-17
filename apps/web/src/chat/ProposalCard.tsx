@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { chatProposalCancel, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
+import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
 import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
@@ -22,7 +22,7 @@ const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setT
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
-type CardState = { deadline?: number; deselected?: Set<string>; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean }
+type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -74,6 +74,11 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
+    case 'attachment_unavailable': return texts.proposalErrors.attachment_unavailable
+    case 'attachment_unsupported': return texts.proposalErrors.attachment_unsupported
+    case 'attachment_too_large': return texts.proposalErrors.attachment_too_large
+    case 'attachment_limit': return texts.proposalErrors.attachment_limit
+    case 'attachment_invalid': return texts.proposalErrors.attachment_invalid
     case 'account_gone': return texts.proposalErrors.account_gone
     case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': return texts.proposalErrors.unsubscribe_failed
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
@@ -287,5 +292,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const saved = cardState(client, current.id)
   const items = proposal.items.map(item => item.kind === 'sender' && !['one_click', 'one-click', 'post', 'mailto'].includes(item.method ?? '') ? { ...item, subtitle: `${item.subtitle} · ${texts.proposal.manualSubtitle}` } : item)
   const irreversibleNote = proposal.irreversible ? proposal.kind === 'unsubscribe' ? texts.proposal.irreversibleUnsubscribe : proposal.kind === 'send' ? texts.proposal.irreversibleSend : undefined : undefined
-  return <><ConfirmCard key={current.id} title={texts.proposal.titles[proposal.kind](items.length)} reason={proposal.reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={texts.proposal.confirm[proposal.kind]} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+  // Browser uploads onto an open send card; the answer is the updated card.
+  const uploadFiles = (files: File[]) => {
+    if (pending.current || proposal.kind !== 'send') return
+    saved.uploading = true; refresh(n => n + 1)
+    void apply(() => unwrap(chatProposalAttachmentUpload({ path: { proposal_id: current.id }, body: { files }, throwOnError: true })))
+      .finally(() => { saved.uploading = false; refresh(n => n + 1) })
+  }
+  return <><ConfirmCard key={current.id} title={texts.proposal.titles[proposal.kind](items.length)} reason={proposal.reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={texts.proposal.confirm[proposal.kind]} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
 }

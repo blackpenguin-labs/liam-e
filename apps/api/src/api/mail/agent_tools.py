@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_capabilities
-from api.mail import headers, insights, newsletters, proposals, send, state
+from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail.chat_events import StatusEvent
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
@@ -417,7 +417,15 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         to_text = ', '.join(to)
         new_reason = f'Email from {account.email_address} to {to_text}.' if ctx.locale == 'en' else f'Neue Mail von {account.email_address} an {to_text}.'
         reason = {'new':new_reason, 'reply':f'Antwort an {to_text}.', 'reply_all':f'Antwort an alle: {to_text}.', 'forward':f'Weiterleitung an {to_text}.'}[mode]
-        draft = proposals.SendDraft(account_id=account.id, mode=mode, to=to, cc=cc, subject=arguments.get('subject') or (original.subject if original else ''), body=arguments.get('body', ''), quote=send.quote_original(original) if original else '', reply_to_message_id=original.id if original else None)
+        # A forward keeps the original's attachments by default; the card lists them and the
+        # owner can deselect single files. Nothing is fetched here, only the index metadata.
+        supported = await attachments.account_supports_attachments(account)
+        draft_attachments = []
+        if mode == 'forward' and original is not None and supported:
+            draft_attachments = [proposals.DraftAttachment(id=entry['id'], name=entry['name'], size=entry['size'],
+                content_type=entry['content_type'], source='original', selected=True, index=entry['index'])
+                for entry in attachments.draft_attachments_of_original(original)]
+        draft = proposals.SendDraft(account_id=account.id, mode=mode, to=to, cc=cc, subject=arguments.get('subject') or (original.subject if original else ''), body=arguments.get('body', ''), quote=send.quote_original(original) if original else '', reply_to_message_id=original.id if original else None, attachments=draft_attachments, attachments_supported=supported)
         return await _proposal(ctx, proposals.Proposal(kind='send', reason=reason, items=[], draft=draft))
     if name == 'show_mails':
         ids = []

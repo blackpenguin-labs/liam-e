@@ -18,6 +18,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
   placeholder alongside longer HTML; otherwise HTML without styles, scripts, comments and invisible padding characters, with paragraphs and
   bullets), `BODY_VERSION` and `reread_http` (rereading via REST, evaluated per mail).
 - `send.py` — sending via SMTP, Gmail, Graph or connector after confirmation.
+- `attachments.py` — send-card attachments: originals of a forwarded mail are fetched from the original's provider only at send time, browser uploads live in `mail_draft_attachment` until the card is confirmed or cancelled, and per-transport assembly (SMTP/Gmail MIME, Graph and connector payloads) plus the per-account availability check. Limits come from `MAIL_ATTACHMENT_MAX_BYTES`/`_COUNT`/`_TOTAL_BYTES`; file names and contents never reach the logs.
 - `connectors.py` — access to Mistral Studio connectors and their tools.
 - `providers.py` — provider registry, OAuth endpoints and IMAP/SMTP presets.
 - `oauth_intents.py` — one-time own-OAuth sign-ins with PKCE `S256`, stored in `mail_oauth_intent`.

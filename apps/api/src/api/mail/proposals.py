@@ -3,12 +3,13 @@
 import json
 import logging
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Sequence
 
 from db.accessors import chat_settings
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
 from db.accessors import mail_account as account_access
+from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
+from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
 from api.mail import actions, connector_write_results as write_result, netguard, newsletters, send, service, transport
 from api.errors import refuse
@@ -46,6 +48,25 @@ class ProposalItem(BaseModel):
     selected: bool = True
 
 
+class DraftAttachment(BaseModel):
+    """One file on a send card: an original of the forwarded mail or a browser upload.
+
+    ``source="original"`` entries are only metadata; their content is fetched from the provider
+    of the original mail when the card is confirmed. ``source="uploaded"`` entries reference a
+    ``mail_draft_attachment`` row that lives until the card is confirmed or cancelled.
+    """
+
+    id: str
+    name: str
+    size: int = 0
+    content_type: str = ""
+    source: Literal["original", "uploaded"]
+    selected: bool = True
+    upload_id: str | None = None
+    # Position among the original mail's attachments, to pick the right part by name.
+    index: int | None = None
+
+
 class SendDraft(BaseModel):
     account_id: str
     mode: Literal["new", "reply", "reply_all", "forward"]
@@ -55,6 +76,9 @@ class SendDraft(BaseModel):
     body: str
     quote: str
     reply_to_message_id: str | None
+    attachments: list[DraftAttachment] = Field(default_factory=list)
+    # False when the account's transport cannot send attachments; the card says so.
+    attachments_supported: bool = True
 
 
 class FilingCommand(BaseModel):
@@ -197,6 +221,25 @@ async def _get_proposal(proposal_id: str) -> ChatMessage:
     return message
 
 
+async def get_pending_send_card(proposal_id: str) -> ChatMessage:
+    """The pending send proposal behind a card, for browser uploads onto that card."""
+    message = await _get_proposal(proposal_id)
+    proposal = proposal_view(message)
+    if proposal is None or proposal.kind != "send" or proposal.draft is None or message.proposal_status != "pending":
+        raise ProposalStateError
+    return message
+
+
+async def update_send_card(message: ChatMessage, proposal: Proposal) -> ChatMessage:
+    """Persist an edited pending send card; a concurrently claimed card keeps its stored state."""
+    updated = await message_access.set_proposal(
+        message.id, proposal_json=proposal.model_dump_json(context={"storage": True}),
+        proposal_status="pending", expected_statuses=("pending",))
+    if updated is None:
+        raise ProposalStateError
+    return updated
+
+
 async def cancel(proposal_id: str) -> ChatMessage:
     row = await _get_proposal(proposal_id)
     proposal = proposal_view(row)
@@ -205,7 +248,28 @@ async def cancel(proposal_id: str) -> ChatMessage:
     message = await message_access.cancel_proposal(proposal_id)
     if message is None:
         raise ProposalStateError
+    # A cancelled card releases its browser uploads at once.
+    await draft_attachment_access.delete_for_proposal(proposal_id)
     return message
+
+
+async def _resolve_attachments(draft: SendDraft, account, original) -> list:
+    """Resolve every selected attachment before dispatch; one failure stops the whole send."""
+    resolved = []
+    for attachment in draft.attachments:
+        if not attachment.selected:
+            continue
+        if attachment.source == "uploaded":
+            row = await draft_attachment_access.get(attachment.upload_id) if attachment.upload_id else None
+            if row is None:
+                raise attachments_module.AttachmentUnavailableError()
+            resolved.append(attachments_module.ResolvedAttachment(name=row.name, content_type=row.content_type, data=row.content))
+        else:
+            if draft.mode != "forward" or original is None:
+                raise attachments_module.AttachmentUnavailableError()
+            resolved.append(await attachments_module.fetch_original(
+                account, original, index=attachment.index if attachment.index is not None else 0, name=attachment.name))
+    return resolved
 
 
 async def _send(draft: SendDraft, result: ProposalResult) -> None:
@@ -217,24 +281,41 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         if account is None:
             fail("account_gone")
             return
+        # Sample accounts never reach a provider: fail before any attachment fetch or send.
+        if send.is_seed_account(account.id):
+            fail("send_failed")
+            return
         original = None
         if draft.mode != "new":
             original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
             if original is None:
                 fail("item_gone")
                 return
+        try:
+            resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
+        except attachments_module.AttachmentsUnsupportedError:
+            fail("attachment_unsupported")
+            return
+        except attachments_module.AttachmentUnavailableError:
+            fail("attachment_unavailable")
+            return
         await send.send_message(
             account, to=draft.to, cc=draft.cc, subject=draft.subject,
             body=draft.body + ("\n\n" + draft.quote if draft.quote else ""),
             reply_to=original if draft.mode in {"reply", "reply_all"} else None,
             forward_of=original if draft.mode == "forward" else None,
             reply_all=draft.mode == "reply_all",
+            attachments=resolved,
         )
         result.done = 1
     except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
         fail("host_not_allowed")
     except service.CredentialError:
         fail("credentials_invalid")
+    except attachments_module.AttachmentsUnsupportedError:
+        fail("attachment_unsupported")
+    except attachments_module.AttachmentUnavailableError:
+        fail("attachment_unavailable")
     except write_result.PermissionMissing as error:
         fail(error.code)
     except write_result.WriteUnconfirmed as error:
@@ -577,7 +658,7 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
 async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None = None,
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
-                  skill_edit: SkillEdit | None = None) -> ChatMessage:
+                  skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
     message = await _get_proposal(proposal_id)
     proposal = proposal_view(message)
     assert proposal is not None
@@ -616,6 +697,11 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         raise ProposalSelectionError("selection_invalid")
     if proposal.kind != "send" and not selected:
         raise ProposalSelectionError("selection_empty")
+    attachment_selection: set[str] = set()
+    if proposal.kind == 'send' and proposal.draft:
+        attachment_selection = set(attachment_ids)
+        if not attachment_selection.issubset({attachment.id for attachment in proposal.draft.attachments}):
+            raise ProposalSelectionError("selection_invalid")
     required_accounts, mail_ids = set(), set()
     if proposal.kind == 'send' and proposal.draft:
         required_accounts.add(proposal.draft.account_id)
@@ -649,6 +735,8 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             assert proposal.draft is not None
             if body is not None:
                 proposal.draft.body = body
+            for attachment in proposal.draft.attachments:
+                attachment.selected = attachment.id in attachment_selection
             await _send(proposal.draft, result)
         else:
             mail_targets: set[str] = set()
@@ -658,5 +746,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
     finally:
         updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+        # The card left the pending state: its browser uploads are released, sent or not.
+        await draft_attachment_access.delete_for_proposal(proposal_id)
     assert updated is not None
     return updated

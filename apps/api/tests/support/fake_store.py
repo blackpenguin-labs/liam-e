@@ -3,8 +3,9 @@
 import json
 from contextlib import asynccontextmanager
 from sqlalchemy.exc import IntegrityError
-from db.accessors import mail_account, mail_action, mail_credential, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
+from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
 from db.models.mail_action import MailAction
+from db.models.mail_draft_attachment import MailDraftAttachment
 from db.models.mail_job import MailJob
 from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
@@ -21,6 +22,37 @@ class FakeStore:
         self.actions = {}
         self.insights = {}
         self.oauth_intents = {}
+        self.draft_attachments = {}
+
+        async def add_upload(*, proposal_id, name, content_type, content):
+            row = MailDraftAttachment(proposal_id=proposal_id, name=name, content_type=content_type, content=content)
+            row.size = len(content)
+            self.draft_attachments[row.id] = row
+            return row
+
+        async def get_upload(upload_id):
+            row = self.draft_attachments.get(upload_id)
+            return row.model_copy() if row else None
+
+        async def list_uploads(proposal_id):
+            return [row.model_copy() for row in self.draft_attachments.values() if row.proposal_id == proposal_id]
+
+        async def total_upload_bytes(proposal_id):
+            return sum(row.size for row in self.draft_attachments.values() if row.proposal_id == proposal_id)
+
+        async def delete_uploads(proposal_id):
+            for key in [key for key, row in self.draft_attachments.items() if row.proposal_id == proposal_id]:
+                del self.draft_attachments[key]
+
+        async def sweep_uploads():
+            return 0
+
+        monkeypatch.setattr(mail_draft_attachment, "add", add_upload)
+        monkeypatch.setattr(mail_draft_attachment, "get", get_upload)
+        monkeypatch.setattr(mail_draft_attachment, "list_for_proposal", list_uploads)
+        monkeypatch.setattr(mail_draft_attachment, "total_bytes_for_proposal", total_upload_bytes)
+        monkeypatch.setattr(mail_draft_attachment, "delete_for_proposal", delete_uploads)
+        monkeypatch.setattr(mail_draft_attachment, "sweep_expired", sweep_uploads)
 
         async def add_intent(row, *, now, keep):
             live = sorted((item for item in self.oauth_intents.values() if item.expires_at > now), key=lambda item: item.expires_at)

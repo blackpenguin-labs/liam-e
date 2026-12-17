@@ -76,6 +76,8 @@
 .le-chat-scope { margin-block-end: var(--space-4); }
 .le-confirm-draft { padding: var(--space-3); }
 .le-confirm-draft .le-input { width: 100%; }
+.le-confirm-attachments { margin-top: var(--space-3); }
+.le-confirm-upload { margin: var(--space-3) 0 0; }
 .le-confirm-quote { margin: var(--space-3) 0 0; }
 .le-confirm-quote blockquote { margin: 4px 0 0; max-height: 12rem; overflow: auto; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink-muted); font-size: var(--font-size-small); white-space: pre-wrap; overflow-wrap: anywhere; }
 .le-mailrow-link { border: 0; padding: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
