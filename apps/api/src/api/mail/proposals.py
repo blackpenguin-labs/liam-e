@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from api.mail import action_capabilities
 from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
-from api.mail import actions, connector_write_results as write_result, netguard, newsletters, send, service, transport
+from api.mail import actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
 from api.tasks import patch as task_patch
 from api.tasks import proposals as task_proposals
@@ -63,7 +63,7 @@ class DraftAttachment(BaseModel):
     source: Literal["original", "uploaded"]
     selected: bool = True
     upload_id: str | None = None
-    # Position among the original mail's attachments, to pick the right part by name.
+    # MIME part order for immutable IMAP messages and legacy cards without provider IDs.
     index: int | None = None
 
 
@@ -303,8 +303,13 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
         else:
             if draft.mode != "forward" or original is None:
                 raise attachments_module.AttachmentUnavailableError()
+            # A legacy card may be the only remaining record of a duplicate name.
+            if account.provider != providers.IMAP and attachment.id == f"original-{attachment.index}":
+                if sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) != 1:
+                    raise attachments_module.AttachmentUnavailableError()
             resolved.append(await attachments_module.fetch_original(
-                account, original, index=attachment.index if attachment.index is not None else 0, name=attachment.name))
+                account, original, index=attachment.index if attachment.index is not None else 0,
+                name=attachment.name, draft_id=attachment.id))
     return resolved
 
 

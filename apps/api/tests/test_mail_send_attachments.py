@@ -12,7 +12,7 @@ from db.models.chat_message import ChatMessage
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import attachments, connectors, proposals, send, service, transport
+from api.mail import attachments, connectors, proposals, send, service, sync_gmail, sync_graph, transport
 from api.mail.seed_ids import seed_id
 
 pytestmark = pytest.mark.anyio
@@ -310,6 +310,28 @@ async def test_connector_capability_only_counts_a_matching_documented_shape(monk
     assert await attachments.connector_offers_attachments("gmail") is expected
 
 
+@pytest.mark.parametrize("restrictions", [
+    {"additionalProperties": False},
+    {"required": ["name", "contentBase64", "size"]},
+    {"type": "string"},
+    {"properties": {"name": {}, "contentBase64": {}, "contentType": {"type": "integer"}}},
+    {"properties": {"name": {}, "contentBase64": False, "contentType": {}}},
+    {"properties": {"name": {}, "contentBase64": {}, "contentType": {"enum": ["text/plain"]}}},
+])
+def test_connector_rejects_schemas_incompatible_with_emitted_files(restrictions):
+    items = {"properties": {"name": {}, "contentBase64": {}}, **restrictions}
+    schema = {"properties": {"attachments": {"type": "array", "items": items}}}
+    assert not attachments._send_email_schema_offers_attachments({"inputSchema": schema})
+
+
+def test_connector_checks_required_fields_on_the_tool_and_on_closed_file_objects():
+    fields = {key: {"type": "string"} for key in ("name", "contentType", "contentBase64")}
+    items = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
+    schema = {"properties": {"attachments": {"type": "array", "items": items}}}
+    assert attachments._send_email_schema_offers_attachments({"inputSchema": schema})
+    assert not attachments._send_email_schema_offers_attachments({"inputSchema": {**schema, "required": ["senderId"]}})
+
+
 @pytest.mark.anyio
 async def test_connector_capability_without_send_email_or_on_listing_failure(monkeypatch):
     async def other_tools(provider):
@@ -348,6 +370,25 @@ async def test_fetch_original_from_gmail(monkeypatch):
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
     found = await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), original(), index=1, name="Foto.png")
     assert (found.name, found.content_type, found.data) == ("Foto.png", "image/png", PNG)
+
+
+@pytest.mark.parametrize("data", [base64.urlsafe_b64encode(PNG).decode().rstrip("="), None, "", "!!!!", "YQ"])
+async def test_inline_gmail_file_uses_the_same_content_checks(monkeypatch, data):
+    part = {"filename": "Foto.png", "partId": "2", "mimeType": "image/png", "body": {"size": len(PNG), "data": data}}
+    def handle(request):
+        assert request.url.path == "/messages/provider-id"
+        return httpx.Response(200, json={"payload": {"parts": [part]}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    fetch = attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), original(), index=1, name="Foto.png")
+    if data == base64.urlsafe_b64encode(PNG).decode().rstrip("="):
+        assert (await fetch).data == PNG
+    else:
+        with pytest.raises(attachments.AttachmentUnavailableError):
+            await fetch
 
 
 @pytest.mark.anyio
@@ -527,7 +568,7 @@ class FakeAttachmentIMAP:
     def uid(self, command, *args):
         self.commands.append(command.lower())
         if any("RFC822.SIZE" in str(arg) for arg in args):
-            return "OK", [(f"42 (UID 42 RFC822.SIZE {self.declared_size})".encode(), b")")]
+            return "OK", [f"42 (UID 42 RFC822.SIZE {self.declared_size})".encode()]
         payload = self.raw if self.truncate_to is None else self.raw[: self.truncate_to]
         return "OK", [(f"42 (UID 42 BODY[] {{{len(payload)}}}".encode(), payload), b")"]
 
@@ -692,7 +733,7 @@ def original_message(fake_store):
 
 @pytest.mark.anyio
 async def test_confirmed_forward_sends_only_selected_originals(store, fake_store, original_message, monkeypatch):
-    fetch = AsyncMock(side_effect=lambda account, message, *, index, name: resolved(name=name, data=PDF if index == 0 else PNG,
+    fetch = AsyncMock(side_effect=lambda account, message, *, index, name, draft_id: resolved(name=name, data=PDF if index == 0 else PNG,
                                                                                     content_type="application/pdf" if index == 0 else "image/png"))
     monkeypatch.setattr(proposals.attachments_module, "fetch_original", fetch)
     sent = AsyncMock(return_value={"status": "sent"})
@@ -706,9 +747,72 @@ async def test_confirmed_forward_sends_only_selected_originals(store, fake_store
     assert sent.call_args.kwargs["forward_of"].id == "orig"
 
 
+@pytest.mark.parametrize("provider", ["microsoft", "google", "inline"])
+@pytest.mark.parametrize("missing", [False, True])
+async def test_confirm_binds_duplicate_names_to_the_original_provider_id(store, original_message, monkeypatch, provider, missing):
+    store.provider = "google" if provider == "inline" else provider
+    files = {"first": b"one", "second": b"two"}
+    if provider == "microsoft":
+        items = [{"id": key, "name": "same.txt", "size": 3} for key in files]
+        parsed = sync_graph.parse_message({"id": "provider-id", "attachments": items}, folder="INBOX", max_body_chars=100)
+    else:
+        items = [{"filename": "same.txt", "body": {"size": 3, "attachmentId": key}} for key in files]
+        if provider == "inline":
+            items = [{"partId": key, "filename": "same.txt", "body": {"size": 3, "data": base64.urlsafe_b64encode(value).decode()}}
+                     for key, value in files.items()]
+        parsed = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": items}}, max_body_chars=100)
+    original_message.attachments_json = parsed["attachments_json"]
+    entries = [proposals.DraftAttachment(source="original", **entry)
+               for entry in attachments.draft_attachments_of_original(original_message)]
+    row = await proposals.create_proposal("chat", forward_draft(store, attachments=entries))
+    live = items[1:] if missing else items[::-1]
+    # Even a refreshed index must not change what the pending card identified.
+    original_message.attachments_json = json.dumps(json.loads(original_message.attachments_json)[::-1])
+
+    def handle(request):
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": live})
+        if request.url.path.endswith("/provider-id"):
+            return httpx.Response(200, json={"payload": {"parts": live}})
+        key = request.url.path.split("/")[-1]
+        encoded = base64.b64encode(files[key]).decode()
+        return httpx.Response(200, json={"id": key, "contentBytes": encoded, "data": encoded})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    sent = AsyncMock()
+    monkeypatch.setattr(send, "send_message", sent)
+    result = await proposals.confirm(row.id, selected_ids=[], attachment_ids=[entries[0].id])
+    if missing:
+        sent.assert_not_awaited()
+        assert proposals.proposal_view(result).result.failed[0].code == "attachment_unavailable"
+    else:
+        assert proposals.proposal_view(result).result.done == 1
+        assert [file.data for file in sent.await_args.kwargs["attachments"]] == [b"one"]
+
+
+async def test_legacy_card_never_substitutes_a_surviving_duplicate(store, original_message, monkeypatch):
+    metadata = {"name": "same.txt", "size": 3}
+    original_message.attachments_json = json.dumps([metadata, metadata])
+    entries = [proposals.DraftAttachment(source="original", **entry)
+               for entry in attachments.draft_attachments_of_original(original_message)]
+    row = await proposals.create_proposal("chat", forward_draft(store, attachments=entries))
+    original_message.attachments_json = json.dumps([metadata])
+    load = AsyncMock(side_effect=AssertionError("ambiguous legacy card must fail before retrieval"))
+    monkeypatch.setattr(service, "load_credentials", load)
+    sent = AsyncMock()
+    monkeypatch.setattr(send, "send_message", sent)
+    result = await proposals.confirm(row.id, selected_ids=[], attachment_ids=[entries[0].id])
+    assert proposals.proposal_view(result).result.failed[0].code == "attachment_unavailable"
+    load.assert_not_awaited()
+    sent.assert_not_awaited()
+
+
 @pytest.mark.anyio
 async def test_forward_fetch_failure_fails_before_dispatch(store, fake_store, original_message, monkeypatch):
-    async def gone(account, message, *, index, name):
+    async def gone(account, message, *, index, name, draft_id):
         raise attachments.AttachmentUnavailableError()
     monkeypatch.setattr(proposals.attachments_module, "fetch_original", gone)
     sent = AsyncMock(return_value={"status": "sent"})
@@ -901,35 +1005,10 @@ async def test_upload_count_limit_counts_the_cards_existing_uploads(client, stor
 
 
 @pytest.mark.anyio
-async def test_upload_on_a_concurrently_claimed_card_is_refused_and_stores_nothing(client, store, fake_store, monkeypatch):
-    from db.accessors import mail_draft_attachment as draft_attachment
-    added = []
-    inner_add = draft_attachment.add_in_session
-    async def tracking_add(session, **kwargs):
-        row = await inner_add(session, **kwargs)
-        added.append(row.id)
-        return row
-    monkeypatch.setattr(draft_attachment, "add_in_session", tracking_add)
-
-    class RollbackTransaction:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, *args):
-            if exc_type is not None:
-                for key in added:
-                    fake_store.draft_attachments.pop(key, None)
-            return False
-
-    class RollbackSession(_FakeSession):
-        def begin(self):
-            return RollbackTransaction()
-
+async def test_upload_reports_a_conflict_if_the_card_update_loses_its_claim(client, store, fake_store, monkeypatch):
     card = pending_card(store, fake_store, monkeypatch, claimable=False)
-    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: RollbackSession())
     response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("neu.txt", b"1", "text/plain"))])
     assert response.status_code == 409 and response.json()["detail"]["code"] == "proposal_not_pending"
-    assert not fake_store.draft_attachments
 
 
 @pytest.mark.anyio

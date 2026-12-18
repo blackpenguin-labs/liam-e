@@ -1,5 +1,6 @@
 """Shared helpers for provider message parsers."""
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -262,7 +263,23 @@ def body_text(plain: list[str], html: list[str]) -> str:
     return converted if len(converted) > 4 * len(text) else text
 
 
+def attachment_key(provider_id: Any) -> str | None:
+    """Bind the card to an opaque provider ID without exposing that ID to the browser."""
+    if not isinstance(provider_id, str) or not provider_id:
+        return None
+    return "original-id-" + hashlib.sha256(provider_id.encode()).hexdigest()
+
+
+def gmail_attachment_key(part: dict[str, Any]) -> str | None:
+    # Inline files have a stable MIME part ID but no separate attachment resource.
+    attachment_id = (part.get("body") or {}).get("attachmentId")
+    if isinstance(attachment_id, str) and attachment_id:
+        return attachment_key("attachment:" + attachment_id)
+    part_id = part.get("partId")
+    return attachment_key("part:" + part_id) if isinstance(part_id, str) and part_id else None
+
+
 def attachments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{'name': item.get('name') or item.get('filename') or '',
+    return [{'id': attachment_key(item.get('id')), 'name': item.get('name') or item.get('filename') or '',
              'size': item.get('size', 0),
              'content_type': item.get('contentType') or item.get('content_type') or ''} for item in items]

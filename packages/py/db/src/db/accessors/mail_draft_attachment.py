@@ -1,7 +1,7 @@
 """Accessor for ``mail_draft_attachment`` rows: browser uploads of one open send card.
 
 Rows are bound to their proposal and deleted when the card is confirmed or cancelled; a sweep of
-rows older than a day only cleans up after a process that died with a card still open.
+old rows only cleans up orphaned uploads or leftovers of settled cards.
 """
 
 from datetime import timedelta
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
+from db.models.chat_message import ChatMessage
 from db.models.mail_draft_attachment import MailDraftAttachment
 
 MAX_AGE_HOURS = 24
@@ -81,9 +82,15 @@ async def delete_for_proposals(proposal_ids: Sequence[str]) -> None:
 
 
 async def sweep_expired() -> int:
-    """Delete rows older than MAX_AGE_HOURS; a leftover only exists after a crashed process."""
+    """Keep pending cards and in-flight confirmations intact regardless of upload age."""
     cutoff = utcnow() - timedelta(hours=MAX_AGE_HOURS)
     async with get_session_maker()() as session:
-        result = await session.execute(delete(MailDraftAttachment).where(MailDraftAttachment.created_at < cutoff))
+        active_card = select(ChatMessage.id).where(
+            ChatMessage.id == MailDraftAttachment.proposal_id,
+            ChatMessage.proposal_status.in_(("pending", "running")),
+        ).exists()
+        result = await session.execute(delete(MailDraftAttachment).where(
+            MailDraftAttachment.created_at < cutoff, ~active_card,
+        ))
         await session.commit()
         return result.rowcount or 0

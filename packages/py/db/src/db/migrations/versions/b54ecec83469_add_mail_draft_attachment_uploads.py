@@ -1,7 +1,7 @@
 """add mail draft attachment uploads
 
 Revision ID: b54ecec83469
-Revises: 886e31138a4c
+Revises: fb2613c09a72
 Create Date: 2026-12-17 22:56:45.767978
 
 """

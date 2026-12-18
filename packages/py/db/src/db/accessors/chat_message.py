@@ -130,7 +130,7 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
     The card's browser uploads are deleted in the same transaction, so a cancelled card leaves no rows.
     """
     from db.accessors import mail_draft_attachment
-    async with get_session_maker() as session:
+    async with get_session_maker()() as session:
         result = await session.execute(
             update(ChatMessage)
             .where(ChatMessage.id == message_id, ChatMessage.proposal_status == "pending")

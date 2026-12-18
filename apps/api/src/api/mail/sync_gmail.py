@@ -11,7 +11,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, body_text, html_body, common, inbox_labels, reread_http
+from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http
 
 
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
@@ -161,7 +161,7 @@ def parse_message(message: dict[str, Any], *, max_body_chars: int) -> dict[str, 
         filename = part.get('filename')
         body = part.get('body') or {}
         if filename:
-            files.append({'name': filename, 'size': body.get('size', 0), 'content_type': part.get('mimeType', '')})
+            files.append({'id': gmail_attachment_key(part), 'name': filename, 'size': body.get('size', 0), 'content_type': part.get('mimeType', '')})
         elif part.get('mimeType') == 'text/html' and body.get('attachmentId') and not body.get('data'):
             if body.get('_html_too_large'): oversized_html = True
             else: missing_html = True

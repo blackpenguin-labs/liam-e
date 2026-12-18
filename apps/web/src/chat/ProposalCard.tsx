@@ -146,6 +146,14 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
     {error && <Notice tone="danger">{error}</Notice>}</>
 }
 
+// An upload can finish after history has already replaced or claimed the card.
+function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
+  if (row.id !== result.id) return false
+  if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
+  if (result.proposal_status === 'running') return row.proposal_status === 'pending' || row.proposal_status === 'running'
+  return true
+}
+
 /** `composer`: the conversation still shows its message field (not a restart notice in its place). */
 export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean }) {
   const { texts, locale } = useI18n()
@@ -159,7 +167,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   // A response that arrives after the card is gone or shows another proposal must not leave a focus request for a later mount.
   const shown = useRef<string | null>(null)
   useLayoutEffect(() => { shown.current = message.id; return () => { shown.current = null } }, [message.id])
-  const current = updated?.id === message.id && !(updated.proposal_status === 'running' && message.proposal_status !== 'pending' && message.proposal_status !== 'running') ? updated : message
+  const current = updated && canApplyResult(message, updated) ? updated : message
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
   const destinations = useQuery({ ...foldersQuery(), enabled: proposal?.kind === 'filing' || proposal?.kind === 'rule' })
@@ -182,9 +190,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     try {
       const result = await operation()
       if (confirm) cardState(client, result.id).deadline = clock.now() + 10_000
-      if (shown.current === result.id) cardState(client, result.id).focus = true
+      if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
       setUpdated(result)
-      client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => row.id === result.id ? { ...result, context: result.context ?? row.context } : row))
+      client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => canApplyResult(row, result) ? { ...result, context: result.context ?? row.context } : row))
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       void client.invalidateQueries({ queryKey: ['summary'] })
       if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {

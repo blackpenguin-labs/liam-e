@@ -813,9 +813,9 @@ test('the send card uploads browser files and shows the returned attachment', as
     proposal: { ...initial.proposal!, draft: { ...initial.proposal!.draft!, attachments: options.body.files.map((file, index) => ({ id: `upload-${index}`, name: file.name, size: file.size, content_type: file.type || 'application/octet-stream', source: 'uploaded' as const, selected: true, upload_id: `u${index}` })) } },
   } })) as never)
   setup(initial)
+  expect(await screen.findByRole('button', { name: 'Datei anhängen' })).toBeTruthy()
   const input = document.querySelector('input[type="file"]') as HTMLInputElement
   expect(input).toBeTruthy()
-  expect(await screen.findByRole('button', { name: 'Datei anhängen' })).toBeTruthy()
   const file = new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })
   Object.defineProperty(input, 'files', { value: [file], configurable: true })
   fireEvent.change(input)
@@ -829,5 +829,25 @@ test('a card of an account without attachment support says so and offers no uplo
   const initial = sendMessage(forwardAttachments, false)
   setup(initial)
   expect(await screen.findByText('Anhänge sind für dieses Konto nicht verfügbar.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
+})
+
+test.each(['before', 'after'])('a cancellation %s the upload response keeps the replaced card closed', async order => {
+  const initial = sendMessage([])
+  const cancelled = { ...initial, proposal_status: 'cancelled' }
+  let resolve!: (value: { data: ChatMessageOut }) => void
+  spyOn(sdk, 'chatProposalAttachmentUpload').mockImplementation((() => new Promise(done => { resolve = done })) as never)
+  const client = setup(initial)
+  await screen.findByRole('button', { name: 'Datei anhängen' })
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(['abc'], 'Note.txt')] } })
+  const cancel = async () => {
+    client.setQueryData(['history', 'c'], [cancelled])
+    await screen.findByText('Abgebrochen, es wurde nichts geändert.')
+  }
+  if (order === 'before') await cancel()
+  await act(async () => { resolve({ data: initial }) })
+  if (order === 'after') await cancel()
+  expect(client.getQueryData(['history', 'c'])).toEqual([cancelled])
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
 })

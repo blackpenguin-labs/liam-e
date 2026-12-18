@@ -33,6 +33,7 @@ from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 
 from api.mail import connectors, providers, service, transport
+from api.mail.sync_types import attachment_key, gmail_attachment_key
 
 logger = logging.getLogger(__name__)
 
@@ -151,15 +152,44 @@ def _send_email_schema_offers_attachments(tool: Any) -> bool:
     if not isinstance(tool, dict):
         return False
     schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else tool.get("inputSchema")
-    properties = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    if not isinstance(schema, dict) or schema.get("type", "object") != "object":
+        return False
+    required = schema.get("required", [])
+    guaranteed = {"to", "subject", "body", "attachments"}
+    if not isinstance(required, list) or any(not isinstance(key, str) or key not in guaranteed for key in required):
+        return False
+    properties = schema.get("properties")
+    if schema.get("additionalProperties") is False and (not isinstance(properties, dict) or not guaranteed <= properties.keys()):
+        return False
     attachments = properties.get("attachments") if isinstance(properties, dict) else None
     if not isinstance(attachments, dict) or attachments.get("type") != "array":
         return False
-    items = attachments.get("items")
-    item_properties = items.get("properties") if isinstance(items, dict) else None
-    if not isinstance(item_properties, dict):
+    # Only advertise unconditional support. Unknown constraints (including compositions,
+    # patterns and enums) could reject a user's file at dispatch.
+    annotations = {"title", "description", "default", "examples", "type"}
+    if schema.keys() - annotations - {"properties", "required", "additionalProperties", "$schema", "$defs"}:
         return False
-    return {"name", "contentBase64"} <= set(item_properties)
+    if attachments.keys() - annotations - {"items"}:
+        return False
+    items = attachments.get("items")
+    if not isinstance(items, dict) or items.get("type", "object") != "object":
+        return False
+    if items.keys() - annotations - {"properties", "required", "additionalProperties"}:
+        return False
+    fields = items.get("properties")
+    if not isinstance(fields, dict) or not {"name", "contentBase64"} <= fields.keys():
+        return False
+    emitted = {"name", "contentBase64", "contentType"}
+    required = items.get("required", [])
+    if not isinstance(required, list) or any(not isinstance(key, str) or key not in emitted for key in required):
+        return False
+    for key in emitted:
+        field = fields.get(key, items.get("additionalProperties", True))
+        if field is True:
+            continue
+        if not isinstance(field, dict) or field.get("type", "string") != "string" or field.keys() - annotations:
+            return False
+    return True
 
 
 async def account_supports_attachments(account: MailAccount) -> bool:
@@ -188,13 +218,16 @@ def draft_attachments_of_original(message: MailMessage) -> list[dict[str, Any]]:
             size = int(entry.get("size") or 0)
         except (TypeError, ValueError):
             size = 0
-        found.append({"id": f"original-{index}", "index": index, "name": name,
+        found.append({"id": entry.get("id") or f"original-{index}", "index": index, "name": name,
                       "size": max(size, 0), "content_type": str(entry.get("content_type") or "")})
     return found
 
 
 def _decode(data: str) -> bytes:
-    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+    try:
+        return base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError):
+        raise AttachmentUnavailableError() from None
 
 
 def _same_name(provider_name: Any, name: str) -> bool:
@@ -249,27 +282,40 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-async def _fetch_gmail(account: MailAccount, message: MailMessage, index: int, name: str, token: str) -> ResolvedAttachment:
+def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool) -> dict[str, Any]:
+    """Legacy cards without IDs are safe only if the name identifies a single live file."""
+    matches = []
+    for item in items:
+        if key is not None:
+            live_key = gmail_attachment_key(item) if gmail else attachment_key(item.get("id"))
+            if live_key != key:
+                continue
+        if _same_name(item.get("filename" if gmail else "name"), name):
+            matches.append(item)
+    if len(matches) != 1:
+        raise AttachmentUnavailableError()
+    return matches[0]
+
+
+async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         headers = {"Authorization": f"Bearer {token}"}
         response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
         response.raise_for_status()
-        parts = [part for part in _gmail_parts(response.json().get("payload") or {}) if part.get("filename")]
-        if len(parts) <= index or not _same_name(parts[index].get("filename"), name):
-            raise AttachmentUnavailableError()
-        part = parts[index]
+        parts = _gmail_parts(response.json().get("payload") or {})
+        part = _original_item(parts, key=key, name=name, gmail=True)
         body = part.get("body") or {}
         attachment_id = body.get("attachmentId")
-        if not attachment_id:
-            raise AttachmentUnavailableError()
         size = body.get("size")
         if isinstance(size, int) and size > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
-        response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
-        response.raise_for_status()
-        # A missing or empty payload must fail the send, never become an empty file.
-        encoded = response.json().get("data")
+        if attachment_id:
+            response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
+            response.raise_for_status()
+            encoded = response.json().get("data")
+        else:
+            encoded = body.get("data")
         if not isinstance(encoded, str) or not encoded:
             raise AttachmentUnavailableError()
         data = _decode(encoded)
@@ -277,18 +323,15 @@ async def _fetch_gmail(account: MailAccount, message: MailMessage, index: int, n
             raise AttachmentUnavailableError()
         if isinstance(size, int) and len(data) != size:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
+        return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=attachment_id)
 
 
-async def _fetch_graph(account: MailAccount, message: MailMessage, index: int, name: str, token: str) -> ResolvedAttachment:
+async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: str) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
-        # The index counts every listed attachment, named or not; every page must be read.
         items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers)
-        if len(items) <= index or not _same_name(items[index].get("name"), name):
-            raise AttachmentUnavailableError()
-        item = items[index]
+        item = _original_item(items, key=key, name=name, gmail=False)
         if isinstance(item.get("size"), int) and item["size"] > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
         attachment_id = item.get("id")
@@ -297,7 +340,10 @@ async def _fetch_graph(account: MailAccount, message: MailMessage, index: int, n
         response = await client.get(f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
         response.raise_for_status()
         # A missing or undecodable payload must fail the send, never become an empty file.
-        encoded = response.json().get("contentBytes")
+        detail = response.json()
+        if detail.get("id", attachment_id) != attachment_id:
+            raise AttachmentUnavailableError()
+        encoded = detail.get("contentBytes")
         if not isinstance(encoded, str) or not encoded:
             raise AttachmentUnavailableError()
         try:
@@ -316,8 +362,9 @@ _RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
 
 def _rfc822_size(data: Any) -> int | None:
     for item in data:
-        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
-            match = _RFC822_SIZE.search(item[0])
+        header = item[0] if isinstance(item, tuple) and item else item
+        if isinstance(header, bytes):
+            match = _RFC822_SIZE.search(header)
             if match:
                 return int(match.group(1))
     return None
@@ -364,7 +411,7 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
     return ResolvedAttachment(name=name, content_type=parts[index].get_content_type() or DEFAULT_CONTENT_TYPE, data=payload)
 
 
-async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str) -> ResolvedAttachment:
+async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str, draft_id: str | None = None) -> ResolvedAttachment:
     """Fetch one original attachment of ``message`` from its provider, bounded in size.
 
     Raises :class:`AttachmentUnavailableError` when the provider no longer serves it, so the
@@ -372,13 +419,21 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     """
     if account.auth_type == connectors.CONNECTOR:
         raise AttachmentsUnsupportedError()
+    key = draft_id
+    if account.provider in {providers.GOOGLE, providers.MICROSOFT} and draft_id in (None, f"original-{index}"):
+        entries = _attachment_entries(message)
+        if not 0 <= index < len(entries) or not _same_name(entries[index].get("name"), name):
+            raise AttachmentUnavailableError()
+        key = entries[index].get("id") if draft_id is None else None
+        if key is None and sum(_same_name(entry.get("name"), name) for entry in entries) != 1:
+            raise AttachmentUnavailableError()
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_gmail(account, message, index, name, token)
+        return await _fetch_gmail(message, key, name, token)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_graph(account, message, index, name, token)
+        return await _fetch_graph(message, key, name, token)
     if account.provider == providers.IMAP:
         host = credentials["imap_host"]
         await transport.check_mail_host(host)
