@@ -73,18 +73,13 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
              description="Lädt Dateien für eine offene Sendekarte hoch; sie leben bis zur Bestätigung oder dem Abbrechen der Karte.",
              openapi_extra={"requestBody": ATTACHMENT_UPLOAD_REQUEST_BODY})
 async def upload_attachments(proposal_id: str, request: Request) -> ChatMessageOut:
-    """Store one or more browser files on a pending send card, bounded in size and count."""
-    try:
-        message = await proposals.get_pending_send_card(proposal_id)
-    except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:
-        _refuse(error)
-    proposal = proposals.proposal_view(message)
-    assert proposal is not None and proposal.draft is not None
-    draft = proposal.draft
-    if not draft.attachments_supported:
-        raise refuse(409, "attachment_unsupported", "Für dieses Konto sind keine Anhänge verfügbar.")
+    """Store one or more browser files on a pending send card, bounded in size and count.
+
+    The files are read first; the limit checks, the upload inserts and the card update then run in
+    one transaction (``proposals.add_uploads``), so a refused or concurrently claimed upload stores
+    nothing and keeps the card as it was.
+    """
     max_bytes, max_count, max_total = attachments_module.limits()
-    uploads = []
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
         raise refuse(422, "attachment_invalid", "Erwarte eine Datei.")
     try:
@@ -101,20 +96,15 @@ async def upload_attachments(proposal_id: str, request: Request) -> ChatMessageO
         files = [item for item in form.multi_items() if item[0] == "files"]
         if not files or any(not isinstance(item[1], UploadFile) for item in files):
             raise refuse(422, "attachment_invalid", "Erwarte eine Datei.")
-        existing = [attachment for attachment in draft.attachments if attachment.source == "uploaded"]
-        if len(existing) + len(files) > max_count:
+        if len(files) > max_count:
             raise refuse(422, "attachment_limit", "Zu viele Dateien an dieser Karte.")
-        stored_bytes = await draft_attachment_access.total_bytes_for_proposal(proposal_id)
-        # Read and validate every file before storing any of them, so a refusal leaves no row.
+        # Read and validate every file before the transaction, so a refusal stores nothing.
         pending = []
         for _, upload in files:
             if not upload.size:
                 raise refuse(422, "attachment_invalid", "Die Datei ist leer.")
             if upload.size > max_bytes:
                 raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.")
-            if stored_bytes + upload.size > max_total:
-                raise refuse(413, "attachment_too_large", "Die Anhänge dieser Karte sind zusammen zu groß.")
-            stored_bytes += upload.size
             content = await upload.read()
             if len(content) > max_bytes:
                 raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.")
@@ -122,21 +112,15 @@ async def upload_attachments(proposal_id: str, request: Request) -> ChatMessageO
                 raise refuse(422, "attachment_invalid", "Die Datei ist leer.")
             name = attachments_module.sanitize_name(upload.filename)
             pending.append((name, attachments_module.guess_content_type(name, upload.content_type), content))
-        for name, content_type, content in pending:
-            row = await draft_attachment_access.add(proposal_id=proposal_id, name=name, content_type=content_type, content=content)
-            draft.attachments.append(proposals.DraftAttachment(
-                id=f"upload-{row.id}", name=name, size=row.size, content_type=content_type,
-                source="uploaded", selected=True, upload_id=row.id))
-            uploads.append(row)
     finally:
         await form.close()
-    if not uploads:
-        raise refuse(422, "attachment_invalid", "Erwarte eine Datei.")
-    await draft_attachment_access.sweep_expired()
     try:
-        updated = await proposals.update_send_card(message, proposal)
+        updated = await proposals.add_uploads(proposal_id, pending)
+    except proposals.UploadRefused as error:
+        raise refuse(error.status, error.code, error.message) from None
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:
         _refuse(error)
+    await draft_attachment_access.sweep_expired()
     return to_message_out(updated)
 
 

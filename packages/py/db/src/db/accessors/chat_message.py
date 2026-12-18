@@ -125,8 +125,12 @@ async def finish_proposal_in_session(
 
 
 async def cancel_proposal(message_id: str) -> ChatMessage | None:
-    """Cancel only a pending proposal; never interrupt an executing confirmation."""
-    async with get_session_maker()() as session:
+    """Cancel only a pending proposal; never interrupt an executing confirmation.
+
+    The card's browser uploads are deleted in the same transaction, so a cancelled card leaves no rows.
+    """
+    from db.accessors import mail_draft_attachment
+    async with get_session_maker() as session:
         result = await session.execute(
             update(ChatMessage)
             .where(ChatMessage.id == message_id, ChatMessage.proposal_status == "pending")
@@ -134,25 +138,46 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
             .returning(ChatMessage)
         )
         message = result.scalar_one_or_none()
+        if message is not None:
+            await mail_draft_attachment.delete_for_proposal_in_session(session, message_id)
         await calendar_proposal_queue.release(session, message)
         await session.commit()
         return message
+
+
+async def set_proposal_in_session(
+    session: AsyncSession, message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
+) -> ChatMessage | None:
+    """Update a card inside the caller's transaction; the caller commits."""
+    statement = update(ChatMessage).where(ChatMessage.id == message_id)
+    if expected_statuses is not None:
+        statement = statement.where(ChatMessage.proposal_status.in_(expected_statuses))
+    result = await session.execute(
+        statement.values(proposal_json=proposal_json, proposal_status=proposal_status).returning(ChatMessage)
+    )
+    return result.scalar_one_or_none()
 
 
 async def set_proposal(
     message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
 ) -> ChatMessage | None:
-    statement = update(ChatMessage).where(ChatMessage.id == message_id)
-    if expected_statuses is not None:
-        statement = statement.where(ChatMessage.proposal_status.in_(expected_statuses))
     async with get_session_maker()() as session:
-        result = await session.execute(
-            statement.values(proposal_json=proposal_json, proposal_status=proposal_status).returning(ChatMessage)
+        message = await set_proposal_in_session(
+            session, message_id, proposal_json=proposal_json, proposal_status=proposal_status, expected_statuses=expected_statuses,
         )
-        message = result.scalar_one_or_none()
         await calendar_proposal_queue.release(session, message)
         await session.commit()
         return message
+
+
+async def pending_send_card_in_session(session: AsyncSession, proposal_id: str) -> ChatMessage | None:
+    """Lock a pending proposal row; the lock serializes uploads against a concurrent confirm."""
+    result = await session.execute(
+        select(ChatMessage).where(
+            ChatMessage.id == proposal_id, ChatMessage.role == "proposal", ChatMessage.proposal_status == "pending",
+        ).with_for_update()
+    )
+    return result.scalar_one_or_none()
 
 
 async def open_proposal(conversation_id: str) -> ChatMessage | None:
@@ -164,7 +189,7 @@ async def open_proposal(conversation_id: str) -> ChatMessage | None:
 
 
 async def _cancel_open_proposals(session: AsyncSession, conversation_id: str) -> int:
-    from db.accessors import preference_candidate
+    from db.accessors import mail_draft_attachment, preference_candidate
     from db.models.preference_candidate import PreferenceCandidate
     await user_preference.lock(session)
     candidates = (await session.execute(select(PreferenceCandidate).where(
@@ -178,7 +203,11 @@ async def _cancel_open_proposals(session: AsyncSession, conversation_id: str) ->
         update(ChatMessage).where(ChatMessage.conversation_id == conversation_id, ChatMessage.proposal_status == "pending")
         .values(proposal_status="cancelled").returning(ChatMessage.id)
     )
-    return len(result.scalars().all())
+    cancelled = list(result.scalars().all())
+    # A replaced card is cancelled here; its browser uploads go with it in the same transaction.
+    if cancelled:
+        await mail_draft_attachment.delete_for_proposals_in_session(session, cancelled)
+    return len(cancelled)
 
 
 async def cancel_open_proposals(conversation_id: str) -> int:

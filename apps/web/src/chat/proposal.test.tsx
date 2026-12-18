@@ -816,7 +816,9 @@ test('the send card uploads browser files and shows the returned attachment', as
   const input = document.querySelector('input[type="file"]') as HTMLInputElement
   expect(input).toBeTruthy()
   expect(await screen.findByRole('button', { name: 'Datei anhängen' })).toBeTruthy()
-  fireEvent.change(input, { target: { files: [new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })] } })
+  const file = new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  fireEvent.change(input)
   await waitFor(() => expect(upload).toHaveBeenCalledTimes(1))
   expect(upload.mock.calls[0]?.[0]?.path).toEqual({ proposal_id: 'p' })
   expect(upload.mock.calls[0]?.[0]?.body.files.map(file => (file as File).name)).toEqual(['Notiz.txt'])

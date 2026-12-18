@@ -13,7 +13,7 @@ from alembic import op
 
 
 revision: str = 'b54ecec83469'
-down_revision: str | Sequence[str] | None = '886e31138a4c'
+down_revision: str | Sequence[str] | None = 'fb2613c09a72'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

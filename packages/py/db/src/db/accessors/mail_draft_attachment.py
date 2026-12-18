@@ -5,8 +5,10 @@ rows older than a day only cleans up after a process that died with a card still
 """
 
 from datetime import timedelta
+from collections.abc import Iterable, Sequence
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
@@ -15,10 +17,17 @@ from db.models.mail_draft_attachment import MailDraftAttachment
 MAX_AGE_HOURS = 24
 
 
-async def add(*, proposal_id: str, name: str, content_type: str, content: bytes) -> MailDraftAttachment:
+async def add_in_session(session: AsyncSession, *, proposal_id: str, name: str, content_type: str, content: bytes) -> MailDraftAttachment:
+    """Insert one upload inside the caller's transaction; the caller commits."""
     row = MailDraftAttachment(proposal_id=proposal_id, name=name, content_type=content_type, size=len(content), content=content)
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def add(*, proposal_id: str, name: str, content_type: str, content: bytes) -> MailDraftAttachment:
     async with get_session_maker()() as session:
-        session.add(row)
+        row = await add_in_session(session, proposal_id=proposal_id, name=name, content_type=content_type, content=content)
         await session.commit()
         await session.refresh(row)
         return row
@@ -35,15 +44,39 @@ async def list_for_proposal(proposal_id: str) -> list[MailDraftAttachment]:
         return list(result.scalars().all())
 
 
+async def total_bytes_for_proposal_in_session(session: AsyncSession, proposal_id: str) -> int:
+    result = await session.execute(
+        select(MailDraftAttachment.size).where(MailDraftAttachment.proposal_id == proposal_id)
+    )
+    return sum(size for (size,) in result.all())
+
+
 async def total_bytes_for_proposal(proposal_id: str) -> int:
-    rows = await list_for_proposal(proposal_id)
-    return sum(row.size for row in rows)
+    async with get_session_maker()() as session:
+        return await total_bytes_for_proposal_in_session(session, proposal_id)
+
+
+async def delete_for_proposal_in_session(session: AsyncSession, proposal_id: str) -> None:
+    await session.execute(delete(MailDraftAttachment).where(MailDraftAttachment.proposal_id == proposal_id))
+
+
+async def delete_for_proposals_in_session(session: AsyncSession, proposal_ids: Iterable[str]) -> None:
+    ids = list(proposal_ids)
+    if ids:
+        await session.execute(delete(MailDraftAttachment).where(MailDraftAttachment.proposal_id.in_(ids)))
 
 
 async def delete_for_proposal(proposal_id: str) -> None:
     """Drop every upload of a card; called when the card leaves the pending state."""
     async with get_session_maker()() as session:
-        await session.execute(delete(MailDraftAttachment).where(MailDraftAttachment.proposal_id == proposal_id))
+        await delete_for_proposal_in_session(session, proposal_id)
+        await session.commit()
+
+
+async def delete_for_proposals(proposal_ids: Sequence[str]) -> None:
+    """Drop the uploads of several cards at once (a replacement proposal cancels the old ones)."""
+    async with get_session_maker()() as session:
+        await delete_for_proposals_in_session(session, proposal_ids)
         await session.commit()
 
 

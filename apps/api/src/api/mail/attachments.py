@@ -18,13 +18,14 @@ import imaplib
 import json
 import logging
 import mimetypes
+import re
 import time
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from db.models.mail_account import MailAccount
@@ -54,6 +55,9 @@ class ResolvedAttachment:
     name: str
     content_type: str
     data: bytes
+    # The provider's stable ID of an original attachment (Graph attachment id, Gmail attachmentId),
+    # used to recognize its copy on a Graph forward draft; uploads have none.
+    attachment_id: str | None = None
 
 
 def limits() -> tuple[int, int, int]:
@@ -115,10 +119,11 @@ _tool_cache: dict[str, tuple[float, bool]] = {}
 
 
 async def connector_offers_attachments(provider: str) -> bool:
-    """Whether the connector's ``send_email`` tool declares an ``attachments`` argument.
+    """Whether the connector's documented ``send_email`` schema accepts the attachments we send.
 
-    Cached for a few minutes per connector. A failed tool listing answers "no", so the card says
-    attachments are unavailable instead of guessing a payload shape.
+    Cached for a few minutes per connector. A failed tool listing or a schema that does not match
+    our payload answers "no", so the card says attachments are unavailable instead of guessing a
+    payload shape.
     """
     now = time.monotonic()
     cached = _tool_cache.get(provider)
@@ -130,11 +135,31 @@ async def connector_offers_attachments(provider: str) -> bool:
     except Exception as error:
         logger.warning("connector tool listing failed: %s", type(error).__name__)
     else:
-        schema = next((tool for tool in tools if tool.get("name") == "send_email"), None)
-        properties = ((schema or {}).get("input_schema") or {}).get("properties")
-        offered = isinstance(properties, dict) and "attachments" in properties
+        tool = next((tool for tool in tools if isinstance(tool, dict) and tool.get("name") == "send_email"), None)
+        offered = _send_email_schema_offers_attachments(tool)
     _tool_cache[provider] = (now, offered)
     return offered
+
+
+def _send_email_schema_offers_attachments(tool: Any) -> bool:
+    """Whether the connector's documented ``send_email`` schema accepts the attachments we send.
+
+    Only an ``attachments`` array whose items declare the fields of :func:`connector_attachment`
+    counts; anything else (a bare array, an object, missing fields) is reported as unavailable so
+    the card says so instead of the send guessing a payload shape.
+    """
+    if not isinstance(tool, dict):
+        return False
+    schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else tool.get("inputSchema")
+    properties = (schema or {}).get("properties") if isinstance(schema, dict) else None
+    attachments = properties.get("attachments") if isinstance(properties, dict) else None
+    if not isinstance(attachments, dict) or attachments.get("type") != "array":
+        return False
+    items = attachments.get("items")
+    item_properties = items.get("properties") if isinstance(items, dict) else None
+    if not isinstance(item_properties, dict):
+        return False
+    return {"name", "contentBase64"} <= set(item_properties)
 
 
 async def account_supports_attachments(account: MailAccount) -> bool:
@@ -172,6 +197,44 @@ def _decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
+def _same_name(provider_name: Any, name: str) -> bool:
+    """Compare a provider's attachment name with the sanitized draft entry name."""
+    return sanitize_name(provider_name if isinstance(provider_name, str) else None) == sanitize_name(name)
+
+
+# --- Graph attachment listings ----------------------------------------------
+
+# Bound on the pages of one Graph attachment listing. A listing cut short by the bound raises, so
+# a send never reconciles only part of a draft's attachments.
+MAX_GRAPH_PAGES = 100
+
+
+def graph_next_link_allowed(url: str) -> bool:
+    """A Graph next link must stay on the Graph host over https, without credentials in it."""
+    parsed = httpx.URL(url)
+    base = httpx.URL(providers.GRAPH_API)
+    return (parsed.scheme == "https" and parsed.host == base.host
+            and (parsed.port or 443) == (base.port or 443)
+            and "@" not in urlsplit(url).netloc)
+
+
+async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
+    """Read every page of a Graph attachment listing; a partial or unsafe listing raises."""
+    items: list[dict[str, Any]] = []
+    for _ in range(MAX_GRAPH_PAGES):
+        response = await client.get(url, headers=headers)
+        response.raise_for_status()
+        page = response.json()
+        value = page.get("value") or []
+        items.extend(item for item in value if isinstance(item, dict))
+        url = page.get("@odata.nextLink")
+        if not url:
+            return items
+        if not graph_next_link_allowed(str(url)):
+            raise AttachmentUnavailableError()
+    raise AttachmentUnavailableError()
+
+
 def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
 
@@ -193,7 +256,7 @@ async def _fetch_gmail(account: MailAccount, message: MailMessage, index: int, n
         response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
         response.raise_for_status()
         parts = [part for part in _gmail_parts(response.json().get("payload") or {}) if part.get("filename")]
-        if len(parts) <= index or parts[index].get("filename") != name:
+        if len(parts) <= index or not _same_name(parts[index].get("filename"), name):
             raise AttachmentUnavailableError()
         part = parts[index]
         body = part.get("body") or {}
@@ -205,20 +268,25 @@ async def _fetch_gmail(account: MailAccount, message: MailMessage, index: int, n
             raise AttachmentUnavailableError()
         response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
         response.raise_for_status()
-        data = _decode(response.json().get("data") or "")
-        if len(data) > MAX_FETCH_BYTES:
+        # A missing or empty payload must fail the send, never become an empty file.
+        encoded = response.json().get("data")
+        if not isinstance(encoded, str) or not encoded:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data)
+        data = _decode(encoded)
+        if not data or len(data) > MAX_FETCH_BYTES:
+            raise AttachmentUnavailableError()
+        if isinstance(size, int) and len(data) != size:
+            raise AttachmentUnavailableError()
+        return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
 
 
 async def _fetch_graph(account: MailAccount, message: MailMessage, index: int, name: str, token: str) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
-        response = await client.get(f"/me/messages/{uid}/attachments", headers=headers)
-        response.raise_for_status()
-        items = [item for item in response.json().get("value", []) if item.get("name")]
-        if len(items) <= index or items[index].get("name") != name:
+        # The index counts every listed attachment, named or not; every page must be read.
+        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers)
+        if len(items) <= index or not _same_name(items[index].get("name"), name):
             raise AttachmentUnavailableError()
         item = items[index]
         if isinstance(item.get("size"), int) and item["size"] > MAX_FETCH_BYTES:
@@ -228,14 +296,31 @@ async def _fetch_graph(account: MailAccount, message: MailMessage, index: int, n
             raise AttachmentUnavailableError()
         response = await client.get(f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
         response.raise_for_status()
-        encoded = response.json().get("contentBytes") or ""
+        # A missing or undecodable payload must fail the send, never become an empty file.
+        encoded = response.json().get("contentBytes")
+        if not isinstance(encoded, str) or not encoded:
+            raise AttachmentUnavailableError()
         try:
-            data = base64.b64decode(encoded)
+            data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise AttachmentUnavailableError() from None
-        if len(data) > MAX_FETCH_BYTES:
+        if not data or len(data) > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE), data=data)
+        if isinstance(item.get("size"), int) and len(data) != item["size"]:
+            raise AttachmentUnavailableError()
+        return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
+
+
+_RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
+
+
+def _rfc822_size(data: Any) -> int | None:
+    for item in data:
+        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
+            match = _RFC822_SIZE.search(item[0])
+            if match:
+                return int(match.group(1))
+    return None
 
 
 def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: int, name: str, host: str, port: int, password: str) -> ResolvedAttachment:
@@ -252,9 +337,15 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         uid = _message_uid(connection, message)
         if not uid.isdigit():
             raise AttachmentUnavailableError()
-        data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{MAX_FETCH_BYTES}>)"))
+        # Size first: a message beyond the fetch bound is refused whole, and the full body is then
+        # verified against that size, so a truncated read can never become a partial file.
+        sized = _ok(connection.uid("FETCH", uid, "(RFC822.SIZE)"))
+        size = _rfc822_size(sized)
+        if size is None or size > MAX_FETCH_BYTES:
+            raise AttachmentUnavailableError()
+        data = _ok(connection.uid("FETCH", uid, "(BODY.PEEK[])"))
         raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
-        if raw is None:
+        if raw is None or len(raw) < size:
             raise AttachmentUnavailableError()
     finally:
         try:
@@ -262,8 +353,10 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         except (imaplib.IMAP4.error, OSError):
             pass
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
-    parts = [part for part in parsed.walk() if part.get_filename()]
-    if len(parts) <= index or parts[index].get_filename() != name:
+    # The sync counts a part as an attachment with or without a file name; retrieval must use the
+    # same rule, or unnamed attachments would shift every later index.
+    parts = [part for part in parsed.walk() if part.get_filename() or part.get_content_disposition() == "attachment"]
+    if len(parts) <= index or not _same_name(parts[index].get_filename(), name):
         raise AttachmentUnavailableError()
     payload = parts[index].get_payload(decode=True)
     if not isinstance(payload, bytes) or not payload or len(payload) > MAX_FETCH_BYTES:

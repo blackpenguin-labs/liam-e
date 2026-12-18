@@ -47,12 +47,29 @@ class FakeStore:
         async def sweep_uploads():
             return 0
 
+        async def add_upload_in_session(session, *, proposal_id, name, content_type, content):
+            return await add_upload(proposal_id=proposal_id, name=name, content_type=content_type, content=content)
+
+        async def total_upload_bytes_in_session(session, proposal_id):
+            return await total_upload_bytes(proposal_id)
+
+        async def delete_uploads_in_session(session, proposal_id):
+            await delete_uploads(proposal_id)
+
+        async def delete_uploads_many_in_session(session, proposal_ids):
+            for proposal_id in proposal_ids:
+                await delete_uploads(proposal_id)
+
         monkeypatch.setattr(mail_draft_attachment, "add", add_upload)
         monkeypatch.setattr(mail_draft_attachment, "get", get_upload)
         monkeypatch.setattr(mail_draft_attachment, "list_for_proposal", list_uploads)
         monkeypatch.setattr(mail_draft_attachment, "total_bytes_for_proposal", total_upload_bytes)
         monkeypatch.setattr(mail_draft_attachment, "delete_for_proposal", delete_uploads)
         monkeypatch.setattr(mail_draft_attachment, "sweep_expired", sweep_uploads)
+        monkeypatch.setattr(mail_draft_attachment, "add_in_session", add_upload_in_session)
+        monkeypatch.setattr(mail_draft_attachment, "total_bytes_for_proposal_in_session", total_upload_bytes_in_session)
+        monkeypatch.setattr(mail_draft_attachment, "delete_for_proposal_in_session", delete_uploads_in_session)
+        monkeypatch.setattr(mail_draft_attachment, "delete_for_proposals_in_session", delete_uploads_many_in_session)
 
         async def add_intent(row, *, now, keep):
             live = sorted((item for item in self.oauth_intents.values() if item.expires_at > now), key=lambda item: item.expires_at)

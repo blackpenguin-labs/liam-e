@@ -39,8 +39,8 @@ def original(**fields):
     return message
 
 
-def resolved(name="Abrechnung_2025.pdf", content_type="application/pdf", data=PDF):
-    return attachments.ResolvedAttachment(name=name, content_type=content_type, data=data)
+def resolved(name="Abrechnung_2025.pdf", content_type="application/pdf", data=PDF, attachment_id=None):
+    return attachments.ResolvedAttachment(name=name, content_type=content_type, data=data, attachment_id=attachment_id)
 
 
 def parts_of(raw: bytes):
@@ -138,10 +138,11 @@ async def test_graph_forward_keeps_selected_and_drops_deselected(monkeypatch):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
-    # Only the PDF stays selected; the PNG is deselected, an upload is added.
+    # Only the PDF stays selected (matched by its stable attachment id, not its name); the PNG is
+    # deselected, an upload is added.
     await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
                             forward_of=original(), credentials={},
-                            attachments=[resolved(), resolved(name="Notiz.txt", content_type="text/plain", data=b"hallo")])
+                            attachments=[resolved(attachment_id="at-1"), resolved(name="Notiz.txt", content_type="text/plain", data=b"hallo")])
     paths = [(r.method, r.url.path) for r in requests]
     assert ("POST", "/me/messages/provider-id/createForward") in paths
     assert ("DELETE", "/me/messages/draft-id/attachments/at-2") in paths
@@ -150,6 +151,104 @@ async def test_graph_forward_keeps_selected_and_drops_deselected(monkeypatch):
     assert [item["name"] for item in posts] == ["Notiz.txt"]
     assert posts[0]["contentBytes"] == base64.b64encode(b"hallo").decode()
     assert paths[-1] == ("POST", "/me/messages/draft-id/send")
+
+
+@pytest.mark.anyio
+async def test_graph_forward_with_everything_deselected_still_cleans_the_draft(monkeypatch):
+    """Deselecting every attachment must not skip the Graph draft cleanup."""
+    requests = []
+    state = {"existing": [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, {"id": "at-2", "name": "Foto.png"}]}
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST" and request.url.path.endswith("/createForward"):
+            return httpx.Response(200, json={"id": "draft-id"})
+        if request.method == "GET" and request.url.path == "/me/messages/draft-id/attachments":
+            return httpx.Response(200, json={"value": state["existing"]})
+        if request.method == "DELETE":
+            state["existing"] = [item for item in state["existing"] if not request.url.path.endswith(item["id"])]
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
+                            forward_of=original(), credentials={}, attachments=[])
+    paths = [(r.method, r.url.path) for r in requests]
+    assert ("DELETE", "/me/messages/draft-id/attachments/at-1") in paths
+    assert ("DELETE", "/me/messages/draft-id/attachments/at-2") in paths
+    assert not [r for r in requests if r.method == "POST" and r.url.path == "/me/messages/draft-id/attachments"]
+    assert paths[-1] == ("POST", "/me/messages/draft-id/send")
+
+
+@pytest.mark.anyio
+async def test_graph_forward_reads_every_attachment_page_before_sending(monkeypatch):
+    """A deselected attachment on a later page must still be deleted."""
+    requests = []
+    def handle(request):
+        requests.append(request)
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/createForward"):
+            return httpx.Response(200, json={"id": "draft-id"})
+        if request.method == "GET" and path.endswith("/me/messages/draft-id/attachments") and not request.url.params.get("$skiptoken"):
+            return httpx.Response(200, json={"value": [{"id": "at-1", "name": "Abrechnung_2025.pdf"}],
+                                            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/draft-id/attachments?$skiptoken=2"})
+        if request.method == "GET" and path.endswith("/me/messages/draft-id/attachments"):
+            return httpx.Response(200, json={"value": [{"id": "at-9", "name": "Foto.png"}]})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
+                            forward_of=original(), credentials={}, attachments=[resolved(attachment_id="at-1")])
+    deletes = [r.url.path for r in requests if r.method == "DELETE"]
+    assert deletes == ["/me/messages/draft-id/attachments/at-9"]
+    assert requests[-1].method == "POST" and requests[-1].url.path == "/me/messages/draft-id/send"
+
+
+@pytest.mark.anyio
+async def test_graph_forward_matches_duplicate_names_by_id(monkeypatch):
+    requests = []
+    state = {"existing": [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, {"id": "at-1-copy", "name": "Abrechnung_2025.pdf"}]}
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST" and request.url.path.endswith("/createForward"):
+            return httpx.Response(200, json={"id": "draft-id"})
+        if request.method == "GET" and request.url.path == "/me/messages/draft-id/attachments":
+            return httpx.Response(200, json={"value": state["existing"]})
+        if request.method == "DELETE":
+            state["existing"] = [item for item in state["existing"] if not request.url.path.endswith(item["id"])]
+            return httpx.Response(200, json={})
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
+                            forward_of=original(), credentials={}, attachments=[resolved(attachment_id="at-1")])
+    deletes = [r.url.path for r in requests if r.method == "DELETE"]
+    assert deletes == ["/me/messages/draft-id/attachments/at-1-copy"]
+    assert not [r for r in requests if r.method == "POST" and r.url.path == "/me/messages/draft-id/attachments"]
+
+
+@pytest.mark.anyio
+async def test_graph_forward_refuses_an_unsafe_next_link_before_sending(monkeypatch):
+    requests = []
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST" and request.url.path.endswith("/createForward"):
+            return httpx.Response(200, json={"id": "draft-id"})
+        if request.method == "GET" and request.url.path == "/me/messages/draft-id/attachments":
+            return httpx.Response(200, json={"value": [{"id": "at-1", "name": "Abrechnung_2025.pdf"}],
+                                            "@odata.nextLink": "https://evil.example.org/attachments"})
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
+                                forward_of=original(), credentials={}, attachments=[resolved(attachment_id="at-1")])
+    assert not [r for r in requests if r.method == "POST" and r.url.path.endswith("/send")]
 
 
 # --- connector payload -------------------------------------------------------
@@ -180,13 +279,47 @@ async def test_connector_send_without_offer_refuses_before_dispatch(monkeypatch)
 @pytest.mark.anyio
 async def test_connector_capability_reads_the_send_email_schema(monkeypatch):
     async def list_tools(provider):
-        return [{"name": "send_email", "input_schema": {"properties": {"to": {}, "attachments": {}}}}]
+        return [{"name": "send_email", "input_schema": {"properties": {"to": {}, "attachments": {
+            "type": "array", "items": {"type": "object", "properties": {"name": {}, "contentType": {}, "contentBase64": {}}}}}}}]
     monkeypatch.setattr(connectors, "list_tools", list_tools)
     attachments._tool_cache.clear()
     assert await attachments.connector_offers_attachments("gmail") is True
     async def no_attachments(provider):
         return [{"name": "send_email", "input_schema": {"properties": {"to": {}}}}]
     monkeypatch.setattr(connectors, "list_tools", no_attachments)
+    attachments._tool_cache.clear()
+    assert await attachments.connector_offers_attachments("gmail") is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("schema, expected", [
+    # a bare array without item fields is not a documented shape we can fill
+    ({"properties": {"attachments": {"type": "array"}}}, False),
+    # not an array at all
+    ({"properties": {"attachments": {"type": "object"}}}, False),
+    # items without the fields the send payload carries
+    ({"properties": {"attachments": {"type": "array", "items": {"properties": {"name": {}}}}}}, False),
+    # a matching array of file objects is accepted
+    ({"properties": {"attachments": {"type": "array", "items": {"properties": {"name": {}, "contentType": {}, "contentBase64": {}}}}}}, True),
+])
+async def test_connector_capability_only_counts_a_matching_documented_shape(monkeypatch, schema, expected):
+    async def list_tools(provider):
+        return [{"name": "send_email", "input_schema": schema}]
+    monkeypatch.setattr(connectors, "list_tools", list_tools)
+    attachments._tool_cache.clear()
+    assert await attachments.connector_offers_attachments("gmail") is expected
+
+
+@pytest.mark.anyio
+async def test_connector_capability_without_send_email_or_on_listing_failure(monkeypatch):
+    async def other_tools(provider):
+        return [{"name": "read_mail", "input_schema": {"properties": {"attachments": {"type": "array", "items": {"properties": {"name": {}, "contentBase64": {}}}}}}}]
+    monkeypatch.setattr(connectors, "list_tools", other_tools)
+    attachments._tool_cache.clear()
+    assert await attachments.connector_offers_attachments("gmail") is False
+    async def failing(provider):
+        raise RuntimeError("no connector")
+    monkeypatch.setattr(connectors, "list_tools", failing)
     attachments._tool_cache.clear()
     assert await attachments.connector_offers_attachments("gmail") is False
 
@@ -229,6 +362,34 @@ async def test_fetch_original_from_gmail_missing_part_fails(monkeypatch):
         await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), original(), index=5, name="Foto.png")
 
 
+@pytest.mark.anyio
+async def test_fetch_original_from_gmail_without_data_fails_instead_of_an_empty_file(monkeypatch):
+    def handle(request):
+        if request.url.path == "/messages/provider-id/attachments/att-1":
+            return httpx.Response(200, json={"size": len(PDF)})
+        return httpx.Response(200, json=GMAIL_FULL)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_gmail_with_short_data_fails(monkeypatch):
+    def handle(request):
+        if request.url.path == "/messages/provider-id/attachments/att-1":
+            return httpx.Response(200, json={"size": len(PDF), "data": base64.urlsafe_b64encode(PDF[:5]).decode().rstrip("=")})
+        return httpx.Response(200, json=GMAIL_FULL)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
+
+
 GRAPH_LIST = {"value": [{"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "application/pdf", "size": len(PDF)},
                         {"id": "at-2", "name": "Foto.png", "contentType": "image/png", "size": len(PNG)}]}
 
@@ -247,12 +408,108 @@ async def test_fetch_original_from_graph(monkeypatch):
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
     found = await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
-    assert (found.name, found.content_type, found.data) == ("Abrechnung_2025.pdf", "application/pdf", PDF)
+    assert (found.name, found.content_type, found.data, found.attachment_id) == ("Abrechnung_2025.pdf", "application/pdf", PDF, "at-1")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_counts_unnamed_attachments(monkeypatch):
+    """The index lists unnamed attachments too; the fetch must not skip them and shift indices."""
+    listing = {"value": [{"id": "at-0", "name": "", "contentType": "application/octet-stream", "size": 3},
+                         {"id": "at-2", "name": "Foto.png", "contentType": "image/png", "size": len(PNG)}]}
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=listing)
+        if request.url.path == "/me/messages/provider-id/attachments/at-2":
+            return httpx.Response(200, json={"id": "at-2", "name": "Foto.png", "contentType": "image/png",
+                                             "contentBytes": base64.b64encode(PNG).decode()})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    message = original(attachments_json=json.dumps([
+        {"name": "", "size": 3, "content_type": "application/octet-stream"},
+        {"name": "Foto.png", "size": len(PNG), "content_type": "image/png"},
+    ]))
+    found = await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), message, index=1, name="Foto.png")
+    assert (found.name, found.data) == ("Foto.png", PNG)
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_reads_all_pages(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith("/me/messages/provider-id/attachments") and not request.url.params.get("$skiptoken"):
+            return httpx.Response(200, json={"value": [{"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "application/pdf", "size": len(PDF)}],
+                                            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/provider-id/attachments?$skiptoken=2"})
+        if request.url.path.endswith("/me/messages/provider-id/attachments"):
+            return httpx.Response(200, json={"value": [{"id": "at-2", "name": "Foto.png", "contentType": "image/png", "size": len(PNG)}]})
+        if request.url.path == "/me/messages/provider-id/attachments/at-2":
+            return httpx.Response(200, json={"id": "at-2", "name": "Foto.png", "contentType": "image/png",
+                                             "contentBytes": base64.b64encode(PNG).decode()})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    found = await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=1, name="Foto.png")
+    assert (found.name, found.data, found.attachment_id) == ("Foto.png", PNG, "at-2")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_without_content_bytes_fails(monkeypatch):
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=GRAPH_LIST)
+        if request.url.path == "/me/messages/provider-id/attachments/at-1":
+            return httpx.Response(200, json={"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "application/pdf"})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_with_corrupt_content_fails(monkeypatch):
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=GRAPH_LIST)
+        if request.url.path == "/me/messages/provider-id/attachments/at-1":
+            return httpx.Response(200, json={"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "application/pdf",
+                                             "contentBytes": "!!!not-base64!!!"})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_with_short_content_fails(monkeypatch):
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=GRAPH_LIST)
+        if request.url.path == "/me/messages/provider-id/attachments/at-1":
+            return httpx.Response(200, json={"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "application/pdf",
+                                             "contentBytes": base64.b64encode(PDF[:4]).decode()})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
 
 
 class FakeAttachmentIMAP:
-    def __init__(self, raw: bytes):
+    def __init__(self, raw: bytes, *, declared_size: int | None = None, truncate_to: int | None = None):
         self.raw = raw
+        self.declared_size = declared_size if declared_size is not None else len(raw)
+        self.truncate_to = truncate_to
         self.commands = []
 
     def login(self, *args):
@@ -269,33 +526,80 @@ class FakeAttachmentIMAP:
 
     def uid(self, command, *args):
         self.commands.append(command.lower())
-        return "OK", [(f"42 (UID 42 BODY[] {{{len(self.raw)}}}".encode(), self.raw), b")"]
+        if any("RFC822.SIZE" in str(arg) for arg in args):
+            return "OK", [(f"42 (UID 42 RFC822.SIZE {self.declared_size})".encode(), b")")]
+        payload = self.raw if self.truncate_to is None else self.raw[: self.truncate_to]
+        return "OK", [(f"42 (UID 42 BODY[] {{{len(payload)}}}".encode(), payload), b")"]
 
     def logout(self):
         return "BYE", []
 
 
-def _imap_raw() -> bytes:
+def _imap_raw(*, unnamed_first: bool = False) -> bytes:
     from email.message import EmailMessage
     message = EmailMessage()
     message["Subject"] = "Original"
     message["From"] = "info@hv-kurz.example"
     message["To"] = "mira@example.org"
     message.set_content("Hallo")
+    if unnamed_first:
+        # An attachment part without a file name: the sync counts it, so it holds index 0.
+        message.make_mixed()
+        part = EmailMessage()
+        part.set_content(b"raw-bytes", maintype="application", subtype="octet-stream", disposition="attachment")
+        message.attach(part)
     message.add_attachment(PDF, maintype="application", subtype="pdf", filename="Abrechnung_2025.pdf")
     message.add_attachment(PNG, maintype="image", subtype="png", filename="Foto.png")
     return message.as_bytes()
 
 
-@pytest.mark.anyio
-async def test_fetch_original_from_imap(monkeypatch):
-    monkeypatch.setattr(transport, "open_imap", Mock(return_value=FakeAttachmentIMAP(_imap_raw())))
+def _imap_patches(monkeypatch, connection):
+    monkeypatch.setattr(transport, "open_imap", Mock(return_value=connection))
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "imap.example.org", "imap_port": 993}))
     monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="password"))
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap(monkeypatch):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_raw()))
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
     found = await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=1, name="Foto.png")
     assert (found.name, found.content_type, found.data) == ("Foto.png", "image/png", PNG)
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_counts_unnamed_parts(monkeypatch):
+    """A part with disposition attachment but no file name occupies an index, like in the sync."""
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_raw(unnamed_first=True)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None, attachments_json=json.dumps([
+        {"name": "", "size": 9, "content_type": "application/octet-stream"},
+        {"name": "Abrechnung_2025.pdf", "size": len(PDF), "content_type": "application/pdf"},
+        {"name": "Foto.png", "size": len(PNG), "content_type": "image/png"},
+    ]))
+    found = await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=2, name="Foto.png")
+    assert (found.name, found.data) == ("Foto.png", PNG)
+    unnamed = await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="attachment")
+    assert (unnamed.name, unnamed.data) == ("attachment", b"raw-bytes")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_never_returns_a_partial_file(monkeypatch):
+    """A raw body shorter than the declared size fails instead of decoding a truncated part."""
+    raw = _imap_raw()
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(raw, truncate_to=len(raw) - 10))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_refuses_an_oversized_message(monkeypatch):
+    raw = _imap_raw()
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(raw, declared_size=attachments.MAX_FETCH_BYTES + 1))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
 
 
 @pytest.mark.anyio
@@ -352,6 +656,9 @@ async def store(fake_store, monkeypatch):
         for row in rows.values():
             if row.conversation_id == conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+                # Mirrors the accessor: a cancelled card releases its uploads in the same transaction.
+                for key in [key for key, upload in fake_store.draft_attachments.items() if upload.proposal_id == row.id]:
+                    del fake_store.draft_attachments[key]
 
     async def update(id, **kwargs):
         for key, value in kwargs.items():
@@ -477,18 +784,40 @@ def client(store, fake_store, monkeypatch):
     return TestClient(app)
 
 
-def pending_card(store, fake_store, monkeypatch, supported=True):
-    async def create(**kwargs):
-        row = ChatMessage(**kwargs)
-        return row
+class _FakeTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+
+class _FakeSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    def begin(self):
+        return _FakeTransaction()
+
+
+def pending_card(store, fake_store, monkeypatch, supported=True, claimable=True):
+    """A pending send card whose upload route runs through ``proposals.add_uploads``' transaction."""
     card = ChatMessage(conversation_id="chat", role="proposal", content="", proposal_status="pending",
                        proposal_json=forward_draft(store, attachments_supported=supported).model_dump_json(context={"storage": True}))
-    monkeypatch.setattr(proposals.message_access, "get_message", AsyncMock(return_value=card))
-    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses=None):
+    async def pending_in_session(session, proposal_id):
+        return card if card.proposal_status == "pending" else None
+    async def set_proposal_in_session(session, id, *, proposal_json, proposal_status, expected_statuses=None):
+        if not claimable or (expected_statuses is not None and card.proposal_status not in expected_statuses):
+            return None
         card.proposal_json = proposal_json
         card.proposal_status = proposal_status
         return card
-    monkeypatch.setattr(proposals.message_access, "set_proposal", set_proposal)
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: _FakeSession())
+    monkeypatch.setattr(proposals.message_access, "pending_send_card_in_session", pending_in_session)
+    monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", set_proposal_in_session)
     return card
 
 
@@ -524,9 +853,90 @@ def test_upload_on_an_account_without_attachment_support_is_refused(client, stor
     assert response.status_code == 409 and response.json()["detail"]["code"] == "attachment_unsupported"
 
 
+@pytest.mark.anyio
+async def test_upload_on_a_cancelled_card_is_refused(client, store, fake_store, monkeypatch):
+    card = pending_card(store, fake_store, monkeypatch)
+    card.proposal_status = "cancelled"
+    response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("a.txt", b"1", "text/plain"))])
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "proposal_not_pending"
+    assert not fake_store.draft_attachments
+
+
 def test_upload_on_a_non_send_card_is_refused(client, store, fake_store, monkeypatch):
     card = ChatMessage(conversation_id="chat", role="proposal", content="", proposal_status="pending",
                        proposal_json=proposals.Proposal(kind="archive", reason="", items=[proposals.ProposalItem(id="1", kind="mail", title="M", subtitle="")]).model_dump_json())
-    monkeypatch.setattr(proposals.message_access, "get_message", AsyncMock(return_value=card))
+    async def pending_in_session(session, proposal_id):
+        return card
+    async def set_proposal_in_session(session, id, *, proposal_json, proposal_status, expected_statuses=None):
+        return card
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: _FakeSession())
+    monkeypatch.setattr(proposals.message_access, "pending_send_card_in_session", pending_in_session)
+    monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", set_proposal_in_session)
     response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("a.txt", b"1", "text/plain"))])
     assert response.status_code == 409 and response.json()["detail"]["code"] == "proposal_not_pending"
+    assert not fake_store.draft_attachments
+
+
+@pytest.mark.anyio
+async def test_upload_over_the_cumulative_limit_is_refused_and_stores_nothing(client, store, fake_store, monkeypatch):
+    from db.accessors import mail_draft_attachment as draft_attachment
+    monkeypatch.setattr(attachments.mail_env, "mail_attachment_max_total_bytes", 8)
+    card = pending_card(store, fake_store, monkeypatch)
+    await draft_attachment.add(proposal_id=card.id, name="Alt.txt", content_type="text/plain", content=b"1234567")
+    before = dict(fake_store.draft_attachments)
+    response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("neu.txt", b"12", "text/plain"))])
+    assert response.status_code == 413 and response.json()["detail"]["code"] == "attachment_too_large"
+    assert fake_store.draft_attachments == before
+
+
+@pytest.mark.anyio
+async def test_upload_count_limit_counts_the_cards_existing_uploads(client, store, fake_store, monkeypatch):
+    monkeypatch.setattr(attachments.mail_env, "mail_attachment_max_count", 1)
+    uploaded = proposals.DraftAttachment(id="upload-old", name="Alt.txt", size=3, content_type="text/plain", source="uploaded", selected=True, upload_id="old")
+    card = pending_card(store, fake_store, monkeypatch)
+    card.proposal_json = forward_draft(store, attachments=[uploaded]).model_dump_json(context={"storage": True})
+    response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("neu.txt", b"1", "text/plain"))])
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "attachment_limit"
+    assert not fake_store.draft_attachments
+
+
+@pytest.mark.anyio
+async def test_upload_on_a_concurrently_claimed_card_is_refused_and_stores_nothing(client, store, fake_store, monkeypatch):
+    from db.accessors import mail_draft_attachment as draft_attachment
+    added = []
+    inner_add = draft_attachment.add_in_session
+    async def tracking_add(session, **kwargs):
+        row = await inner_add(session, **kwargs)
+        added.append(row.id)
+        return row
+    monkeypatch.setattr(draft_attachment, "add_in_session", tracking_add)
+
+    class RollbackTransaction:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, *args):
+            if exc_type is not None:
+                for key in added:
+                    fake_store.draft_attachments.pop(key, None)
+            return False
+
+    class RollbackSession(_FakeSession):
+        def begin(self):
+            return RollbackTransaction()
+
+    card = pending_card(store, fake_store, monkeypatch, claimable=False)
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: RollbackSession())
+    response = client.post(f"/proposals/{card.id}/attachments", files=[("files", ("neu.txt", b"1", "text/plain"))])
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "proposal_not_pending"
+    assert not fake_store.draft_attachments
+
+
+@pytest.mark.anyio
+async def test_replacement_proposal_releases_the_old_cards_uploads(store, fake_store, original_message, monkeypatch):
+    from db.accessors import mail_draft_attachment as draft_attachment
+    card = await proposals.create_proposal("chat", forward_draft(store, attachments=[]))
+    await draft_attachment.add(proposal_id=card.id, name="Notiz.txt", content_type="text/plain", content=b"hallo")
+    assert fake_store.draft_attachments
+    await proposals.create_proposal("chat", forward_draft(store, attachments=[]))
+    assert fake_store.draft_attachments == {}

@@ -118,8 +118,6 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
         # Graph reply drafts copy the original's recipients; only the confirmed ones may remain.
         "bccRecipients": [],
     }
-    if attachments:
-        payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
         original = reply_to or forward_of
@@ -130,26 +128,31 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
             draft_id = quote(response.json()["id"], safe="")
             response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
             response.raise_for_status()
-            # A forward draft already carries the original's files: drop the deselected ones and
-            # add the confirmed browser uploads, so exactly the selected set is sent.
-            if attachments:
-                response = await client.get(f"/me/messages/{draft_id}/attachments", headers=headers)
+            # A forward draft already carries the original's files, even when every one of them was
+            # deselected: reconcile every page of the draft's attachments against the confirmed set,
+            # matched by the provider's stable attachment ID (names can repeat), so exactly the
+            # selected files remain before the send.
+            existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
+            wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
+            kept: set[str] = set()
+            for item in existing:
+                item_id = item.get("id")
+                if not item_id:
+                    continue
+                if str(item_id) in wanted_ids:
+                    kept.add(str(item_id))
+                else:
+                    response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item_id), safe='')}", headers=headers)
+                    response.raise_for_status()
+            for attachment in attachments:
+                if attachment.attachment_id and attachment.attachment_id in kept:
+                    continue
+                response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
                 response.raise_for_status()
-                existing = response.json().get("value", [])
-                wanted = {attachment.name for attachment in attachments}
-                present = set()
-                for item in existing:
-                    if item.get("name") in wanted:
-                        present.add(item.get("name"))
-                    elif item.get("id"):
-                        response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item['id']), safe='')}", headers=headers)
-                        response.raise_for_status()
-                for attachment in attachments:
-                    if attachment.name not in present:
-                        response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
-                        response.raise_for_status()
             response = await client.post(f"/me/messages/{draft_id}/send", headers=headers)
         else:
+            if attachments:
+                payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
             response = await client.post("/me/sendMail", json={"message": payload}, headers=headers)
         response.raise_for_status()
         return {"status": "sent", "via": "graph"}

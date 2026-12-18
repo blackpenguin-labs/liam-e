@@ -221,23 +221,59 @@ async def _get_proposal(proposal_id: str) -> ChatMessage:
     return message
 
 
-async def get_pending_send_card(proposal_id: str) -> ChatMessage:
-    """The pending send proposal behind a card, for browser uploads onto that card."""
-    message = await _get_proposal(proposal_id)
-    proposal = proposal_view(message)
-    if proposal is None or proposal.kind != "send" or proposal.draft is None or message.proposal_status != "pending":
-        raise ProposalStateError
-    return message
+class UploadRefused(Exception):
+    """A browser upload was refused before anything was stored."""
+
+    def __init__(self, status: int, code: str, message: str):
+        self.status = status
+        self.code = code
+        self.message = message
+        super().__init__(code)
 
 
-async def update_send_card(message: ChatMessage, proposal: Proposal) -> ChatMessage:
-    """Persist an edited pending send card; a concurrently claimed card keeps its stored state."""
-    updated = await message_access.set_proposal(
-        message.id, proposal_json=proposal.model_dump_json(context={"storage": True}),
-        proposal_status="pending", expected_statuses=("pending",))
-    if updated is None:
-        raise ProposalStateError
-    return updated
+async def add_uploads(proposal_id: str, files: Sequence[tuple[str, str, bytes]]) -> ChatMessage:
+    """Store browser files on a pending send card atomically.
+
+    ``files`` are ``(name, content_type, content)`` triples the caller already read. The limit
+    checks, the upload inserts and the card update run in one transaction on the locked card row, so
+    a refusal leaves no row, a concurrent confirm keeps its stored card, and two uploads cannot
+    both pass the same cumulative limit.
+    """
+    max_bytes, max_count, max_total = attachments_module.limits()
+    async with get_session_maker()() as session:
+        async with session.begin():
+            card = await message_access.pending_send_card_in_session(session, proposal_id)
+            if card is None:
+                raise ProposalStateError
+            proposal = proposal_view(card)
+            if proposal is None or proposal.kind != "send" or proposal.draft is None:
+                raise ProposalStateError
+            draft = proposal.draft
+            if not draft.attachments_supported:
+                raise UploadRefused(409, "attachment_unsupported", "Für dieses Konto sind keine Anhänge verfügbar.")
+            existing = [attachment for attachment in draft.attachments if attachment.source == "uploaded"]
+            if len(existing) + len(files) > max_count:
+                raise UploadRefused(422, "attachment_limit", "Zu viele Dateien an dieser Karte.")
+            stored_bytes = await draft_attachment_access.total_bytes_for_proposal_in_session(session, proposal_id)
+            for name, content_type, content in files:
+                if not content:
+                    raise UploadRefused(422, "attachment_invalid", "Die Datei ist leer.")
+                if len(content) > max_bytes:
+                    raise UploadRefused(413, "attachment_too_large", "Die Datei ist zu groß.")
+                if stored_bytes + len(content) > max_total:
+                    raise UploadRefused(413, "attachment_too_large", "Die Anhänge dieser Karte sind zusammen zu groß.")
+                stored_bytes += len(content)
+                row = await draft_attachment_access.add_in_session(
+                    session, proposal_id=proposal_id, name=name, content_type=content_type, content=content)
+                draft.attachments.append(DraftAttachment(
+                    id=f"upload-{row.id}", name=name, size=row.size, content_type=content_type,
+                    source="uploaded", selected=True, upload_id=row.id))
+            updated = await message_access.set_proposal_in_session(
+                session, card.id, proposal_json=proposal.model_dump_json(context={"storage": True}),
+                proposal_status="pending", expected_statuses=("pending",))
+            if updated is None:
+                raise ProposalStateError
+            return updated
 
 
 async def cancel(proposal_id: str) -> ChatMessage:
