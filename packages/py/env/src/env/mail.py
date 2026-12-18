@@ -49,5 +49,12 @@ class Env(BaseEnv):
     mail_chat_model: str = "mistral-medium-latest"
     mail_chat_max_tool_rounds: int = 8
 
+    # Attachments on a confirmed send card: one browser upload per file is bounded by these
+    # limits and lives only until the card is confirmed or cancelled. The per-file cap stays
+    # below Gmail's raw-message limit so a confirmed card can still be dispatched there.
+    mail_attachment_max_bytes: int = 10 * 1024 * 1024
+    mail_attachment_max_count: int = 10
+    mail_attachment_max_total_bytes: int = 20 * 1024 * 1024
+
 
 env = Env()

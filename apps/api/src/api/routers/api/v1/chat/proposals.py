@@ -1,17 +1,39 @@
-"""Explicit confirmation and cancellation of proposed mail actions."""
+"""Explicit confirmation and cancellation of proposed mail actions, plus card file uploads."""
 
-from fastapi import APIRouter
+import asyncio
+import logging
+
+from db.accessors import mail_draft_attachment as draft_attachment_access
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict
-from api.preferences.candidates import PreferenceDecision
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
 from api.errors import refuse
-from api.mail import proposals
+from api.mail import attachments as attachments_module, proposals
+from api.mail.chat_schemas import ChatMessageOut, to_message_out
+from api.preferences.candidates import PreferenceDecision
+from api.errors import quiet_validation_route
 from api.tasks.proposals import TaskCreateCommand
 from api.skills.types import SkillEdit
-from api.errors import quiet_validation_route
-from api.mail.chat_schemas import ChatMessageOut, to_message_out
 
+logger = logging.getLogger(__name__)
 router = APIRouter(route_class=quiet_validation_route('proposal_invalid', 'Prüfe die Angaben des Vorschlags.'))
+
+_UPLOAD_OVERHEAD = 64 * 1024
+_UPLOAD_TIMEOUT = 30
+
+ATTACHMENT_UPLOAD_REQUEST_BODY = {
+    "required": True,
+    "content": {"multipart/form-data": {"schema": {
+        "type": "object",
+        "required": ["files"],
+        "properties": {
+            "files": {"type": "array", "items": {"type": "string", "format": "binary"}, "maxItems": 10},
+        },
+    }}},
+}
 
 
 class ProposalConfirmIn(BaseModel):
@@ -21,6 +43,7 @@ class ProposalConfirmIn(BaseModel):
     body: str | None = None
     task_edit: TaskCreateCommand | None = None
     skill_edit: SkillEdit | None = None
+    attachment_ids: list[str] = []
 
 
 def _refuse(error: Exception):
@@ -40,9 +63,74 @@ def _refuse(error: Exception):
 async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
     try:
         return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
-                                                      preference_decision=body.preference_decision, skill_edit=body.skill_edit))
+                                                      preference_decision=body.preference_decision, skill_edit=body.skill_edit,
+                                                      attachment_ids=body.attachment_ids))
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
+
+
+@router.post("/{proposal_id}/attachments", operation_id="chat_proposal_attachment_upload",
+             description="Lädt Dateien für eine offene Sendekarte hoch; sie leben bis zur Bestätigung oder dem Abbrechen der Karte.",
+             openapi_extra={"requestBody": ATTACHMENT_UPLOAD_REQUEST_BODY})
+async def upload_attachments(proposal_id: str, request: Request) -> ChatMessageOut:
+    """Store one or more browser files on a pending send card, bounded in size and count.
+
+    The files are read first; the limit checks, the upload inserts and the card update then run in
+    one transaction (``proposals.add_uploads``), so a refused or concurrently claimed upload stores
+    nothing and keeps the card as it was.
+    """
+    max_bytes, max_count, max_total = attachments_module.limits()
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise refuse(422, "attachment_invalid", "Erwarte eine Datei.")
+    try:
+        async with asyncio.timeout(_UPLOAD_TIMEOUT):
+            form = await MultiPartParser(
+                request.headers, _bounded_body(request, max_total + _UPLOAD_OVERHEAD),
+                max_files=32, max_fields=0, max_part_size=256,
+            ).parse()
+    except TimeoutError:
+        raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.") from None
+    except (MultiPartException, ClientDisconnect, ValueError):
+        raise refuse(422, "attachment_invalid", "Die Datei ließ sich nicht lesen.") from None
+    try:
+        files = [item for item in form.multi_items() if item[0] == "files"]
+        if not files or any(not isinstance(item[1], UploadFile) for item in files):
+            raise refuse(422, "attachment_invalid", "Erwarte eine Datei.")
+        if len(files) > max_count:
+            raise refuse(422, "attachment_limit", "Zu viele Dateien an dieser Karte.")
+        # Read and validate every file before the transaction, so a refusal stores nothing.
+        pending = []
+        for _, upload in files:
+            if not upload.size:
+                raise refuse(422, "attachment_invalid", "Die Datei ist leer.")
+            if upload.size > max_bytes:
+                raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.")
+            content = await upload.read()
+            if len(content) > max_bytes:
+                raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.")
+            if not content:
+                raise refuse(422, "attachment_invalid", "Die Datei ist leer.")
+            name = attachments_module.sanitize_name(upload.filename)
+            pending.append((name, attachments_module.guess_content_type(name, upload.content_type), content))
+    finally:
+        await form.close()
+    try:
+        updated = await proposals.add_uploads(proposal_id, pending)
+    except proposals.UploadRefused as error:
+        raise refuse(error.status, error.code, error.message) from None
+    except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:
+        _refuse(error)
+    await draft_attachment_access.sweep_expired()
+    return to_message_out(updated)
+
+
+async def _bounded_body(request: Request, limit: int):
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > limit:
+            raise refuse(413, "attachment_too_large", "Die Datei ist zu groß.")
+        yield chunk
 
 
 @router.post("/{proposal_id}/check", operation_id="chat_proposal_check")

@@ -159,7 +159,7 @@ async def test_graph_reply_uses_create_reply_then_send(monkeypatch, mode, operat
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
     await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], cc=["lea@example.org"], subject="Hallo", body="Antwort", reply_to=original() if mode != "forward" else None, forward_of=original() if mode == "forward" else None, reply_all=mode == "reply_all", credentials={})
-    assert [(r.method, r.url.path) for r in requests] == [("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("POST", "/me/messages/draft-id/send")]
+    assert [(r.method, r.url.path) for r in requests] == [("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("GET", "/me/messages/draft-id/attachments"), ("POST", "/me/messages/draft-id/send")]
     assert json.loads(requests[1].content)["ccRecipients"] == [{"emailAddress": {"address": "lea@example.org"}}]
 
 

@@ -69,3 +69,11 @@ def test_migration_environment_preserves_url_encoded_password(monkeypatch, capsy
     assert "CREATE TABLE alembic_version" in sql.getvalue()
     stdout, stderr = capsys.readouterr()
     assert "test-only" not in stdout + stderr + sql.getvalue()
+
+
+def test_draft_attachment_migration_follows_the_main_branch() -> None:
+    script = _script()
+    assert len(script.get_heads()) == 1
+    revision = script.get_revision("b54ecec83469")
+    assert revision.down_revision == "fb2613c09a72"
+    assert f"Revises: {revision.down_revision}" in revision.module.__doc__.splitlines()

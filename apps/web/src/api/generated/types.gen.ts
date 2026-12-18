@@ -1608,6 +1608,50 @@ export type DoneEvent = {
 };
 
 /**
+ * DraftAttachment
+ *
+ * One file on a send card: an original of the forwarded mail or a browser upload.
+ *
+ * ``source="original"`` entries are only metadata; their content is fetched from the provider
+ * of the original mail when the card is confirmed. ``source="uploaded"`` entries reference a
+ * ``mail_draft_attachment`` row that lives until the card is confirmed or cancelled.
+ */
+export type DraftAttachment = {
+    /**
+     * Content Type
+     */
+    content_type?: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Index
+     */
+    index?: number | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Selected
+     */
+    selected?: boolean;
+    /**
+     * Size
+     */
+    size?: number;
+    /**
+     * Source
+     */
+    source: 'original' | 'uploaded';
+    /**
+     * Upload Id
+     */
+    upload_id?: string | null;
+};
+
+/**
  * EditTask
  */
 export type EditTask = {
@@ -3495,6 +3539,10 @@ export type Proposal = {
  */
 export type ProposalConfirmIn = {
     /**
+     * Attachment Ids
+     */
+    attachment_ids?: Array<string>;
+    /**
      * Body
      */
     body?: string | null;
@@ -4232,6 +4280,14 @@ export type SendDraft = {
      * Account Id
      */
     account_id: string;
+    /**
+     * Attachments
+     */
+    attachments?: Array<DraftAttachment>;
+    /**
+     * Attachments Supported
+     */
+    attachments_supported?: boolean;
     /**
      * Body
      */
@@ -7195,6 +7251,38 @@ export type ChatModelsListResponses = {
 };
 
 export type ChatModelsListResponse = ChatModelsListResponses[keyof ChatModelsListResponses];
+
+export type ChatProposalAttachmentUploadData = {
+    body: {
+        files: Array<Blob | File>;
+    };
+    path: {
+        /**
+         * Proposal Id
+         */
+        proposal_id: string;
+    };
+    query?: never;
+    url: '/api/v1/chat/proposals/{proposal_id}/attachments';
+};
+
+export type ChatProposalAttachmentUploadErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatProposalAttachmentUploadError = ChatProposalAttachmentUploadErrors[keyof ChatProposalAttachmentUploadErrors];
+
+export type ChatProposalAttachmentUploadResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatMessageOut;
+};
+
+export type ChatProposalAttachmentUploadResponse = ChatProposalAttachmentUploadResponses[keyof ChatProposalAttachmentUploadResponses];
 
 export type ChatProposalCancelData = {
     body?: never;

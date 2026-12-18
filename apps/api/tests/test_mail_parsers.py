@@ -102,7 +102,7 @@ def test_graph_fetch_attachments_follows_next_link():
     def handler(request):
         if request.url.path == "/next":
             return httpx.Response(200, json={"value": [{"name": "second"}]})
-        assert request.url.params["$select"] == "name,size,contentType"
+        assert request.url.params["$select"] == "id,name,size,contentType"
         return httpx.Response(200, json={"value": [{"name": "first"}], "@odata.nextLink": "https://graph.microsoft.com/next"})
 
     async def run():

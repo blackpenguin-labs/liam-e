@@ -236,7 +236,7 @@ async def fetch_attachments(
     client: httpx.AsyncClient, message_id: str, headers: dict[str, str]
 ) -> list[dict[str, Any]] | None:
     url = f"/me/messages/{message_id}/attachments"
-    params: dict[str, str] | None = {"$select": "name,size,contentType"}
+    params: dict[str, str] | None = {"$select": "id,name,size,contentType"}
     items: list[dict[str, Any]] = []
     try:
         for _ in range(5):
