@@ -23,6 +23,7 @@ from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
 from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
+from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
 from api.tasks import proposals as task_proposals
 from api.tasks import state as task_state
@@ -33,7 +34,7 @@ from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
-                       "unsubscribe", "task", "preference", "calendar", "filing", "rule", "skill"]
+                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill"]
 
 MAIL_ACTION_FOLDERS = {
     "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
@@ -126,6 +127,7 @@ class ProposalResult(BaseModel):
     task_series_id: str | None = None
     preference_outcome: Literal['saved', 'unchanged', 'kept'] | None = None
     preferences_enabled: bool | None = None
+    google_task: google_write.TaskWriteOut | None = None
     calendar_write_id: str | None = None
     calendar_status: str | None = None
     rule_id: str | None = None
@@ -137,6 +139,7 @@ class Proposal(BaseModel):
     reason: str
     items: list[ProposalItem]
     draft: SendDraft | None = None
+    google_task: google_chat.GoogleTaskProposal | None = None
     task: task_proposals.TaskProposal | None = None
     preference: preference_candidates.PreferenceReference | None = None
     calendar: CalendarCommand | None = None
@@ -167,6 +170,12 @@ class Proposal(BaseModel):
         if self.kind == "skill" and (self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule):
             raise ValueError("skill drafts cannot contain other actions")
         self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete")
+        if (self.kind == "google_task") != (self.google_task is not None):
+            raise ValueError("google_task requires one typed command")
+        if self.google_task:
+            if self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule or self.skill:
+                raise ValueError("google_task cannot contain other actions")
+            self.irreversible = self.google_task.change.action == "delete"
         if (self.kind == "calendar") != (self.calendar is not None):
             raise ValueError("calendar requires one typed command")
         if self.kind == "calendar" and (self.items or self.draft or self.task or self.preference):
@@ -645,6 +654,55 @@ async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMe
         return updated
 
 
+async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: bool = False) -> ChatMessage:
+    command = proposal.google_task
+    assert command is not None
+
+    async def claim(session):
+        claimed = await message_access.claim_proposal_in_session(session, message.id)
+        if claimed is None:
+            current = await message_access.get_message(message.id)
+            if current and current.proposal_status == "pending":
+                raise ProposalContextRevokedError
+            raise ProposalStateError
+        context = await context_access.get_context_in_session(session, claimed.context_id)
+        if (not context or context.revoked or context.conversation_id != claimed.conversation_id
+                or claimed.proposal_json != message.proposal_json):
+            raise ProposalContextRevokedError
+        scope = json.loads(context.google_tasks_scope_json)
+        if (scope.get("binding_id") != command.binding_id or scope.get("revision") != command.revision
+                or command.list_id not in scope.get("list_ids", [])):
+            raise ProposalContextRevokedError
+
+    try:
+        if check:
+            if message.proposal_status not in {"running", "unknown"}:
+                raise ProposalStateError
+            outcome = await google_write.check(command.binding_id, command.revision, message.id)
+        else:
+            outcome = await google_write.execute(command.request(message.id), claim_card=claim)
+    except google_connection.StaleConnection:
+        raise refuse(409, "google_tasks_stale", "Check the selected Google Tasks lists and the current task.") from None
+    except google_provider.ProviderUnavailable:
+        raise refuse(503, "google_tasks_unavailable", "Google Tasks is unavailable. Try again shortly.") from None
+
+    proposal.result = ProposalResult(done=int(outcome.status == "done"), google_task=outcome)
+    status = "failed" if outcome.status == "conflict" else outcome.status
+    updated = await message_access.set_proposal(
+        message.id, proposal_json=proposal.model_dump_json(), proposal_status=status,
+        expected_statuses=("running", "unknown"),
+    )
+    return updated or await _get_proposal(message.id)
+
+
+async def recheck_card(proposal_id: str) -> ChatMessage:
+    message = await _get_proposal(proposal_id)
+    proposal = proposal_view(message)
+    if proposal and proposal.google_task:
+        return await _google_task_card(message, proposal, check=True)
+    return await recheck_calendar_card(proposal_id)
+
+
 async def _store_calendar(message: ChatMessage, proposal: Proposal, outcome: calendar_writes.WriteOutcome) -> ChatMessage:
     code = outcome.error_code or ("calendar_write_not_applied" if outcome.status == "not_applied" else None)
     proposal.result = ProposalResult(done=int(outcome.status == "done"), calendar_write_id=outcome.write_id,
@@ -757,6 +815,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         return await preference_candidates.confirm(proposal_id, preference_decision)
     if preference_decision is not None:
         raise ProposalSelectionError('selection_invalid')
+    if proposal.kind == 'google_task':
+        if selected_ids or body is not None or task_edit is not None:
+            raise ProposalSelectionError('selection_invalid')
+        return await _google_task_card(message, proposal)
     if proposal.kind == 'calendar':
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')

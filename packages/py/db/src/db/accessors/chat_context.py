@@ -7,7 +7,7 @@ Task sources must also fit the central mail grant and any focused account.
 import json
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from db.accessors import calendar_source, chat_settings, mail_message, user_preference
+from db.accessors import calendar_source, chat_settings, google_tasks_connection, mail_message, user_preference
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.calendar_occurrence import CalendarOccurrence
@@ -155,7 +155,7 @@ async def configure(conversation_id, expected_version, *, revision_id=None, chan
 
 
 async def resolve(*, conversation_id, title, model, revision_id, account_id, app_prompt_version, calendar_source_ids=None,
-                  task_source='none', task_source_account_id=None, without_preferences=False, context_message_id=None,
+                  task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False, context_message_id=None,
                   context_occurrence_id=None, expected_mail_scope_version=None, skill_id=None, skill_revision_id=None,
                   registered_tool_names=None, preference_recipient=None):
     async with get_session_maker()() as session:
@@ -231,11 +231,13 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
         task_scope = {'source': task_source}
         if task_source_account_id:
             task_scope['account_id'] = task_source_account_id
+        google_scope = google_tasks_connection.chat_scope(await google_tasks_connection.summary(session)) if google_tasks_enabled else {}
         for prior in history:
             if (prior is None or prior.mail_scope_version != grants.version
                     or json.loads(prior.account_scope_json) != account_scope
                     or sorted(json.loads(prior.calendar_scope_json)) != calendar_ids
                     or calendar_source.stored_feed_bindings(prior) != bindings
+                    or json.loads(prior.google_tasks_scope_json) != google_scope
                     or json.loads(prior.task_scope_json) != task_scope):
                 raise ScopeChange
             if json.loads(prior.preference_revision_ids_json) and prior.preference_recipient != preference_recipient:
@@ -245,7 +247,7 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                                prompt_hash=revision.content_hash if revision else None,
                                app_prompt_version=app_prompt_version, account_scope_json=provenance, mail_scope_version=grants.version,
                                calendar_scope_json=json.dumps(calendar_ids), calendar_feed_bindings_json=json.dumps(bindings, sort_keys=True),
-                               task_scope_json=json.dumps(task_scope),
+                               task_scope_json=json.dumps(task_scope), google_tasks_scope_json=json.dumps(google_scope),
                                preferences_enabled=enabled, preference_revision_ids_json=json.dumps(preference_ids),
                                preference_recipient=preference_recipient if preference_ids else None,
                                skill_id=skill.id if skill else None,
@@ -302,5 +304,8 @@ async def is_live(context_id: str) -> bool:
         if row is None or row.revoked or not await chat_settings.permits_context(session, row):
             return False
         if not await permits_skill_in_session(session, row):
+            return False
+        google_scope = json.loads(row.google_tasks_scope_json)
+        if google_scope and google_scope != google_tasks_connection.chat_scope(await google_tasks_connection.summary(session)):
             return False
         return await calendar_source.permits_context(session, row)

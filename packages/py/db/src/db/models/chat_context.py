@@ -17,6 +17,7 @@ class ChatContext(SQLModel, table=True):
     calendar_scope_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, server_default="[]"))
     calendar_feed_bindings_json: str = Field(default="{}", repr=False, sa_column=Column(Text, nullable=False, server_default="{}"))
     task_scope_json: str = Field(default='{"source":"none"}', sa_column=Column(Text, nullable=False, server_default='{"source":"none"}'))
+    google_tasks_scope_json: str = Field(default="{}", sa_column=Column(Text, nullable=False, server_default="{}"))
     preference_revision_id: str | None = None
     preference_revision_ids_json: str = Field(default='[]', sa_column=Column(Text, nullable=False, server_default='[]'))
     preference_resolver_version: str = Field(default='1', sa_column=Column(Text, nullable=False, server_default='1'))

@@ -690,6 +690,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   An open card for a new appointment names a missing or unusable default calendar with the link
   „Standardkalender“ to its setting; it says nothing when the default is usable or is the card's
   own calendar. Settings → Kalender explains the default; the home page does not repeat it.
+- **Google task card:** show the list name and compare title, notes, due date and status in the
+  same two columns as an appointment. Deletion states the consequence and uses „Bei Google löschen“.
+  A conflict shows the current values. An uncertain result offers „Änderung prüfen“.
 - **Skill card:** „Neuen Skill speichern?“ with editable name, command (`/command`, shown as
   „Aufruf im Chat mit /…“), description and instructions (collapsed until opened or invalid), each
   with a character count. Below are the approved tools by localized name with a kind tag
@@ -814,7 +817,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   checkbox. The initial selection is empty and Save applies it across devices. The composer’s
   task chip determines which tasks the assistant may read
   (default „Keine Aufgaben“). Its menu shows single selection with explanatory lines; in a
-  conversation with history the other entries say „Braucht eine neue Unterhaltung.“ On desktop the
+  conversation with history the other entries say „Braucht eine neue Unterhaltung.“ The separate
+  „Google Aufgaben aus“ / „Google Aufgaben an“ chip next to it starts off. It controls access to
+  the saved copy of the selected Google lists and follows the same conversation rule. On desktop the
   bar wraps when needed and send stays at the end. On phones the text field, audio controls and
   send share a compact row; a labeled plus opens the favorite and task controls above it. Audio
   status text may use a separate row. The phone safe area remains clear of controls.

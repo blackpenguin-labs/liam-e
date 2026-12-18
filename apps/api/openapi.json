@@ -1872,6 +1872,11 @@
             ],
             "title": "Expected Mail Scope Version"
           },
+          "google_tasks_enabled": {
+            "default": false,
+            "title": "Google Tasks Enabled",
+            "type": "boolean"
+          },
           "locale": {
             "anyOf": [
               {
@@ -2070,6 +2075,11 @@
               }
             ],
             "title": "Expected Mail Scope Version"
+          },
+          "google_tasks_enabled": {
+            "default": false,
+            "title": "Google Tasks Enabled",
+            "type": "boolean"
           },
           "locale": {
             "anyOf": [
@@ -2340,6 +2350,11 @@
             "default": false,
             "title": "Calendar Sources Replaced",
             "type": "boolean"
+          },
+          "google_tasks_scope_json": {
+            "default": "{}",
+            "title": "Google Tasks Scope Json",
+            "type": "string"
           },
           "id": {
             "title": "Id",
@@ -2654,6 +2669,20 @@
           "expected_version"
         ],
         "title": "DeleteIn",
+        "type": "object"
+      },
+      "DeleteProposal": {
+        "properties": {
+          "action": {
+            "const": "delete",
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "DeleteProposal",
         "type": "object"
       },
       "DeleteTask": {
@@ -3639,6 +3668,62 @@
           "calendar_ids"
         ],
         "title": "GoogleConnectInput",
+        "type": "object"
+      },
+      "GoogleTaskProposal": {
+        "properties": {
+          "before": {
+            "$ref": "#/components/schemas/RemoteTask"
+          },
+          "binding_id": {
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "change": {
+            "discriminator": {
+              "mapping": {
+                "complete": "#/components/schemas/SetTaskStatus",
+                "delete": "#/components/schemas/DeleteProposal",
+                "edit": "#/components/schemas/EditTask",
+                "reopen": "#/components/schemas/SetTaskStatus"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EditTask"
+              },
+              {
+                "$ref": "#/components/schemas/SetTaskStatus"
+              },
+              {
+                "$ref": "#/components/schemas/DeleteProposal"
+              }
+            ],
+            "title": "Change"
+          },
+          "list_id": {
+            "title": "List Id",
+            "type": "string"
+          },
+          "list_title": {
+            "title": "List Title",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "list_id",
+          "list_title",
+          "before",
+          "change"
+        ],
+        "title": "GoogleTaskProposal",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -6218,6 +6303,16 @@
               }
             ]
           },
+          "google_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoogleTaskProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "irreversible": {
             "default": false,
             "title": "Irreversible",
@@ -6243,6 +6338,7 @@
               "label",
               "unsubscribe",
               "task",
+              "google_task",
               "preference",
               "calendar",
               "filing",
@@ -6560,6 +6656,16 @@
             },
             "title": "Failed",
             "type": "array"
+          },
+          "google_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskWriteOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "manual": {
             "items": {

@@ -4,7 +4,7 @@ import type { ChatEvent, ChatStreamRequest } from '../api/generated/types.gen'
 import { parseSse } from './sse'
 
 // Refusals before the stream starts that the conversation view explains on their own.
-const KNOWN_REFUSALS = ['settings_unavailable', 'chat_settings_changed', 'chat_account_not_granted', 'preferences_unavailable', 'conversation_not_found', 'model_unknown', 'model_catalog_unavailable', 'conversation_scope_change_requires_new', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'context_unavailable', 'context_invalid', 'version_conflict', 'skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'] as const
+const KNOWN_REFUSALS = ['settings_unavailable', 'google_tasks_owner_required', 'caller_identity_unavailable', 'chat_settings_changed', 'chat_account_not_granted', 'preferences_unavailable', 'conversation_not_found', 'model_unknown', 'model_catalog_unavailable', 'conversation_scope_change_requires_new', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'context_unavailable', 'context_invalid', 'version_conflict', 'skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'] as const
 export const SKILL_REFUSALS = new Set<string>(['skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'])
 export type ChatRefusal = typeof KNOWN_REFUSALS[number]
 const isKnownRefusal = (code: string | undefined): code is ChatRefusal => (KNOWN_REFUSALS as readonly (string | undefined)[]).includes(code)

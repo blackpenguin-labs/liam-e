@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
+import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
 import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
@@ -11,6 +11,7 @@ import { accountsQuery, skillsQuery } from '../api/queries'
 import type { Catalogue } from '../i18n/catalogue'
 import { useI18n } from '../i18n/I18n'
 import { useRestartConversation } from './session'
+import { GoogleTaskProposal } from './GoogleTaskProposal'
 import { TaskProposal } from './TaskProposal'
 import { PreferenceProposal } from './PreferenceProposal'
 import { CalendarProposal } from './CalendarProposal'
@@ -48,7 +49,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'preference', 'calendar', 'filing', 'rule', 'skill'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill'] satisfies Proposal['kind'][])
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null
@@ -60,6 +61,9 @@ function safeLink(value: string | null): string | null {
 
 function failureText(code: string | undefined, kind: Proposal['kind'], texts: Catalogue): string {
   switch (code) {
+    case 'google_tasks_stale': return texts.googleTasks.chatStale
+    case 'google_tasks_unavailable': return texts.googleTasks.error
+    case 'google_tasks_owner_required': return texts.googleTasks.settingsError
     case 'task_version_conflict': return texts.tasks.conflict
     case 'task_revision_conflict': return texts.taskChat.revisionConflict
     case 'task_source_gone': return texts.tasks.unavailableMail
@@ -117,6 +121,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
       pending.current = false; setBusy(false)
     }
   }
+  if (proposal.kind === 'google_task') return null // Handled for all states by GoogleTaskProposal.
   if (proposal.kind === 'calendar') return <CalendarProposal message={message} />
   if (proposal.kind === 'skill') return <SkillSaved conversationId={message.conversation_id} skillId={result?.skill_id} name={proposal.skill?.name ?? ''} composer={composer} />
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
@@ -155,7 +160,8 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
 function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   if (row.id !== result.id) return false
   if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
-  if (result.proposal_status === 'running') return row.proposal_status === 'pending' || row.proposal_status === 'running'
+  // 'unknown': the provider may have acted; keep it over a pending or in-flight row, like 'running'.
+  if (result.proposal_status === 'running' || result.proposal_status === 'unknown') return ['pending', 'running', 'unknown'].includes(row.proposal_status)
   return true
 }
 
@@ -222,8 +228,18 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['summary'] })
       }
       if (proposal?.kind === 'preference') void client.invalidateQueries({ queryKey: ['preference-candidates'] })
+      if (proposal?.kind === 'google_task' && confirm && code === 'action_failed') {
+        setUpdated({ ...current, proposal_status: 'unknown' })
+      }
+      if (proposal?.kind === 'google_task' && code === 'proposal_not_pending') setUpdated(null)
       if (code === 'proposal_not_pending') void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
-    } finally { pending.current = false; setBusy(false) }
+    } finally {
+      if (proposal?.kind === 'google_task') {
+        void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
+        void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      }
+      pending.current = false; setBusy(false)
+    }
   }
   // Layout effects: the replaced card's cleanup and the new card's setup run in one commit, before the microtask.
   useLayoutEffect(() => {
@@ -247,6 +263,15 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
   if (proposal.kind === 'calendar') return <CalendarProposal key={current.id} message={current} />
   const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}</div>
+  if (proposal.kind === 'google_task') {
+    const path = { proposal_id: current.id }
+    const card = <><GoogleTaskProposal message={current} busy={busy}
+      confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path, body: { selected_ids: [] }, throwOnError: true })), true) }}
+      cancel={() => { void apply(() => unwrap(chatProposalCancel({ path, throwOnError: true }))) }}
+      check={() => { void apply(() => unwrap(chatProposalCheck({ path, throwOnError: true }))) }}
+    />{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
+    return current.proposal_status === 'pending' ? card : settled(card)
+  }
   if (current.proposal_status === 'running') return settled(<p className="le-hint">{texts.proposal.running}</p>)
   if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
   if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {

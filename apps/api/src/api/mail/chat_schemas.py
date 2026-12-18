@@ -32,6 +32,7 @@ class ContextOut(BaseModel):
     mail_scope_version: int | None = None
     calendar_scope_json: str = '[]'
     calendar_sources_replaced: bool = False
+    google_tasks_scope_json: str = "{}"
     task_scope_json: str = '{"source":"none"}'
     preference_revision_id: str | None
     preference_revision_ids_json: str = '[]'

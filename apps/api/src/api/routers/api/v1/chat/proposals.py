@@ -1,25 +1,35 @@
-"""Explicit confirmation and cancellation of proposed mail actions, plus card file uploads."""
+"""Explicit confirmation, read-back and cancellation of chat proposals, plus card file uploads."""
 
 import asyncio
 import logging
 
+from db.accessors import chat_message
 from db.accessors import mail_draft_attachment as draft_attachment_access
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
-from api.errors import refuse
+from api.errors import quiet_validation_route, refuse
 from api.mail import attachments as attachments_module, proposals
 from api.mail.chat_schemas import ChatMessageOut, to_message_out
 from api.preferences.candidates import PreferenceDecision
-from api.errors import quiet_validation_route
-from api.tasks.proposals import TaskCreateCommand
+from api.routers.api.v1.google_tasks import require_google_tasks_owner
 from api.skills.types import SkillEdit
+from api.tasks.proposals import TaskCreateCommand
 
 logger = logging.getLogger(__name__)
-router = APIRouter(route_class=quiet_validation_route('proposal_invalid', 'Prüfe die Angaben des Vorschlags.'))
+
+
+async def _guard_google_card(proposal_id: str, request: Request) -> None:
+    message = await chat_message.get_message(proposal_id)
+    proposal = proposals.proposal_view(message) if message and message.role == "proposal" else None
+    if proposal and proposal.kind == "google_task":
+        await require_google_tasks_owner(request)
+
+
+router = APIRouter(dependencies=[Depends(_guard_google_card)], route_class=quiet_validation_route('proposal_invalid', 'Prüfe die Angaben des Vorschlags.'))
 
 _UPLOAD_OVERHEAD = 64 * 1024
 _UPLOAD_TIMEOUT = 30
@@ -137,7 +147,7 @@ async def _bounded_body(request: Request, limit: int):
 async def check(proposal_id: str) -> ChatMessageOut:
     from api.calendar.writes import WriteError
     try:
-        return to_message_out(await proposals.recheck_calendar_card(proposal_id))
+        return to_message_out(await proposals.recheck_card(proposal_id))
     except WriteError as error:
         raise refuse(error.status, error.code, "Der Stand konnte nicht geprüft werden. Versuch es später erneut.") from None
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:

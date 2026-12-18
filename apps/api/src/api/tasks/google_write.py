@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
@@ -12,6 +13,7 @@ from db.accessors import google_tasks_connection as bindings
 from db.models.google_task_write import GoogleTaskWrite
 from db.models.google_tasks_connection import GoogleTasksConnection
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.tasks import google_connection as connection
 from api.tasks import google_provider as google
@@ -106,15 +108,21 @@ def _matches(record: GoogleTaskWrite, task: google.RemoteTask) -> bool:
     return task.etag != record.expected_etag and _digest(task) == record.target_hash
 
 
-async def execute(body: TaskWriteRequest) -> TaskWriteOut:
+async def execute(
+    body: TaskWriteRequest, *, claim_card: Callable[[AsyncSession], Awaitable[None]] | None = None,
+) -> TaskWriteOut:
     write_id = str(body.write_id)
     fingerprint = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
     async with get_session_maker()() as session:
+        # Commit a chat card and its receipt together, before dispatch. A running
+        # card always has a receipt that can be checked after a crash.
+        if claim_card is not None:
+            await claim_card(session)
         row = await bindings.get(session, lock=True)
         account = connection.account_key(row)
         existing = await writes.get(session, write_id)
         if existing:
-            if existing.account_key != account or existing.request_hash != fingerprint:
+            if claim_card is not None or existing.account_key != account or existing.request_hash != fingerprint:
                 raise connection.StaleConnection()
             return _out(existing)
         connection.require_current(row, body.binding_id, body.revision)

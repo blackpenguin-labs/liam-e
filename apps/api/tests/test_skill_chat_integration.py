@@ -297,6 +297,7 @@ async def skill_runtime(monkeypatch):
         calendar_source_ids=None,
         task_source="none",
         task_source_account_id=None,
+        google_tasks_enabled=False,
         without_preferences=False,
         context_message_id=None,
         context_occurrence_id=None,

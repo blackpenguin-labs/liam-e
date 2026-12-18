@@ -26,3 +26,8 @@ async def summary(session: AsyncSession) -> GoogleTasksConnection:
         GoogleTasksConnection.import_list_ids, GoogleTasksConnection.export_list_id, raiseload=True,
     ))
     return (await session.execute(query)).scalar_one_or_none() or GoogleTasksConnection()
+
+
+def chat_scope(row: GoogleTasksConnection) -> dict:
+    """Pin the selected lists and binding without copying provider text or credentials."""
+    return {"binding_id": row.binding_id, "revision": row.revision, "list_ids": sorted(row.import_list_ids)}
