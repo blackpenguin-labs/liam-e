@@ -3,12 +3,13 @@
 import json
 import logging
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Sequence
 
 from db.accessors import chat_settings
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
 from db.accessors import mail_account as account_access
+from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
@@ -18,8 +19,9 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
+from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
-from api.mail import actions, connector_write_results as write_result, netguard, newsletters, send, service, transport
+from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
@@ -31,7 +33,14 @@ from api.calendar import writes as calendar_writes
 from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
-ProposalKind = Literal["send", "archive", "trash", "mark_read", "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill"]
+ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
+                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill"]
+
+MAIL_ACTION_FOLDERS = {
+    "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
+    "spam": actions.FOLDER_ACTION_SOURCES["spam"], "restore": actions.FOLDER_ACTION_SOURCES["restore"],
+    "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
+}
 
 
 class ProposalItem(BaseModel):
@@ -47,6 +56,25 @@ class ProposalItem(BaseModel):
     selected: bool = True
 
 
+class DraftAttachment(BaseModel):
+    """One file on a send card: an original of the forwarded mail or a browser upload.
+
+    ``source="original"`` entries are only metadata; their content is fetched from the provider
+    of the original mail when the card is confirmed. ``source="uploaded"`` entries reference a
+    ``mail_draft_attachment`` row that lives until the card is confirmed or cancelled.
+    """
+
+    id: str
+    name: str
+    size: int = 0
+    content_type: str = ""
+    source: Literal["original", "uploaded"]
+    selected: bool = True
+    upload_id: str | None = None
+    # MIME part order for immutable IMAP messages and legacy cards without provider IDs.
+    index: int | None = None
+
+
 class SendDraft(BaseModel):
     account_id: str
     mode: Literal["new", "reply", "reply_all", "forward"]
@@ -56,6 +84,9 @@ class SendDraft(BaseModel):
     body: str
     quote: str
     reply_to_message_id: str | None
+    attachments: list[DraftAttachment] = Field(default_factory=list)
+    # False when the account's transport cannot send attachments; the card says so.
+    attachments_supported: bool = True
 
 
 class FilingCommand(BaseModel):
@@ -63,6 +94,18 @@ class FilingCommand(BaseModel):
     set_folder: bool = True
     add_labels: list[str] = Field(default_factory=list, max_length=100)
     remove_labels: list[str] = Field(default_factory=list, max_length=100)
+
+
+class ProviderLabelChange(BaseModel):
+    """IDs and display names from one account's live Gmail label list."""
+    add: dict[str, str] = Field(default_factory=dict)
+    remove: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        if not (self.add or self.remove) or self.add.keys() & self.remove.keys():
+            raise ValueError("provider labels require a nonempty change without overlapping IDs")
+        return self
 
 
 class ItemProblem(BaseModel):
@@ -103,11 +146,17 @@ class Proposal(BaseModel):
     filing: FilingCommand | None = None
     rule: RuleIn | None = None
     skill: SkillDraft | None = None
+    provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
+    excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
     result: ProposalResult | None = None
 
     @model_validator(mode="after")
     def validate_kind(self):
+        if (self.kind in action_capabilities.DESTINATION_ACTIONS) != bool(self.provider_changes):
+            raise ValueError("provider destination actions require account-specific labels")
+        if self.kind == "move" and any(len(change.add) != 1 or change.remove for change in self.provider_changes.values()):
+            raise ValueError("a provider move requires one destination label per account")
         if (self.kind == "filing") != (self.filing is not None):
             raise ValueError("filing requires one typed command")
         if (self.kind == "rule") != (self.rule is not None):
@@ -206,6 +255,61 @@ async def _get_proposal(proposal_id: str) -> ChatMessage:
     return message
 
 
+class UploadRefused(Exception):
+    """A browser upload was refused before anything was stored."""
+
+    def __init__(self, status: int, code: str, message: str):
+        self.status = status
+        self.code = code
+        self.message = message
+        super().__init__(code)
+
+
+async def add_uploads(proposal_id: str, files: Sequence[tuple[str, str, bytes]]) -> ChatMessage:
+    """Store browser files on a pending send card atomically.
+
+    ``files`` are ``(name, content_type, content)`` triples the caller already read. The limit
+    checks, the upload inserts and the card update run in one transaction on the locked card row, so
+    a refusal leaves no row, a concurrent confirm keeps its stored card, and two uploads cannot
+    both pass the same cumulative limit.
+    """
+    max_bytes, max_count, max_total = attachments_module.limits()
+    async with get_session_maker()() as session:
+        async with session.begin():
+            card = await message_access.pending_send_card_in_session(session, proposal_id)
+            if card is None:
+                raise ProposalStateError
+            proposal = proposal_view(card)
+            if proposal is None or proposal.kind != "send" or proposal.draft is None:
+                raise ProposalStateError
+            draft = proposal.draft
+            if not draft.attachments_supported:
+                raise UploadRefused(409, "attachment_unsupported", "Für dieses Konto sind keine Anhänge verfügbar.")
+            existing = [attachment for attachment in draft.attachments if attachment.source == "uploaded"]
+            if len(existing) + len(files) > max_count:
+                raise UploadRefused(422, "attachment_limit", "Zu viele Dateien an dieser Karte.")
+            stored_bytes = await draft_attachment_access.total_bytes_for_proposal_in_session(session, proposal_id)
+            for name, content_type, content in files:
+                if not content:
+                    raise UploadRefused(422, "attachment_invalid", "Die Datei ist leer.")
+                if len(content) > max_bytes:
+                    raise UploadRefused(413, "attachment_too_large", "Die Datei ist zu groß.")
+                if stored_bytes + len(content) > max_total:
+                    raise UploadRefused(413, "attachment_too_large", "Die Anhänge dieser Karte sind zusammen zu groß.")
+                stored_bytes += len(content)
+                row = await draft_attachment_access.add_in_session(
+                    session, proposal_id=proposal_id, name=name, content_type=content_type, content=content)
+                draft.attachments.append(DraftAttachment(
+                    id=f"upload-{row.id}", name=name, size=row.size, content_type=content_type,
+                    source="uploaded", selected=True, upload_id=row.id))
+            updated = await message_access.set_proposal_in_session(
+                session, card.id, proposal_json=proposal.model_dump_json(context={"storage": True}),
+                proposal_status="pending", expected_statuses=("pending",))
+            if updated is None:
+                raise ProposalStateError
+            return updated
+
+
 async def cancel(proposal_id: str) -> ChatMessage:
     row = await _get_proposal(proposal_id)
     proposal = proposal_view(row)
@@ -214,7 +318,33 @@ async def cancel(proposal_id: str) -> ChatMessage:
     message = await message_access.cancel_proposal(proposal_id)
     if message is None:
         raise ProposalStateError
+    # A cancelled card releases its browser uploads at once.
+    await draft_attachment_access.delete_for_proposal(proposal_id)
     return message
+
+
+async def _resolve_attachments(draft: SendDraft, account, original) -> list:
+    """Resolve every selected attachment before dispatch; one failure stops the whole send."""
+    resolved = []
+    for attachment in draft.attachments:
+        if not attachment.selected:
+            continue
+        if attachment.source == "uploaded":
+            row = await draft_attachment_access.get(attachment.upload_id) if attachment.upload_id else None
+            if row is None:
+                raise attachments_module.AttachmentUnavailableError()
+            resolved.append(attachments_module.ResolvedAttachment(name=row.name, content_type=row.content_type, data=row.content))
+        else:
+            if draft.mode != "forward" or original is None:
+                raise attachments_module.AttachmentUnavailableError()
+            # A legacy card may be the only remaining record of a duplicate name.
+            if account.provider != providers.IMAP and attachment.id == f"original-{attachment.index}":
+                if sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) != 1:
+                    raise attachments_module.AttachmentUnavailableError()
+            resolved.append(await attachments_module.fetch_original(
+                account, original, index=attachment.index if attachment.index is not None else 0,
+                name=attachment.name, draft_id=attachment.id))
+    return resolved
 
 
 async def _send(draft: SendDraft, result: ProposalResult) -> None:
@@ -226,24 +356,41 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         if account is None:
             fail("account_gone")
             return
+        # Sample accounts never reach a provider: fail before any attachment fetch or send.
+        if send.is_seed_account(account.id):
+            fail("send_failed")
+            return
         original = None
         if draft.mode != "new":
             original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
             if original is None:
                 fail("item_gone")
                 return
+        try:
+            resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
+        except attachments_module.AttachmentsUnsupportedError:
+            fail("attachment_unsupported")
+            return
+        except attachments_module.AttachmentUnavailableError:
+            fail("attachment_unavailable")
+            return
         await send.send_message(
             account, to=draft.to, cc=draft.cc, subject=draft.subject,
             body=draft.body + ("\n\n" + draft.quote if draft.quote else ""),
             reply_to=original if draft.mode in {"reply", "reply_all"} else None,
             forward_of=original if draft.mode == "forward" else None,
             reply_all=draft.mode == "reply_all",
+            attachments=resolved,
         )
         result.done = 1
     except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
         fail("host_not_allowed")
     except service.CredentialError:
         fail("credentials_invalid")
+    except attachments_module.AttachmentsUnsupportedError:
+        fail("attachment_unsupported")
+    except attachments_module.AttachmentUnavailableError:
+        fail("attachment_unavailable")
     except write_result.PermissionMissing as error:
         fail(error.code)
     except write_result.WriteUnconfirmed as error:
@@ -256,7 +403,9 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         fail("send_failed")
 
 
-async def _apply(item: ProposalItem, kind: ProposalKind, result: ProposalResult, mail_targets: set[str]) -> None:
+async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
+                 label_lists: dict[str, dict[str, str]]) -> None:
+    kind = proposal.kind
     def fail(code: str):
         result.failed.append(ItemProblem(id=item.id, code=code))
 
@@ -289,10 +438,25 @@ async def _apply(item: ProposalItem, kind: ProposalKind, result: ProposalResult,
             item.selected = False
             return
         mail_targets.add(mail.id)
-        if mail.folder != "INBOX" or mail.unverified_connector:
+        if mail.folder not in MAIL_ACTION_FOLDERS[kind] or mail.unverified_connector:
             fail("item_gone")
             return
-        action = await actions.apply_action(item.id, kind)
+        if kind in ("move", "label"):
+            change = proposal.provider_changes.get(mail.account_id)
+            account = await account_access.get_account(mail.account_id)
+            if change is None or account is None:
+                fail("item_gone")
+                return
+            await action_capabilities.require_action(account, kind)
+            if account.id not in label_lists:
+                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels()
+            live = label_lists[account.id]
+            if any(live.get(id) != name for id, name in (change.add | change.remove).items()):
+                fail("provider_label_changed")
+                return
+            action = await actions.apply_provider_labels(mail, kind, add=set(change.add), remove=set(change.remove))
+        else:
+            action = await actions.apply_action(item.id, kind)
         result.undo_action_ids.append(action.id)
         result.done += 1
     except actions.ActionUnsupportedError:
@@ -635,7 +799,7 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
 async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None = None,
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
-                  skill_edit: SkillEdit | None = None) -> ChatMessage:
+                  skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
     message = await _get_proposal(proposal_id)
     proposal = proposal_view(message)
     assert proposal is not None
@@ -678,6 +842,11 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         raise ProposalSelectionError("selection_invalid")
     if proposal.kind != "send" and not selected:
         raise ProposalSelectionError("selection_empty")
+    attachment_selection: set[str] = set()
+    if proposal.kind == 'send' and proposal.draft:
+        attachment_selection = set(attachment_ids)
+        if not attachment_selection.issubset({attachment.id for attachment in proposal.draft.attachments}):
+            raise ProposalSelectionError("selection_invalid")
     required_accounts, mail_ids = set(), set()
     if proposal.kind == 'send' and proposal.draft:
         required_accounts.add(proposal.draft.account_id)
@@ -689,7 +858,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         mail_ids = selected
     try:
         claimed = await message_access.claim_proposal(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
-            label_write=proposal.kind if proposal.kind in ("archive", "trash", "mark_read") else None)
+            label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None)
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -711,14 +880,19 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             assert proposal.draft is not None
             if body is not None:
                 proposal.draft.body = body
+            for attachment in proposal.draft.attachments:
+                attachment.selected = attachment.id in attachment_selection
             await _send(proposal.draft, result)
         else:
             mail_targets: set[str] = set()
+            label_lists: dict[str, dict[str, str]] = {}
             for item in proposal.items:
                 if item.selected:
-                    await _apply(item, proposal.kind, result, mail_targets)
+                    await _apply(item, proposal, result, mail_targets, label_lists)
         status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
     finally:
         updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+        # The card left the pending state: its browser uploads are released, sent or not.
+        await draft_attachment_access.delete_for_proposal(proposal_id)
     assert updated is not None
     return updated

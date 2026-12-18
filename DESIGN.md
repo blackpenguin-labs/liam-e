@@ -672,8 +672,17 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - The card names count and object, gives a one-sentence reason, preselects everything and lets
   individual entries be deselected. Irreversible consequences are a sentence in the card, not only
   in the tooltip.
+- A provider action card shows each mail with its account. A Gmail move names the target label
+  and that the mail leaves Gmail's inbox. A label change names each label being added or removed.
+  The card names accounts where the action is unavailable and omits their mails from the selection.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically, never two open cards at once.
+- **Send card:** the card lists its attachments with name and size, each preselected like the entries
+  above, so single files can be deselected before sending (a forward preselects the original mail’s
+  files). „Datei anhängen“ adds files from the browser; they live only until the card is confirmed or
+  cancelled. A file over the size limit is refused at upload, before the card can be confirmed. When
+  the account cannot send attachments, the card says „Anhänge sind für dieses Konto nicht
+  verfügbar.“ instead of the button, and a forward lists no original files there.
 - **Calendar card:** „Termin anlegen“, „Termin ändern“ or „Termin löschen“ with the calendar,
   the reason, „Bisher“ and „Vorschlag“ side by side (one column on `mobile`) and the time zone.
   The card states that a concurrent change in Google can be overwritten. There is no „Rückgängig“;

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { chatProposalCancel, chatProposalCheck, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
+import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
 import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
@@ -23,7 +23,7 @@ const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setT
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
-type CardState = { deadline?: number; deselected?: Set<string>; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean }
+type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -49,7 +49,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill'] satisfies Proposal['kind'][])
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null
@@ -74,10 +74,16 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'item_changed': return texts.proposalErrors.item_changed
     case 'action_unsupported': return texts.proposalErrors.action_unsupported
     case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
+    case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
+    case 'attachment_unavailable': return texts.proposalErrors.attachment_unavailable
+    case 'attachment_unsupported': return texts.proposalErrors.attachment_unsupported
+    case 'attachment_too_large': return texts.proposalErrors.attachment_too_large
+    case 'attachment_limit': return texts.proposalErrors.attachment_limit
+    case 'attachment_invalid': return texts.proposalErrors.attachment_invalid
     case 'account_gone': return texts.proposalErrors.account_gone
     case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': return texts.proposalErrors.unsubscribe_failed
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
@@ -134,8 +140,11 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
   const other = failed.length - gone - changed - reconciled - partlyChanged
+  const partial = texts.proposal.partial
+  const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
+  const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
   return <><Notice tone={entirelyFailed ? 'danger' : message.proposal_status === 'done' ? 'success' : 'info'} action={!entirelyFailed && ids.length && visible && !busy ? { label: texts.proposal.undo, onClick: () => { void undo() } } : undefined}>
-    <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && texts.proposal.partialGone[proposal.kind](gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && texts.proposal.partial[proposal.kind](other)}</>}
+    <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}</span>
   </Notice>{result?.manual?.map(entry => {
@@ -143,7 +152,17 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
     const item = proposal.items.find(candidate => candidate.id === entry.id)
     return <p key={entry.id} className="le-proposal-manual">{item?.title}{item && ': '}{href ? <a href={href} target="_blank" rel="noopener noreferrer">{texts.proposal.manualLink}</a> : texts.proposal.manualNoLink}</p>
   })}{failed.some(item => item.code === 'provider_permission_missing') && <Notice tone="info">{texts.errors.provider_permission_missing}</Notice>}
+    {failed.some(item => item.code === 'provider_label_changed') && <Notice tone="info">{texts.proposalErrors.provider_label_changed}</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}</>
+}
+
+// An upload can finish after history has already replaced or claimed the card.
+function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
+  if (row.id !== result.id) return false
+  if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
+  // 'unknown': the provider may have acted; keep it over a pending or in-flight row, like 'running'.
+  if (result.proposal_status === 'running' || result.proposal_status === 'unknown') return ['pending', 'running', 'unknown'].includes(row.proposal_status)
+  return true
 }
 
 /** `composer`: the conversation still shows its message field (not a restart notice in its place). */
@@ -159,7 +178,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   // A response that arrives after the card is gone or shows another proposal must not leave a focus request for a later mount.
   const shown = useRef<string | null>(null)
   useLayoutEffect(() => { shown.current = message.id; return () => { shown.current = null } }, [message.id])
-  const current = updated?.id === message.id && !(['unknown', 'running'].includes(updated.proposal_status) && message.proposal_status !== 'pending' && !['unknown', 'running'].includes(message.proposal_status)) ? updated : message
+  const current = updated && canApplyResult(message, updated) ? updated : message
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
   const destinations = useQuery({ ...foldersQuery(), enabled: proposal?.kind === 'filing' || proposal?.kind === 'rule' })
@@ -182,9 +201,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     try {
       const result = await operation()
       if (confirm) cardState(client, result.id).deadline = clock.now() + 10_000
-      if (shown.current === result.id) cardState(client, result.id).focus = true
+      if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
       setUpdated(result)
-      client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => row.id === result.id ? { ...result, context: result.context ?? row.context } : row))
+      client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => canApplyResult(row, result) ? { ...result, context: result.context ?? row.context } : row))
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       void client.invalidateQueries({ queryKey: ['summary'] })
       if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {
@@ -310,6 +329,21 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   }
   const saved = cardState(client, current.id)
   const items = proposal.items.map(item => item.kind === 'sender' && !['one_click', 'one-click', 'post', 'mailto'].includes(item.method ?? '') ? { ...item, subtitle: `${item.subtitle} · ${texts.proposal.manualSubtitle}` } : item)
+  const [change] = Object.values(proposal.provider_changes ?? {})
+  const list = texts.proposal
+  const changes = change ? [
+    ...Object.values(change.add ?? {}).map(proposal.kind === 'move' ? list.moveTo : list.addProviderLabel),
+    ...Object.values(change.remove ?? {}).map(list.removeProviderLabel),
+  ] : []
+  const excluded = proposal.excluded_accounts ?? []
+  const reason = [proposal.reason, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
   const irreversibleNote = proposal.irreversible ? proposal.kind === 'unsubscribe' ? texts.proposal.irreversibleUnsubscribe : proposal.kind === 'send' ? texts.proposal.irreversibleSend : undefined : undefined
-  return <><ConfirmCard key={current.id} title={texts.proposal.titles[proposal.kind](items.length)} reason={proposal.reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={texts.proposal.confirm[proposal.kind]} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+  // Browser uploads onto an open send card; the answer is the updated card.
+  const uploadFiles = (files: File[]) => {
+    if (pending.current || proposal.kind !== 'send') return
+    saved.uploading = true; refresh(n => n + 1)
+    void apply(() => unwrap(chatProposalAttachmentUpload({ path: { proposal_id: current.id }, body: { files }, throwOnError: true })))
+      .finally(() => { saved.uploading = false; refresh(n => n + 1) })
+  }
+  return <><ConfirmCard key={current.id} title={texts.proposal.titles[proposal.kind](items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={texts.proposal.confirm[proposal.kind]} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
 }

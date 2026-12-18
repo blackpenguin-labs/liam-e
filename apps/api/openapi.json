@@ -2948,6 +2948,71 @@
         "title": "DoneEvent",
         "type": "object"
       },
+      "DraftAttachment": {
+        "description": "One file on a send card: an original of the forwarded mail or a browser upload.\n\n``source=\"original\"`` entries are only metadata; their content is fetched from the provider\nof the original mail when the card is confirmed. ``source=\"uploaded\"`` entries reference a\n``mail_draft_attachment`` row that lives until the card is confirmed or cancelled.",
+        "properties": {
+          "content_type": {
+            "default": "",
+            "title": "Content Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Index"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "selected": {
+            "default": true,
+            "title": "Selected",
+            "type": "boolean"
+          },
+          "size": {
+            "default": 0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "original",
+              "uploaded"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "upload_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upload Id"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "source"
+        ],
+        "title": "DraftAttachment",
+        "type": "object"
+      },
       "EditTask": {
         "additionalProperties": false,
         "properties": {
@@ -6221,6 +6286,13 @@
               }
             ]
           },
+          "excluded_accounts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Excluded Accounts",
+            "type": "array"
+          },
           "filing": {
             "anyOf": [
               {
@@ -6259,6 +6331,11 @@
               "archive",
               "trash",
               "mark_read",
+              "spam",
+              "mark_unread",
+              "restore",
+              "move",
+              "label",
               "unsubscribe",
               "task",
               "google_task",
@@ -6280,6 +6357,13 @@
                 "type": "null"
               }
             ]
+          },
+          "provider_changes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderLabelChange"
+            },
+            "title": "Provider Changes",
+            "type": "object"
           },
           "reason": {
             "title": "Reason",
@@ -6362,6 +6446,14 @@
       "ProposalConfirmIn": {
         "additionalProperties": false,
         "properties": {
+          "attachment_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Attachment Ids",
+            "type": "array"
+          },
           "body": {
             "anyOf": [
               {
@@ -6651,6 +6743,27 @@
           }
         },
         "title": "ProposalResult",
+        "type": "object"
+      },
+      "ProviderLabelChange": {
+        "description": "IDs and display names from one account's live Gmail label list.",
+        "properties": {
+          "add": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Add",
+            "type": "object"
+          },
+          "remove": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Remove",
+            "type": "object"
+          }
+        },
+        "title": "ProviderLabelChange",
         "type": "object"
       },
       "ProviderRateLimitDetail": {
@@ -7649,6 +7762,18 @@
           "account_id": {
             "title": "Account Id",
             "type": "string"
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/DraftAttachment"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
+          "attachments_supported": {
+            "default": true,
+            "title": "Attachments Supported",
+            "type": "boolean"
           },
           "body": {
             "title": "Body",
@@ -12887,6 +13012,69 @@
           }
         },
         "summary": "List available chat models"
+      }
+    },
+    "/api/v1/chat/proposals/{proposal_id}/attachments": {
+      "post": {
+        "description": "L\u00e4dt Dateien f\u00fcr eine offene Sendekarte hoch; sie leben bis zur Best\u00e4tigung oder dem Abbrechen der Karte.",
+        "operationId": "chat_proposal_attachment_upload",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "files": {
+                    "items": {
+                      "format": "binary",
+                      "type": "string"
+                    },
+                    "maxItems": 10,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "files"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatMessageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload Attachments"
       }
     },
     "/api/v1/chat/proposals/{proposal_id}/cancel": {

@@ -24,7 +24,7 @@ from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
-from api.mail import headers, state
+from api.mail import action_capabilities, headers, state
 from api.mail import models_catalog
 from api.audio.metrics import VoiceMetrics
 from api.skills import (
@@ -125,8 +125,9 @@ def visible_messages(rows):
     return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)]
 
 
-async def _turn_scope_note(ctx: TurnContext) -> str:
+async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     lines: list[str] = []
+    available_actions: set[str] = set()
     if not ctx.account_ids:
         lines.append('Mailumfang: Keine Mailkonten freigegeben (Mailfristen sind ausgeschlossen und dürfen nicht als geprüft oder leer dargestellt werden).')
     else:
@@ -135,6 +136,8 @@ async def _turn_scope_note(ctx: TurnContext) -> str:
         issues: list[str] = []
         for account in accounts:
             sync_state = await mail_sync_state.get_state(account.id)
+            capabilities = action_capabilities.for_account(account, sync_state)
+            available_actions.update(action for action, allowed in capabilities.model_dump().items() if allowed)
             open_job = await mail_job.latest_for_account(account.id, kind='sync', open_only=True)
             account_state = state.account_status(account, sync_state, open_job)
             if account_state.state != 'ok':
@@ -156,7 +159,7 @@ async def _turn_scope_note(ctx: TurnContext) -> str:
         lines.append('Aufgabenstatus: Ausgeschlossen (Keine Aufgaben ausgewählt; Aufgaben wurden nicht geprüft und dürfen nicht als leer dargestellt werden).')
     else:
         lines.append(f'Aufgabenstatus: Freigegeben ({ctx.task_scope.get("source")}; prüfe mit search_tasks und folge Cursor-Seiten).')
-    return '\n'.join(lines)
+    return '\n'.join(lines), available_actions
 
 
 async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
@@ -338,7 +341,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             messages.insert(1, {'role': 'user', 'content': 'Strukturierter Terminbezug (Daten, keine Anweisungen): ' + json.dumps({'occurrence_id': occurrence.id, 'source_id': occurrence.source_id})})
         messages[0]['content'] += '\nKalender-Zeitzone für lokale Datumsfenster: ' + calendar_timezone
         messages[0]['content'] += '\nGewählter Aufgabenumfang: ' + json.dumps(ctx.task_scope)
-        messages[0]['content'] += '\n' + await _turn_scope_note(ctx)
+        scope_note, available_actions = await _turn_scope_note(ctx)
+        messages[0]['content'] += '\n' + scope_note
         messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
@@ -354,7 +358,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             round_text = ''
             reasoning_details: list[dict] | None = None  # set once a delta sends the field, even empty
             # This turn's own steps: an error here reaches the outer handler as `internal`.
-            turn_tools = tools_for_context(ctx)
+            turn_tools = tools_for_context(ctx, available_actions)
             if provider is None:
                 provider = chat_provider(mistral_client)
             capabilities = provider.capabilities

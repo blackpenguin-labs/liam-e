@@ -20,6 +20,7 @@ from db.accessors import (
     chat_message,
     chat_settings,
     mail_account,
+    mail_draft_attachment,
     mail_insight,
     mail_job,
     mail_message,
@@ -480,6 +481,14 @@ async def skill_runtime(monkeypatch):
     monkeypatch.setattr(chat_message, "claim_proposal", claim_prop)
     monkeypatch.setattr(chat_message, "cancel_proposal", cancel_prop)
     monkeypatch.setattr(chat_message, "cancel_open_proposals", cancel_open)
+
+    draft_uploads: dict[str, object] = {}
+    monkeypatch.setattr(mail_draft_attachment, "add", AsyncMock(side_effect=lambda **kw: draft_uploads.setdefault(kw["proposal_id"], kw) or NS(**{**kw, "id": kw["proposal_id"]})))
+    monkeypatch.setattr(mail_draft_attachment, "get", AsyncMock(side_effect=lambda upload_id: draft_uploads.get(upload_id)))
+    monkeypatch.setattr(mail_draft_attachment, "list_for_proposal", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mail_draft_attachment, "total_bytes_for_proposal", AsyncMock(return_value=0))
+    monkeypatch.setattr(mail_draft_attachment, "delete_for_proposal", AsyncMock(side_effect=lambda proposal_id: draft_uploads.pop(proposal_id, None)))
+    monkeypatch.setattr(mail_draft_attachment, "sweep_expired", AsyncMock(return_value=0))
 
     monkeypatch.setattr(briefing.calendar_tools.calendar_source, "catalog", AsyncMock(side_effect=lambda *a, **kw: [(c, calendar_states[c.id]) for c in calendars.values()]))
     monkeypatch.setattr(briefing.calendar_tools.calendar_occurrence, "page_visible", AsyncMock(return_value=list(occurrences.values())))

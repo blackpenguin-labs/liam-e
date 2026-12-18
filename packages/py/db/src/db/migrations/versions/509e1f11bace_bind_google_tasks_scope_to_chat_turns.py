@@ -1,7 +1,7 @@
 """bind Google Tasks scope to chat turns
 
 Revision ID: 509e1f11bace
-Revises: fb2613c09a72
+Revises: b54ecec83469
 Create Date: 2026-12-18 11:45:37.061823
 
 """
@@ -13,7 +13,7 @@ from alembic import op
 
 
 revision: str = '509e1f11bace'
-down_revision: str | Sequence[str] | None = 'fb2613c09a72'
+down_revision: str | Sequence[str] | None = 'b54ecec83469'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

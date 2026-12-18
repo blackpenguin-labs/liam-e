@@ -267,7 +267,7 @@ test('edited draft survives a card remount and confirmation', async () => {
   render(card())
   expect((screen.getByLabelText('Entwurf') as HTMLTextAreaElement).value).toBe('Neuer Text')
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
-  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text' }, throwOnError: true }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text', attachment_ids: [] }, throwOnError: true }))
 })
 
 test('running proposal refreshes history at most twenty times and clears its timer', () => {
@@ -495,7 +495,7 @@ test('a send draft is editable and the edited body is confirmed', async () => {
   expect(await screen.findByText('Gesendete Mails lassen sich nicht zurückholen.')).toBeTruthy()
   fireEvent.change(screen.getByLabelText('Entwurf'), { target: { value: 'Neuer Text' } })
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
-  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text' }, throwOnError: true }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text', attachment_ids: [] }, throwOnError: true }))
   expect(await screen.findByText('Mail gesendet.')).toBeTruthy()
 })
 
@@ -821,4 +821,101 @@ test('an uncertain Google deletion offers a read-back only', async () => {
   expect(await screen.findByText('Änderung bei Google bestätigt.')).toBeTruthy()
   expect(confirm).toHaveBeenCalledTimes(1)
   expect(check).toHaveBeenCalledTimes(1)
+})
+
+function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
+  const base = message()
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported } }
+  return base
+}
+
+const forwardAttachments = [
+  { id: 'original-0', name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf', source: 'original' as const, selected: true, index: 0, upload_id: null },
+  { id: 'original-1', name: 'Foto.png', size: 25600, content_type: 'image/png', source: 'original' as const, selected: true, index: 1, upload_id: null },
+]
+
+test('a forward card lists the original attachments by name and confirms only the selected ones', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done' } })) as never)
+  setup(initial)
+  expect(await screen.findByText('Abrechnung_2025.pdf')).toBeTruthy()
+  expect(screen.getByText('Foto.png')).toBeTruthy()
+  expect(screen.getByText(/212/)).toBeTruthy()
+  const checkboxes = screen.getAllByRole('checkbox')
+  expect(checkboxes).toHaveLength(2)
+  fireEvent.click(checkboxes[1]!)
+  fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Hallo', attachment_ids: ['original-0'] }, throwOnError: true }))
+})
+
+test('the send card uploads browser files and shows the returned attachment', async () => {
+  const initial = sendMessage([])
+  const upload = spyOn(sdk, 'chatProposalAttachmentUpload').mockImplementation((async (options: { body: { files: File[] } }) => ({ data: {
+    ...initial,
+    proposal: { ...initial.proposal!, draft: { ...initial.proposal!.draft!, attachments: options.body.files.map((file, index) => ({ id: `upload-${index}`, name: file.name, size: file.size, content_type: file.type || 'application/octet-stream', source: 'uploaded' as const, selected: true, upload_id: `u${index}` })) } },
+  } })) as never)
+  setup(initial)
+  expect(await screen.findByRole('button', { name: 'Datei anhängen' })).toBeTruthy()
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement
+  expect(input).toBeTruthy()
+  const file = new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  fireEvent.change(input)
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1))
+  expect(upload.mock.calls[0]?.[0]?.path).toEqual({ proposal_id: 'p' })
+  expect(upload.mock.calls[0]?.[0]?.body.files.map(file => (file as File).name)).toEqual(['Notiz.txt'])
+  expect(await screen.findByText('Notiz.txt')).toBeTruthy()
+})
+
+test('a card of an account without attachment support says so and offers no upload', async () => {
+  const initial = sendMessage(forwardAttachments, false)
+  setup(initial)
+  expect(await screen.findByText('Anhänge sind für dieses Konto nicht verfügbar.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
+})
+
+test.each(['before', 'after'])('a cancellation %s the upload response keeps the replaced card closed', async order => {
+  const initial = sendMessage([])
+  const cancelled = { ...initial, proposal_status: 'cancelled' }
+  let resolve!: (value: { data: ChatMessageOut }) => void
+  spyOn(sdk, 'chatProposalAttachmentUpload').mockImplementation((() => new Promise(done => { resolve = done })) as never)
+  const client = setup(initial)
+  await screen.findByRole('button', { name: 'Datei anhängen' })
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(['abc'], 'Note.txt')] } })
+  const cancel = async () => {
+    client.setQueryData(['history', 'c'], [cancelled])
+    await screen.findByText('Abgebrochen, es wurde nichts geändert.')
+  }
+  if (order === 'before') await cancel()
+  await act(async () => { resolve({ data: initial }) })
+  if (order === 'after') await cancel()
+  expect(client.getQueryData(['history', 'c'])).toEqual([cancelled])
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
+})
+
+test.each([
+  ['move', '1 Mail in Gmail neu zuordnen?', '1 Mail neu zuordnen', ['Gmail-Label „Projekte“ zuweisen und aus dem Posteingang nehmen']],
+  ['label', 'Gmail-Labels für 1 Mail ändern?', 'Labels für 1 ändern', ['Gmail-Label „Projekte“ zuweisen', 'Gmail-Label „Entwürfe 2025“ entfernen']],
+] as const)('shows exact provider changes and excluded accounts for %s', async (kind, title, button, details) => {
+  const initial = message()
+  initial.proposal = {
+    kind, reason: 'Projektpost sortieren',
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+    provider_changes: { work: { add: { ProjectsId: 'Projekte' }, remove: kind === 'label' ? { OldId: 'Entwürfe 2025' } : {} } },
+    excluded_accounts: ['studio@example.org'],
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
+    data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
+  } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+  expect(screen.getByText('Kim · work@example.org')).toBeTruthy()
+  expect(screen.getByText(/Aktion für diese Konten nicht verfügbar: studio@example.org/)).toBeTruthy()
+  for (const detail of details) expect(screen.getByText(text => text.includes(detail))).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: button }))
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+  expect(confirm.mock.calls[0]?.[0]?.body).toMatchObject({ selected_ids: ['m'] })
 })
