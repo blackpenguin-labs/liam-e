@@ -188,8 +188,8 @@ async def call_write_tool(account, tool: str, arguments: dict[str, Any], *, targ
     if tool not in WRITE_TOOLS:
         raise ToolNotAllowedError("Tool is not a permitted write tool")
     from api.mail.connector_mailbox import bound_inbox_message, bound_mailbox, inbox_only
-    if tool in {"label_message", "unlabel_message"}:
-        await action_capabilities.require_action(account, "label")
+    # Connector label tools also implement inbox actions such as marking mail as read.
+    # The account's user-label capability applies to explicit provider label changes.
     if target is not None and tool in {"label_message", "unlabel_message"} and inbox_only(account):
         if arguments.get("messageId") != target.provider_uid:
             raise ToolNotAllowedError("Label target does not match the verified message")

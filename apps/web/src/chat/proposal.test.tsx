@@ -782,8 +782,8 @@ test('a failed archive confirmation shows reconnection guidance when the second 
 })
 
 test.each([
-  ['move', '1 Mail in Gmail verschieben?', '1 verschieben', ['Aus dem Gmail-Posteingang nach „Projekte“ verschieben']],
-  ['label', 'Gmail-Labels für 1 Mail ändern?', 'Labels für 1 ändern', ['Gmail-Label „Projekte“ hinzufügen', 'Gmail-Label „Entwürfe 2025“ entfernen']],
+  ['move', '1 Mail in Gmail neu zuordnen?', '1 Mail neu zuordnen', ['Gmail-Label „Projekte“ zuweisen und aus dem Posteingang nehmen']],
+  ['label', 'Gmail-Labels für 1 Mail ändern?', 'Labels für 1 ändern', ['Gmail-Label „Projekte“ zuweisen', 'Gmail-Label „Entwürfe 2025“ entfernen']],
 ] as const)('shows exact provider changes and excluded accounts for %s', async (kind, title, button, details) => {
   const initial = message()
   initial.proposal = {
