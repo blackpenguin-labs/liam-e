@@ -44,7 +44,10 @@ The list covers every table in `packages/py/db/src/db/models/`, which holds one 
 - `google_calendar_connection` — self-hosted only (#259): singleton owner Google sign-in for calendars with
   the bound OpenID subject, the grant sealed with `MAIL_TOKEN_ENCRYPTION_KEY`, revision and reconnection status.
 - `google_tasks_connection` — singleton owner connection with a bound Google subject, separately
-  encrypted grant, revision, selected lists, reconnection status and last complete read-only snapshot.
+  encrypted grant, revision, selected lists, reconnection status and cached snapshot.
+- `google_task_write` — durable receipt per write ID for changes to existing Google tasks. A partial
+  unique index limits each account, list and task to one running or uncertain write. Request and
+  target hashes support replay and read-back. Conflict details are cleared on disconnect.
 - `google_task_export` — durable export attempt keyed by write ID, unique per Google account, selected destination, local occurrence and attempt.
   Each occurrence can have at most one dispatched, uncertain, or completed attempt that can still block a replay. Stores the confirmed title and date, task versions,
   fixed status and a Google task ID only when received. No token or mail reference.

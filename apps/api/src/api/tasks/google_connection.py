@@ -1,4 +1,4 @@
-"""Private Tasks OAuth binding and atomic read-only snapshots of selected Google lists."""
+"""Private Tasks OAuth binding and atomic snapshots of selected Google lists."""
 
 import base64
 import hashlib
@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from db import get_session_maker
+from db.accessors import google_task_write as writes
 from db.accessors import google_tasks_connection as store
 from db.models.google_tasks_connection import GoogleTasksConnection
 from env.google_tasks import env
@@ -49,11 +50,18 @@ class ConnectionOut(BaseModel):
     export_list_id: str | None
 
 
+class PendingTaskWrite(BaseModel):
+    write_id: str
+    list_id: str
+    task_id: str
+
+
 class SnapshotOut(BaseModel):
     binding_id: str | None
     revision: int
     refreshed_at: datetime | None
     snapshot: list[SnapshotList]
+    pending: list[PendingTaskWrite]
 
 
 def _cipher() -> Fernet:
@@ -86,14 +94,22 @@ def out(row: GoogleTasksConnection) -> ConnectionOut:
     )
 
 
-def snapshot(row: GoogleTasksConnection) -> SnapshotOut:
+def account_key(row: GoogleTasksConnection) -> str:
+    if not row.subject:
+        raise StaleConnection()
+    return hashlib.sha256(row.subject.encode()).hexdigest()
+
+
+async def snapshot(session: AsyncSession, row: GoogleTasksConnection) -> SnapshotOut:
+    pending = await writes.pending(session, account_key(row), row.import_list_ids) if row.import_list_ids else []
     return SnapshotOut(binding_id=row.binding_id, revision=row.revision, refreshed_at=row.refreshed_at,
+                       pending=[PendingTaskWrite.model_validate(item, from_attributes=True) for item in pending],
                        snapshot=[SnapshotList.model_validate(item) for item in row.snapshot.values()])
 
 
 async def get_snapshot() -> SnapshotOut:
     async with get_session_maker()() as session:
-        return snapshot(await store.get(session))
+        return await snapshot(session, await store.get(session))
 
 
 async def get() -> ConnectionOut:
@@ -226,7 +242,7 @@ async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
         row = await store.get(session, lock=True)
         require_current(row, binding_id, revision)
         if not row.import_list_ids:
-            return snapshot(row)
+            return await snapshot(session, row)
         async with read_access(session, row) as access:
             choices = {item.id: item.title for item in await google.lists(access)}
             fresh = {}
@@ -236,8 +252,9 @@ async def refresh_snapshot(binding_id: str, revision: int) -> SnapshotOut:
                     fresh[list_id] = SnapshotList(id=list_id, title=choices[list_id], tasks=tasks).model_dump(mode="json")
         row.snapshot = fresh
         row.refreshed_at = datetime.now(UTC)
+        result = await snapshot(session, row)
         await session.commit()
-        return snapshot(row)
+        return result
 
 
 async def disconnect(binding_id: str, revision: int) -> ConnectionOut:
@@ -247,6 +264,7 @@ async def disconnect(binding_id: str, revision: int) -> ConnectionOut:
         row.binding_id = row.subject = row.encrypted_grant = row.export_list_id = None
         row.import_list_ids = []
         row.snapshot = {}
+        await writes.clear_conflicts(session)
         row.refreshed_at = None
         row.needs_reconnect = False
         row.revision += 1

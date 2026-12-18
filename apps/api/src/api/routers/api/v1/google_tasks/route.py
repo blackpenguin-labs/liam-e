@@ -1,4 +1,4 @@
-"""Owner settings, OAuth callback and read-only Google Tasks snapshots."""
+"""Owner settings, OAuth callback and Google Tasks snapshots."""
 
 from typing import Annotated
 
