@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from api.mail import action_capabilities
 from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
-from api.mail import actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
+from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
 from api.tasks import patch as task_patch
 from api.tasks import proposals as task_proposals
@@ -32,7 +32,14 @@ from api.calendar import writes as calendar_writes
 from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
-ProposalKind = Literal["send", "archive", "trash", "mark_read", "unsubscribe", "task", "preference", "calendar", "filing", "rule", "skill"]
+ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
+                       "unsubscribe", "task", "preference", "calendar", "filing", "rule", "skill"]
+
+MAIL_ACTION_FOLDERS = {
+    "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
+    "spam": actions.FOLDER_ACTION_SOURCES["spam"], "restore": actions.FOLDER_ACTION_SOURCES["restore"],
+    "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
+}
 
 
 class ProposalItem(BaseModel):
@@ -88,6 +95,18 @@ class FilingCommand(BaseModel):
     remove_labels: list[str] = Field(default_factory=list, max_length=100)
 
 
+class ProviderLabelChange(BaseModel):
+    """IDs and display names from one account's live Gmail label list."""
+    add: dict[str, str] = Field(default_factory=dict)
+    remove: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_change(self):
+        if not (self.add or self.remove) or self.add.keys() & self.remove.keys():
+            raise ValueError("provider labels require a nonempty change without overlapping IDs")
+        return self
+
+
 class ItemProblem(BaseModel):
     id: str
     code: str
@@ -124,11 +143,17 @@ class Proposal(BaseModel):
     filing: FilingCommand | None = None
     rule: RuleIn | None = None
     skill: SkillDraft | None = None
+    provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
+    excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
     result: ProposalResult | None = None
 
     @model_validator(mode="after")
     def validate_kind(self):
+        if (self.kind in action_capabilities.DESTINATION_ACTIONS) != bool(self.provider_changes):
+            raise ValueError("provider destination actions require account-specific labels")
+        if self.kind == "move" and any(len(change.add) != 1 or change.remove for change in self.provider_changes.values()):
+            raise ValueError("a provider move requires one destination label per account")
         if (self.kind == "filing") != (self.filing is not None):
             raise ValueError("filing requires one typed command")
         if (self.kind == "rule") != (self.rule is not None):
@@ -369,7 +394,9 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         fail("send_failed")
 
 
-async def _apply(item: ProposalItem, kind: ProposalKind, result: ProposalResult, mail_targets: set[str]) -> None:
+async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
+                 label_lists: dict[str, dict[str, str]]) -> None:
+    kind = proposal.kind
     def fail(code: str):
         result.failed.append(ItemProblem(id=item.id, code=code))
 
@@ -402,10 +429,25 @@ async def _apply(item: ProposalItem, kind: ProposalKind, result: ProposalResult,
             item.selected = False
             return
         mail_targets.add(mail.id)
-        if mail.folder != "INBOX" or mail.unverified_connector:
+        if mail.folder not in MAIL_ACTION_FOLDERS[kind] or mail.unverified_connector:
             fail("item_gone")
             return
-        action = await actions.apply_action(item.id, kind)
+        if kind in ("move", "label"):
+            change = proposal.provider_changes.get(mail.account_id)
+            account = await account_access.get_account(mail.account_id)
+            if change is None or account is None:
+                fail("item_gone")
+                return
+            await action_capabilities.require_action(account, kind)
+            if account.id not in label_lists:
+                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels()
+            live = label_lists[account.id]
+            if any(live.get(id) != name for id, name in (change.add | change.remove).items()):
+                fail("provider_label_changed")
+                return
+            action = await actions.apply_provider_labels(mail, kind, add=set(change.add), remove=set(change.remove))
+        else:
+            action = await actions.apply_action(item.id, kind)
         result.undo_action_ids.append(action.id)
         result.done += 1
     except actions.ActionUnsupportedError:
@@ -754,7 +796,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         mail_ids = selected
     try:
         claimed = await message_access.claim_proposal(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
-            label_write=proposal.kind if proposal.kind in ("archive", "trash", "mark_read") else None)
+            label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None)
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -781,9 +823,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             await _send(proposal.draft, result)
         else:
             mail_targets: set[str] = set()
+            label_lists: dict[str, dict[str, str]] = {}
             for item in proposal.items:
                 if item.selected:
-                    await _apply(item, proposal.kind, result, mail_targets)
+                    await _apply(item, proposal, result, mail_targets, label_lists)
         status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
     finally:
         updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)

@@ -672,6 +672,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - The card names count and object, gives a one-sentence reason, preselects everything and lets
   individual entries be deselected. Irreversible consequences are a sentence in the card, not only
   in the tooltip.
+- A provider action card shows each mail with its account. A Gmail move names the target label
+  and that the mail leaves Gmail's inbox. A label change names each label being added or removed.
+  The card names accounts where the action is unavailable and omits their mails from the selection.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically, never two open cards at once.
 - **Send card:** the card lists its attachments with name and size, each preselected like the entries

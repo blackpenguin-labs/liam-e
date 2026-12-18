@@ -140,6 +140,23 @@ async def apply_action(message_id: str, kind: ActionKind) -> MailAction:
     return await _apply_action(message, account, kind)
 
 
+async def apply_provider_labels(
+    message: MailMessage, kind: Literal["move", "label"], *, add: set[str], remove: set[str],
+) -> MailAction:
+    from api.mail.action_backends import LabelBackend
+
+    account = await account_access.get_account(message.account_id)
+    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
+        raise ActionUnsupportedError()
+    await action_capabilities.require_action(account, kind)
+    updates, inverse = await LabelBackend(account).change_user_labels(
+        message, add=add, remove=remove | ({"INBOX"} if kind == "move" else set()), move=kind == "move")
+    action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind,
+                        previous_json=json.dumps({"label_inverse": inverse}))
+    await message_access.commit_trash_move(message, updates, action=action)
+    return action
+
+
 async def _apply_action(message: MailMessage, account: MailAccount, kind: ActionKind) -> MailAction:
     from api.mail import action_backends
 
@@ -262,11 +279,16 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
-        backend = action_backends.backend_for(account)
-        if gmail_studio(account) and isinstance(backend, action_backends.LabelBackend):
-            updates = await backend.revert(message, previous, kind=action.kind)
+        if action.kind in action_capabilities.DESTINATION_ACTIONS:
+            inverse = previous.pop("label_inverse")
+            updates, _ = await action_backends.LabelBackend(account).change_user_labels(
+                message, add=set(inverse["add"]), remove=set(inverse["remove"]))
         else:
-            updates = await backend.revert(message, previous)
+            backend = action_backends.backend_for(account)
+            if gmail_studio(account) and isinstance(backend, action_backends.LabelBackend):
+                updates = await backend.revert(message, previous, kind=action.kind)
+            else:
+                updates = await backend.revert(message, previous)
     except (connectors.LabelChangeUnconfirmed, write_result.PermissionMissing, connector_throttle.RateLimited) as error:
         if isinstance(error, write_result.PermissionMissing):
             result.error_code = error.code
@@ -291,7 +313,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         await action_access.release(action.id)
         result.failed.append(action.id)
     else:
-        if gmail_studio(account) or action.kind == "trash" or (action.kind == "restore" and previous["folder"] == "TRASH"):
+        if (action.kind in action_capabilities.DESTINATION_ACTIONS or gmail_studio(account)
+                or action.kind == "trash" or (action.kind == "restore" and previous["folder"] == "TRASH")):
             await message_access.commit_trash_move(message, previous | updates, undo_id=action.id)
         else:
             await _write_provider_state(message, previous | updates, folder=previous["folder"])

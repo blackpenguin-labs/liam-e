@@ -6201,6 +6201,13 @@
               }
             ]
           },
+          "excluded_accounts": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Excluded Accounts",
+            "type": "array"
+          },
           "filing": {
             "anyOf": [
               {
@@ -6229,6 +6236,11 @@
               "archive",
               "trash",
               "mark_read",
+              "spam",
+              "mark_unread",
+              "restore",
+              "move",
+              "label",
               "unsubscribe",
               "task",
               "preference",
@@ -6249,6 +6261,13 @@
                 "type": "null"
               }
             ]
+          },
+          "provider_changes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderLabelChange"
+            },
+            "title": "Provider Changes",
+            "type": "object"
           },
           "reason": {
             "title": "Reason",
@@ -6618,6 +6637,27 @@
           }
         },
         "title": "ProposalResult",
+        "type": "object"
+      },
+      "ProviderLabelChange": {
+        "description": "IDs and display names from one account's live Gmail label list.",
+        "properties": {
+          "add": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Add",
+            "type": "object"
+          },
+          "remove": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Remove",
+            "type": "object"
+          }
+        },
+        "title": "ProviderLabelChange",
         "type": "object"
       },
       "ProviderRateLimitDetail": {

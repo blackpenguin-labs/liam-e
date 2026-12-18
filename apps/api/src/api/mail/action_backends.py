@@ -63,6 +63,42 @@ class LabelBackend:
         self.account = account
         self.connector = connector
 
+    async def list_user_labels(self) -> dict[str, str]:
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get("/labels")
+            response.raise_for_status()
+            return {label["id"]: label["name"] for label in response.json()["labels"]
+                    if label["type"] == "user"}
+
+    async def change_user_labels(
+        self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,
+    ) -> tuple[dict, dict]:
+        """Return confirmed index fields and the inverse of this specific change."""
+        headers = await _headers(self.account)
+        path = f"/messages/{quote(message.provider_uid, safe='')}"
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get(path, params={"format": "minimal"})
+            response.raise_for_status()
+            current = set(response.json().get("labelIds", []))
+            if move and connectors.observed_folder(current) != "INBOX":
+                raise ActionUnsupportedError()
+            added, removed = add - current, remove & current
+            labels = current
+            if added or removed:
+                labels = set((await self._modify(client, path, sorted(added), sorted(removed))).json().get("labelIds", []))
+                if not added <= labels or removed & labels:
+                    raise RuntimeError("Gmail label change unconfirmed")
+        updates = {"folder": connectors.observed_folder(labels), "is_read": "UNREAD" not in labels,
+                   "is_flagged": "STARRED" in labels, "labels_json": json.dumps(sorted(labels))}
+        return updates, {"add": sorted(removed), "remove": sorted(added)}
+
+    @staticmethod
+    async def _modify(client: httpx.AsyncClient, path: str, added: list[str], removed: list[str]) -> httpx.Response:
+        response = await client.post(path + "/modify", json={"addLabelIds": added, "removeLabelIds": removed})
+        response.raise_for_status()
+        return response
+
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         # Folder state remains authoritative even if a connector omitted labels.
         current = set(json.loads(message.labels_json))
@@ -159,8 +195,7 @@ class LabelBackend:
                 added = [label for label in added if label != "TRASH"]
                 removed = [label for label in removed if label != "TRASH"]
                 if added or removed:
-                    response = await client.post(path + "/modify", json={"addLabelIds": added, "removeLabelIds": removed})
-                    response.raise_for_status()
+                    await self._modify(client, path, added, removed)
         return {"labels_json": json.dumps(sorted(desired))}
 
 

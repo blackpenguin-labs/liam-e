@@ -3489,6 +3489,10 @@ export type PromptUpdate = {
 export type Proposal = {
     calendar?: CalendarCommand | null;
     draft?: SendDraft | null;
+    /**
+     * Excluded Accounts
+     */
+    excluded_accounts?: Array<string>;
     filing?: FilingCommand | null;
     /**
      * Irreversible
@@ -3501,8 +3505,14 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'unsubscribe' | 'task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill';
     preference?: PreferenceReference | null;
+    /**
+     * Provider Changes
+     */
+    provider_changes?: {
+        [key: string]: ProviderLabelChange;
+    };
     /**
      * Reason
      */
@@ -3650,6 +3660,26 @@ export type ProposalResult = {
      * Undo Action Ids
      */
     undo_action_ids?: Array<string>;
+};
+
+/**
+ * ProviderLabelChange
+ *
+ * IDs and display names from one account's live Gmail label list.
+ */
+export type ProviderLabelChange = {
+    /**
+     * Add
+     */
+    add?: {
+        [key: string]: string;
+    };
+    /**
+     * Remove
+     */
+    remove?: {
+        [key: string]: string;
+    };
 };
 
 /**

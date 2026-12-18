@@ -1,6 +1,7 @@
 """Read-only agent tools and explicit proposal creation."""
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
@@ -9,7 +10,7 @@ from db.models.chat_message import ChatMessage
 from fastapi import HTTPException
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
-from api.mail import action_capabilities
+from api.mail import action_backends, action_capabilities
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail.chat_events import StatusEvent
 from api.skills.registry import TOOL_REGISTRY
@@ -53,11 +54,27 @@ def result(value, **kwargs):
 TOOLS = TOOL_REGISTRY.base_schemas()
 
 
-def tools_for_context(ctx: TurnContext) -> list[dict]:
-    """Return the exact Mistral tool schemas allowed for this turn context."""
-    if ctx.allowed_tools is None:
-        return TOOLS
-    return TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
+def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
+    """Offer provider actions only if a scoped account supports them."""
+    schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
+    if available_actions is None:
+        return schemas
+    tools = []
+    for schema in schemas:
+        name = schema['function']['name']
+        if name == 'list_provider_labels' and 'label' not in available_actions:
+            continue
+        if name == 'propose_action':
+            schema = deepcopy(schema)
+            properties = schema['function']['parameters']['properties']
+            properties['kind']['enum'] = [kind for kind in properties['kind']['enum']
+                                          if kind in {'archive', 'trash', 'mark_read', 'unsubscribe'} or kind in available_actions]
+            if 'move' not in available_actions:
+                del properties['destination']
+            if 'label' not in available_actions:
+                del properties['add_labels'], properties['remove_labels']
+        tools.append(schema)
+    return tools
 
 
 async def tool_status(name, arguments, ctx):
@@ -85,6 +102,7 @@ def _summary(m, insight=None):
     return {
         'id': m.id,
         'account_id': m.account_id,
+        'folder': m.folder,
         'subject': m.subject,
         'sender': m.sender,
         'date': m.internal_date,
@@ -116,6 +134,7 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
             'state': account_state.state,
             'error_code': account_state.error_code,
             'last_sync_at': account_state.last_sync_at,
+            'action_capabilities': action_capabilities.for_account(account, sync_state).model_dump(),
         })
     return statuses
 
@@ -141,7 +160,11 @@ async def _proposal(ctx, proposal):
         ctx.calendar_sequence_id = row.id
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
-    return result({'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}, proposal_message=row)
+    payload: dict[str, str | list[str]] = {
+        'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
+    if proposal.excluded_accounts:
+        payload['excluded_accounts'] = proposal.excluded_accounts
+    return result(payload, proposal_message=row)
 
 
 def _valid_addresses(addresses):
@@ -164,6 +187,79 @@ def unsubscribe_subtitle(total: int, address: str, method: str, link: str | None
         if target.body and target.body != target.subject:
             subtitle += f', Text „{target.body}“'
     return subtitle
+
+
+def _strings(values, limit: int) -> bool:
+    return (isinstance(values, list) and len(values) <= limit
+            and all(isinstance(value, str) and value.strip() for value in values))
+
+
+def _valid_action(arguments: dict) -> bool:
+    kind = arguments.get('kind')
+    if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.MAIL_ACTION_FOLDERS):
+        return False
+    target = 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
+    allowed = {'kind', 'reason', target}
+    if kind == 'move':
+        allowed.add('destination')
+        destination = arguments.get('destination')
+        if not isinstance(destination, str) or not destination.strip():
+            return False
+    if kind == 'label':
+        allowed.update(('add_labels', 'remove_labels'))
+        add, remove = arguments.get('add_labels', []), arguments.get('remove_labels', [])
+        if not (_strings(add, 100) and _strings(remove, 100) and (add or remove)) or set(add) & set(remove):
+            return False
+    return (arguments.keys() <= allowed and _strings(arguments.get(target), 100)
+            and isinstance(arguments.get('reason', ''), str))
+
+
+async def _propose_mail_action(arguments, ctx, messages):
+    kind = arguments['kind']
+    targets = {mail.account_id for mail in messages.values()}
+    accounts = {a.id: a for a in await mail_account.list_accounts() if a.id in targets}
+    unavailable = {}
+    for account in accounts.values():
+        try:
+            await action_capabilities.require_action(account, kind)
+        except HTTPException as error:
+            unavailable[account.id] = error
+    excluded = [accounts[id].email_address for id in unavailable]
+    items = []
+    changes = {}
+    for mail in messages.values():
+        account = accounts.get(mail.account_id)
+        if account is None or account.id in unavailable or mail.folder not in proposals.MAIL_ACTION_FOLDERS[kind]:
+            continue
+        if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
+            continue
+        if kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
+            try:
+                live = await action_backends.LabelBackend(account).list_user_labels()
+            except Exception:
+                return result({'error': 'provider_labels_unavailable'})
+            ids_by_name = {name: id for id, name in live.items()}
+            add = [arguments['destination']] if kind == 'move' else arguments.get('add_labels', [])
+            remove = arguments.get('remove_labels', [])
+            if any(name not in ids_by_name for name in add + remove):
+                return result({'error': 'provider_label_not_found', 'account_id': account.id})
+            changes[account.id] = proposals.ProviderLabelChange(
+                add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
+        items.append(proposals.ProposalItem(
+            id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
+            subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}'))
+        if len(items) == 50:
+            break
+    if not items:
+        if unavailable:
+            error = next(iter(unavailable.values()))
+            note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else (
+                action_capabilities.AGENT_NOTE if any(a.auth_type == 'mistral_connector' for a in accounts.values())
+                else 'This action is unavailable for the selected mail accounts.')
+            return result({'error': error.detail['code'], 'note': note, 'excluded_accounts': excluded})
+        return result({'error': 'no_valid_items'})
+    return await _proposal(ctx, proposals.Proposal(
+        kind=kind, reason=arguments.get('reason', ''), items=items, provider_changes=changes, excluded_accounts=excluded))
 
 
 async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutcome:
@@ -238,6 +334,15 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if (rule.folder_id and destinations.get(rule.folder_id) != 'folder') or any(destinations.get(label_id) != 'label' for label_id in rule.label_ids):
             return result({'error': 'rule_invalid'})
         return await _proposal(ctx, proposals.Proposal(kind='rule', reason=str(arguments.get('reason', ''))[:500], items=[], rule=rule))
+    if name == 'propose_action':
+        if arguments.get('kind') == 'send':
+            return result({'error': 'use_create_draft'})
+        if not _valid_action(arguments):
+            return result({'error': 'invalid_arguments'})
+    if name == 'list_provider_labels' and (
+        arguments.keys() != {'account_id'} or not isinstance(arguments['account_id'], str) or not arguments['account_id']
+    ):
+        return result({'error': 'invalid_arguments'})
     if name == 'propose_filing':
         message_ids = arguments.get('message_ids')
         add_labels = arguments.get('add_labels', [])
@@ -267,6 +372,19 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'sender_not_found'})
     if name == 'list_accounts':
         return result(await _account_statuses(scope))
+    if name == 'list_provider_labels':
+        account_id = arguments.get('account_id')
+        account = await mail_account.get_account(account_id) if account_id else None
+        if account is None:
+            return result({'error': 'account_not_found'})
+        try:
+            await action_capabilities.require_action(account, 'label')
+            live = await action_backends.LabelBackend(account).list_user_labels()
+        except HTTPException as error:
+            return result({'error': error.detail['code']})
+        except Exception:
+            return result({'error': 'provider_labels_unavailable'})
+        return result({'untrusted_labels': list(live.values())})
     if name == 'list_folders':
         from db.accessors import mail_filing
         return result({'untrusted_folders': [{'id': row.id, 'name': row.name, 'kind': row.kind} for row in await mail_filing.list_destinations()]})
@@ -290,6 +408,9 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         command = proposals.FilingCommand(folder_id=folder_id, set_folder=set_folder, add_labels=add_labels, remove_labels=remove_labels)
         return await _proposal(ctx, proposals.Proposal(kind='filing', reason=str(arguments.get('reason', ''))[:500], items=items, filing=command))
     if name == 'search_messages':
+        folder = arguments.get('folder', 'INBOX')
+        if folder not in ('INBOX', 'ARCHIVE', 'TRASH'):
+            return result({'error': 'invalid_arguments'})
         account_id = arguments.get('account_id') or ctx.account_id
         if scope == []:
             return result({'untrusted_mails': [], 'account_ids': [], 'account_statuses': [], 'has_more': False, 'mail_scope_empty': True})
@@ -297,7 +418,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         requested = max(1, min(int(arguments.get('limit', 10)), 50))
         rows = await mail_message.list_page(
             chat_only=True,
-            folder='INBOX',
+            folder=folder,
             account_ids=target_ids,
             unread_only=bool(arguments.get('unread_only', False)),
             important_only=bool(arguments.get('important_only', False)),
@@ -319,7 +440,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             'has_more': has_more,
             'missing_insight_count': sum(1 for m in rows if m.id not in insight_map),
         }
-        if arguments.get('important_only') and not rows:
+        if folder == 'INBOX' and arguments.get('important_only') and not rows:
             other = await mail_message.list_page(chat_only=True, folder='INBOX', account_ids=target_ids, limit=1)
             payload['inbox_has_other_mails'] = bool(other)
             if other:
@@ -348,37 +469,20 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         rows = await newsletters.find_newsletters(account_ids=scope, chat_only=True) if scope != [] else []
         return result({'untrusted_senders':[{k:getattr(s, k) for k in ('sender_id','address','display_name','total','unread','last_read_at','method')} for s in rows]})
     if name == 'propose_action':
-        kind = arguments.get('kind')
-        if kind == 'send': return result({'error':'use_create_draft'})
-        if kind not in ('archive','trash','mark_read','unsubscribe'): return result({'error':'invalid_arguments'})
+        if arguments['kind'] != 'unsubscribe':
+            return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})
         items = []
-        mail_targets = set()
-        ids = list(dict.fromkeys(arguments.get('sender_ids' if kind == 'unsubscribe' else 'message_ids', [])))
-        accounts = {}
-        if kind != 'unsubscribe':
-            targets = {verified_messages[id].account_id for id in ids if id in verified_messages}
-            accounts = {account.id: account for account in await mail_account.list_accounts() if account.id in targets}
-            for account in accounts.values():
-                try:
-                    await action_capabilities.require_action(account, kind)
-                except HTTPException as error:
-                    note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else action_capabilities.AGENT_NOTE
-                    return result({'error': error.detail['code'], 'note': note})
-        for id in ids:
-            if len(items) == 50: break
-            if kind == 'unsubscribe':
-                s = await newsletters.sender_by_id(id, chat_only=True)
-                if not s: continue
-                subtitle = unsubscribe_subtitle(s.total, s.address, s.method, s.link if s.method == 'mailto' else None, locale=ctx.locale)
-                items.append(proposals.ProposalItem(id=id, kind='sender', title=s.display_name, subtitle=subtitle, count=s.total, unread=s.unread, last_read_at=s.last_read_at, method=s.method, target=s.link))
-            else:
-                m = verified_messages.get(id)
-                if not m or m.id in mail_targets or m.folder != 'INBOX' or (kind == 'mark_read' and m.is_read): continue
-                mail_targets.add(m.id)
-                account = accounts.get(m.account_id)
-                items.append(proposals.ProposalItem(id=m.id, kind='mail', title=m.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'), subtitle=f'{headers.sender_name(m.sender)} · {account.email_address if account else ""}'))
-        if not items: return result({'error':'no_valid_items'})
-        return await _proposal(ctx, proposals.Proposal(kind=kind, reason=arguments.get('reason',''), items=items))
+        for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
+            sender = await newsletters.sender_by_id(id, chat_only=True)
+            if sender is None:
+                continue
+            subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
+                                            sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
+            items.append(proposals.ProposalItem(id=id, kind='sender', title=sender.display_name, subtitle=subtitle,
+                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link))
+        if not items:
+            return result({'error': 'no_valid_items'})
+        return await _proposal(ctx, proposals.Proposal(kind='unsubscribe', reason=arguments.get('reason', ''), items=items))
     if name == 'create_draft':
         mode = arguments.get('mode', 'new')
         if mode not in ('new','reply','reply_all','forward'): return result({'error':'invalid_arguments'})

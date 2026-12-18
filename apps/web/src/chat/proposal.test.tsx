@@ -851,3 +851,29 @@ test.each(['before', 'after'])('a cancellation %s the upload response keeps the 
   expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
 })
+
+test.each([
+  ['move', '1 Mail in Gmail neu zuordnen?', '1 Mail neu zuordnen', ['Gmail-Label „Projekte“ zuweisen und aus dem Posteingang nehmen']],
+  ['label', 'Gmail-Labels für 1 Mail ändern?', 'Labels für 1 ändern', ['Gmail-Label „Projekte“ zuweisen', 'Gmail-Label „Entwürfe 2025“ entfernen']],
+] as const)('shows exact provider changes and excluded accounts for %s', async (kind, title, button, details) => {
+  const initial = message()
+  initial.proposal = {
+    kind, reason: 'Projektpost sortieren',
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+    provider_changes: { work: { add: { ProjectsId: 'Projekte' }, remove: kind === 'label' ? { OldId: 'Entwürfe 2025' } : {} } },
+    excluded_accounts: ['studio@example.org'],
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
+    data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
+  } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+  expect(screen.getByText('Kim · work@example.org')).toBeTruthy()
+  expect(screen.getByText(/Aktion für diese Konten nicht verfügbar: studio@example.org/)).toBeTruthy()
+  for (const detail of details) expect(screen.getByText(text => text.includes(detail))).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: button }))
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+  expect(confirm.mock.calls[0]?.[0]?.body).toMatchObject({ selected_ids: ['m'] })
+})
