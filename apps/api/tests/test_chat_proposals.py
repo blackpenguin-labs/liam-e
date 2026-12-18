@@ -356,6 +356,28 @@ async def test_gmail_studio_tool_explains_why_no_proposal_is_created(store, fake
     assert ("allow another attempt" if blocked else "unavailable") in detail["note"]
 
 
+async def test_studio_scope_omits_unsupported_provider_tools(store, fake_store):
+    from datetime import date
+    from api.mail.agent import _turn_scope_note
+    from api.mail.agent_tools import TurnContext, tools_for_context
+
+    ctx = TurnContext("chat", None, date.today(), account_ids=[store.id])
+    _, allowed = await _turn_scope_note(ctx)
+    tools = {tool["function"]["name"]: tool["function"] for tool in tools_for_context(ctx, allowed)}
+    assert "list_provider_labels" not in tools
+    properties = tools["propose_action"]["parameters"]["properties"]
+    assert not {"spam", "move", "label"}.intersection(properties["kind"]["enum"])
+    assert not {"destination", "add_labels", "remove_labels"}.intersection(properties)
+    assert "propose_filing" in tools
+
+    account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    ctx.account_ids.append(account.id)
+    _, allowed = await _turn_scope_note(ctx)
+    tools = {tool["function"]["name"]: tool["function"] for tool in tools_for_context(ctx, allowed)}
+    assert "list_provider_labels" in tools
+    assert {"spam", "move", "label"} <= set(tools["propose_action"]["parameters"]["properties"]["kind"]["enum"])
+
+
 @pytest.mark.parametrize('mode', ['new', 'reply'])
 @pytest.mark.parametrize('outcome', ['permission', 'unknown', 'confirmed'])
 async def test_confirm_connector_send_requires_positive_receipt(store, fake_store, monkeypatch, mode, outcome):
@@ -398,3 +420,129 @@ async def test_confirm_connector_send_requires_positive_receipt(store, fake_stor
     expected = {'permission': ['provider_permission_missing'], 'unknown': ['send_unconfirmed'], 'confirmed': []}
     assert [problem.code for problem in result.failed] == expected[outcome]
     assert 'Synthetic private detail' not in row.proposal_json
+
+
+@pytest.mark.parametrize("arguments", [
+    {"kind": "move", "message_ids": ["m"]},
+    {"kind": "move", "message_ids": ["m"], "destination": ["Projects"]},
+    {"kind": "spam", "message_ids": "m"},
+    {"kind": "restore", "message_ids": [{}]},
+    {"kind": "mark_unread", "message_ids": ["m"], "confirmed": True},
+    {"kind": "label", "message_ids": ["m"], "add_labels": ["Projects"], "remove_labels": ["Projects"]},
+    {"kind": "label", "message_ids": ["m"], "remove_labels": {"name": "Projects"}},
+    {"kind": "label", "message_ids": ["m"]},
+])
+async def test_provider_proposal_rejects_bad_tool_arguments(store, fake_store, monkeypatch, arguments):
+    from datetime import date
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    get_message = AsyncMock()
+    monkeypatch.setattr(proposals.mail_access, "get_message", get_message)
+    ctx = TurnContext("chat", None, date.today(), account_ids=[store.id])
+    outcome = await execute_tool("propose_action", arguments, ctx)
+    assert outcome.proposal_message is None
+    assert json.loads(outcome.content) == {"error": "invalid_arguments"}
+    get_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind,folder,before,extra,after", [
+    ("spam", "INBOX", {"INBOX"}, {}, {"SPAM"}),
+    ("mark_unread", "INBOX", {"INBOX"}, {}, {"INBOX", "UNREAD"}),
+    ("restore", "ARCHIVE", {"ProjectsId"}, {}, {"ProjectsId", "INBOX"}),
+    ("move", "INBOX", {"INBOX", "KeepId"}, {"destination": "Projects"}, {"ProjectsId", "KeepId"}),
+    ("label", "INBOX", {"INBOX", "KeepId"}, {"add_labels": ["Projects"], "remove_labels": ["Keep"]},
+     {"INBOX", "ProjectsId"}),
+])
+async def test_provider_proposal_confirm_and_undo(store, fake_store, monkeypatch, kind, folder, before, extra, after):
+    from datetime import UTC, date, datetime
+    import httpx
+    import respx
+    from api.mail import action_backends, actions, providers
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    native = MailMessage(id="m", account_id=account.id, folder=folder, is_read=True,
+                         provider_uid="gmail-message", labels_json=json.dumps(sorted(before)))
+    studio = MailMessage(id="s", account_id=store.id, folder=folder, is_read=True, provider_uid="studio-message")
+    fake_store.messages.update({native.id: native, studio.id: studio})
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    ctx = TurnContext("chat", None, date.today(), account_ids=[account.id, store.id])
+    current = set(before)
+
+    def modify(request):
+        change = json.loads(request.content)
+        current.update(change["addLabelIds"])
+        current.difference_update(change["removeLabelIds"])
+        return httpx.Response(200, json={"labelIds": sorted(current)})
+
+    with respx.mock(base_url=providers.GMAIL_API, assert_all_called=False) as gmail:
+        gmail.get("/labels").respond(json={"labels": [
+            {"id": "ProjectsId", "name": "Projects", "type": "user"},
+            {"id": "KeepId", "name": "Keep", "type": "user"},
+            {"id": "INBOX", "name": "INBOX", "type": "system"},
+        ]})
+        gmail.get("/messages/gmail-message", params={"format": "minimal"}).mock(
+            side_effect=lambda _: httpx.Response(200, json={"labelIds": sorted(current)}))
+        write = gmail.post("/messages/gmail-message/modify").mock(side_effect=modify)
+        statuses = json.loads((await execute_tool("list_accounts", {}, ctx)).content)
+        capabilities = {row["id"]: row["action_capabilities"] for row in statuses}
+        assert all(capabilities[account.id][name] for name in ("spam", "move", "label", "restore", "mark_unread"))
+        assert not any(capabilities[store.id][name] for name in ("spam", "move", "label"))
+        assert json.loads((await execute_tool("list_provider_labels", {"account_id": store.id}, ctx)).content) == {
+            "error": "provider_action_unsupported"}
+        assert not gmail.calls
+        if extra:
+            listed = await execute_tool("list_provider_labels", {"account_id": account.id}, ctx)
+            assert json.loads(listed.content) == {"untrusted_labels": ["Projects", "Keep"]}
+        arguments = {"kind": kind, "message_ids": [native.id, studio.id], **extra}
+        outcome = await execute_tool("propose_action", arguments, ctx)
+        row = outcome.proposal_message
+        assert row is not None
+        card = proposals.proposal_view(row)
+        assert [item.id for item in card.items] == [native.id]
+        assert account.email_address in card.items[0].subtitle
+        assert card.excluded_accounts == [store.email_address]
+        assert not write.called and not fake_store.actions
+
+        with pytest.raises(proposals.ProposalSelectionError):
+            await proposals.confirm(row.id, selected_ids=[native.id, studio.id])
+        assert not write.called
+        confirmed = await proposals.confirm(row.id, selected_ids=[native.id])
+        card = proposals.proposal_view(confirmed)
+        assert confirmed.proposal_status == "done"
+        assert current == after
+        assert set(json.loads(native.labels_json)) == after
+        assert write.call_count == 1
+        if extra:
+            current.add("OtherId")  # A change made independently after confirmation.
+        undo = await actions.undo_actions(card.result.undo_action_ids, now=datetime.now(UTC))
+        assert undo.restored == card.result.undo_action_ids
+        assert write.call_count == 2
+        assert current == (before | {"OtherId"} if extra else before)
+
+
+async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_name_at_confirm(
+    store, fake_store, monkeypatch,
+):
+    from datetime import date
+    from api.mail import action_backends, actions
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    fake_store.messages["m"] = MailMessage(id="m", account_id=account.id, provider_uid="gmail-message")
+    live = AsyncMock(return_value={"LabelId": "Projects"})
+    monkeypatch.setattr(action_backends.LabelBackend, "list_user_labels", live)
+    write = AsyncMock()
+    monkeypatch.setattr(actions, "apply_provider_labels", write)
+    ctx = TurnContext("chat", None, date.today(), account_ids=[account.id])
+    arguments = {"kind": "label", "message_ids": ["m"], "add_labels": ["Projects"]}
+    rejected = await execute_tool("propose_action", {**arguments, "add_labels": ["Invented"]}, ctx)
+    assert rejected.proposal_message is None
+    assert json.loads(rejected.content)["error"] == "provider_label_not_found"
+
+    outcome = await execute_tool("propose_action", arguments, ctx)
+    live.return_value = {"LabelId": "Renamed", "OtherId": "Projects"}
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=["m"])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "provider_label_changed"
+    write.assert_not_awaited()

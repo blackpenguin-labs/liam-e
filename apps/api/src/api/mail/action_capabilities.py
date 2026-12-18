@@ -10,8 +10,10 @@ from pydantic import BaseModel
 
 from api.errors import refuse
 from api.mail.connector_write_results import PERMISSION_MISSING
+from api.mail.seed_ids import is_seed_account
 
 WriteAction = Literal["archive", "trash", "restore", "spam", "mark_read", "mark_unread", "move", "label"]
+DESTINATION_ACTIONS = frozenset({"move", "label"})
 ERROR_CODE = "provider_action_unsupported"
 AGENT_NOTE = "This action is unavailable for this Gmail account in Mistral Studio. App-side filing is still available."
 REAUTH_NOTE = "Reconnect Gmail in Mistral Studio under Context > Connectors > Gmail, then allow another attempt in liam-e."
@@ -30,7 +32,8 @@ class MailActionCapabilities(BaseModel):
 
 def for_account(account: mail_account.MailAccount, state: MailSyncState | None = None) -> MailActionCapabilities:
     return MailActionCapabilities(**{
-        action: mail_account.provider_action_state(account, state, action) == "available"
+        action: (action not in DESTINATION_ACTIONS or not is_seed_account(account.id))
+        and mail_account.provider_action_state(account, state, action) == "available"
         for action in MailActionCapabilities.model_fields
     })
 
@@ -49,6 +52,8 @@ def permission_missing() -> HTTPException:
 
 
 async def require_action(account, action: str) -> MailSyncState | None:
+    if action in DESTINATION_ACTIONS and is_seed_account(account.id):
+        raise unsupported()
     state = await mail_sync_state.get_state(account.id) if mail_account.gmail_studio(account) else None
     outcome = mail_account.provider_action_state(account, state, action)
     if outcome == "blocked":
