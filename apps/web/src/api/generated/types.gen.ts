@@ -1044,6 +1044,10 @@ export type ChatStreamRequest = {
      */
     expected_mail_scope_version?: number | null;
     /**
+     * Google Tasks Enabled
+     */
+    google_tasks_enabled?: boolean;
+    /**
      * Locale
      *
      * Browser language when the saved setting follows the browser
@@ -1133,6 +1137,10 @@ export type ChatTurnRequest = {
      * Expected Mail Scope Version
      */
     expected_mail_scope_version?: number | null;
+    /**
+     * Google Tasks Enabled
+     */
+    google_tasks_enabled?: boolean;
     /**
      * Locale
      *
@@ -1289,6 +1297,10 @@ export type ContextOut = {
      * Calendar Sources Replaced
      */
     calendar_sources_replaced?: boolean;
+    /**
+     * Google Tasks Scope Json
+     */
+    google_tasks_scope_json?: string;
     /**
      * Id
      */
@@ -1453,6 +1465,16 @@ export type DeleteIn = {
      * Expected Version
      */
     expected_version: number;
+};
+
+/**
+ * DeleteProposal
+ */
+export type DeleteProposal = {
+    /**
+     * Action
+     */
+    action: 'delete';
 };
 
 /**
@@ -1955,6 +1977,39 @@ export type GoogleConnectInput = {
      * Calendar Ids
      */
     calendar_ids: Array<string>;
+};
+
+/**
+ * GoogleTaskProposal
+ */
+export type GoogleTaskProposal = {
+    before: RemoteTask;
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Change
+     */
+    change: ({
+        action: 'edit';
+    } & EditTask) | ({
+        action: 'complete' | 'reopen';
+    } & SetTaskStatus) | ({
+        action: 'delete';
+    } & DeleteProposal);
+    /**
+     * List Id
+     */
+    list_id: string;
+    /**
+     * List Title
+     */
+    list_title: string;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -3446,6 +3501,7 @@ export type Proposal = {
     calendar?: CalendarCommand | null;
     draft?: SendDraft | null;
     filing?: FilingCommand | null;
+    google_task?: GoogleTaskProposal | null;
     /**
      * Irreversible
      */
@@ -3457,7 +3513,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'unsubscribe' | 'task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill';
     preference?: PreferenceReference | null;
     /**
      * Reason
@@ -3574,6 +3630,7 @@ export type ProposalResult = {
      * Failed
      */
     failed?: Array<ItemProblem>;
+    google_task?: TaskWriteOut | null;
     /**
      * Manual
      */

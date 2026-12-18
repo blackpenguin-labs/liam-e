@@ -33,7 +33,7 @@ function Greeting() {
   const search = useSearch({ strict: false })
   const calendarAbout = typeof search.calendarAbout === 'string' ? search.calendarAbout : undefined
   const about = typeof search.about === 'string' ? search.about : undefined
-  const tasks = useTaskScope()
+  const tasks = useTaskScope(undefined, about)
   const summary = useQuery(summaryQuery(true))
   const calendars = useQuery(chatCalendarSourcesQuery())
   const reference = useQuery(chatMailReferenceQuery(about ?? '', summary.data?.mail_scope_version))
@@ -57,7 +57,7 @@ function Greeting() {
   const { scope: rawTaskScope, set: setTaskScope } = tasks
   useEffect(() => {
     if (summary.isSuccess && (!about || mail) && !taskScopeValid && rawTaskScope.source !== 'none') {
-      setTaskScope({ source: 'none' })
+      setTaskScope({ source: 'none', google: rawTaskScope.google })
     }
   }, [summary.isSuccess, about, mail, taskScopeValid, rawTaskScope.source, setTaskScope])
   const effectiveTaskScope = summary.isSuccess && (!about || mail) && !taskScopeValid ? { source: 'none' as const } : rawTaskScope
@@ -73,6 +73,7 @@ function Greeting() {
       model,
       prompt_revision_id: revision,
       ...(activeSkill ? { skill_id: activeSkill.skill.id, skill_revision_id: activeSkill.skill.revision_id } : {}),
+      google_tasks_enabled: !!rawTaskScope.google,
       task_source: effectiveTaskScope.source,
       task_source_account_id: effectiveTaskScope.account_id,
     })
@@ -91,13 +92,15 @@ function Greeting() {
   useEffect(() => {
     if (started && !voiceActive && state.conversationId) {
       setStarted(false)
+      if (rawTaskScope.google) setTaskScope({ ...rawTaskScope, google: false })
       void navigate({ to: '/chat/$conversationId', params: { conversationId: state.conversationId } })
     }
-  }, [started, voiceActive, state.conversationId, navigate])
+  }, [started, voiceActive, state.conversationId, navigate, rawTaskScope, setTaskScope])
   const readable = calendars.data?.filter(readableCalendar) ?? []
   const dueSources = [
     ...(effectiveAccounts.length ? [texts.calendarSettings.deadlines] : []),
     ...(readable.length ? [texts.calendarSettings.events] : []),
+    ...(rawTaskScope.google ? [texts.googleTasks.title] : []),
     ...(effectiveTaskScope.source !== 'none' ? [texts.calendarSettings.tasks] : []),
   ]
   const accountLabel = (item: typeof effectiveAccounts[number]) => item.display_name || item.email_address || providerLabel(item)

@@ -71,10 +71,10 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const [activeIndex, setActiveIndex] = useState(0)
 
   const voiceContext = JSON.stringify([draftKey, contextOccurrenceId, scope, model, promptRevisionId, activeSkillEntry?.skill.revision_id,
-    tasks.scope.source, tasks.scope.account_id, format])
+    tasks.scope.source, tasks.scope.account_id, tasks.scope.google, format])
   // A turn-scoped skill is consumed when the stream starts; that must not stop the answer.
   const liveVoiceContext = JSON.stringify([draftKey, contextOccurrenceId, scope, conversationId ? saved?.model : model, templateSelection.selected,
-    tasks.scope.source, tasks.scope.account_id, format])
+    tasks.scope.source, tasks.scope.account_id, tasks.scope.google, format])
   const busy = state.phase === 'working' || state.phase === 'streaming'
 
   const safeCursor = Math.min(cursorPos, value.length)
@@ -237,6 +237,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
           conversation_id: conversationId,
           context_message_id: contextMessageId,
           context_occurrence_id: contextOccurrenceId,
+          google_tasks_enabled: !!tasks.scope.google,
           task_source: tasks.scope.source,
           task_source_account_id: tasks.scope.account_id,
           model,
@@ -298,6 +299,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
             conversation_id: currentConversationId,
             context_message_id: contextMessageId,
             context_occurrence_id: contextOccurrenceId,
+            google_tasks_enabled: !!tasks.scope.google,
             task_source: tasks.scope.source,
             task_source_account_id: tasks.scope.account_id,
             ...(!currentConversationId ? { model, prompt_revision_id: promptRevisionId } : {}),

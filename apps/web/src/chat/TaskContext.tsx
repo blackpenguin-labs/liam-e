@@ -34,6 +34,16 @@ export function TaskScopeSelector({ conversationId, contextMail, disabled }: { c
   if (!choices.some(choice => same(choice.scope))) choices.push({ label: restoredLabel(tasks.scope), scope: tasks.scope })
   const current = choices.find(choice => same(choice.scope))!
   // In a conversation with history another choice applies only to a new one; touch has no tooltip, so the items say so.
-  const items = choices.map(choice => ({ label: choice.label, checked: same(choice.scope), hint: [choice.hint, conversationId && !same(choice.scope) ? texts.taskChat.needsNew : undefined].filter(Boolean).join(' ') || undefined, onSelect: () => tasks.set(choice.scope) }))
-  return <Menu trigger={props => <Tooltip content={texts.taskChat.scopeTip}><Chip {...props} quiet disabled={blocked}>{current.label}<Icon name="chevron-down" size="sm" /></Chip></Tooltip>} items={items} />
+  const items = choices.map(choice => ({ label: choice.label, checked: same(choice.scope), hint: [choice.hint, conversationId && !same(choice.scope) ? texts.taskChat.needsNew : undefined].filter(Boolean).join(' ') || undefined, onSelect: () => tasks.set({ ...choice.scope, google: tasks.scope.google }) }))
+  const google = texts.googleTasks
+  const googleItems = [false, true].map(enabled => ({
+    label: enabled ? google.chatOn : google.chatOff,
+    checked: enabled === !!tasks.scope.google,
+    hint: conversationId && enabled !== !!tasks.scope.google ? texts.taskChat.needsNew : enabled ? google.chatHint : undefined,
+    onSelect: () => tasks.set({ ...tasks.scope, google: enabled }),
+  }))
+  return <>
+    <Menu trigger={props => <Tooltip content={texts.taskChat.scopeTip}><Chip {...props} quiet disabled={blocked}>{current.label}<Icon name="chevron-down" size="sm" /></Chip></Tooltip>} items={items} />
+    <Menu trigger={props => <Tooltip content={google.chatHint}><Chip {...props} quiet disabled={blocked}>{tasks.scope.google ? google.chatOn : google.chatOff}<Icon name="chevron-down" size="sm" /></Chip></Tooltip>} items={googleItems} />
+  </>
 }

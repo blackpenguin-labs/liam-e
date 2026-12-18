@@ -13,6 +13,7 @@ from mistralai_capabilities.fastapi.sse import event_stream_response, format_sse
 
 from api.errors import quiet_validation_route, refuse
 from api.locales import Locale
+from api.routers.api.v1.google_tasks import require_google_tasks_owner
 from api.mail.agent import run_turn_events
 from api.mail.context_resolver import resolve_context
 from api.mail.chat_events import ChatEvent as ChatEventUnion, ErrorEvent
@@ -42,6 +43,7 @@ class ChatStreamRequest(BaseModel):
     context_occurrence_id: str | None = None
     calendar_source_ids: list[str] | None = Field(default=None, description="Omit to include every currently readable calendar. An explicit list narrows this turn.")
     calendar_timezone: str = Field(default='Europe/Berlin', max_length=100)
+    google_tasks_enabled: bool = Field(default=False, strict=True)
     task_source: Literal['none', 'all', 'unlinked', 'account', 'account_and_unlinked'] = 'none'
     task_source_account_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, description='Model for a new conversation; ignored when conversation_id is set (use PATCH on the conversation).')
@@ -86,6 +88,8 @@ async def sse_frames(events: AsyncIterator[ChatEventUnion], is_disconnected: Cal
 
 @router.post('', operation_id='chat_stream', response_class=EventStreamResponse, response_model=ChatEvent, description='Streams one agent turn. It never sends mail itself; proposals require explicit confirmation.')
 async def chat_stream(body: ChatStreamRequest, request: Request) -> StreamingResponse:
+    if body.google_tasks_enabled:
+        await require_google_tasks_owner(request)
     if body.conversation_id is not None and await chat_conversation.get_conversation(body.conversation_id) is None:
         raise refuse(404, 'conversation_not_found', 'Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.')
     if body.conversation_id is None and body.model is not None:

@@ -148,6 +148,10 @@ async def _turn_scope_note(ctx: TurnContext) -> str:
         lines.append('Kalenderumfang: Keine lesbaren Kalender freigegeben (rufe search_calendar auf, um pausierte, getrennte oder fehlende Quellen zu prüfen; stelle Kalender nicht als leer oder vollständig geprüft dar).')
     else:
         lines.append(f'Kalenderumfang: {len(ctx.calendar_source_ids)} lesbare Kalender (rufe search_calendar auf und prüfe Stand, Vollständigkeit, nicht lesbare Quellen und Schreibstandard).')
+    if ctx.google_tasks_scope:
+        lines.append('Google Aufgaben: Freigegeben. Der folgende Aufgabenstatus betrifft nur lokale Aufgaben.')
+    else:
+        lines.append('Google Aufgaben: Zugriff ausgeschaltet.')
     if ctx.task_scope.get('source') == 'none':
         lines.append('Aufgabenstatus: Ausgeschlossen (Keine Aufgaben ausgewählt; Aufgaben wurden nicht geprüft und dürfen nicht als leer dargestellt werden).')
     else:
@@ -155,7 +159,7 @@ async def _turn_scope_note(ctx: TurnContext) -> str:
     return '\n'.join(lines)
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
     """All rounds share one persisted snapshot; revocation is checked at each boundary."""
     try:
         effective_locale = resolved_locale or await resolve_locale(locale)
@@ -166,7 +170,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     conversation, snapshot, template_text = resolved_context or await resolve_context(
         conversation_id=conversation_id, text=text, account_id=account_id, context_message_id=context_message_id, context_occurrence_id=context_occurrence_id, expected_mail_scope_version=expected_mail_scope_version,
         model=model, prompt_revision_id=prompt_revision_id, skill_id=skill_id, skill_revision_id=skill_revision_id, calendar_source_ids=calendar_source_ids, calendar_timezone=calendar_timezone,
-        task_source=task_source, task_source_account_id=task_source_account_id, without_preferences=without_preferences)
+        task_source=task_source, task_source_account_id=task_source_account_id, google_tasks_enabled=google_tasks_enabled, without_preferences=without_preferences)
     account_scope = json.loads(snapshot.account_scope_json)
     scope_ids = account_scope['account_ids']
     account_id = account_scope.get('selection')
@@ -274,6 +278,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         account = await mail_account.get_account(account_id) if account_id else None
         ctx = TurnContext(conversation.id, account.id if account else None, datetime.now(ZoneInfo(calendar_timezone)).date(), account_ids=scope_ids, context_id=snapshot.id, source_message_id=user.id,
                           calendar_source_ids=json.loads(getattr(snapshot, 'calendar_scope_json', '[]')), calendar_timezone=calendar_timezone, user_text=text,
+                          google_tasks_scope=json.loads(getattr(snapshot, 'google_tasks_scope_json', '{}')),
                           task_scope=json.loads(getattr(snapshot, 'task_scope_json', '{"source":"none"}')), locale=effective_locale, browser_locale=locale or effective_locale,
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
@@ -291,6 +296,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     or json.loads(previous.account_scope_json) != account_scope
                     or set(json.loads(previous.calendar_scope_json)) != set(ctx.calendar_source_ids)
                     or bindings is None or calendar_source.stored_feed_bindings(previous) != bindings
+                    or json.loads(getattr(previous, 'google_tasks_scope_json', '{}')) != ctx.google_tasks_scope
                     or json.loads(previous.task_scope_json) != ctx.task_scope):
                 yield ErrorEvent(code='context_revoked')
                 return

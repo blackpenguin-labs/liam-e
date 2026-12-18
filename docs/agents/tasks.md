@@ -108,6 +108,22 @@ A removed source mail is not replaced. “Weitere Aktionen → Aufgabe vorschlag
 starts a new conversation with explicit mail and task account scope; mail text is not copied as a
 task description. After confirm the card invalidates the `tasks` query group.
 
+## Google Tasks in chat
+
+The composer has a separate Google Tasks control. Both chat requests default to
+`google_tasks_enabled=false`. A turn stores `{}` (off) or the connection binding, revision and
+sorted selected list IDs in `chat_context.google_tasks_scope_json`. A changed scope requires a
+new conversation. Google-enabled turns, their history and Google task cards require the bound
+owner. Neither the agent read facade nor MCP exposes these tools.
+
+`search_google_tasks` searches only the selected snapshot, including undated tasks. It returns
+open tasks by default, marks provider text as untrusted and reports missing lists and further
+pages. `propose_google_task` resolves a reference to the exact cached version and builds one
+complete, reopen, edit or delete card. An edit preserves omitted fields. The proposal claim
+and the existing Google write receipt commit together, with the card ID as the write ID.
+Confirmation uses the same live comparison as the Tasks view. A conflict shows Google's
+current values when available. The chat card's check only reads back an uncertain write.
+
 ## Google Tasks connection and selected lists
 
 Settings → Tasks manages a separate OAuth grant and list selection. The API requires the bound

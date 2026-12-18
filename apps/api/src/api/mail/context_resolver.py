@@ -13,7 +13,7 @@ from api.skills import TOOL_REGISTRY, ensure_builtin_skills
 async def resolve_context(*, conversation_id=None, text, model=None, prompt_revision_id=None,
                           skill_id=None, skill_revision_id=None,
                           account_id=None, context_message_id=None, context_occurrence_id=None, expected_mail_scope_version=None, calendar_source_ids=None, calendar_timezone='UTC',
-                          task_source='none', task_source_account_id=None, without_preferences=False, **_):
+                          task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False, **_):
     try:
         ZoneInfo(calendar_timezone)
     except (ZoneInfoNotFoundError, ValueError):
@@ -32,7 +32,7 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
                                           app_prompt_version=APP_PROMPT_VERSION, calendar_source_ids=calendar_source_ids,
                                           context_message_id=context_message_id, context_occurrence_id=context_occurrence_id, expected_mail_scope_version=expected_mail_scope_version,
                                           task_source=task_source, task_source_account_id=task_source_account_id,
-                                          without_preferences=without_preferences,
+                                          google_tasks_enabled=google_tasks_enabled, without_preferences=without_preferences,
                                           skill_id=skill_id, skill_revision_id=skill_revision_id,
                                           registered_tool_names=registered_tool_names,
                                           # Preferences count only if turned on for this model recipient.

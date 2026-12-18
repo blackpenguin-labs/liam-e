@@ -1,17 +1,26 @@
-"""Explicit confirmation and cancellation of proposed mail actions."""
+"""Explicit confirmation, read-back and cancellation of chat proposals."""
 
-from fastapi import APIRouter
+from db.accessors import chat_message
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
-from api.preferences.candidates import PreferenceDecision
 
-from api.errors import refuse
+from api.errors import quiet_validation_route, refuse
 from api.mail import proposals
-from api.tasks.proposals import TaskCreateCommand
-from api.skills.types import SkillEdit
-from api.errors import quiet_validation_route
 from api.mail.chat_schemas import ChatMessageOut, to_message_out
+from api.preferences.candidates import PreferenceDecision
+from api.routers.api.v1.google_tasks import require_google_tasks_owner
+from api.skills.types import SkillEdit
+from api.tasks.proposals import TaskCreateCommand
 
-router = APIRouter(route_class=quiet_validation_route('proposal_invalid', 'Prüfe die Angaben des Vorschlags.'))
+
+async def _guard_google_card(proposal_id: str, request: Request) -> None:
+    message = await chat_message.get_message(proposal_id)
+    proposal = proposals.proposal_view(message) if message and message.role == "proposal" else None
+    if proposal and proposal.kind == "google_task":
+        await require_google_tasks_owner(request)
+
+
+router = APIRouter(dependencies=[Depends(_guard_google_card)], route_class=quiet_validation_route('proposal_invalid', 'Prüfe die Angaben des Vorschlags.'))
 
 
 class ProposalConfirmIn(BaseModel):
@@ -49,7 +58,7 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
 async def check(proposal_id: str) -> ChatMessageOut:
     from api.calendar.writes import WriteError
     try:
-        return to_message_out(await proposals.recheck_calendar_card(proposal_id))
+        return to_message_out(await proposals.recheck_card(proposal_id))
     except WriteError as error:
         raise refuse(error.status, error.code, "Der Stand konnte nicht geprüft werden. Versuch es später erneut.") from None
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:

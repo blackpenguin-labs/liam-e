@@ -1144,3 +1144,25 @@ test.each([[['de'], true], [['en'], false], [null, true]] as const)('read-aloud 
     else Reflect.deleteProperty(globalThis, 'Audio')
   }
 })
+
+test('Google Tasks is off by default and independent of the local task choice', async () => {
+  setup()
+  await taskChoice(de.googleTasks.chatOff, de.googleTasks.chatOn)
+  await taskChoice(de.taskChat.none, de.tasks.allSources)
+  await send()
+  expect(requestBody).toMatchObject({ google_tasks_enabled: true, task_source: 'all' })
+})
+
+test('restores Google Tasks from turn history and warns when changing the scope', async () => {
+  setup('/chat/c')
+  history = [{ ...historyRow('a1', 'assistant'), context: {
+    ...currentContext, google_tasks_scope_json: JSON.stringify({ binding_id: 'binding', revision: 1, list_ids: ['list'] }),
+  } }]
+  const chip = await screen.findByRole('button', { name: de.googleTasks.chatOn })
+  fireEvent.click(chip)
+  const off = await screen.findByRole('menuitemradio', { name: /Google Aufgaben aus/ })
+  expect(off.textContent).toContain(de.taskChat.needsNew)
+  fireEvent.click(off)
+  await send()
+  expect(requestBody).toMatchObject({ google_tasks_enabled: false, task_source: 'none' })
+})

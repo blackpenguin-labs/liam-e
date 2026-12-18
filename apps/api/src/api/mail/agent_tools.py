@@ -27,6 +27,7 @@ class TurnContext:
     source_message_id: str | None = None
     calendar_source_ids: list[str] = field(default_factory=list)
     calendar_timezone: str = 'UTC'
+    google_tasks_scope: dict = field(default_factory=dict)
     task_scope: dict = field(default_factory=lambda: {'source': 'none'})
     locale: Locale = DEFAULT_LOCALE
     browser_locale: Locale = DEFAULT_LOCALE
@@ -204,6 +205,22 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'preference_invalid_or_unavailable'})
         return result({'candidate_id': candidate.id, 'proposal_id': card.id if card else candidate.proposal_id,
                        'status': candidate.status, 'requires_confirmation': True}, proposal_message=card)
+    if name in ('search_google_tasks', 'propose_google_task'):
+        from api.tasks import google_chat, google_connection
+        scope = ctx.google_tasks_scope
+        if not scope:
+            return result({'error': 'google_tasks_access_off', 'note': 'Google Tasks access is off in this conversation.'})
+        try:
+            groups, refreshed_at = await google_chat.snapshot(scope)
+            if name == 'search_google_tasks':
+                return result(google_chat.search(arguments, scope, groups, refreshed_at))
+            command = google_chat.prepare(arguments, scope, groups)
+        except google_connection.StaleConnection:
+            return result({'error': 'google_tasks_unavailable'})
+        except (KeyError, ValueError):
+            return result({'error': 'google_task_invalid_or_changed'})
+        return await _proposal(ctx, proposals.Proposal(kind='google_task', items=[], google_task=command,
+                                                       reason=str(arguments.get('reason', ''))[:500]))
     if name in ('search_tasks', 'get_task', 'propose_task'):
         from api.tasks import chat as task_chat
         if name != 'propose_task':

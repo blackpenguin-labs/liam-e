@@ -10,9 +10,9 @@ import type { ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
-export const retryHelps = (code: ErrorCode | undefined) => code !== 'model_access' && code !== 'model_server_access'
+export const retryHelps = (code: ErrorCode | undefined) => code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
 type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'error'; status?: StatusEvent; text: string; mails: MailRefOut[]; calendars?: CalendarRefOut[]; proposal: ChatMessageOut | null; suggestions: string[]; errorCode?: ErrorCode; conversationId?: string; messageId?: string; userMessageId?: string; model?: string; request?: ChatStreamRequest }
-export type TaskScope = { source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
+export type TaskScope = { google?: boolean; source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'
 export type SelectedSkillEntry = { skill: ActiveSkillSelection; persistence: SkillPersistence }
 /** `onError` receives the code a failed turn ends with; a stopped turn reports none. */
@@ -78,8 +78,8 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     if (active.current) return
     const composerKey = composerDraftKey(request.conversation_id, request.context_message_id)
     const liveTasks = request.conversation_id && conversation.current === request.conversation_id ? last.current : undefined
-    const tasks = taskScopes[composerKey] ?? (liveTasks ? { source: liveTasks.task_source ?? 'none', account_id: liveTasks.task_source_account_id ?? undefined } : savedTaskScope(request.conversation_id ? client.getQueryData(historyQuery(request.conversation_id).queryKey) : undefined))
-    request = { ...request, locale: browserLocale, task_source: request.task_source ?? tasks.source, task_source_account_id: request.task_source !== undefined ? request.task_source_account_id : tasks.account_id, calendar_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+    const tasks = taskScopes[composerKey] ?? (liveTasks ? requestTaskScope(liveTasks) : savedTaskScope(request.conversation_id ? client.getQueryData(historyQuery(request.conversation_id).queryKey) : undefined))
+    request = { ...request, locale: browserLocale, google_tasks_enabled: request.google_tasks_enabled ?? (!!request.conversation_id && !!tasks.google), task_source: request.task_source ?? tasks.source, task_source_account_id: request.task_source !== undefined ? request.task_source_account_id : tasks.account_id, calendar_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }
     last.current = request
     conversation.current = request.conversation_id ?? undefined
     setState({ ...initial(), phase: 'working', request, conversationId: request.conversation_id ?? undefined })
@@ -204,7 +204,7 @@ export function useRestartConversation(id?: string) {
     let focus: string | undefined
     if (id) {
       const live = session.state.conversationId === id ? session.state.request : undefined
-      const task = session.taskScopes[id] ?? (live ? { source: live.task_source ?? 'none', account_id: live.task_source_account_id ?? undefined } : savedTaskScope(client.getQueryData(historyQuery(id).queryKey)))
+      const task = session.taskScopes[id] ?? (live ? requestTaskScope(live) : savedTaskScope(client.getQueryData(historyQuery(id).queryKey)))
       const allowed = client.getQueryData(summaryQuery(true).queryKey)?.accounts
       const previous = live?.account_id ?? savedSelection(client.getQueryData(conversationsQuery().queryKey)?.find(item => item.id === id))
       focus = previous && allowed?.some(account => account.id === previous) ? previous : undefined
@@ -222,11 +222,17 @@ export function useRestartConversation(id?: string) {
   }
 }
 
+function requestTaskScope(request: ChatStreamRequest): TaskScope {
+  return { source: request.task_source ?? 'none', account_id: request.task_source_account_id ?? undefined, google: request.google_tasks_enabled }
+}
+
 function savedTaskScope(messages?: ChatMessageOut[]): TaskScope {
   try {
-    const raw = JSON.parse(messages?.findLast(message => message.context)?.context?.task_scope_json ?? '{"source":"none"}') as TaskScope
-    if (['none', 'all', 'unlinked'].includes(raw.source)) return { source: raw.source }
-    if (['account', 'account_and_unlinked'].includes(raw.source) && typeof raw.account_id === 'string') return raw
+    const context = messages?.findLast(message => message.context)?.context
+    const google = Array.isArray(JSON.parse(context?.google_tasks_scope_json ?? '{}')?.list_ids)
+    const raw = JSON.parse(context?.task_scope_json ?? '{"source":"none"}') as TaskScope
+    if (['none', 'all', 'unlinked'].includes(raw.source)) return { source: raw.source, google }
+    if (['account', 'account_and_unlinked'].includes(raw.source) && typeof raw.account_id === 'string') return { ...raw, google }
   } catch { /* Unknown provenance grants no access. */ }
   return { source: 'none' }
 }
@@ -237,7 +243,7 @@ export function useTaskScope(id?: string, messageId?: string) {
   const live = id && session.state.conversationId === id ? session.state.request : undefined
   const key = composerDraftKey(id, messageId)
   return {
-    scope: session.taskScopes[key] ?? (live ? { source: live.task_source ?? 'none', account_id: live.task_source_account_id ?? undefined } : savedTaskScope(history.data)),
+    scope: session.taskScopes[key] ?? (live ? requestTaskScope(live) : savedTaskScope(history.data)),
     ready: !id || session.taskScopes[key] !== undefined || live !== undefined || history.isSuccess,
     set: (scope: TaskScope) => session.setTaskScope(key, scope),
   }

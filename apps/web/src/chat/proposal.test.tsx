@@ -780,3 +780,45 @@ test('a failed archive confirmation shows reconnection guidance when the second 
   expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined }, throwOnError: true })
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
+
+function googleCard(): ChatMessageOut {
+  return { ...message(), proposal: { kind: 'google_task', items: [], reason: 'Prüfen', google_task: {
+    list_title: 'Projekte', list_id: 'list', binding_id: 'binding', revision: 1,
+    before: { id: 'one', title: 'Plan', notes: 'Entwurf', completed: false, due: null, etag: 'v1' },
+    change: { action: 'edit', title: 'Plan B', notes: 'Aktuell', due: '2027-01-03' },
+  } } }
+}
+
+test('Google task compares the saved and proposed values and shows a live conflict', async () => {
+  const card = googleCard()
+  const current = { ...card.proposal!.google_task!.before, title: 'Plan C', notes: 'Inzwischen geändert' }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...card, proposal_status: 'failed', proposal: { ...card.proposal, result: { google_task: { status: 'conflict', current } } },
+  } } as never)
+  setup(card)
+  expect(await screen.findByText('Projekte')).toBeTruthy()
+  expect(screen.getByText('Plan')).toBeTruthy()
+  expect(screen.getByText('Plan B')).toBeTruthy()
+  expect(screen.getByText(/Ohne Datum/)).toBeTruthy()
+  expect(screen.getByText(/3\.1\./)).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Bestätigen' }))
+  expect(await screen.findByText('Plan C')).toBeTruthy()
+  expect(screen.getByText('Inzwischen geändert')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Bestätigen' })).toBeNull()
+  expect(confirm).toHaveBeenCalledTimes(1)
+})
+
+test('an uncertain Google deletion offers a read-back only', async () => {
+  const card = googleCard()
+  card.proposal!.google_task!.change = { action: 'delete' }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: { ...card, proposal_status: 'unknown' } } as never)
+  const check = spyOn(sdk, 'chatProposalCheck').mockResolvedValue({ data: { ...card, proposal_status: 'done' } } as never)
+  setup(card)
+  expect(await screen.findByText(/nicht rückgängig machen/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Bei Google löschen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Änderung prüfen' }))
+  expect(await screen.findByText('Änderung bei Google bestätigt.')).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(check).toHaveBeenCalledTimes(1)
+})

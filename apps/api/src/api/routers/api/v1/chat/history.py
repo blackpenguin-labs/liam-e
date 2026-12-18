@@ -5,12 +5,12 @@ from typing import Annotated
 from db.accessors import chat_conversation as conversation_access
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
 from api.errors import refuse
-
 from api.mail.agent import visible_messages
 from api.mail.chat_schemas import ContextOut, to_message_out
+from api.routers.api.v1.google_tasks import require_google_tasks_owner
 
 from . import schemas
 
@@ -24,6 +24,7 @@ router = APIRouter()
 )
 async def history(
     conversation_id: Annotated[str, Query()],
+    request: Request = None,
 ) -> list[schemas.ChatMessageOut]:
     """Return every message of one conversation in conversation order.
 
@@ -34,6 +35,8 @@ async def history(
         raise refuse(404, "conversation_not_found", "Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.")
     messages = visible_messages(await message_access.list_messages(conversation_id))
     contexts = await context_access.get_contexts({m.context_id for m in messages if m.context_id})
+    if any(getattr(context, "google_tasks_scope_json", "{}") != "{}" for context in contexts.values()):
+        await require_google_tasks_owner(request)
     replaced = await context_access.replaced_feed_contexts(contexts)
     result = []
     for message in messages:

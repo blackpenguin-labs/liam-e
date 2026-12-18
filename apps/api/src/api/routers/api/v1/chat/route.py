@@ -1,10 +1,11 @@
 """Non-streaming compatibility endpoint for one chat turn."""
 from db.accessors import chat_message as message_access
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from typing import Literal
 from pydantic import BaseModel, Field
 from api.errors import quiet_validation_route, refuse
 from api.locales import Locale
+from api.routers.api.v1.google_tasks import require_google_tasks_owner
 from api.mail import agent
 from api.mail.models_catalog import list_chat_models, require_available_model
 from . import schemas
@@ -27,19 +28,22 @@ class ChatTurnRequest(BaseModel):
     context_occurrence_id: str | None = None
     calendar_source_ids: list[str] | None = Field(default=None, description="Omit to include every currently readable calendar. An explicit list narrows this turn.")
     calendar_timezone: str = Field(default='Europe/Berlin', max_length=100)
+    google_tasks_enabled: bool = Field(default=False, strict=True)
     task_source: Literal['none', 'all', 'unlinked', 'account', 'account_and_unlinked'] = 'none'
     task_source_account_id: str | None = Field(default=None, max_length=200)
 
 
 @router.post('', operation_id='chat_turn', summary='Send a message to the mail agent')
-async def chat_turn(body: ChatTurnRequest) -> schemas.ChatTurnResponse:
+async def chat_turn(body: ChatTurnRequest, request: Request = None) -> schemas.ChatTurnResponse:
     """Run a complete chat turn and return its visible messages."""
+    if body.google_tasks_enabled:
+        await require_google_tasks_owner(request)
     if not body.conversation_id and body.model is not None:
         require_available_model(body.model, await list_chat_models())
     conversation_id = ''
     user_id = ''
     try:
-        async for event in agent.run_turn_events(conversation_id=body.conversation_id or None, text=body.message, account_id=body.account_id, expected_mail_scope_version=body.expected_mail_scope_version, prompt_revision_id=body.prompt_revision_id, skill_id=body.skill_id, skill_revision_id=body.skill_revision_id, model=body.model, context_message_id=body.context_message_id, context_occurrence_id=body.context_occurrence_id, calendar_source_ids=body.calendar_source_ids, calendar_timezone=body.calendar_timezone, task_source=body.task_source, task_source_account_id=body.task_source_account_id, without_preferences=body.without_preferences, locale=body.locale):
+        async for event in agent.run_turn_events(conversation_id=body.conversation_id or None, text=body.message, account_id=body.account_id, expected_mail_scope_version=body.expected_mail_scope_version, prompt_revision_id=body.prompt_revision_id, skill_id=body.skill_id, skill_revision_id=body.skill_revision_id, model=body.model, context_message_id=body.context_message_id, context_occurrence_id=body.context_occurrence_id, calendar_source_ids=body.calendar_source_ids, calendar_timezone=body.calendar_timezone, google_tasks_enabled=body.google_tasks_enabled, task_source=body.task_source, task_source_account_id=body.task_source_account_id, without_preferences=body.without_preferences, locale=body.locale):
             if event.event == 'start':
                 conversation_id, user_id = event.conversation_id, event.user_message_id
             elif event.event == 'error':
