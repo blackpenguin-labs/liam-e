@@ -520,3 +520,104 @@ test('a checked export that is gone shows why and stays ineligible for export', 
   expect(screen.queryByRole('button', { name: 'Übertragung prüfen' })).toBeNull()
   expect(requests.filter(entry => entry.path.endsWith('/export'))).toHaveLength(0)
 })
+
+function googleWriteView(outcome: 'done' | 'unknown' | 'conflict' | 'lost' = 'done') {
+  const task = { id: 'item', title: 'Plan', notes: 'Entwurf', due: '2027-01-03', completed: false, etag: '"v1"' }
+  const snapshot = { ...googleSnapshot, pending: [], snapshot: [{ id: 'selected', title: 'Liste', tasks: [task] }] }
+  setup(false, false, false, '/tasks?source=google', undefined, request => {
+    if (request.url.endsWith('/refresh') || request.url.endsWith('/snapshot')) return Response.json(snapshot)
+    if (request.url.endsWith('/write') || request.url.endsWith('/write/check')) {
+      const body = requests.at(-1)!.body as { write_id: string; change?: { action: string } }
+      if (body.change && outcome === 'lost') throw new Error('test-only')
+      if (body.change && outcome !== 'done') return Response.json({
+        write_id: body.write_id, status: outcome,
+        current: outcome === 'conflict' ? { ...task, title: 'Neue Fassung', notes: 'Aktuelle Notiz', completed: true } : null,
+      })
+      if (body.change?.action === 'delete') snapshot.snapshot[0]!.tasks = []
+      else if (body.change?.action !== 'edit') {
+        task.completed = body.change?.action !== 'reopen'
+        task.etag = '"v2"'
+      }
+      return Response.json({ write_id: body.write_id, status: 'done', current: null })
+    }
+    return Response.json(googleConnection)
+  })
+  return () => requests.filter(item => item.path.endsWith('/write') || item.path.endsWith('/write/check'))
+}
+
+test('Google complete and reopen use the displayed version and distinct IDs', async () => {
+  const calls = googleWriteView()
+  const complete = await screen.findByRole('button', { name: 'Plan als erledigt markieren' })
+  fireEvent.click(complete)
+  fireEvent.click(complete)
+  fireEvent.click(await screen.findByRole('button', { name: 'Wieder öffnen' }))
+  await screen.findByRole('button', { name: 'Plan als erledigt markieren' })
+  expect(calls()).toHaveLength(2)
+  expect(calls()[0]!.body).toMatchObject({ binding_id: 'binding', revision: 2, list_id: 'selected', task_id: 'item', expected_etag: '"v1"', change: { action: 'complete' } })
+  expect(calls()[1]!.body).toMatchObject({ expected_etag: '"v2"', change: { action: 'reopen' } })
+  expect(new Set(calls().map(call => (call.body as { write_id: string }).write_id)).size).toBe(2)
+})
+
+test('Google edit keeps a date-only value and shows a conflict without resubmitting', async () => {
+  const calls = googleWriteView('conflict')
+  fireEvent.click(await screen.findByRole('button', { name: '„Plan“ bearbeiten' }))
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.change(dialog.getByLabelText('Titel'), { target: { value: 'Plan B' } })
+  fireEvent.change(dialog.getByLabelText('Notiz'), { target: { value: 'Besprechen' } })
+  fireEvent.change(dialog.getByLabelText('Fälligkeit (optional)'), { target: { value: '2027-02-02' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Änderung speichern' }))
+  await screen.findByText('Neue Fassung')
+  expect(screen.getByText('Aktuelle Notiz')).toBeTruthy()
+  expect((screen.getByRole('button', { name: '„Plan“ bearbeiten' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(calls()).toHaveLength(1)
+  expect(calls()[0]!.body).toMatchObject({ change: { action: 'edit', title: 'Plan B', notes: 'Besprechen', due: '2027-02-02' } })
+})
+
+test('deleting from Google requires the explicit dialog action', async () => {
+  const calls = googleWriteView()
+  const remove = await screen.findByRole('button', { name: '„Plan“ bei Google löschen' })
+  fireEvent.click(remove)
+  expect(screen.getByText(/nicht rückgängig machen/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  expect(calls()).toHaveLength(0)
+  fireEvent.click(remove)
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Bei Google löschen' }))
+  await waitFor(() => expect(screen.queryByText('Plan')).toBeNull())
+  expect(calls()).toHaveLength(1)
+  expect(calls()[0]!.body).toMatchObject({ change: { action: 'delete', confirm_delete: true } })
+})
+
+for (const outcome of ['unknown', 'lost'] as const) {
+  test(`Google result ${outcome} allows only a check of the same ID`, async () => {
+    const calls = googleWriteView(outcome)
+    const complete = await screen.findByRole('button', { name: 'Plan als erledigt markieren' })
+    fireEvent.click(complete)
+    const check = await screen.findByRole('button', { name: 'Änderung prüfen' })
+    expect((complete as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(check)
+    await screen.findByRole('button', { name: 'Wieder öffnen' })
+    expect(calls().map(call => call.path)).toEqual(['/api/v1/google-tasks/write', '/api/v1/google-tasks/write/check'])
+    expect(calls()[1]!.body).toEqual({ binding_id: 'binding', revision: 2, write_id: (calls()[0]!.body as { write_id: string }).write_id })
+  })
+}
+
+test('after reopening the view a pending deletion stays checkable even without a task row', async () => {
+  let checked = false
+  setup(false, false, false, '/tasks?source=google', undefined, request => {
+    if (request.url.endsWith('/write/check')) {
+      checked = true
+      return Response.json({ write_id: 'pending', status: 'done', current: null })
+    }
+    if (request.url.endsWith('/refresh') || request.url.endsWith('/snapshot')) {
+      return Response.json({
+        ...googleSnapshot, snapshot: [],
+        pending: checked ? [] : [{ list_id: 'selected', task_id: 'removed', write_id: 'pending' }],
+      })
+    }
+    return Response.json(googleConnection)
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Änderung prüfen' }))
+  await screen.findByText('Änderung bei Google bestätigt.')
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Änderung prüfen' })).toBeNull())
+  expect(requests.some(entry => entry.path.endsWith('/write'))).toBe(false)
+})

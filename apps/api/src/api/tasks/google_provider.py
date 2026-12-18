@@ -32,6 +32,10 @@ class WriteNotSent(ProviderUnavailable):
     pass
 
 
+class PreconditionFailed(WriteRejected):
+    pass
+
+
 class TaskGone(Exception):
     pass
 
@@ -46,6 +50,8 @@ class RemoteTask(BaseModel):
     title: str
     due: date | None
     completed: bool
+    notes: str = ""
+    etag: str | None = None  # Older snapshots are readable until the next refresh.
 
 
 @dataclass(frozen=True, repr=False)
@@ -78,11 +84,13 @@ async def _object(response: httpx.Response, *, credential: bool = False, write: 
 
 async def _request(
     method: str, url: str, *, access: str | None = None, credential: bool = False,
-    write: bool = False, task_readback: bool = False, **kwargs,
+    write: bool = False, task_readback: bool = False, etag: str | None = None, **kwargs,
 ) -> dict:
     try:
         async with client() as http:
-            headers = {"Authorization": f"Bearer {access}"} if access else None
+            headers = {"Authorization": f"Bearer {access}"} if access else {}
+            if etag:
+                headers["If-Match"] = etag
             response = await http.request(method, url, headers=headers, **kwargs)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         if write:
@@ -92,6 +100,14 @@ async def _request(
         raise ProviderUnavailable() from None
     if task_readback and response.status_code == 404:
         raise TaskGone()
+    if etag and response.status_code == 412:
+        raise PreconditionFailed()
+    if method == "DELETE" and response.is_success:
+        if response.status_code == 204:
+            return {}
+        raise ProviderUnavailable()
+    if method == "PATCH" and response.is_success and response.status_code != 200:
+        raise ProviderUnavailable()
     return await _object(response, credential=credential, write=write)
 
 
@@ -202,6 +218,23 @@ def task_date(value: object) -> date | None:
         raise ProviderUnavailable() from None
 
 
+def _task(item: dict) -> RemoteTask:
+    status = item.get("status")
+    title, notes, etag = item.get("title", ""), item.get("notes", ""), item.get("etag")
+    if (status not in ("needsAction", "completed") or not isinstance(title, str) or len(title) > 1024
+            or not isinstance(notes, str) or len(notes) > 8192):
+        raise ProviderUnavailable()
+    if etag is not None and (not isinstance(etag, str) or not 0 < len(etag) <= 1024
+                             or not etag.isascii() or not etag.isprintable() or etag.strip() != etag or etag == "*"):
+        raise ProviderUnavailable()
+    return RemoteTask(id=_text(item, "id", 1024), title=title, notes=notes, etag=etag,
+                      due=task_date(item.get("due")), completed=status == "completed")
+
+
+def ordered(tasks: list[RemoteTask]) -> list[RemoteTask]:
+    return sorted(tasks, key=lambda item: (item.due is None, item.due or date.max, item.title, item.id))
+
+
 async def tasks(access: ReadAccess, list_id: str) -> list[RemoteTask]:
     found: dict[str, RemoteTask] = {}
     async for item in pages(task_url(list_id), access, {
@@ -212,14 +245,47 @@ async def tasks(access: ReadAccess, list_id: str) -> list[RemoteTask]:
         if item.get("deleted") is True or item.get("hidden") is True or item.get("assignmentInfo"):
             found.pop(item_id, None)
             continue
-        status = item.get("status")
-        if status not in {"needsAction", "completed"}:
-            raise ProviderUnavailable()
-        title = item.get("title", "")
-        if not isinstance(title, str) or len(title) > 1024:
-            raise ProviderUnavailable()
-        found[item_id] = RemoteTask(id=item_id, title=title, due=task_date(item.get("due")), completed=status == "completed")
-    return sorted(found.values(), key=lambda item: (item.due is None, item.due or date.max, item.title, item.id))
+        found[item_id] = _task(item)
+    return ordered(list(found.values()))
+
+
+def _visible_task(data: dict, task_id: str) -> RemoteTask:
+    if data.get("id") != task_id or data.get("hidden") or data.get("assignmentInfo"):
+        raise ProviderUnavailable()
+    if data.get("deleted") is True:
+        raise TaskGone()
+    task = _task(data)
+    if not task.etag:
+        raise ProviderUnavailable()
+    return task
+
+
+async def live_task(access: ReadAccess, list_id: str, task_id: str) -> RemoteTask:
+    data = await access.get(f"{task_url(list_id)}/{quote(task_id, safe='')}", task_readback=True)
+    return _visible_task(data, task_id)
+
+
+async def change_task(
+    access: str, list_id: str, current: RemoteTask, target: RemoteTask | None,
+) -> RemoteTask | None:
+    url = f"{task_url(list_id)}/{quote(current.id, safe='')}"
+    # Conditional requests are best effort only. The caller must compare the live task first.
+    if target is None:
+        await _request("DELETE", url, access=access, write=True, etag=current.etag)
+        return None
+    changes = {}
+    if current.title != target.title:
+        changes["title"] = target.title
+    if current.notes != target.notes:
+        changes["notes"] = target.notes
+    if current.due != target.due:
+        changes["due"] = f"{target.due}T00:00:00.000Z" if target.due else None
+    if current.completed != target.completed:
+        changes["status"] = "completed" if target.completed else "needsAction"
+        if not target.completed:
+            changes["completed"] = None
+    data = await _request("PATCH", url, access=access, write=True, etag=current.etag, json=changes)
+    return _visible_task(data, current.id)
 
 
 @dataclass(frozen=True)

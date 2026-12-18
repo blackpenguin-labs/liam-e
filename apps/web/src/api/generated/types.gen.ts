@@ -1456,6 +1456,20 @@ export type DeleteIn = {
 };
 
 /**
+ * DeleteTask
+ */
+export type DeleteTask = {
+    /**
+     * Action
+     */
+    action: 'delete';
+    /**
+     * Confirm Delete
+     */
+    confirm_delete: true;
+};
+
+/**
  * DeltaEvent
  */
 export type DeltaEvent = {
@@ -1591,6 +1605,28 @@ export type DoneEvent = {
      * Stopped
      */
     stopped: boolean;
+};
+
+/**
+ * EditTask
+ */
+export type EditTask = {
+    /**
+     * Action
+     */
+    action: 'edit';
+    /**
+     * Due
+     */
+    due: string | null;
+    /**
+     * Notes
+     */
+    notes: string;
+    /**
+     * Title
+     */
+    title: string;
 };
 
 /**
@@ -2941,6 +2977,24 @@ export type OAuthAuthorizeOut = {
 };
 
 /**
+ * PendingTaskWrite
+ */
+export type PendingTaskWrite = {
+    /**
+     * List Id
+     */
+    list_id: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
  * PersonalizationOut
  *
  * ``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for
@@ -3765,9 +3819,17 @@ export type RemoteTask = {
      */
     due: string | null;
     /**
+     * Etag
+     */
+    etag?: string | null;
+    /**
      * Id
      */
     id: string;
+    /**
+     * Notes
+     */
+    notes?: string;
     /**
      * Title
      */
@@ -4292,6 +4354,16 @@ export type SeriesVersionIn = {
 };
 
 /**
+ * SetTaskStatus
+ */
+export type SetTaskStatus = {
+    /**
+     * Action
+     */
+    action: 'complete' | 'reopen';
+};
+
+/**
  * SettingsOut
  */
 export type SettingsOut = {
@@ -4671,6 +4743,10 @@ export type SnapshotOut = {
      * Binding Id
      */
     binding_id: string | null;
+    /**
+     * Pending
+     */
+    pending: Array<PendingTaskWrite>;
     /**
      * Refreshed At
      */
@@ -5370,6 +5446,61 @@ export type TaskWindow = {
      * Due To
      */
     due_to: string;
+};
+
+/**
+ * TaskWriteOut
+ */
+export type TaskWriteOut = {
+    current: RemoteTask | null;
+    /**
+     * Status
+     */
+    status: 'running' | 'done' | 'unknown' | 'conflict' | 'failed';
+    /**
+     * Write Id
+     */
+    write_id: string;
+};
+
+/**
+ * TaskWriteRequest
+ */
+export type TaskWriteRequest = {
+    /**
+     * Binding Id
+     */
+    binding_id: string;
+    /**
+     * Change
+     */
+    change: ({
+        action: 'edit';
+    } & EditTask) | ({
+        action: 'complete' | 'reopen';
+    } & SetTaskStatus) | ({
+        action: 'delete';
+    } & DeleteTask);
+    /**
+     * Expected Etag
+     */
+    expected_etag: string;
+    /**
+     * List Id
+     */
+    list_id: string;
+    /**
+     * Revision
+     */
+    revision: number;
+    /**
+     * Task Id
+     */
+    task_id: string;
+    /**
+     * Write Id
+     */
+    write_id: string;
 };
 
 /**
@@ -7450,6 +7581,56 @@ export type GoogleTasksSnapshotResponses = {
 };
 
 export type GoogleTasksSnapshotResponse = GoogleTasksSnapshotResponses[keyof GoogleTasksSnapshotResponses];
+
+export type GoogleTasksWriteData = {
+    body: TaskWriteRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/write';
+};
+
+export type GoogleTasksWriteErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksWriteError = GoogleTasksWriteErrors[keyof GoogleTasksWriteErrors];
+
+export type GoogleTasksWriteResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskWriteOut;
+};
+
+export type GoogleTasksWriteResponse = GoogleTasksWriteResponses[keyof GoogleTasksWriteResponses];
+
+export type GoogleTasksWriteCheckData = {
+    body: Check;
+    path?: never;
+    query?: never;
+    url: '/api/v1/google-tasks/write/check';
+};
+
+export type GoogleTasksWriteCheckErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GoogleTasksWriteCheckError = GoogleTasksWriteCheckErrors[keyof GoogleTasksWriteCheckErrors];
+
+export type GoogleTasksWriteCheckResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskWriteOut;
+};
+
+export type GoogleTasksWriteCheckResponse = GoogleTasksWriteCheckResponses[keyof GoogleTasksWriteCheckResponses];
 
 export type MailAccountsListData = {
     body?: never;

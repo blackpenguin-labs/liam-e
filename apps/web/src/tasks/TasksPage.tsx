@@ -100,7 +100,7 @@ export function TasksPage() {
   if (googleSource) return <main className="le-tasks">
     <h1 className="title">{t.title}</h1>
     {sourceControl}
-    {showGoogle && google.data ? <GoogleTasksView current={google.data} />
+    {showGoogle && google.data ? <GoogleTasksView key={`${google.data.binding_id}:${google.data.revision}`} current={google.data} />
       : google.isPending ? <p role="status">{t.loading}</p>
         : google.isError ? <Notice tone="danger" action={{ label: t.retry, onClick: () => { void google.refetch() } }}>{texts.googleTasks.error}</Notice>
           : <Notice tone="info">{texts.googleTasks.noImported} <Link to="/settings/tasks">{texts.googleTasks.settingsLink}</Link></Notice>}
