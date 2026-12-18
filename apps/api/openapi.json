@@ -2656,6 +2656,27 @@
         "title": "DeleteIn",
         "type": "object"
       },
+      "DeleteTask": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "delete",
+            "title": "Action",
+            "type": "string"
+          },
+          "confirm_delete": {
+            "const": true,
+            "title": "Confirm Delete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action",
+          "confirm_delete"
+        ],
+        "title": "DeleteTask",
+        "type": "object"
+      },
       "DeltaEvent": {
         "properties": {
           "event": {
@@ -2896,6 +2917,48 @@
           "stopped"
         ],
         "title": "DoneEvent",
+        "type": "object"
+      },
+      "EditTask": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "edit",
+            "title": "Action",
+            "type": "string"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
+          "notes": {
+            "maxLength": 8192,
+            "title": "Notes",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "title",
+          "notes",
+          "due"
+        ],
+        "title": "EditTask",
         "type": "object"
       },
       "ErrorEvent": {
@@ -5241,6 +5304,29 @@
         "title": "OAuthAuthorizeOut",
         "type": "object"
       },
+      "PendingTaskWrite": {
+        "properties": {
+          "list_id": {
+            "title": "List Id",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "write_id": {
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "write_id",
+          "list_id",
+          "task_id"
+        ],
+        "title": "PendingTaskWrite",
+        "type": "object"
+      },
       "PersonalizationOut": {
         "description": "``use_preferences`` and ``suggest_preferences`` are on only while they were turned on for\n``recipient``. ``use_needs_consent`` / ``suggest_needs_consent`` say that switch is stored on for\nanother recipient and must be turned on again before anything goes to ``recipient``.",
         "properties": {
@@ -6735,8 +6821,24 @@
             ],
             "title": "Due"
           },
+          "etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etag"
+          },
           "id": {
             "title": "Id",
+            "type": "string"
+          },
+          "notes": {
+            "default": "",
+            "title": "Notes",
             "type": "string"
           },
           "title": {
@@ -7666,6 +7768,24 @@
         "title": "SeriesVersionIn",
         "type": "object"
       },
+      "SetTaskStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "complete",
+              "reopen"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "SetTaskStatus",
+        "type": "object"
+      },
       "SettingsOut": {
         "properties": {
           "personalization": {
@@ -8319,6 +8439,13 @@
             ],
             "title": "Binding Id"
           },
+          "pending": {
+            "items": {
+              "$ref": "#/components/schemas/PendingTaskWrite"
+            },
+            "title": "Pending",
+            "type": "array"
+          },
           "refreshed_at": {
             "anyOf": [
               {
@@ -8347,7 +8474,8 @@
           "binding_id",
           "revision",
           "refreshed_at",
-          "snapshot"
+          "snapshot",
+          "pending"
         ],
         "title": "SnapshotOut",
         "type": "object"
@@ -9705,6 +9833,115 @@
           "due_to"
         ],
         "title": "TaskWindow",
+        "type": "object"
+      },
+      "TaskWriteOut": {
+        "properties": {
+          "current": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RemoteTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "running",
+              "done",
+              "unknown",
+              "conflict",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "write_id": {
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "write_id",
+          "status",
+          "current"
+        ],
+        "title": "TaskWriteOut",
+        "type": "object"
+      },
+      "TaskWriteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Binding Id",
+            "type": "string"
+          },
+          "change": {
+            "discriminator": {
+              "mapping": {
+                "complete": "#/components/schemas/SetTaskStatus",
+                "delete": "#/components/schemas/DeleteTask",
+                "edit": "#/components/schemas/EditTask",
+                "reopen": "#/components/schemas/SetTaskStatus"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EditTask"
+              },
+              {
+                "$ref": "#/components/schemas/SetTaskStatus"
+              },
+              {
+                "$ref": "#/components/schemas/DeleteTask"
+              }
+            ],
+            "title": "Change"
+          },
+          "expected_etag": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Expected Etag",
+            "type": "string"
+          },
+          "list_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "List Id",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "task_id": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Task Id",
+            "type": "string"
+          },
+          "write_id": {
+            "format": "uuid",
+            "title": "Write Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding_id",
+          "revision",
+          "write_id",
+          "list_id",
+          "task_id",
+          "expected_etag",
+          "change"
+        ],
+        "title": "TaskWriteRequest",
         "type": "object"
       },
       "TranscriptionCapabilityOut": {
@@ -13108,6 +13345,82 @@
           }
         },
         "summary": "Snapshot"
+      }
+    },
+    "/api/v1/google-tasks/write": {
+      "post": {
+        "operationId": "google_tasks_write",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskWriteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskWriteOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Write"
+      }
+    },
+    "/api/v1/google-tasks/write/check": {
+      "post": {
+        "operationId": "google_tasks_write_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Check"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskWriteOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check"
       }
     },
     "/api/v1/mail/accounts": {
