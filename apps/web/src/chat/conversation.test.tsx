@@ -8,7 +8,7 @@ import { Route as StartRoute } from '../routes/_app/index'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
-import { Conversation, turnOrder } from './Conversation'
+import { Conversation, Suggestions, turnOrder } from './Conversation'
 import { ChatSessionProvider, useChatSession } from './session'
 
 const currentContext = {
@@ -1165,4 +1165,14 @@ test('restores Google Tasks from turn history and warns when changing the scope'
   fireEvent.click(off)
   await send()
   expect(requestBody).toMatchObject({ google_tasks_enabled: false, task_source: 'none' })
+})
+
+test('saved question chips are hidden, steps stay clickable', () => {
+  const sent: string[] = []
+  const { container, rerender } = render(<Suggestions items={['Antwort entwerfen', 'Was steht drin?', '„Soll ich antworten?“', 'Mails zeigen', 'Rechnung prüfen？']} onSend={text => sent.push(text)} />)
+  expect([...container.querySelectorAll('.le-chip')].map(chip => chip.textContent)).toEqual(['Antwort entwerfen', 'Mails zeigen'])
+  fireEvent.click(screen.getByRole('button', { name: 'Mails zeigen' }))
+  expect(sent).toEqual(['Mails zeigen'])
+  rerender(<Suggestions items={['Nur eine Frage?']} onSend={() => {}} />)
+  expect(container.querySelector('.le-chat-suggestions')).toBeNull()
 })

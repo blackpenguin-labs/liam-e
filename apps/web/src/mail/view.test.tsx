@@ -651,6 +651,17 @@ test('no calendar chip without a writable default calendar', async () => {
   expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
 })
 
+for (const source of [{ is_active: false, chat_access: 'writable' }, { is_active: true, chat_access: 'read' }]) {
+  test(`no calendar chip when the default calendar is ${source.is_active ? 'read-only' : 'paused'}`, async () => {
+    setup({ insight: async () => ({ data: insightData }) })
+    spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', capabilities: ['read'], ...source }] } as never)
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    expect(await within(section).findByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+    await settle()
+    expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
+  })
+}
+
 test('mail outside the chat grant shows no insight chips', async () => {
   setup({ insight: async () => ({ data: insightData }) })
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
@@ -691,9 +702,22 @@ test('insight followup opens the conversation when the turn starts', async () =>
 test('an excluded mail cannot start a reply from the reader', async () => {
   const { requests } = setup()
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
-  fireEvent.click(await screen.findByRole('button', { name: 'Antwort entwerfen' }))
-  expect(await screen.findByText(de.errors.chat_account_not_granted)).toBeTruthy()
+  const draft = await screen.findByRole('button', { name: 'Antwort entwerfen' }) as HTMLButtonElement
+  await waitFor(() => expect(draft.disabled).toBe(true))
+  fireEvent.click(draft)
+  await settle()
   expect(requests).toHaveLength(0)
+})
+
+test('chat-started menu actions are disabled outside the chat grant, with the reason', async () => {
+  setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Antwort entwerfen' }) as HTMLButtonElement).disabled).toBe(true))
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen' }))
+  for (const name of [de.taskChat.ask, 'Weiterleiten', 'Newsletter abbestellen']) {
+    const item = await screen.findByRole('menuitem', { name: new RegExp(name) })
+    expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)
+  }
 })
 
 test('refused model access in the reader explains itself without a retry', async () => {

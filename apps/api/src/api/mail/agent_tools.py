@@ -57,15 +57,28 @@ def result(value, **kwargs):
 TOOLS = TOOL_REGISTRY.base_schemas()
 
 
-def _step_tools(schemas: list[dict]) -> list[str]:
-    """Tools a follow-up step may name: everything offered except the display tools."""
+# Tools a chip must not lead to: rules and preferences need the owner's own explicit request.
+_NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
+
+
+def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
+    """Tools a follow-up step may name: what this turn offers and can actually use, without the
+    display tools. Task, Google Tasks and calendar tools need their scope in this conversation."""
+    unusable = set(_NEVER_STEPS)
+    if ctx is not None:
+        if ctx.task_scope.get('source', 'none') == 'none':
+            unusable |= {'search_tasks', 'get_task', 'propose_task'}
+        if not ctx.google_tasks_scope:
+            unusable |= {'search_google_tasks', 'propose_google_task'}
+        if not ctx.calendar_source_ids:
+            unusable |= {'search_calendar', 'get_calendar_occurrence', 'propose_calendar_change'}
     names = [schema['function']['name'] for schema in schemas]
-    return [name for name in names if (tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui']
+    return [name for name in names if name not in unusable and ((tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui')]
 
 
 def _bind_steps(ctx: TurnContext, tools: list[dict]) -> list[dict]:
     """Limit follow-up steps to this turn's tools, in the schema the model sees and in the handler."""
-    allowed = _step_tools(tools)
+    allowed = _step_tools(tools, ctx)
     ctx.step_tools = frozenset(allowed)
     bound = []
     for schema in tools:

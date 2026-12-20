@@ -122,7 +122,7 @@ class FakeStore:
         monkeypatch.setattr(mail_rule_run, "record_import_notice", no_import_notice)
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
-        async def newsletter_senders(*, account_ids=None, chat_only=False):
+        async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
         for module, names in (
