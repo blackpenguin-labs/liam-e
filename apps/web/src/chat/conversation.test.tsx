@@ -935,6 +935,18 @@ test('history renders safe text, model, mail account and only the latest suggest
 
 const historyRow = (id: string, role: string, extras: ChatMessageOut['extras'] = {}): ChatMessageOut => ({ id, conversation_id: 'c', role, content: role === 'assistant' ? `Antwort ${id}` : role === 'user' ? `Frage ${id}` : '', created_at: '', extras, proposal: role === 'proposal' ? { kind: 'archive', reason: 'Erledigt.', items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }] } : null, proposal_status: role === 'proposal' ? 'pending' : '', stopped: false, context: currentContext, tool_name: '' })
 
+
+test('history hides question chips saved with the latest answer', async () => {
+  const { client } = setup('/chat/c')
+  const row = (id: string, content: string, extras: ChatMessageOut['extras']): ChatMessageOut => ({ id, conversation_id: 'c', role: 'assistant', content, created_at: '', extras, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' })
+  await screen.findByPlaceholderText('Frag etwas zu deinen Mails …')
+  await waitFor(() => expect(screen.queryByText('Unterhaltung wird geladen …')).toBeNull())
+  act(() => {
+    client.setQueryData(['history', 'c'], [row('new', 'Neu', { suggestions: ['Was steht im Angebot?', 'Angebot zusammenfassen'] })])
+  })
+  expect(await screen.findByRole('button', { name: 'Angebot zusammenfassen' })).toBeTruthy()
+  expect(screen.queryByText('Was steht im Angebot?')).toBeNull()
+})
 test('turn order puts a proposal after the answer of its turn', () => {
   const rows = ['u1:user', 'p1:proposal', 'a1:assistant', 'u2:user', 'a2:assistant', 'u3:user', 'p3:proposal'].map(entry => { const [id, role] = entry.split(':') as [string, string]; return historyRow(id, role) })
   expect(turnOrder(rows).map(row => row.id)).toEqual(['u1', 'a1', 'p1', 'u2', 'a2', 'u3', 'p3'])

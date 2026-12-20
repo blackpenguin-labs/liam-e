@@ -260,6 +260,10 @@ def test_follow_up_steps_skip_tools_without_scope():
     scoped = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'], task_scope={'source': 'account', 'account_id': 'a'})
     tools_for_context(scoped)
     assert {'propose_task', 'propose_calendar_change', 'create_draft'} <= scoped.step_tools
+    read_only = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
+    read_only.calendar_writable = False
+    tools_for_context(read_only)
+    assert 'propose_calendar_change' not in read_only.step_tools and 'search_calendar' in read_only.step_tools
 
 
 async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkeypatch):
