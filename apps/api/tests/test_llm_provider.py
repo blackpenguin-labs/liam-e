@@ -3055,3 +3055,85 @@ async def test_a_null_completion_id_fails_the_stream(store, server, monkeypatch)
         {'id': None, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Issue #267 and the tool-argument issues #271, #272 ---------------------------------------------------------------------
+
+def mistral_usage_trailer(completion_id):
+    from types import SimpleNamespace
+    return SimpleNamespace(data=SimpleNamespace(id=completion_id, choices=[], usage=SimpleNamespace(
+        prompt_tokens=10, completion_tokens=2, total_tokens=12)))
+
+
+async def test_a_mistral_usage_trailer_after_stop_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    answer = SimpleNamespace(content='Fertig', tool_calls=None)
+    end = SimpleNamespace(content='', tool_calls=None)
+    fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', answer), mistral_chunk('cmpl-a', end, 'stop'),
+                                 mistral_usage_trailer('cmpl-a')]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Fertig'
+
+
+async def test_a_mistral_usage_trailer_never_finishes_an_open_round(store, studio, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from support.fake_mistral import Unfinished
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    pending = SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
+        index=0, id='searchAAA', function=SimpleNamespace(name='search_messages', arguments='{}'))])
+    fake = FakeMistral(streams=[Unfinished([mistral_chunk('cmpl-a', pending), mistral_usage_trailer('cmpl-a')])])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def skill_step(**changes):
+    return {'id': 'collect', 'title': 'Collect', 'description': 'Collect the mails.', 'tool_names': ['search_messages'], **changes}
+
+
+def test_nested_arguments_are_checked_against_their_schema():
+    def call(arguments):
+        return {'id': 'a', 'function': {'name': 'propose_skill', 'arguments': json.dumps(arguments)}}
+
+    agent.check_tool_round([call({'workflow_steps': [skill_step()]})], declared=agent.declared_parameters)
+    for step in (skill_step(tool_names=None), skill_step(tool_names=[3]), skill_step(title=None)):
+        with pytest.raises(ChatProviderResponseError):
+            agent.check_tool_round([call({'workflow_steps': [step]})], declared=agent.declared_parameters)
+
+
+async def test_a_null_nested_property_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_authorable_tools', 'arguments': '{}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'propose_skill', 'arguments':
+          json.dumps({'workflow_steps': [skill_step(tool_names=None)]})}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_an_integral_decimal_limit_runs_as_an_integer(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"query": "invoice", "limit": 5.0}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice', 'limit': 5})]
+    assert type(ran[0][1]['limit']) is int
+
+
+@pytest.mark.parametrize('limit', ['5.5', 'true', '5.0000000000000001', '1e400'])
+async def test_a_fractional_or_boolean_limit_runs_no_tool(store, server, monkeypatch, limit):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"query": "invoice", "limit": ' + limit + '}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
