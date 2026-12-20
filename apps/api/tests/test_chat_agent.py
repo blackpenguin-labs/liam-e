@@ -589,16 +589,26 @@ async def test_reply_draft_ignores_model_to_header(store, monkeypatch):
 
 async def test_draft_card_offers_saving_only_where_the_account_can_store_drafts(store, monkeypatch):
     from unittest.mock import AsyncMock
-    from api.mail import attachments
+    from api.mail import attachments, drafts
     from api.mail.agent_tools import execute_tool, TurnContext
     monkeypatch.setattr(attachments, 'connector_offers_attachments', AsyncMock(return_value=False))
-    connector = await store.mail.create_account(provider='gmail', auth_type='connector', email_address='studio@example.test')
-    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id, connector.id])
+    # "google" is a provider that stores drafts: only the connector binding rules this account out.
+    connector = await store.mail.create_account(provider='google', auth_type=connectors.CONNECTOR, email_address='studio@example.test')
+    own = await store.mail.create_account(provider='google', auth_type='oauth2', email_address='own@example.test')
+    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id, connector.id, own.id])
     fields = {'to': ['toni@example.org'], 'subject': 'Hallo', 'body': 'Text'}
-    own = await execute_tool('create_draft', fields | {'account_id': store.account.id}, ctx)
-    assert json.loads(own.proposal_message.proposal_json)['draft']['draft_save_supported'] is True
-    studio = await execute_tool('create_draft', fields | {'account_id': connector.id}, ctx)
-    assert json.loads(studio.proposal_message.proposal_json)['draft']['draft_save_supported'] is False
+
+    async def offered(account):
+        outcome = await execute_tool('create_draft', fields | {'account_id': account.id}, ctx)
+        return json.loads(outcome.proposal_message.proposal_json)['draft']['draft_save_supported']
+    assert await offered(own) is True
+    assert await offered(connector) is False
+    # The IMAP account has no known drafts folder until the folder lookup finds one.
+    assert await offered(store.account) is False
+    monkeypatch.setattr(drafts, '_imap_access', AsyncMock(return_value=('imap.example.org', 993, 'test-only')))
+    monkeypatch.setattr(drafts.service, 'load_credentials', AsyncMock(return_value={}))
+    monkeypatch.setattr(drafts, '_has_drafts_folder', lambda *args: True)
+    assert await offered(store.account) is True
 
 
 async def test_last_round_ignores_tool_calls(store, monkeypatch):

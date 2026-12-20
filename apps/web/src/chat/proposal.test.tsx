@@ -825,7 +825,7 @@ test('an uncertain Google deletion offers a read-back only', async () => {
 
 function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
   const base = message()
-  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported } }
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
   return base
 }
 
@@ -900,7 +900,6 @@ test.each([
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],
-  ['draft_save_unsupported', 'Für dieses Konto lassen sich hier keine Entwürfe speichern.'],
 ])('a refused draft save (%s) leaves the card open with its edits and a clear message', async (code, text) => {
   const initial = sendMessage([])
   const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code } } }) as never)
@@ -926,9 +925,27 @@ test('an unconfirmed draft save closes the card and points to the drafts folder'
   expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
 })
 
-test('a card of an account that cannot store drafts offers only sending', async () => {
+test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {
   const initial = sendMessage([])
-  initial.proposal!.draft!.draft_save_supported = false
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code: 'draft_save_unsupported' } } }) as never)
+  setup(initial)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Für dieses Konto lassen sich hier keine Entwürfe speichern.')).toBeTruthy()
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+  // The card is still open with its edits: it can be sent.
+  expect((screen.getByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement).value).toBe('Hallo Anna')
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test.each([
+  ['an account that cannot store drafts', false],
+  ['an older card without the capability', undefined],
+])('a card of %s offers only sending', async (_, supported) => {
+  const initial = sendMessage([])
+  if (supported === undefined) delete initial.proposal!.draft!.draft_save_supported
+  else initial.proposal!.draft!.draft_save_supported = supported
   setup(initial)
   expect(await screen.findByRole('button', { name: 'Senden' })).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()

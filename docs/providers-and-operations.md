@@ -26,8 +26,10 @@ Microsoft OAuth2 (Graph reply, forward or new-message draft, `Mail.ReadWrite`) a
 with `\Draft`). Only isolated tests with fake providers cover it. Open at the provider: that the
 draft appears once in the drafts folder of each of the three, that a Gmail and Graph reply draft
 stays in its thread, the drafts folder name on IMAP servers without the `\Drafts` special-use
-flag, and Graph's size limit for attachments sent inline. Accounts through a Studio connector do
-not offer it.
+flag, how long the folder list takes that decides whether an IMAP card offers saving, which
+statuses Gmail and Graph really answer when a creation times out behind their gateway, and
+Graph's size limit for attachments sent inline. Accounts through a Studio connector and IMAP
+accounts without a recognisable drafts folder do not offer it.
 
 Fastmail's provider-owned domains are listed explicitly in the
 [provider registry](../apps/api/src/api/mail/providers.py), following its official

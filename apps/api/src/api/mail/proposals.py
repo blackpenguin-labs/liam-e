@@ -88,8 +88,9 @@ class SendDraft(BaseModel):
     attachments: list[DraftAttachment] = Field(default_factory=list)
     # False when the account's transport cannot send attachments; the card says so.
     attachments_supported: bool = True
-    # False when the account cannot store drafts at the provider; the card then offers no saving.
-    draft_save_supported: bool = True
+    # True only when the account can store drafts at the provider; without it the card offers no
+    # saving. Cards from before this field never offer it.
+    draft_save_supported: bool = False
 
 
 class FilingCommand(BaseModel):
@@ -428,7 +429,7 @@ async def _store_draft(draft: SendDraft) -> None:
         # Sample accounts never reach a provider: fail before any attachment fetch or write.
         if send.is_seed_account(account.id):
             raise DraftSaveError("draft_save_failed")
-        if not drafts.account_supports_drafts(account):
+        if not drafts.provider_stores_drafts(account):
             raise DraftSaveError("draft_save_unsupported")
         original = None
         if draft.mode != "new":
@@ -466,7 +467,8 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
 
     The card is claimed like a confirmation, so one click stores one draft, and only while the
     turn context is live and the account granted. A stored draft settles the card. A certain
-    failure reopens the card unchanged, with its uploads, and raises :class:`DraftSaveError`.
+    failure reopens the card unchanged, with its uploads, and raises :class:`DraftSaveError`;
+    an account that turned out to have no drafts folder stops offering the choice on that card.
     When the provider may hold the draft, the card settles as failed instead of inviting a
     second copy.
     """
@@ -513,6 +515,11 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
             # The card left the pending state: its browser uploads are released.
             await draft_attachment_access.delete_for_proposal(proposal_id)
     if failure is not None:
+        if failure.code == "draft_save_unsupported":
+            # No drafts folder was found: the reopened card no longer offers a choice that fails.
+            stored = json.loads(stored_json)
+            stored["draft"]["draft_save_supported"] = False
+            stored_json = json.dumps(stored, ensure_ascii=False)
         try:
             await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
         except IntegrityError:

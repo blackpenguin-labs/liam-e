@@ -102,17 +102,26 @@ endpoint or SMTP. The agent cannot save: `create_draft` only creates the card.
 
 - A stored draft settles the card as `done` with `result.draft_saved`; the card cannot be sent
   afterwards, and liam-e does not edit the provider draft.
-- A certain failure (refusal, expired sign-in, no drafts folder, missing attachment) reopens the
-  card unchanged with its uploads and answers the code: `502 draft_save_failed`, otherwise 409
-  with `draft_save_unsupported`, `draft_credentials_invalid`, `draft_account_gone`, `item_gone`,
-  `attachment_unavailable`, `attachment_unsupported` or `host_not_allowed`. If a newer card took
-  the conversation's open slot meanwhile, the card is cancelled instead (`409 proposal_not_pending`).
-- When the provider may hold the draft (a write without an answer, or a Graph reply draft that
-  could be neither completed nor removed), the card settles as `failed` with
-  `draft_save_unconfirmed`, so a retry cannot store a second copy unseen. A Graph reply or forward
-  draft whose content could not be written is deleted again before the save counts as failed.
-- `SendDraft.draft_save_supported` is false for Studio connector accounts (their draft tool is not
-  verified); the card then offers only sending. Seed accounts never reach a provider.
+- A certain failure (a definite refusal, expired sign-in, no drafts folder, missing attachment)
+  reopens the card unchanged with its uploads and answers the code: `502 draft_save_failed`,
+  otherwise 409 with `draft_save_unsupported`, `draft_credentials_invalid`, `draft_account_gone`,
+  `item_gone`, `attachment_unavailable`, `attachment_unsupported` or `host_not_allowed`. After
+  `draft_save_unsupported` the reopened card has `draft_save_supported` false and stops offering
+  the choice. If a newer card took the conversation's open slot meanwhile, the card is cancelled
+  instead (`409 proposal_not_pending`).
+- When the provider may hold the draft, the card settles as `failed` with
+  `draft_save_unconfirmed`, so a retry cannot store a second copy unseen. That covers a write
+  without an answer, a Gmail or Graph creation answered with 408 or any 5xx (a gateway timeout
+  says nothing about the write), and a Graph reply draft that could be neither completed nor
+  removed or whose 2xx answer names no ID. A Gmail or Graph new-mail creation answered 2xx counts
+  as saved even when the body is empty or unreadable. A Graph reply or forward draft whose
+  content could not be written is deleted again before the save counts as failed.
+- `SendDraft.draft_save_supported` defaults to false, so cards stored before the field existed
+  offer only sending. `create_draft` sets it from `drafts.account_supports_drafts`: true for own
+  Gmail and Graph accounts, false for Studio connector accounts (their draft tool is not
+  verified), and for an IMAP account only when a read-only folder list (`LIST`, at most
+  `FOLDER_LOOKUP_SECONDS`) finds a drafts folder; a refused, failed or slow lookup counts as none.
+  Seed accounts never reach a provider.
 
 ## Stored mail HTML
 

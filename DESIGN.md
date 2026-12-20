@@ -688,7 +688,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.“ then replaces the
   card, without „Rückgängig“. If the provider refuses, the card stays open with its edits and a
   message that names the next step. If the provider gives no answer, the card closes and the
-  message points to the drafts folder. Accounts that cannot store drafts show no such button.
+  message points to the drafts folder. Accounts that cannot store drafts show no such button, and
+  it disappears from an open card once the account turns out to have no drafts folder.
 - **Calendar card:** „Termin anlegen“, „Termin ändern“ or „Termin löschen“ with the calendar,
   the reason, „Bisher“ and „Vorschlag“ side by side (one column on `mobile`) and the time zone.
   The card states that a concurrent change in Google can be overwritten. There is no „Rückgängig“;

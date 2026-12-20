@@ -7818,7 +7818,7 @@
             "type": "array"
           },
           "draft_save_supported": {
-            "default": true,
+            "default": false,
             "title": "Draft Save Supported",
             "type": "boolean"
           },
