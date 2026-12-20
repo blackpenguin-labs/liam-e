@@ -721,6 +721,31 @@ test('chat-started menu actions are disabled outside the chat grant, with the re
   }
 })
 
+test('mail the chat cannot reference disables chat actions and shows no chips, even inside the grant', async () => {
+  const original = (mail as { chat_reference?: boolean }).chat_reference
+  ;(mail as { chat_reference?: boolean }).chat_reference = false
+  try {
+    const { requests } = setup({ insight: async () => ({ data: insightData }) })
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    await within(section).findByText('Erster Punkt')
+    await settle()
+    expect(section.querySelector('.le-suggestions')).toBeNull()
+    for (const name of ['Antwort entwerfen', de.mail.askInChat]) {
+      const button = screen.getByRole('button', { name }) as HTMLButtonElement
+      expect(button.disabled).toBe(true)
+      fireEvent.click(button)
+    }
+    await settle()
+    expect(requests).toHaveLength(0)
+  } finally { (mail as { chat_reference?: boolean }).chat_reference = original }
+})
+
+test('the ask button is disabled outside the chat grant', async () => {
+  setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  await waitFor(() => expect((screen.getByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement).disabled).toBe(true))
+})
+
 test('refused model access in the reader explains itself without a retry', async () => {
   setup()
   globalThis.fetch = ((_url: unknown, _init: RequestInit) => Promise.resolve(new Response('event: error\ndata: {"event":"error","code":"model_access"}\n\n'))) as typeof fetch

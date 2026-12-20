@@ -5038,6 +5038,12 @@
             "title": "Cc",
             "type": "array"
           },
+          "chat_reference": {
+            "default": true,
+            "description": "Whether chat may use this mail as its reference; false for local references and unverified connector mail.",
+            "title": "Chat Reference",
+            "type": "boolean"
+          },
           "color_index": {
             "title": "Color Index",
             "type": "integer"

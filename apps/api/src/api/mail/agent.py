@@ -344,13 +344,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         messages[0]['content'] += '\nGewählter Aufgabenumfang: ' + json.dumps(ctx.task_scope)
         scope_note, available_actions = await _turn_scope_note(ctx)
         # A follow-up step may only lead to a calendar change where a calendar in scope accepts one.
-        # Only chips depend on this, so a failed lookup leaves it unknown instead of ending the turn.
+        # Only chips depend on this, so a failed lookup never ends the turn.
         try:
             ctx.calendar_writable = bool(ctx.calendar_source_ids) and any(
                 calendar_source.chat_access(*entry) == 'writable' for entry in await calendar_source.catalog(ids=ctx.calendar_source_ids))
         except Exception:
+            # Unknown counts as not writable: a chip must not promise a change that may fail.
             logger.warning('Calendar write check for follow-ups failed')
-            ctx.calendar_writable = None
+            ctx.calendar_writable = False
         messages[0]['content'] += '\n' + scope_note
         messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None

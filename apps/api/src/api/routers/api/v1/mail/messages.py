@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+from urllib.parse import urlsplit
 import logging
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -216,6 +217,9 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
     if sender is None or sender.method == "none":
         return False
+    if sender.method in ("one_click", "link") and not urlsplit(sender.link or "").hostname:
+        # A route without a host would leave the confirmation without a working link.
+        return False
     # A mailto route the app cannot parse would only fail at confirmation.
     return sender.method != "mailto" or newsletters.parse_mailto(sender.link) is not None
 
@@ -268,4 +272,5 @@ async def get_message(message_id: str) -> MessageDetailOut:
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
         thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
         can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
+        chat_reference=not local_reference and not message.unverified_connector,
     )

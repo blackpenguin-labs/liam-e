@@ -95,10 +95,10 @@ export function MailView({ id }: { id: string }) {
   const iconSize = !split || coarse ? 'lg' : 'md'
   const inChat = Boolean(data && chatGrant.data?.account_ids.includes(data.account_id))
   // Known to be outside the chat grant: chat-started actions are disabled with the reason instead of failing on click.
-  const outsideChat = chatGrant.isSuccess && !inChat
+  const outsideChat = (chatGrant.isSuccess && !inChat) || data?.chat_reference === false
   const defaultCalendar = calendarSources.data?.find(source => source.id === calendarSettings.data?.default_source_id)
   const calendarWritable = Boolean(defaultCalendar?.is_active && defaultCalendar.chat_access === 'writable')
-  const followups: FollowupHandlers = !inChat ? {} : {
+  const followups: FollowupHandlers = !inChat || outsideChat ? {} : {
     create_task: proposeTask, sender_mails: () => start(texts.mail.senderMailsPrompt),
     ...(calendarWritable ? { add_to_calendar: () => start(texts.mail.calendarPrompt) } : {}),
     ...(data?.can_unsubscribe ? { unsubscribe: () => start(texts.mail.unsubscribePrompt) } : {}),
@@ -111,7 +111,7 @@ export function MailView({ id }: { id: string }) {
     <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', disabled: outsideChat, hint: outsideChat ? texts.errors.chat_account_not_granted : undefined, onSelect: proposeTask }, { label: texts.mail.forward, icon: 'forward', disabled: outsideChat, hint: outsideChat ? texts.errors.chat_account_not_granted : undefined, onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper', disabled: outsideChat || !data.can_unsubscribe, hint: outsideChat ? texts.errors.chat_account_not_granted : data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }, { label: texts.mail.spam, icon: 'ban', disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }, { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
   </>
   const chatButtons = data && !data.local_reference_only && <>
-    <Tooltip content={texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>
+    <Tooltip content={outsideChat ? texts.errors.chat_account_not_granted : texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>
     <Tooltip content={outsideChat ? texts.errors.chat_account_not_granted : texts.mail.draftTip}><Button variant="primary" icon="pencil" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={() => start(texts.mail.draftPrompt)}>{texts.mail.draftReply}</Button></Tooltip>
   </>
   // Phones put account and time below the sender, so the name keeps the first line.

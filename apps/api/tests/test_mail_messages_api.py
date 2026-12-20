@@ -24,7 +24,7 @@ def access(monkeypatch):
     monkeypatch.setattr(messages.insight_access, "get_for_messages", insights)
     monkeypatch.setattr(messages.account_access, "list_accounts", accounts)
     monkeypatch.setattr(messages.filing_access, "for_messages", AsyncMock(return_value={}))
-    sender = AsyncMock(return_value=SimpleNamespace(method="link"))
+    sender = AsyncMock(return_value=SimpleNamespace(method="link", link="https://example.test/u"))
     monkeypatch.setattr(messages.newsletters, "sender_by_id", sender)
     return SimpleNamespace(page=page, get=get, insights=insights, accounts=accounts, sender=sender)
 
@@ -82,6 +82,7 @@ def test_message_get_includes_attachments_and_insight_deadline(client, access):
     assert data["attachments"] == [{"name": "test.txt", "size": 12, "content_type": "text/plain"}]
     assert data["deadline"] == "2026-02-03" and data["needs_reply"] is True
     assert data["can_unsubscribe"] is True
+    assert data["chat_reference"] is True
 
 
 def test_archived_newsletter_offers_no_unsubscribe(client, access):
@@ -92,7 +93,8 @@ def test_archived_newsletter_offers_no_unsubscribe(client, access):
     access.sender.assert_not_awaited()
 
 
-@pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none"), SimpleNamespace(method="mailto", link="mailto:")])
+@pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none"), SimpleNamespace(method="mailto", link="mailto:"),
+    SimpleNamespace(method="link", link="https:///u"), SimpleNamespace(method="one_click", link=None)])
 def test_unsubscribe_follows_the_sender_the_chat_resolves(client, access, sender):
     # The opened mail has a header, but the chat resolves the sender from its newest inbox mail.
     access.get.return_value = message(folder="INBOX", sender_address="news@example.test", list_unsubscribe="<https://example.test/u>")
