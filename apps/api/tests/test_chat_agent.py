@@ -235,7 +235,7 @@ async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
-             {'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
     events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
 
@@ -250,6 +250,26 @@ async def test_follow_up_steps_name_only_tools_of_the_turn(store):
     assert (await execute_tool('suggest_followups', {'texts': ['Freier Text']}, ctx)).suggestions == []
     malformed = {'steps': ['  ', {'text': 'Ohne Werkzeug'}, {'text': 7, 'tool': 'get_message'}, {'text': '', 'tool': 'get_message'}]}
     assert (await execute_tool('suggest_followups', malformed, ctx)).suggestions == []
+
+
+def test_follow_up_steps_skip_tools_without_scope():
+    from api.mail.agent_tools import TurnContext, tools_for_context
+    ctx = TurnContext('c', None, date(2026, 2, 1))
+    tools_for_context(ctx)
+    assert {'propose_task', 'search_tasks', 'propose_google_task', 'propose_calendar_change', 'propose_rule', 'propose_preference'}.isdisjoint(ctx.step_tools)
+    scoped = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'], task_scope={'source': 'account', 'account_id': 'a'})
+    tools_for_context(scoped)
+    assert {'propose_task', 'propose_calendar_change', 'create_draft'} <= scoped.step_tools
+
+
+async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkeypatch):
+    calls = [chunk('suggest_followups', {'texts': ['Alt']}), chunk('list_accounts', {}, 'call2', 1)]
+    events, fake = await run(store, monkeypatch, [calls, ['Fertig']])
+    assert events[-1].event == 'done' and not any(e.event == 'suggestions' and e.items for e in events)
+    assert len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    malformed = [chunk('suggest_followups', {'steps': ['  ', {'text': 'Mail lesen', 'tool': 'get_message', 'x': 1}]})]
+    events, _ = await run(store, monkeypatch, [malformed, ['Fertig']])
+    assert events[-1].event == 'done'
 
 
 def test_chat_tools_explain_results_and_follow_ups():

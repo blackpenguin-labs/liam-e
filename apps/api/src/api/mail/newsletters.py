@@ -96,8 +96,9 @@ def parse_mailto(link: str | None) -> MailtoTarget | None:
     return MailtoTarget(recipient, _clean_mailto_text(query.get('subject')), _clean_mailto_text(query.get('body')))
 
 
-async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None) -> list[NewsletterSender]:
-    rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only)
+async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
+                           sender_address: str | None = None) -> list[NewsletterSender]:
+    rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only, sender_address=sender_address)
     connector_ids = {a.id for a in await mail_account.list_accounts() if a.auth_type == connectors.CONNECTOR}
     result = []
     for row in rows:
@@ -119,7 +120,7 @@ async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> Newsletter
     parts = sender_id.split('|', 1)
     if len(parts) != 2 or not all(parts):
         return None
-    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only) if s.address == parts[1]), None)
+    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1]) if s.address == parts[1]), None)
 
 
 async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:

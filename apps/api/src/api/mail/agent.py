@@ -413,6 +413,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 raise _ModelCallFailed() from error
                     try:
                         check_merged_round(calls, calls_by_index)
+                        keep_valid_followup_steps(calls)
                         check_tool_round(calls, TOOL_REGISTRY.has, declared_parameters)
                     except ChatProviderResponseError as error:
                         raise _ModelCallFailed() from error
@@ -878,6 +879,30 @@ def _unique_keys(pairs):
         # Two copies of one argument (Qwen may repeat a parameter): json.loads would keep the last.
         raise ValueError('duplicate key')
     return dict(pairs)
+
+
+def keep_valid_followup_steps(calls: list[dict]) -> None:
+    """Reduce ``suggest_followups`` arguments to well-formed steps before the round is checked.
+
+    Suggestions only display buttons, so a malformed one must not cost the whole round: older free
+    ``texts`` (as in replayed history) or a step that is not a text/tool object is dropped here, and
+    the handler then keeps only steps whose tool this turn offers (#342). Unreadable arguments are
+    left for ``check_tool_round`` to refuse."""
+    for call in calls:
+        if call['function']['name'] != 'suggest_followups' or not call['function']['arguments']:
+            continue
+        try:
+            values = json.loads(call['function']['arguments'])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(values, dict):
+            continue
+        steps = values.get('steps')
+        kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
+                and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
+        cleaned = json.dumps({'steps': kept}, ensure_ascii=False)
+        if cleaned != json.dumps(values, ensure_ascii=False):
+            call['function']['arguments'] = cleaned
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:

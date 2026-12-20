@@ -378,6 +378,16 @@ def test_newsletter_senders_aggregates_counts(pg_db):
     asyncio.run(run())
 
 
+def test_newsletter_senders_can_be_narrowed_to_one_sender(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+        await m.upsert_message(account_id="a", folder="INBOX", provider_uid="1", sender_address="news@example.com", sender="News", list_unsubscribe="x")
+        await m.upsert_message(account_id="a", folder="INBOX", provider_uid="2", sender_address="other@example.com", sender="Other", list_unsubscribe="y")
+        rows = await m.newsletter_senders(account_ids=["a"], sender_address="news@example.com")
+        assert [row.sender_address for row in rows] == ["news@example.com"]
+    asyncio.run(run())
+
+
 def test_existing_insight_wins_across_concurrent_insight_requests(pg_db):
     async def run():
         from db.accessors import mail_insight, mail_message

@@ -210,5 +210,5 @@ granted accounts. For new mail with multiple eligible senders, the chat asks whi
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
 narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
 `TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
-legacy free `texts` (#342). A clicked chip is sent as the next user message. The web also hides question
+legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. A clicked chip is sent as the next user message. The web also hides question
 chips saved with older answers.
