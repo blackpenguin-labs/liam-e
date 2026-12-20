@@ -468,6 +468,7 @@ export const de = {
     unreadableNames: (names: string) => `Kalender ohne Lesezugriff (ausgeschlossen): ${names}.`,
     refreshFailed: (names: string) => `Letzter Abruf fehlgeschlagen für ${names}. Gespeicherte Termine können unvollständig sein.`,
   },
+  shortcutsTest: { title: 'Apple Kurzbefehle testen', action: 'Kurzbefehl starten', description: 'Startet „LIAM Notiz“ auf diesem Gerät mit einem festen Testtext. Kehre danach zur App zurück und füge das Ergebnis ein.' },
   settingsUi: {
     title: 'Wischgesten',
     intro: 'Was ein Wisch über eine Mailzeile bewirkt. Die Wahl gilt auf allen deinen Geräten.',

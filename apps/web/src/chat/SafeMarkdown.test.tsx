@@ -12,3 +12,8 @@ test('renders only safe links and no HTML or tracking images', () => {
   expect(links[1]!.getAttribute('rel')).toBe('noopener noreferrer')
   expect(links[2]!.getAttribute('href')).toBe('mailto:a@example.org')
 })
+
+test('does not link Apple Shortcuts URLs in chat', () => {
+  const { container } = render(<SafeMarkdown text={'[x](shortcuts://run-shortcut?name=a)'} />)
+  expect(container.querySelector('a[href]')).toBeNull()
+})
