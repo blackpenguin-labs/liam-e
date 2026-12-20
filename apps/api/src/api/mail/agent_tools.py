@@ -44,6 +44,8 @@ class TurnContext:
     calendar_sequence_id: str | None = field(default=None, init=False)
     # Tools offered to the model in this turn; a follow-up step must name one of them (#342).
     step_tools: frozenset[str] | None = field(default=None, init=False)
+    # Whether a calendar in scope accepts chat writes; None until the turn has checked it.
+    calendar_writable: bool | None = field(default=None, init=False)
 
     @property
     def requested_calendar(self) -> CalendarChoice | None:
@@ -72,6 +74,8 @@ def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str
             unusable |= {'search_google_tasks', 'propose_google_task'}
         if not ctx.calendar_source_ids:
             unusable |= {'search_calendar', 'get_calendar_occurrence', 'propose_calendar_change'}
+        elif ctx.calendar_writable is False:
+            unusable.add('propose_calendar_change')
     names = [schema['function']['name'] for schema in schemas]
     return [name for name in names if name not in unusable and ((tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui')]
 

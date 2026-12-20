@@ -651,8 +651,8 @@ test('no calendar chip without a writable default calendar', async () => {
   expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
 })
 
-for (const source of [{ is_active: false, chat_access: 'writable' }, { is_active: true, chat_access: 'read' }]) {
-  test(`no calendar chip when the default calendar is ${source.is_active ? 'read-only' : 'paused'}`, async () => {
+for (const source of [{ is_active: false, chat_access: 'paused' }, { is_active: true, chat_access: 'read_only' }]) {
+  test(`no calendar chip when the default calendar is ${source.chat_access}`, async () => {
     setup({ insight: async () => ({ data: insightData }) })
     spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', capabilities: ['read'], ...source }] } as never)
     const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
@@ -704,6 +704,7 @@ test('an excluded mail cannot start a reply from the reader', async () => {
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
   const draft = await screen.findByRole('button', { name: 'Antwort entwerfen' }) as HTMLButtonElement
   await waitFor(() => expect(draft.disabled).toBe(true))
+  expect(screen.getByRole('note').textContent).toBe(de.errors.chat_account_not_granted)
   fireEvent.click(draft)
   await settle()
   expect(requests).toHaveLength(0)
