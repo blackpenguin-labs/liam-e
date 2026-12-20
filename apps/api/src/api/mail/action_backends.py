@@ -31,6 +31,7 @@ _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
 
 
 class ProviderBackend(Protocol):
+    async def is_flagged(self, message: MailMessage) -> bool: ...
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict: ...
     async def revert(self, message: MailMessage, previous: dict) -> dict: ...
 
@@ -50,6 +51,9 @@ def backend_for(account: MailAccount) -> ProviderBackend:
 
 
 class IndexBackend:
+    async def is_flagged(self, message: MailMessage) -> bool:
+        return message.is_flagged
+
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         return {}
 
@@ -66,6 +70,16 @@ class LabelBackend:
     def __init__(self, account: MailAccount, *, connector: bool = False):
         self.account = account
         self.connector = connector
+
+    async def is_flagged(self, message: MailMessage) -> bool:
+        """Read the live mark, as the index only knows the last sync. Gmail Studio reads it while writing."""
+        if self.connector:
+            return message.is_flagged
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get(f"/messages/{quote(message.provider_uid, safe='')}", params={"format": "minimal"})
+            response.raise_for_status()
+            return "STARRED" in response.json().get("labelIds", [])
 
     async def list_user_labels(self) -> dict[str, str]:
         headers = await _headers(self.account)
@@ -220,6 +234,13 @@ class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
 
+    async def is_flagged(self, message: MailMessage) -> bool:
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.get(f"/me/messages/{quote(message.provider_uid, safe='')}", params={"$select": "flag"})
+            response.raise_for_status()
+            return response.json()["flag"]["flagStatus"].lower() == "flagged"
+
     async def list_folders(self) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account))
 
@@ -345,11 +366,15 @@ def _uidvalidity(connection) -> str:
 
 def _confirm_flagged(connection, uid: str, flagged: bool) -> None:
     # STORE answers OK for a UID that no longer exists, so read the flags back.
+    if _flagged(connection, uid) != flagged:
+        raise RuntimeError("IMAP flag change unconfirmed")
+
+
+def _flagged(connection, uid: str) -> bool:
     for line in _ok(connection.uid("FETCH", uid, "(FLAGS)")):
         if isinstance(line, bytes) and re.search(rb"\bUID " + uid.encode() + rb"\b", line):
-            if (b"\\flagged" in (flag.lower() for flag in imaplib.ParseFlags(line))) == flagged:
-                return
-    raise RuntimeError("IMAP flag change unconfirmed")
+            return b"\\flagged" in (flag.lower() for flag in imaplib.ParseFlags(line))
+    raise RuntimeError("IMAP flag state unconfirmed")
 
 
 class ImapBackend:
@@ -371,6 +396,26 @@ class ImapBackend:
         finally:
             with suppress(imaplib.IMAP4.error, OSError):
                 connection.logout()
+
+    async def is_flagged(self, message: MailMessage) -> bool:
+        if not imap_locatable(message):
+            raise ActionUnsupportedError()
+        expected = message.imap_uidvalidity
+        if message.folder == "INBOX" and expected is None:
+            expected = await message_access.legacy_imap_uidvalidity(message)
+        return await asyncio.to_thread(self._read_flagged, *await self._credentials(), message, expected)
+
+    def _read_flagged(self, host: str, port: int, password: str, message: MailMessage, expected: str | None) -> bool:
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
+            _ok(connection.select(_quoted(_folder(message.folder, listing)), readonly=True))
+            if message.folder == "INBOX" and not expected:
+                # A mailbox reset reuses UIDs: without the generation this could read another message.
+                raise RuntimeError("Missing indexed IMAP UIDVALIDITY")
+            uid = _message_uid(connection, message, expected=expected)
+            if not uid.isdigit():
+                raise ActionUnsupportedError()
+            return _flagged(connection, uid)
 
     async def list_folders(self) -> list[ProviderFolder]:
         return await asyncio.to_thread(self._list_folders, *await self._credentials())

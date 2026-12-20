@@ -22,6 +22,7 @@ def flag_store(fake_store, monkeypatch):
     fake_store.messages['one'] = MailMessage(id='one', account_id='a', provider_uid='one', folder='INBOX', is_read=False)
     backend = AsyncMock()
     backend.apply.return_value = {}
+    backend.is_flagged.side_effect = lambda message: fake_store.messages[message.id].is_flagged
     monkeypatch.setattr(action_backends, 'backend_for', lambda _: backend)
     monkeypatch.setattr(messages.insight_access, 'get_for_messages', AsyncMock(return_value={}))
     return fake_store, backend
@@ -50,6 +51,28 @@ def test_unflag_and_undo(client, flag_store):
     assert store.messages['one'].is_flagged
 
 
+@pytest.mark.parametrize('kind', ['flag', 'unflag'])
+def test_undo_restores_the_live_mark_not_the_indexed_one(client, flag_store, kind):
+    store, backend = flag_store
+    live = kind == 'flag'
+    # Changed at the provider after the last sync: the index still holds the opposite.
+    store.messages['one'].is_flagged = not live
+    backend.is_flagged.side_effect = None
+    backend.is_flagged.return_value = live
+    action_id = client.post('/api/v1/mail/messages/one/actions', json={'kind': kind}).json()['action_id']
+    assert client.post('/api/v1/mail/actions/undo', json={'action_ids': [action_id]}).json()['restored'] == [action_id]
+    assert store.messages['one'].is_flagged is live
+    assert [call.args[1] for call in backend.apply.await_args_list] == [kind, kind]
+
+
+def test_unreadable_live_mark_changes_nothing(client, flag_store):
+    store, backend = flag_store
+    backend.is_flagged.side_effect = RuntimeError('private provider diagnostic')
+    assert client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'}).status_code == 502
+    assert not store.messages['one'].is_flagged and not store.actions
+    backend.apply.assert_not_awaited()
+
+
 def test_refused_flag_keeps_the_state_and_reports_it(client, flag_store):
     store, backend = flag_store
     backend.apply.side_effect = RuntimeError('private provider diagnostic')
@@ -63,6 +86,38 @@ def test_refused_flag_keeps_the_state_and_reports_it(client, flag_store):
 @pytest.fixture
 def token(monkeypatch):
     monkeypatch.setattr(action_backends, '_headers', AsyncMock(return_value={}))
+
+
+@pytest.mark.parametrize('flagged', [True, False])
+async def test_gmail_and_graph_read_the_live_mark(token, flagged):
+    message = MailMessage(id='one', account_id='a', provider_uid='uid', folder='INBOX', is_flagged=not flagged)
+    google = MailAccount(id='a', provider='google', auth_type='oauth2', email_address='me@example.test')
+    microsoft = MailAccount(id='a', provider='microsoft', auth_type='oauth2', email_address='me@example.test')
+    with respx.mock as router:
+        router.get(f'{providers.GMAIL_API}/messages/uid').mock(
+            return_value=httpx.Response(200, json={'labelIds': ['STARRED'] if flagged else ['INBOX']}))
+        router.get(f'{providers.GRAPH_API}/me/messages/uid').mock(
+            return_value=httpx.Response(200, json={'flag': {'flagStatus': 'flagged' if flagged else 'notFlagged'}}))
+        assert await action_backends.LabelBackend(google).is_flagged(message) is flagged
+        assert await action_backends.GraphBackend(microsoft).is_flagged(message) is flagged
+
+
+@pytest.mark.parametrize('flags, flagged', [(b'\\Flagged', True), (b'\\Seen', False)])
+async def test_imap_reads_the_live_mark_without_writing(monkeypatch, flags, flagged):
+    connection = MagicMock()
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
+    connection.uid.return_value = ('OK', [b'1 (UID 7 FLAGS (' + flags + b'))'])
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    monkeypatch.setattr(action_backends.ImapBackend, '_credentials',
+                        AsyncMock(return_value=('imap.example.test', 993, 'test-only')))
+    monkeypatch.setattr(action_backends.message_access, 'legacy_imap_uidvalidity', AsyncMock(return_value='9'))
+    account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
+    message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
+
+    assert await action_backends.ImapBackend(account).is_flagged(message) is flagged
+
+    connection.uid.assert_called_once_with('FETCH', '7', '(FLAGS)')
 
 
 @pytest.mark.parametrize('kind, status', [('flag', 'flagged'), ('unflag', 'notFlagged')])

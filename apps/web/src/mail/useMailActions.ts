@@ -1,7 +1,7 @@
 import { useQueryClient, type InfiniteData, type QueryKey } from '@tanstack/react-query'
 import { createContext, createElement, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { mailActionsUndo, mailMessageAction, mailMessagesBulkAction } from '../api/generated/sdk.gen'
-import type { MessageDetailOut, MessageListItemOut, MessagePageOut } from '../api/generated/types.gen'
+import type { MailSummaryOut, MessageDetailOut, MessageListItemOut, MessagePageOut } from '../api/generated/types.gen'
 import { useI18n } from '../i18n/I18n'
 import { errorCode } from '../api/unwrap'
 import { useBreakpoint } from '../shell/useBreakpoint'
@@ -220,6 +220,11 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         }
         // A refused flag can switch the capability off on the server; drop the cached offer.
         if (flag && code === 'provider_action_unsupported') {
+          // Switched off here too: if the reload fails, the old offer must not come back.
+          const accountId = client.getQueryData<MessageDetailOut>(['message', id])?.account_id
+          await client.cancelQueries({ queryKey: ['summary'] })
+          client.setQueriesData<MailSummaryOut>({ queryKey: ['summary'] }, data => data && { ...data, accounts: data.accounts.map(account =>
+            account.id === accountId ? { ...account, action_capabilities: { ...account.action_capabilities, flag: false, unflag: false } } : account) })
           void client.invalidateQueries({ queryKey: ['accounts'] })
           void client.invalidateQueries({ queryKey: ['summary'] })
         }

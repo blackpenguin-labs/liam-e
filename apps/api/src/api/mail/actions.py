@@ -230,6 +230,15 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
         await message_access.commit_trash_move(message, changes | updates, action=action)
         return action
+    if kind in FLAG_ACTIONS:
+        # The index may be older than the provider; Undo must restore what the provider had.
+        try:
+            previous["is_flagged"] = await backend.is_flagged(message)
+        except ActionUnsupportedError:
+            raise
+        except Exception as error:
+            _log_action_failure(account, kind, type(error).__name__)
+            raise ActionFailedError() from None
     optimistic_written = False
     try:
         await message_access.set_state(message_id, **changes)

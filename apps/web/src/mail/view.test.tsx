@@ -241,10 +241,13 @@ test('the more menu marks mail as important and then offers to remove the mark',
   await settle()
 })
 
-test('a refused flag reloads the account capabilities and stops offering it', async () => {
+test.each(['succeeds', 'fails'])('a refused flag stops being offered when the capability reload %s', async reload => {
   const { action, client } = setup()
   let refused = false
-  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: 'connector', provider_actions_blocked: false, action_capabilities: { ...mailCapabilities(true), flag: !refused, unflag: !refused }, color_index: 0, state: 'ok' }], unread_total: 0, last_sync_at: null } })) as never)
+  const summary = spyOn(sdk, 'mailSummary').mockImplementation((async () => {
+    if (refused && reload === 'fails') throw new Error('down')
+    return { data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: 'connector', provider_actions_blocked: false, action_capabilities: { ...mailCapabilities(true), flag: !refused, unflag: !refused }, color_index: 0, state: 'ok' }], unread_total: 0, last_sync_at: null } }
+  }) as never)
   action.mockImplementation((async () => {
     refused = true
     return { error: { detail: { code: 'provider_action_unsupported' } }, response: { status: 409 } }
@@ -256,6 +259,7 @@ test('a refused flag reloads the account capabilities and stops offering it', as
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
   await waitFor(() => expect(client.getQueryData<{ accounts: { action_capabilities: { flag: boolean } }[] }>(['summary'])?.accounts[0]?.action_capabilities.flag).toBe(false))
   await settle()
+  expect(summary.mock.calls.length).toBeGreaterThan(1)
   fireEvent.click(more)
   const item = await screen.findByRole('menuitem', { name: /Als wichtig markieren/ })
   expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)

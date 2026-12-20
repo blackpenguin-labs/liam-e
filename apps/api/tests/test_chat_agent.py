@@ -436,7 +436,8 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
     result = await proposals.confirm(outcome.proposal_message.id, selected_ids=[mail.id])
 
     assert result.proposal_status == 'done'
-    assert connection.uid.call_args_list[0].args == ('STORE', '1', '-FLAGS' if flagged else '+FLAGS', '(\\Flagged)')
+    stores = [call.args for call in connection.uid.call_args_list if call.args[0] == 'STORE']
+    assert stores == [('STORE', '1', '-FLAGS' if flagged else '+FLAGS', '(\\Flagged)')]
     assert store.mail.messages[mail.id].is_flagged is not flagged
 
 
