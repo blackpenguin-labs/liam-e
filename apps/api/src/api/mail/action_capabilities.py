@@ -12,7 +12,7 @@ from api.errors import refuse
 from api.mail.connector_write_results import PERMISSION_MISSING
 from api.mail.seed_ids import is_seed_account
 
-WriteAction = Literal["archive", "trash", "restore", "spam", "mark_read", "mark_unread", "move", "label"]
+WriteAction = Literal["archive", "trash", "restore", "spam", "mark_read", "mark_unread", "flag", "unflag", "move", "label"]
 DESTINATION_ACTIONS = frozenset({"move", "label"})
 ERROR_CODE = "provider_action_unsupported"
 AGENT_NOTE = "This action is unavailable for this Gmail account in Mistral Studio. App-side filing is still available."
@@ -26,6 +26,8 @@ class MailActionCapabilities(BaseModel):
     spam: bool
     mark_read: bool
     mark_unread: bool
+    flag: bool
+    unflag: bool
     move: bool
     label: bool
 

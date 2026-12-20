@@ -104,12 +104,18 @@ _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re
 _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
 
 
+_PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
-    if _FILING_WRITE.search(text) and tool not in {'propose_action', 'propose_filing'} and not (
-            _CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
-        return False
+    if _FILING_WRITE.search(text) and not (_CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
+        # Archive, delete and spam act on the provider through propose_action; propose_filing only
+        # moves mail into app folders and labels.
+        writers = {'propose_action'} if _PROVIDER_WRITE.search(text) else {'propose_action', 'propose_filing'}
+        if tool not in writers:
+            return False
     if _WRITE_STEP.search(text):
         if _CALENDAR_WORDS.search(text): wanted.append(frozenset({'propose_calendar_change'}))
         if _TASK_WORDS.search(text): wanted.append(frozenset({'propose_task', 'propose_google_task'}))
@@ -387,9 +393,12 @@ async def _propose_mail_action(arguments, ctx, messages):
             if not actions.move_source(mail.folder) or folder.key == mail.folder:
                 continue
             destinations[account.id] = folder
-        elif mail.folder not in proposals.MAIL_ACTION_FOLDERS[kind]:
+        elif not proposals.acts_in_folder(kind, mail.folder):
             continue
         if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
+            continue
+        # Only the inbox is polled everywhere; elsewhere the indexed flag may be stale, and confirm reads the live one.
+        if mail.folder == 'INBOX' and ((kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged)):
             continue
         if folder is None and kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
             try:
@@ -678,7 +687,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         items = []
         for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
             sender = await newsletters.sender_by_id(id, chat_only=True)
-            if sender is None:
+            if sender is None or not newsletters.route_usable(sender.method, sender.link):
+                # Without a route confirmation accepts, the card would only archive mail (#342).
                 continue
             subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
                                             sender.link if sender.method == 'mailto' else None, locale=ctx.locale)

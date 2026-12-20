@@ -450,7 +450,7 @@ async def test_system_prompt_contains_tone_and_safety_rules():
 @pytest.mark.parametrize('locale,total,expected', [('de', 1, '1 Mail'), ('de', 2314, '2.314 Mails'), ('en', 1, '1 email'), ('en', 2314, '2,314 emails')])
 async def test_unsubscribe_proposal_formats_mail_count(store, monkeypatch, locale, total, expected):
     from api.mail.agent_tools import execute_tool, TurnContext
-    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='post', link=None)
+    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='one_click', link='https://example.org/u')
     monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id='s')]))
     monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
     outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': ['s'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
@@ -482,6 +482,78 @@ async def test_mail_proposal_without_subject(store, locale, expected):
     store.mail.messages[m.id] = m
     outcome = await execute_tool('propose_action', {'kind': 'archive', 'message_ids': [m.id], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
     assert proposal_view(outcome.proposal_message).items[0].title == expected
+
+
+@pytest.mark.parametrize('kind, flagged', [('flag', False), ('unflag', True)])
+async def test_flag_proposal_lists_only_mail_it_would_change(store, kind, flagged):
+    from api.mail.agent_tools import execute_tool, TurnContext
+    from api.mail.proposals import proposal_view
+    change = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged)
+    done = MailMessage(account_id=store.account.id, provider_uid='2', subject='Schon so', folder='INBOX', is_flagged=not flagged)
+    store.mail.messages.update({change.id: change, done.id: done})
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [change.id, done.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    proposal = proposal_view(outcome.proposal_message)
+    assert proposal.kind == kind and [item.id for item in proposal.items] == [change.id]
+    assert store.mail.messages[change.id].is_flagged is flagged
+
+
+@pytest.mark.parametrize('kind, flagged', [('flag', False), ('unflag', True)])
+async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeypatch, kind, flagged):
+    from api.mail import action_backends, proposals, transport
+    from api.mail.agent_tools import execute_tool, TurnContext
+
+    async def claim(id, **_):
+        row = next(r for r in store.rows if r.id == id)
+        row.proposal_status = 'running'
+        return row
+
+    async def set_proposal(id, **fields):
+        row = next(r for r in store.rows if r.id == id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        return row
+
+    connection = Mock(capabilities=())
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
+    fetched = b'1 (UID 1 FLAGS ())' if flagged else b'1 (UID 1 FLAGS (\\Flagged))'
+    connection.uid.side_effect = lambda command, *args: ('OK', [fetched] if command == 'FETCH' else [])
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    monkeypatch.setattr(action_backends.ImapBackend, '_credentials',
+                        AsyncMock(return_value=('imap.example.test', 993, 'test-only')))
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged,
+                       imap_uidvalidity='9')
+    store.mail.messages[mail.id] = mail
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    connection.uid.assert_not_called()
+
+    result = await proposals.confirm(outcome.proposal_message.id, selected_ids=[mail.id])
+
+    assert result.proposal_status == 'done'
+    stores = [call.args for call in connection.uid.call_args_list if call.args[0] == 'STORE']
+    assert stores == [('STORE', '1', '-FLAGS' if flagged else '+FLAGS', '(\\Flagged)')]
+    assert store.mail.messages[mail.id].is_flagged is not flagged
+
+
+@pytest.mark.parametrize('kind', ['flag', 'unflag'])
+@pytest.mark.parametrize('folder', ['PROVIDER:Projects', 'ARCHIVE', 'TRASH'])
+@pytest.mark.parametrize('cached', [True, False])
+async def test_flag_proposal_keeps_mail_outside_the_inbox_whatever_the_index_says(store, kind, folder, cached):
+    from api.mail.agent_tools import execute_tool, TurnContext
+    from api.mail.proposals import acts_in_folder, proposal_view
+    mail = MailMessage(account_id=store.account.id, provider_uid='9:1', subject='Termin', folder=folder,
+                       is_flagged=cached)
+    store.mail.messages[mail.id] = mail
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    assert [item.id for item in proposal_view(outcome.proposal_message).items] == [mail.id]
+    # The confirm step uses the same rule; other actions still leave named folders alone.
+    assert acts_in_folder(kind, mail.folder) and not acts_in_folder('archive', mail.folder)
 
 
 async def test_model_failure_persists_partial_answer(store, monkeypatch):
@@ -1586,3 +1658,23 @@ def test_filing_words_need_a_proposing_tool():
     assert not _step_fits_tool('Move to folder', 'list_provider_folders')
     assert _step_fits_tool('Move to folder', 'propose_action') and _step_fits_tool('In Ordner ablegen', 'propose_filing')
     assert _step_fits_tool('Ordner anzeigen', 'list_folders') and _step_fits_tool('List provider folders', 'list_provider_folders')
+
+
+
+def test_provider_writes_need_propose_action():
+    from api.mail.agent_tools import _step_fits_tool
+    assert not _step_fits_tool('Archive messages', 'propose_filing') and _step_fits_tool('Archive messages', 'propose_action')
+    assert _step_fits_tool('In Ordner verschieben', 'propose_filing')
+
+
+@pytest.mark.parametrize('sender', [NS(method='none', link=None, total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N'),
+                                    NS(method='link', link='https://user@example.test/u', total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N')])
+async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monkeypatch, sender):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id=f'{store.account.id}|n@example.test')]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), [store.account.id])
+    tools_for_context(ctx)
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|n@example.test'], 'reason': 'x'}, ctx)
+    assert json.loads(outcome.content) == {'error': 'no_valid_items'}

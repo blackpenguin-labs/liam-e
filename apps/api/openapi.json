@@ -4505,6 +4505,10 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "flag": {
+            "title": "Flag",
+            "type": "boolean"
+          },
           "label": {
             "title": "Label",
             "type": "boolean"
@@ -4532,6 +4536,10 @@
           "trash": {
             "title": "Trash",
             "type": "boolean"
+          },
+          "unflag": {
+            "title": "Unflag",
+            "type": "boolean"
           }
         },
         "required": [
@@ -4541,6 +4549,8 @@
           "spam",
           "mark_read",
           "mark_unread",
+          "flag",
+          "unflag",
           "move",
           "label"
         ],
@@ -4969,7 +4979,9 @@
               "spam",
               "mark_read",
               "mark_unread",
-              "restore"
+              "restore",
+              "flag",
+              "unflag"
             ],
             "title": "Kind",
             "type": "string"
@@ -6392,7 +6404,9 @@
               "calendar",
               "filing",
               "rule",
-              "skill"
+              "skill",
+              "flag",
+              "unflag"
             ],
             "title": "Kind",
             "type": "string"
