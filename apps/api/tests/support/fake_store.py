@@ -169,7 +169,7 @@ class FakeStore:
     async def commit_trash_move(self, message, updates, *, action=None, undo_id=None):
         updates = updates.copy()
         validity = updates.pop("imap_source_uidvalidity", None)
-        if message.folder == "INBOX" and updates.get("folder") == "TRASH" and self.accounts[message.account_id].provider in ("imap", "microsoft"):
+        if message.folder == "INBOX" and updates["folder"] != "INBOX" and self.accounts[message.account_id].provider in ("imap", "microsoft"):
             record = action or self.actions[undo_id]
             record.inbox_source_uid = message.provider_uid
             record.imap_source_uidvalidity = validity

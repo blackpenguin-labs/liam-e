@@ -139,6 +139,8 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
             sync_state = await mail_sync_state.get_state(account.id)
             capabilities = action_capabilities.for_account(account, sync_state)
             available_actions.update(action for action, allowed in capabilities.model_dump().items() if allowed)
+            if capabilities.move and not capabilities.label:
+                available_actions.add('provider_folders')
             open_job = await mail_job.latest_for_account(account.id, kind='sync', open_only=True)
             account_state = state.account_status(account, sync_state, open_job)
             if account_state.state != 'ok':

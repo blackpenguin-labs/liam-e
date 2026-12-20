@@ -1,7 +1,8 @@
 """One synced mail message of one account — the searchable index the chat agent works on.
 
 ``provider_uid`` is the provider's own id (Gmail message id, IMAP UID per folder, Graph id), unique
-per (account, folder). Confirmed IMAP trash moves store the destination as UIDVALIDITY:UID. ``body_text`` is capped at ``MAIL_SYNC_MAX_BODY_CHARS`` during sync so one
+per (account, folder). Named folders use PROVIDER: followed by the Graph folder ID or IMAP wire name.
+Confirmed IMAP trash and named moves store the destination as UIDVALIDITY:UID. ``body_text`` is capped at ``MAIL_SYNC_MAX_BODY_CHARS`` during sync so one
 huge mail cannot dominate the index. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
 are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
@@ -19,6 +20,7 @@ from sqlmodel import Field, SQLModel
 from db.models._common import new_id, utc_datetime_column, utcnow
 
 IMAP_RETIRED = "IMAP_RETIRED"
+PROVIDER_FOLDER = "PROVIDER:"
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 
 
