@@ -220,8 +220,10 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     if sender.method in ("one_click", "link"):
         # A route without a host, or one that does not parse, would leave the confirmation without a working link.
         try:
-            if not urlsplit(sender.link or "").hostname:
+            parts = urlsplit(sender.link or "")
+            if not parts.hostname:
                 return False
+            parts.port  # noqa: B018 - raises ValueError for a port that is not a number
         except ValueError:
             return False
     # A mailto route the app cannot parse would only fail at confirmation.

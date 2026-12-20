@@ -17,7 +17,7 @@ export type SkillPersistence = 'turn' | 'until_stopped'
 export type SelectedSkillEntry = { skill: ActiveSkillSelection; persistence: SkillPersistence }
 /** `onError` receives the code a failed turn ends with; a stopped turn reports none. */
 type SendOptions = { preserveDraft?: boolean; voiceAudio?: VoiceAudio; onConversationCreated?: (id: string) => void; onError?: (code: ErrorCode) => void }
-type Session = { taskScopes: Record<string, TaskScope>; setTaskScope: (id: string, scope: TaskScope) => void; composerTexts: Record<string, string>; setComposerText: (id: string, text: string | ((previous: string) => string)) => void; selectedSkills: Record<string, SelectedSkillEntry | null>; setSelectedSkill: (id: string, skill: ActiveSkillSelection | null, persistence?: SkillPersistence) => void; setSkillPersistence: (id: string, persistence: SkillPersistence) => void; audioDraftLocked: boolean; setAudioDraftLocked: (locked: boolean) => void; state: State; send: (request: ChatStreamRequest, options?: SendOptions) => Promise<{ conversationId: string; messageId: string } | undefined>; stop: () => void; retry: () => Promise<void>; retryWithoutPreferences: () => Promise<void> }
+type Session = { taskScopes: Record<string, TaskScope>; setTaskScope: (id: string, scope: TaskScope) => void; composerTexts: Record<string, string>; setComposerText: (id: string, text: string | ((previous: string) => string)) => void; selectedSkills: Record<string, SelectedSkillEntry | null>; turnSkills: Record<string, ActiveSkillSelection>; setSelectedSkill: (id: string, skill: ActiveSkillSelection | null, persistence?: SkillPersistence) => void; setSkillPersistence: (id: string, persistence: SkillPersistence) => void; audioDraftLocked: boolean; setAudioDraftLocked: (locked: boolean) => void; state: State; send: (request: ChatStreamRequest, options?: SendOptions) => Promise<{ conversationId: string; messageId: string } | undefined>; stop: () => void; retry: () => Promise<void>; retryWithoutPreferences: () => Promise<void> }
 const initial = (): State => ({ phase: 'idle', text: '', mails: [], proposal: null, suggestions: [] })
 const Context = createContext<Session | null>(null)
 
@@ -47,7 +47,13 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
   const setComposerText = (id: string, text: string | ((previous: string) => string)) =>
     setComposerTexts(previous => ({ ...previous, [id]: typeof text === 'function' ? text(previous[id] ?? '') : text }))
   const [selectedSkills, setSelectedSkills] = useState<Record<string, SelectedSkillEntry | null>>({})
+  // The one-turn skill a conversation's last turn ran with, so its follow-up chips keep their tools.
+  // Any choice by the owner replaces it.
+  const [turnSkills, setTurnSkills] = useState<Record<string, ActiveSkillSelection>>({})
+  const selectedSkillsRef = useRef(selectedSkills)
+  selectedSkillsRef.current = selectedSkills
   const setSelectedSkill = useCallback((id: string, skill: ActiveSkillSelection | null, persistence: SkillPersistence = 'turn') => {
+    setTurnSkills(previous => { if (!(id in previous)) return previous; const next = { ...previous }; delete next[id]; return next })
     setSelectedSkills(previous => ({ ...previous, [id]: skill ? { skill, persistence } : null }))
   }, [])
   const setSkillPersistence = useCallback((id: string, persistence: SkillPersistence) => {
@@ -113,6 +119,19 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
             if (!options?.preserveDraft) setComposerTexts(previous => {
               return previous[composerKey] === request.text ? { ...previous, [composerKey]: '' } : previous
             })
+            {
+              // Remember a one-turn skill for this turn's chips; any other turn forgets it.
+              const conversationId = event.conversation_id
+              const current = request.skill_id ? selectedSkillsRef.current[composerKey] : undefined
+              const turnSkill = current && current.skill.id === request.skill_id && current.persistence === 'turn' ? current.skill : undefined
+              setTurnSkills(previous => {
+                if (!turnSkill && !(conversationId in previous)) return previous
+                const next = { ...previous }
+                if (turnSkill) next[conversationId] = turnSkill
+                else delete next[conversationId]
+                return next
+              })
+            }
             if (request.skill_id) {
               setSelectedSkills(previous => {
                 const current = previous[composerKey]
@@ -182,7 +201,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
   }, [client, invalidate, taskScopes, browserLocale])
   const retry = useCallback(async () => { if (last.current) await send({ ...last.current, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
   const retryWithoutPreferences = useCallback(async () => { if (last.current) await send({ ...last.current, without_preferences: true, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
-  return <Context.Provider value={{ state, taskScopes, setTaskScope, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked, send, stop, retry, retryWithoutPreferences }}>{children}</Context.Provider>
+  return <Context.Provider value={{ state, taskScopes, setTaskScope, composerTexts, setComposerText, selectedSkills, turnSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked, send, stop, retry, retryWithoutPreferences }}>{children}</Context.Provider>
 }
 // A mail entry point narrows the central grant. Existing conversations retain that focus.
 export function useConversationScope(id?: string, mail?: ComposerMail) {
