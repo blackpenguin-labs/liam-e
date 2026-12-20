@@ -960,9 +960,10 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
 def _incomplete(arguments: str) -> bool:
     """Whether streamed arguments still lack the end of their JSON object.
 
-    A complete JSON array also counts as ended: it is the wrong shape, which the round check refuses
+    A complete JSON array, string, boolean or ``null`` also counts as ended: it is the wrong shape, which the round check refuses
     (or ``keep_valid_followup_steps`` empties for suggestions), not a fragment still streaming."""
     try:
-        return not isinstance(json.loads(arguments), (dict, list))
+        # A complete number may still grow ("1" before "12"); any other complete value has ended.
+        return isinstance(json.loads(arguments), (int, float))
     except (ValueError, RecursionError):
         return True
