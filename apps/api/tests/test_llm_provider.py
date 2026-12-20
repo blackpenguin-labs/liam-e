@@ -3202,3 +3202,49 @@ def test_a_nullable_nested_property_takes_null_and_others_do_not():
     assert agent._normalised({'nullable': {'a': None}}, NESTED_SCHEMA) == {'nullable': {'a': None}}
     with pytest.raises(ValueError):
         agent._normalised({'open': {'a': None}}, NESTED_SCHEMA)
+
+
+def deep_value(levels):
+    return '{"a": ' * levels + '1' + '}' * levels
+
+
+@pytest.mark.parametrize('levels', [40, 3000])
+async def test_deeply_nested_string_arguments_run_no_tool(store, server, monkeypatch, levels):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    step = '{"id": "s", "title": "T", "description": "D", "extra": ' + deep_value(levels) + '}'
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'propose_skill', 'arguments':
+          '{"workflow_steps": [' + step + ']}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+@pytest.mark.parametrize('levels', [40, 3000])
+async def test_deeply_nested_object_arguments_run_no_tool(store, server, monkeypatch, levels):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    call = ('{"index": 0, "id": "call_a", "function": {"name": "search_messages", '
+            '"arguments": {"query": "invoice", "extra": ' + deep_value(levels) + '}}}')
+    server.answers.append([Raw('{"choices": [{"index": 0, "delta": {"tool_calls": [' + call + ']}}]}'),
+                           finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+    from mistralai.client.models import CompletionEvent
+
+    def event(choices):
+        return CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': choices}})
+
+    trailer = CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': [],
+                                                       'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12}}})
+    fake = FakeMistral(streams=[[event([{'index': 0, 'delta': {'content': 'Fertig'}, 'finish_reason': None}]),
+                                 event([{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'stop'}]), trailer]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Fertig'
