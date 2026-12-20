@@ -712,6 +712,10 @@ async function run() {
       await page.locator(".le-inbox-toast .le-notice .le-link").first().waitFor();
       await rowAction("Archivieren");
       const recent = page.getByRole("button", { name: "Letzte Aktionen (2)" });
+      await recent.waitFor();
+      const recentHit = await recent.boundingBox();
+      assert.ok(recentHit && recentHit.width >= 44 - 0.01 && recentHit.height >= 44 - 0.01, `recent-actions hit area ${recentHit ? `${recentHit.width} x ${recentHit.height}` : "missing"} (${theme})`);
+      assert.equal(await takesTaps('.le-inbox-toast .le-link[aria-haspopup="menu"]'), true, `recent-actions takes taps over its full height (${theme})`);
       await recent.click();
       await page.getByRole("menu").waitFor();
       await settle();
