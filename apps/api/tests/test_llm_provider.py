@@ -3316,3 +3316,60 @@ async def test_a_repeated_key_in_object_arguments_runs_no_tool(store, server, mo
         finish('tool_calls')])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Issues #266 and #269: inference per identifier, closed empty calls by index -------------------------------------------
+
+async def test_a_call_addressed_by_its_own_id_after_a_late_index_keeps_its_arguments(store, server, monkeypatch):  # noqa: F811
+    """#266: every fragment names its call by id; only the index arrives late. The id is the call's
+    own, so its arguments are attributed and the next call may open."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'id': 'a', 'index': 0}],
+        [{'id': 'a', 'function': {'arguments': '{}'}}],
+        [{'id': 'b', 'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+async def test_arguments_through_a_late_index_alone_still_count_as_inferred(store, server, monkeypatch):  # noqa: F811
+    """The late index itself stays inferred: arguments matched only through it never let a new call open."""
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'id': 'a', 'index': 0}],
+        [{'index': 0, 'function': {'arguments': '{}'}}],
+        [{'id': 'b', 'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+@pytest.mark.parametrize('later', [
+    # #269: a new id reuses the closed call's index, then a query arrives at that index.
+    [[{'index': 0, 'id': 'call_c', 'function': {'name': 'search_messages'}}],
+     [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]],
+    # The closed call's own id brings arguments.
+    [[{'id': 'call_a', 'function': {'arguments': '{"query": "invoice"}'}}]],
+])
+async def test_a_closed_empty_call_takes_nothing_more(store, server, monkeypatch, later):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        *later))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_closed_empty_call_still_runs_as_an_empty_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]

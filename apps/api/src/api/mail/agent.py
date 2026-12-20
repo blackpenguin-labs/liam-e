@@ -597,7 +597,14 @@ def _closable_empty(call: dict, calls_by_index: dict) -> bool:
     """Whether ``call`` got its id, name and index from the provider and no argument text at all."""
     return (call['function']['arguments'] == '' and bool(call['id']) and bool(call['function']['name'])
             and calls_by_index.get(('index', id(call))) is not None
-            and not calls_by_index.get(('inferred', id(call))))
+            and not _inferred(calls_by_index, call))
+
+
+def _inferred(calls_by_index: dict, call: dict, identifier: str | None = None) -> bool:
+    """Whether ``call``'s id (``identifier='id'``), index (``'index'``) or either (``None``) joined
+    it by inference, in a later fragment than the one that brought the call (#266)."""
+    kinds = ('id', 'index') if identifier is None else (identifier,)
+    return any(calls_by_index.get((f'inferred_{kind}', id(call))) for kind in kinds)
 
 
 def check_merged_round(calls: list[dict], calls_by_index: dict) -> None:
@@ -643,8 +650,12 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
        one whose name may still be streaming; several fail.
 
     ``calls_by_index`` maps each sent index to its call, keeps each call's index under
-    ``('index', id(call))`` and marks under ``('inferred', id(call))`` a call whose id or index
-    joined it in a later fragment. ``check_tool_round`` validates the assembled round."""
+    ``('index', id(call))`` and marks under ``('inferred_id', id(call))`` and
+    ``('inferred_index', id(call))`` an id or index that joined its call in a later fragment (#266):
+    a match counts as inferred only when it relies solely on such identifiers. Each call closed by
+    the empty-call exception is kept under ``('closed_empty_call', id(call))`` and its index under
+    ``('closed_empty_at', index)``: a later fragment for either fails (#269). ``check_tool_round``
+    validates the assembled round."""
     used = []  # calls this delta already opened or matched
     last = None  # the call the previous entry of this delta went to
     # A delta with several entries never joins one to an existing call by inference (a late id,
@@ -673,6 +684,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         open_calls = [known for known in calls if _incomplete(known['function']['arguments'])]
         by_id = next((known for known in calls if call_id and known['id'] == call_id), None)
         by_index = calls_by_index.get(index) if explicit else None
+        if (explicit and calls_by_index.get(('closed_empty_at', index))) or (
+                by_id is not None and calls_by_index.get(('closed_empty_call', id(by_id)))):
+            # A call closed as ``{}`` by the empty-call exception takes nothing more, neither by its
+            # id nor by its index, and its index is never reused by a new call (#269).
+            fail()
         item = None
         claimable = False  # a new call that may own earlier unattributed arguments
         if by_id is not None:  # 1
@@ -690,7 +706,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 if others_open or (late_args and by_index not in open_calls):
                     fail()
                 item = by_index
-            elif open_calls or calls_by_index.get(('inferred', id(by_index))) or (not has_args and any(
+            elif open_calls or _inferred(calls_by_index, by_index) or (not has_args and any(
                     known is not by_index and id(known) not in used and not known['id']
                     and index_of(known) is None and (not has_name or known['function']['name'] in ('', name))
                     for known in calls)):
@@ -721,6 +737,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 # as ``{}``, a later fragment for its index fails, and so does any anonymous one.
                 open_calls[0]['function']['arguments'] = '{}'
                 calls_by_index[('closed_empty',)] = True
+                calls_by_index[('closed_empty_call', id(open_calls[0]))] = True
+                calls_by_index[('closed_empty_at', index_of(open_calls[0]))] = True
             elif open_calls:
                 fail()
         elif has_name and not has_args:  # 4, a name alone
@@ -744,7 +762,7 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
                 # arguments as two adjacent entries at the same index: arguments alone, sent with
                 # that very index, continue the call the previous entry opened or matched.
                 last == id(item) and by_index is item and explicit and not call_id and not has_name
-                and has_args and not calls_by_index.get(('inferred', id(item)))):
+                and has_args and not _inferred(calls_by_index, item, 'index')):
             # Two entries of one delta never belong to the same call.
             fail()
         # A fragment joined to an existing call by inference (a late id or index, no id or index at
@@ -754,7 +772,8 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             (explicit and index_of(item) is None) or (call_id and not item['id'])
             or (by_id is None and by_index is None)
             # matched only through an id or index that joined it by inference earlier
-            or bool(calls_by_index.get(('inferred', id(item)))))
+            or not ((by_id is item and not _inferred(calls_by_index, item, 'id'))
+                    or (by_index is item and not _inferred(calls_by_index, item, 'index'))))
         if several and guessed:
             fail()  # another entry of this delta could have been the call's owner
         if item is None:
@@ -778,7 +797,10 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
             # An id or index joined to a call from an earlier fragment is inferred, not sent together.
             if several:
                 fail()
-            calls_by_index[('inferred', id(item))] = True
+            if explicit and index_of(item) is None:
+                calls_by_index[('inferred_index', id(item))] = True
+            if call_id and not item['id']:
+                calls_by_index[('inferred_id', id(item))] = True
         elif several and by_id is None and by_index is None:
             fail()  # a name or arguments joined to an existing call without its id or index
         used.append(id(item))
