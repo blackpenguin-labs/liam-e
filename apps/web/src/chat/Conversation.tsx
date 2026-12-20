@@ -447,12 +447,13 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   }
   // A chip runs with exactly the skill revision of the turn that offered it, never with another
   // selection. It stays hidden while that revision is not the skill's active one, or while the owner
-  // has chosen a different skill for this conversation.
+  // has chosen a different skill for this conversation or ended it.
   const selection = selectedSkills[conversationId]
   const chipSkill = (ref?: { id: string; revision_id: string } | null): { id: string; revision_id: string } | null | 'unavailable' => {
     if (!ref) return null
     const current = skills.data?.find(item => item.id === ref.id && item.status === 'active')
-    if (!current || current.revision_id !== ref.revision_id || (selection && selection.skill.id !== ref.id)) return 'unavailable'
+    // null: the owner ended or removed the skill, so its chips go with it (DESIGN.md).
+    if (!current || current.revision_id !== ref.revision_id || selection === null || (selection && selection.skill.id !== ref.id)) return 'unavailable'
     return { id: ref.id, revision_id: ref.revision_id }
   }
   const savedChipSkill = chipSkill(lastAssistant?.extras.skill)

@@ -6717,6 +6717,11 @@
             "title": "Done",
             "type": "integer"
           },
+          "draft_saved": {
+            "default": false,
+            "title": "Draft Saved",
+            "type": "boolean"
+          },
           "failed": {
             "items": {
               "$ref": "#/components/schemas/ItemProblem"
@@ -6810,6 +6815,32 @@
           }
         },
         "title": "ProposalResult",
+        "type": "object"
+      },
+      "ProposalSaveDraftIn": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Attachment Ids",
+            "type": "array"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          }
+        },
+        "title": "ProposalSaveDraftIn",
         "type": "object"
       },
       "ProviderFolder": {
@@ -7887,6 +7918,11 @@
             },
             "title": "Cc",
             "type": "array"
+          },
+          "draft_save_supported": {
+            "default": false,
+            "title": "Draft Save Supported",
+            "type": "boolean"
           },
           "mode": {
             "enum": [
@@ -13306,6 +13342,56 @@
           }
         },
         "summary": "Confirm"
+      }
+    },
+    "/api/v1/chat/proposals/{proposal_id}/save-draft": {
+      "post": {
+        "description": "Speichert den Entwurf einer offenen Sendekarte nach Best\u00e4tigung im Entwurfsordner des Kontos. Sendet nichts.",
+        "operationId": "chat_proposal_save_draft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposalSaveDraftIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatMessageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Draft"
       }
     },
     "/api/v1/chat/references/{message_id}": {

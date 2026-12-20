@@ -589,11 +589,12 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
 
   await finish(2)
   fireEvent.click(screen.getByRole('button', { name: de.skills.endSkill }))
-  fireEvent.click(await screen.findByRole('button', { name: label }))
-  expect(sentBodies).toHaveLength(3)
-  // A chip keeps the exact skill revision of the turn that offered it; the pencil follows the composer.
-  if (action === 'suggestion') expect(sentBodies[2]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
-  else {
+  if (action === 'suggestion') {
+    // Ending the skill takes its chips with it; they never run without the tools they need.
+    await waitFor(() => expect(screen.queryByRole('button', { name: label })).toBeNull())
+  } else {
+    fireEvent.click(await screen.findByRole('button', { name: label }))
+    expect(sentBodies).toHaveLength(3)
     expect(sentBodies[2]!.skill_id).toBeUndefined()
     expect(sentBodies[2]!.skill_revision_id).toBeUndefined()
   }

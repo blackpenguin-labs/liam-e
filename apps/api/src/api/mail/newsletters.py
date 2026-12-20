@@ -60,6 +60,23 @@ def one_click_url_usable(url: str | None) -> bool:
     return parts.scheme == 'https' and bool(parts.hostname) and parts.username is None and parts.password is None
 
 
+def route_usable(method: str, link: str | None) -> bool:
+    """Whether a sender's unsubscribe route can be confirmed: one-click as netguard accepts it,
+    a link with a web scheme and a host, a mailto the app can parse."""
+    if method == 'one_click':
+        return one_click_url_usable(link)
+    if method == 'link':
+        try:
+            parts = urlsplit(link or '')
+            parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+        except ValueError:
+            return False
+        return parts.scheme in ('http', 'https') and bool(parts.hostname)
+    if method == 'mailto':
+        return parse_mailto(link) is not None
+    return False
+
+
 def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tuple[UnsubscribeMethod, str | None]:
     uris = headers.parse_list_unsubscribe(list_unsubscribe)
     https = next((u for u in uris if u.lower().startswith('https://')), None)

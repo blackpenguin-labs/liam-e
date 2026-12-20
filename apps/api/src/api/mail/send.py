@@ -110,45 +110,61 @@ async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Se
         return {"status": "sent", "via": "gmail", "id": response.json().get("id")}
 
 
-async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
-    payload = {
+def _graph_payload(*, to: list[str], cc: Sequence[str], subject: str, body: str) -> dict[str, Any]:
+    return {
         "subject": subject, "body": {"contentType": "Text", "content": body},
         "toRecipients": [{"emailAddress": {"address": address}} for address in to],
         "ccRecipients": [{"emailAddress": {"address": address}} for address in cc],
         # Graph reply drafts copy the original's recipients; only the confirmed ones may remain.
         "bccRecipients": [],
     }
+
+
+async def _graph_create_draft(client: httpx.AsyncClient, headers: dict[str, str], original: MailMessage, *, reply: bool, reply_all: bool) -> str:
+    """Create the provider's reply or forward draft; returns its URL-quoted ID."""
+    operation = ("createReplyAll" if reply_all else "createReply") if reply else "createForward"
+    response = await client.post(f"/me/messages/{quote(original.provider_uid, safe='')}/{operation}", json={}, headers=headers)
+    response.raise_for_status()
+    return quote(response.json()["id"], safe="")
+
+
+async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], draft_id: str, payload: dict[str, Any], attachments: Sequence[ResolvedAttachment]) -> None:
+    """Write the confirmed content and exactly the confirmed attachments onto a provider draft."""
+    response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
+    response.raise_for_status()
+    # A forward draft already carries the original's files, even when every one of them was
+    # deselected: reconcile every page of the draft's attachments against the confirmed set,
+    # matched by the provider's stable attachment ID (names can repeat), so exactly the
+    # selected files remain on the draft.
+    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
+    # A file the listing names without an ID can be neither matched nor removed: fail rather
+    # than leave a possibly deselected file on the draft.
+    if not all(item.get("id") for item in existing):
+        raise attachments_module.AttachmentUnavailableError()
+    wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
+    kept: set[str] = set()
+    for item in existing:
+        item_id = item["id"]
+        if str(item_id) in wanted_ids:
+            kept.add(str(item_id))
+        else:
+            response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item_id), safe='')}", headers=headers)
+            response.raise_for_status()
+    for attachment in attachments:
+        if attachment.attachment_id and attachment.attachment_id in kept:
+            continue
+        response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
+        response.raise_for_status()
+
+
+async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
+    payload = _graph_payload(to=to, cc=cc, subject=subject, body=body)
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
         original = reply_to or forward_of
         if original:
-            operation = ("createReplyAll" if reply_all else "createReply") if reply_to else "createForward"
-            response = await client.post(f"/me/messages/{quote(original.provider_uid, safe='')}/{operation}", json={}, headers=headers)
-            response.raise_for_status()
-            draft_id = quote(response.json()["id"], safe="")
-            response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
-            response.raise_for_status()
-            # A forward draft already carries the original's files, even when every one of them was
-            # deselected: reconcile every page of the draft's attachments against the confirmed set,
-            # matched by the provider's stable attachment ID (names can repeat), so exactly the
-            # selected files remain before the send.
-            existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
-            wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
-            kept: set[str] = set()
-            for item in existing:
-                item_id = item.get("id")
-                if not item_id:
-                    continue
-                if str(item_id) in wanted_ids:
-                    kept.add(str(item_id))
-                else:
-                    response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item_id), safe='')}", headers=headers)
-                    response.raise_for_status()
-            for attachment in attachments:
-                if attachment.attachment_id and attachment.attachment_id in kept:
-                    continue
-                response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
-                response.raise_for_status()
+            draft_id = await _graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all)
+            await _graph_fill_draft(client, headers, draft_id, payload, attachments)
             response = await client.post(f"/me/messages/{draft_id}/send", headers=headers)
         else:
             if attachments:
@@ -156,6 +172,15 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
             response = await client.post("/me/sendMail", json={"message": payload}, headers=headers)
         response.raise_for_status()
         return {"status": "sent", "via": "graph"}
+
+
+def prefixed_subject(subject: str, *, reply_to: MailMessage | None, forward_of: MailMessage | None) -> str:
+    """The subject with its reply or forward prefix, unless it already carries one."""
+    if reply_to and not subject.lower().startswith("re:"):
+        return "Re: " + subject
+    if forward_of and not subject.lower().startswith(("wg:", "fw:", "fwd:")):
+        return "Wg: " + subject
+    return subject
 
 
 async def send_message(
@@ -167,10 +192,7 @@ async def send_message(
     """Send one confirmed message; provider failures are mapped by the caller."""
     if is_seed_account(account.id):
         raise SeedAccountError()
-    if reply_to and not subject.lower().startswith("re:"):
-        subject = "Re: " + subject
-    elif forward_of and not subject.lower().startswith(("wg:", "fw:", "fwd:")):
-        subject = "Wg: " + subject
+    subject = prefixed_subject(subject, reply_to=reply_to, forward_of=forward_of)
     if account.auth_type == connectors.CONNECTOR:
         payload = {"to": to, "subject": subject, "body": body}
         if cc:
