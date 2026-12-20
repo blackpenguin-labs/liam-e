@@ -3115,3 +3115,25 @@ async def test_a_null_nested_property_runs_no_tool(store, server, monkeypatch): 
           json.dumps({'workflow_steps': [skill_step(tool_names=None)]})}}]))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_an_integral_decimal_limit_runs_as_an_integer(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"query": "invoice", "limit": 5.0}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice', 'limit': 5})]
+    assert type(ran[0][1]['limit']) is int
+
+
+@pytest.mark.parametrize('limit', ['5.5', 'true', '5.0000000000000001', '1e400'])
+async def test_a_fractional_or_boolean_limit_runs_no_tool(store, server, monkeypatch, limit):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments':
+          '{"query": "invoice", "limit": ' + limit + '}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0

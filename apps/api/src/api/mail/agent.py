@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from decimal import Decimal
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import datetime
@@ -831,9 +832,15 @@ class _Mismatch(ValueError):
 
 def _normalised(value, schema: dict):
     """``value`` checked against its declared schema (type, enum, array items and object properties,
-    recursively). Raises ``_Mismatch`` when a value does not fit."""
+    recursively) and normalised: a number decoded as ``Decimal`` becomes an ``int`` where the schema
+    declares an integer and the value is exactly integral (``5.0``; JSON Schema counts it as an
+    integer), otherwise a ``float``. Raises ``_Mismatch`` when a value does not fit."""
     declared = schema.get('type')
     types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
+    if isinstance(value, Decimal):
+        # A bounded exponent: ``1e999999`` must never turn into a huge int.
+        integral = value.is_finite() and value.adjusted() < 19 and value == value.to_integral_value()
+        value = int(value) if integral and types is not None and 'integer' in types else float(value)
     if types is not None and not any(_JSON_TYPES.get(kind, lambda _: False)(value) for kind in types):
         raise _Mismatch()
     if 'enum' in schema and value not in schema['enum']:
@@ -875,7 +882,8 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
     another type than declared (``null`` included, unless declared; nested object properties and
     array items too) and a repeated key fail the round too: a filter wrapped once more (Ollama has
     sent ``{"name": ..., "arguments": {...}}``), a ``null`` filter or one of two copies would
-    otherwise run the tool without the filter meant."""
+    otherwise run the tool without the filter meant. An exactly integral number for an integer
+    (``5.0``) is rewritten as that integer in the call's arguments before dispatch."""
     for call in calls:
         arguments, name = call['function']['arguments'], call['function']['name']
         if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
@@ -885,16 +893,19 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
             if allowed is None:
                 continue
             try:
-                values = json.loads(arguments, object_pairs_hook=_unique_keys)
+                # Numbers as ``Decimal``: only an exactly integral value may count as an integer.
+                values = json.loads(arguments, object_pairs_hook=_unique_keys, parse_float=Decimal)
                 # Every supplied value must have its declared type, nested values included:
                 # ``"query": null`` would run an unfiltered search. An omitted argument keeps the
                 # tool's default.
                 if any(key not in allowed for key in values):
                     raise _Mismatch()
-                for key, value in values.items():
-                    _normalised(value, allowed[key])
+                normalised = {key: _normalised(value, allowed[key]) for key, value in values.items()}
             except ValueError:
                 raise ChatProviderResponseError("Malformed tool call round") from None
+            if json.dumps(normalised) != json.dumps(json.loads(arguments)):
+                # An integral decimal for an integer (``5.0``) runs as that integer.
+                call['function']['arguments'] = json.dumps(normalised, ensure_ascii=False)
 
 
 def _incomplete(arguments: str) -> bool:
