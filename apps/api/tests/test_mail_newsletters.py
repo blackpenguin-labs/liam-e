@@ -32,14 +32,14 @@ def test_unsubscribe_method_http_link_is_manual_only():
     assert newsletters.unsubscribe_method('<https://user@example.test/u>, <mailto:news@beispiel-shop.test>', 'List-Unsubscribe=One-Click') == ('mailto', 'mailto:news@beispiel-shop.test')
     assert newsletters.unsubscribe_method('<https://example.test:abc/u>', 'List-Unsubscribe=One-Click') == ('none', None)
     assert newsletters.unsubscribe_method('<https://user@example.test/u>', '') == ('none', None)
-    assert newsletters.unsubscribe_method('<https://10.0.0.1/u>', 'List-Unsubscribe=One-Click') == ('none', None)
-    assert not newsletters.route_usable('one_click', 'https://127.0.0.1/u') and newsletters.route_usable('one_click', 'https://example.test/u')
+    assert newsletters.unsubscribe_method('<https://192.0.2.10/u>', 'List-Unsubscribe=One-Click') == ('none', None)
+    assert not newsletters.route_usable('one_click', 'https://198.51.100.7/u') and newsletters.route_usable('one_click', 'https://example.test/u')
 
 
 def test_one_click_to_private_target_fails_and_does_not_archive(monkeypatch):
     archive = AsyncMock()
     monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
-    outcome = run(newsletters.unsubscribe(sender('one_click', 'https://127.0.0.1/u'), SimpleNamespace(id='a')))
+    outcome = run(newsletters.unsubscribe(sender('one_click', 'https://198.51.100.7/u'), SimpleNamespace(id='a')))
     assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_blocked')
     archive.assert_not_called()
 
