@@ -456,7 +456,12 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     if (!current || current.revision_id !== ref.revision_id || selection === null || (selection && selection.skill.id !== ref.id)) return 'unavailable'
     return { id: ref.id, revision_id: ref.revision_id }
   }
-  const savedChipSkill = chipSkill(lastAssistant?.extras.skill)
+  // A saved answer's skill chips run only while the owner still has that skill selected, or for the
+  // answer this session just received; after a reload nothing tells an ended skill from an active one.
+  const savedRef = lastAssistant?.extras.skill
+  const savedOwn = savedRef && ((selection && selection.skill.id === savedRef.id) ||
+    (selection === undefined && state.messageId === lastAssistant?.id && state.request?.skill_id === savedRef.id))
+  const savedChipSkill = savedRef && !savedOwn ? 'unavailable' : chipSkill(savedRef)
   const liveChipSkill = chipSkill(state.request?.skill_id && state.request.skill_revision_id ? { id: state.request.skill_id, revision_id: state.request.skill_revision_id } : null)
   const draft: Draft = { onDraft: id => sendFollowUp(texts.mail.draftPrompt, id), disabled: oldGrant || !ready || busy || audioDraftLocked }
   const modelLabel = (id?: string) => id ? models.find(model => model.id === id)?.label ?? id : undefined

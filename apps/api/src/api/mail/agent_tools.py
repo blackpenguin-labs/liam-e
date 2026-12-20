@@ -100,9 +100,16 @@ _TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
 _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
 
 
+# Filing words that change mail need a proposing tool; listing folders or labels does not do it.
+_FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
+    if _FILING_WRITE.search(text) and tool not in {'propose_action', 'propose_filing'} and not (
+            _CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
+        return False
     if _WRITE_STEP.search(text):
         if _CALENDAR_WORDS.search(text): wanted.append(frozenset({'propose_calendar_change'}))
         if _TASK_WORDS.search(text): wanted.append(frozenset({'propose_task', 'propose_google_task'}))

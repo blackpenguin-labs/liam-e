@@ -30,7 +30,10 @@ def test_unsubscribe_method_http_link_is_manual_only():
     assert newsletters.unsubscribe_method('<http://example.test/u>', 'List-Unsubscribe=One-Click') == ('link', 'http://example.test/u')
     # One-click only where the confirmation will accept the URL; otherwise the next route or the link.
     assert newsletters.unsubscribe_method('<https://user@example.test/u>, <mailto:news@beispiel-shop.test>', 'List-Unsubscribe=One-Click') == ('mailto', 'mailto:news@beispiel-shop.test')
-    assert newsletters.unsubscribe_method('<https://example.test:abc/u>', 'List-Unsubscribe=One-Click')[0] == 'link'
+    assert newsletters.unsubscribe_method('<https://example.test:abc/u>', 'List-Unsubscribe=One-Click') == ('none', None)
+    assert newsletters.unsubscribe_method('<https://user@example.test/u>', '') == ('none', None)
+    assert newsletters.unsubscribe_method('<https://10.0.0.1/u>', 'List-Unsubscribe=One-Click') == ('none', None)
+    assert not newsletters.route_usable('one_click', 'https://127.0.0.1/u') and newsletters.route_usable('one_click', 'https://example.test/u')
 
 
 def test_one_click_to_private_target_fails_and_does_not_archive(monkeypatch):

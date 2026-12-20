@@ -1,5 +1,6 @@
 """Detect newsletter senders and execute supported unsubscribe methods."""
 
+import ipaddress
 import json
 import logging
 import unicodedata
@@ -57,7 +58,24 @@ def one_click_url_usable(url: str | None) -> bool:
         parts.port  # noqa: B018 - raises ValueError for a port that is not a number
     except ValueError:
         return False
-    return parts.scheme == 'https' and bool(parts.hostname) and parts.username is None and parts.password is None
+    if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None:
+        return False
+    try:
+        ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        return True  # a name; netguard resolves and checks it at confirmation
+    return netguard.is_public_ip(parts.hostname)
+
+
+def _link_url_usable(url: str | None) -> bool:
+    """Whether ``url`` can be offered as a manual unsubscribe link: a web scheme, a host, a
+    numeric port and no credentials."""
+    try:
+        parts = urlsplit(url or '')
+        parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    return parts.scheme in ('http', 'https') and bool(parts.hostname) and parts.username is None and parts.password is None
 
 
 def route_usable(method: str, link: str | None) -> bool:
@@ -66,12 +84,7 @@ def route_usable(method: str, link: str | None) -> bool:
     if method == 'one_click':
         return one_click_url_usable(link)
     if method == 'link':
-        try:
-            parts = urlsplit(link or '')
-            parts.port  # noqa: B018 - raises ValueError for a port that is not a number
-        except ValueError:
-            return False
-        return parts.scheme in ('http', 'https') and bool(parts.hostname)
+        return _link_url_usable(link)
     if method == 'mailto':
         return parse_mailto(link) is not None
     return False
@@ -85,9 +98,11 @@ def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tup
     mailto = next((u for u in uris if u.lower().startswith('mailto:')), None)
     if mailto:
         return 'mailto', mailto
-    http = next((u for u in uris if u.lower().startswith('http://')), None)
-    if https or http:
-        return 'link', https or http
+    # A manual link only where it can be offered; a broken one-click URL never falls back to it.
+    link = next((u for u in uris if u.lower().startswith(('https://', 'http://')) and _link_url_usable(u)
+                 and not (u is https and list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click')), None)
+    if link:
+        return 'link', link
     return 'none', None
 
 
