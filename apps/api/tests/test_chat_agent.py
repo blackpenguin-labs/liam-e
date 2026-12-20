@@ -1579,3 +1579,10 @@ async def test_unsubscribe_steps_need_a_sender_with_a_usable_route(store, monkey
     tools_for_context(ctx)
     steps = [{'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
     assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Mehr zeigen']
+
+
+def test_filing_words_need_a_proposing_tool():
+    from api.mail.agent_tools import _step_fits_tool
+    assert not _step_fits_tool('Move to folder', 'list_provider_folders')
+    assert _step_fits_tool('Move to folder', 'propose_action') and _step_fits_tool('In Ordner ablegen', 'propose_filing')
+    assert _step_fits_tool('Ordner anzeigen', 'list_folders') and _step_fits_tool('List provider folders', 'list_provider_folders')
