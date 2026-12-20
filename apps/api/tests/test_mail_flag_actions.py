@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import respx
-from db.accessors import mail_sync_state
+from db.accessors import mail_message, mail_sync_state
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
@@ -234,6 +234,57 @@ def test_failed_flag_keeps_a_move_that_finished_meanwhile(client, flag_store):
     assert client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'}).status_code == 502
     row = store.messages['one']
     assert (row.folder, row.provider_uid, row.is_flagged) == ('PROVIDER:projects', 'moved', False)
+
+
+def test_flag_and_undo_overwrite_what_a_concurrent_poll_committed(client, flag_store):
+    store, backend = flag_store
+
+    async def poll_then_confirm(message, kind):
+        # An ordinary poll read the old flag and commits it while the provider change is in flight.
+        store.messages['one'].is_flagged = kind != 'flag'
+        return {}
+
+    backend.apply.side_effect = poll_then_confirm
+    action_id = client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'}).json()['action_id']
+    assert store.messages['one'].is_flagged
+    client.post('/api/v1/mail/actions/undo', json={'action_ids': [action_id]})
+    assert not store.messages['one'].is_flagged
+
+
+async def test_publishing_a_flag_fences_the_sync_in_the_same_transaction(monkeypatch):
+    session, calls = object(), []
+
+    async def fence(*args):
+        calls.append(('fence', *args))
+
+    async def write(message_id, **kwargs):
+        calls.append(('write', message_id, kwargs))
+
+    maker = MagicMock()
+    maker.return_value.begin.return_value.__aenter__ = AsyncMock(return_value=session)
+    maker.return_value.begin.return_value.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(mail_message, 'get_session_maker', maker)
+    monkeypatch.setattr(mail_sync_state, 'fence_folder_change', fence)
+    monkeypatch.setattr(mail_message, 'set_state', write)
+
+    await mail_message.publish_flag(MailMessage(id='one', account_id='a', provider_uid='uid'), {'is_flagged': True})
+
+    assert calls == [('fence', session, 'a'), ('write', 'one', {'session': session, 'is_flagged': True})]
+
+
+@pytest.mark.parametrize('line, flagged', [
+    (b'1 (uid 7 flags (\\flagged))', True),
+    (b'1 (Uid 7 Flags (\\Seen \\FLAGGED))', True),
+    (b'1 (uid 7 flags (\\seen))', False),
+])
+def test_imap_reads_flags_in_any_case(line, flagged):
+    connection = MagicMock()
+    connection.uid.return_value = ('OK', [line])
+
+    assert action_backends._flagged(connection, '7') is flagged
+    if flagged:
+        with pytest.raises(RuntimeError, match='unconfirmed'):
+            action_backends._confirm_flagged(connection, '7', False)
 
 
 def studio_gmail(fake_store):

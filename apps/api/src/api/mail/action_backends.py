@@ -380,8 +380,10 @@ def _confirm_flagged(connection, uid: str, flagged: bool) -> None:
 
 def _flagged(connection, uid: str) -> bool:
     for line in _ok(connection.uid("FETCH", uid, "(FLAGS)")):
-        if isinstance(line, bytes) and re.search(rb"\bUID " + uid.encode() + rb"\b", line):
-            return b"\\flagged" in (flag.lower() for flag in imaplib.ParseFlags(line))
+        if isinstance(line, bytes) and re.search(rb"\bUID " + uid.encode() + rb"\b", line, re.IGNORECASE):
+            # imaplib.ParseFlags only knows an uppercase FLAGS and reads any other answer as unflagged.
+            if flags := re.search(rb"\bFLAGS \(([^)]*)\)", line, re.IGNORECASE):
+                return b"\\flagged" in flags[1].lower().split()
     raise RuntimeError("IMAP flag state unconfirmed")
 
 

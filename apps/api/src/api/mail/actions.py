@@ -259,7 +259,10 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         raise ActionFailedError() from None
     if kind in FLAG_ACTIONS:
         updates.pop("provider_uid", None)
-    await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
+        # A poll may have committed the old flag while the provider was being changed.
+        await message_access.publish_flag(message, changes | updates)
+    else:
+        await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
     try:
         return await action_access.record(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
     except Exception as error:
@@ -379,6 +382,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         if (action.kind in action_capabilities.DESTINATION_ACTIONS or gmail_studio(account)
                 or action.kind == "trash" or (action.kind == "restore" and previous["folder"] == "TRASH")):
             await message_access.commit_trash_move(message, previous | updates, undo_id=action.id)
+        elif action.kind in FLAG_ACTIONS:
+            await message_access.publish_flag(message, previous | updates)
         else:
             await _write_provider_state(message, previous | updates, folder=previous.get("folder", message.folder))
         result.restored.append(action.id)
