@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
 from fastapi import HTTPException
+from pydantic import ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities
@@ -333,7 +334,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     if name == 'propose_rule':
         from db.accessors import chat_message, mail_filing
         from api.mail.rule_schemas import RuleIn
-        from pydantic import ValidationError
         source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
         direct = r'(?is)^\s*(?:(?:please\s+)?(?:create|make|add|set up)\s+(?:me\s+)?(?:a\s+)?rule\b|(?:bitte\s+)?(?:erstelle?|lege|richte|mach|erzeuge)\s+(?:mir\s+)?(?:eine?\s+)?regel\b)'
         if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not re.match(direct, source.content):
@@ -409,12 +409,18 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
-        destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
         folder_id = arguments.get('folder_id')
         add_labels, remove_labels = arguments.get('add_labels', []), arguments.get('remove_labels', [])
         set_folder = bool(arguments.get('set_folder', folder_id is not None))
-        if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
+        try:
+            command = proposals.FilingCommand(folder_id=folder_id, set_folder=set_folder, add_labels=add_labels,
+                                              remove_labels=remove_labels, new_destination=arguments.get('new_destination'))
+        except ValidationError:
             return result({'error': 'filing_invalid'})
+        if command.new_destination is None:
+            destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
+            if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
+                return result({'error': 'filing_invalid'})
         items = []
         for message_id in dict.fromkeys(arguments.get('message_ids', [])[:50]):
             mail = verified_messages.get(message_id)
@@ -422,7 +428,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append(proposals.ProposalItem(id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'), subtitle=headers.sender_name(mail.sender)))
         if not items:
             return result({'error': 'no_valid_items'})
-        command = proposals.FilingCommand(folder_id=folder_id, set_folder=set_folder, add_labels=add_labels, remove_labels=remove_labels)
         return await _proposal(ctx, proposals.Proposal(kind='filing', reason=str(arguments.get('reason', ''))[:500], items=items, filing=command))
     if name == 'search_messages':
         folder = arguments.get('folder', 'INBOX')

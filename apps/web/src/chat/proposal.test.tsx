@@ -664,6 +664,29 @@ test('app filing card names its destination and changes nothing until confirmed'
   expect(screen.queryByText(/wartet auf Bestätigung/)).toBeNull()
 })
 
+test.each([
+  ['folder', 'Mails dem Ordner „Steuern“ zuordnen?', 'Der Ordner wird bei Bedarf angelegt.'],
+  ['label', 'Mails das Label „Steuern“ zuweisen?', 'Das Label wird bei Bedarf angelegt.'],
+] as const)('filing card names the new %s and submits only the selected mail', async (kind, title, detail) => {
+  const initial = message()
+  initial.proposal = { kind: 'filing', reason: '', filing: { set_folder: false, new_destination: { kind, name: 'Steuern' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: '' }, { id: 'n', kind: 'mail', title: 'Beleg', subtitle: '' }] }
+  const destinations = spyOn(sdk, 'mailFoldersList')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1 } },
+  } } as never)
+  const client = setup(initial), invalidate = spyOn(client, 'invalidateQueries')
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  expect(screen.getByText(text => text.includes(detail))).toBeTruthy()
+  expect(destinations).not.toHaveBeenCalled()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Beleg' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Zuordnen' }))
+  expect(await screen.findByText('Mails zugeordnet.')).toBeTruthy()
+  expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['m'] }, throwOnError: true })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-folders'] })
+})
+
 test('filing card with a missing label remains cancellable', async () => {
   const initial = message()
   initial.proposal = { kind: 'filing', reason: 'Einordnen', items: [{ id: 'm', kind: 'mail', title: 'Beispiel', subtitle: '' }], filing: { set_folder: false, add_labels: ['gone'], remove_labels: [] } }

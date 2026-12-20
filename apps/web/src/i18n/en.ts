@@ -63,6 +63,10 @@ export const en = {
     imapRebuild: 'Rules were not automatically applied to emails from this IMAP mailbox rebuild. You can apply them manually. Summaries for unread emails are filled as usual.',
     initialImport: 'Rules were not automatically applied to emails imported for this account without saved sync progress. This can also include new emails received during the import. You can apply the rules manually. Summaries for unread emails are filled as usual.',
     ruleConfirm: 'Create rule?', filingConfirm: 'File emails?', filingPending: 'Proposed filing — awaiting confirmation.', ruleDone: 'Rule created.', filingDone: 'Emails filed.',
+    fileToNamedFolder: name => `File emails in the folder “${name}”?`,
+    fileToNamedLabel: name => `Apply the label “${name}” to these emails?`,
+    createFolderIfMissing: 'The folder will be created if needed.',
+    createLabelIfMissing: 'The label will be created if needed.',
   },
   preferences: {
     title: 'Preferences', empty: 'You haven’t saved any preferences yet. Choose how liam-e should write for you.',

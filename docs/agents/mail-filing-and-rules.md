@@ -98,6 +98,8 @@ is still pending. Insight scheduling still uses the
 complete new-message list. An in-progress import and its deferred history
 are tracked in `mail_sync_state.rules_initial_import` and commit with the sync page and notice.
 Chat proposals require
-confirmation, recheck the saved account grant and commit the card with the local mutation. Rule
+confirmation, recheck the saved account grant and commit the card with the local mutation.
+A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
+match of the same kind or creates the destination, then files the selected mail in the same transaction. Rule
 proposals require a direct request in the current stored user message. Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.
