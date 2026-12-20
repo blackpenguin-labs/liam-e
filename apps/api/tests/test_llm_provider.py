@@ -3272,3 +3272,47 @@ def test_both_argument_paths_count_depth_from_the_arguments_object(levels, refus
     else:
         assert json.loads(openai_compatible._exact_json(json.loads(text))) == json.loads(text)
         agent.check_tool_round([call], declared=lambda name: {'a': {}})
+
+
+# --- Issues #268 and #270: exact message indices and repeated keys in raw stream bytes ------------------------------------
+
+def _message_index_stream(second_index):
+    return [
+        Raw('{"id": "A", "choices": [{"index": 0, "delta": {"index": 1, "tool_calls": [{"index": 0, "id": "call_a", '
+            '"function": {"name": "search_messages", "arguments": "{\\"query\\": "}}]}}]}'),
+        Raw('{"id": "A", "choices": [{"index": 0, "delta": {"index": ' + second_index + ', "tool_calls": [{"index": 0, '
+            '"function": {"arguments": "\\"invoice\\"}"}}]}, "finish_reason": "tool_calls"}]}'),
+    ]
+
+
+@pytest.mark.parametrize('second_index', ['1', '1.0', '1e0'])
+async def test_an_exactly_integral_message_index_joins_the_message(store, server, monkeypatch, second_index):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(return_value={'messages': []})
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.extend([_message_index_stream(second_index), text_chunks('Keine Treffer.')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert tool.call_count == 1 and tool.call_args.args[1] == {'query': 'invoice'}
+
+
+@pytest.mark.parametrize('second_index', ['1.0000000000000001', '0.9999999999999999', '1e400', '1e-400'])
+async def test_a_near_integer_message_index_fails_the_stream(store, server, monkeypatch, second_index):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(_message_index_stream(second_index))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_repeated_key_in_object_arguments_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        Raw('{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a", "function": '
+            '{"name": "search_messages", "arguments": {"query": "invoice", "query": ""}}}]}}]}'),
+        finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
