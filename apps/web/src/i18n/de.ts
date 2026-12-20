@@ -56,6 +56,10 @@ export const de = {
     imapRebuild: 'Nach dem Neuaufbau dieses IMAP-Postfachs wurden Regeln für diese Mails nicht automatisch angewendet. Du kannst sie manuell anwenden. Zusammenfassungen für ungelesene Mails werden wie gewohnt erstellt.',
     initialImport: 'Beim Import dieses Kontos ohne gespeicherten Synchronisationsstand wurden Regeln für diese Mails nicht automatisch angewendet. Das kann auch neue Mails während des Imports betreffen. Du kannst die Regeln manuell anwenden. Zusammenfassungen für ungelesene Mails werden wie gewohnt erstellt.',
     ruleConfirm: 'Regel erstellen?', filingConfirm: 'Mails zuordnen?', filingPending: 'Vorgeschlagene Zuordnung — wartet auf Bestätigung.', ruleDone: 'Regel erstellt.', filingDone: 'Mails zugeordnet.',
+    fileToNamedFolder: (name: string) => `Mails dem Ordner „${name}“ zuordnen?`,
+    fileToNamedLabel: (name: string) => `Mails das Label „${name}“ zuweisen?`,
+    createFolderIfMissing: 'Der Ordner wird bei Bedarf angelegt.',
+    createLabelIfMissing: 'Das Label wird bei Bedarf angelegt.',
   },
   preferences: {
     title: 'Präferenzen', empty: 'Noch keine Präferenzen gespeichert. Lege fest, wie liam-e für dich schreiben soll.',

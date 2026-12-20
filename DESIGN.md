@@ -885,6 +885,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - The inbox filters global folders and labels across accounts. A selected mail or bulk selection
   can be filed without requiring provider write capabilities. Chat filing and rule cards show the
   target and conditions and require explicit confirmation before local changes.
+  A filing card for a named destination shows its kind, name and selectable mails, and says
+  that the destination will be created if needed.
   Folder and label names carry their localized kind, with folder and tag icons in filing tags and
   choices. Individual tags stay on one line, truncating with the full accessible name and a hover
   tooltip. List tags are not tab stops; reader tags also show their tooltip on focus. Kind is never

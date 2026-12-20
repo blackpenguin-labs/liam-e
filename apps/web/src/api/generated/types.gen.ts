@@ -1923,6 +1923,7 @@ export type FilingCommand = {
      * Folder Id
      */
     folder_id?: string | null;
+    new_destination?: NewFilingDestination | null;
     /**
      * Remove Labels
      */
@@ -3067,6 +3068,20 @@ export type ModelRecipientOut = {
      * Provider
      */
     provider: 'mistral' | 'openai_compatible';
+};
+
+/**
+ * NewFilingDestination
+ */
+export type NewFilingDestination = {
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
