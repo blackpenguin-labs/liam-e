@@ -913,9 +913,9 @@ def keep_valid_followup_steps(calls: list[dict]) -> None:
         steps = values.get('steps')
         kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
                 and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
-        cleaned = json.dumps({'steps': kept}, ensure_ascii=False)
-        if cleaned != json.dumps(values, ensure_ascii=False):
-            call['function']['arguments'] = cleaned
+        # Well-formed arguments keep their exact text; only a changed value is rewritten.
+        if {'steps': kept} != values:
+            call['function']['arguments'] = json.dumps({'steps': kept}, ensure_ascii=False)
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:

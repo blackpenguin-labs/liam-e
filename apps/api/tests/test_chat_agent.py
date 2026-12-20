@@ -613,7 +613,7 @@ async def test_stream_assembles_fragmented_calls(store, monkeypatch):
     events, fake = await run(store, monkeypatch, [[sdk_delta(first), sdk_delta(second)], ['Fertig']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Mehr']
     assert [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool'] == ['callA1234']
-    assert json.loads(json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments']) == {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]}
+    assert json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments'] == '{"steps":[{"text": "Mehr", "tool": "search_messages"}]}'
 
 
 async def test_parallel_sdk_calls_with_default_indexes(store, monkeypatch):

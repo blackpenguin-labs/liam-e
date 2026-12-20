@@ -49,10 +49,21 @@ class UnsubscribeOutcome:
     error_code: str | None = None
 
 
+def one_click_url_usable(url: str | None) -> bool:
+    """Whether a one-click request may go to ``url``: HTTPS with a host and a numeric port, and no
+    credentials in the URL, as ``netguard`` requires at confirmation."""
+    try:
+        parts = urlsplit(url or '')
+        parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    return parts.scheme == 'https' and bool(parts.hostname) and parts.username is None and parts.password is None
+
+
 def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tuple[UnsubscribeMethod, str | None]:
     uris = headers.parse_list_unsubscribe(list_unsubscribe)
     https = next((u for u in uris if u.lower().startswith('https://')), None)
-    if list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click' and https:
+    if list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click' and https and one_click_url_usable(https):
         return 'one_click', https
     mailto = next((u for u in uris if u.lower().startswith('mailto:')), None)
     if mailto:
