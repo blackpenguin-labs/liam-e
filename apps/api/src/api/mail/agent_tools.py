@@ -69,18 +69,31 @@ _OFF_APP_STEP = re.compile(r'\b(bezahlen|bezahle|zahlen|überweisen|überweise|a
 _ACTION_STEPS = (
     (re.compile(r'entw[eu]rf|draft|reply|beantwort|antworten', re.IGNORECASE), frozenset({'create_draft'})),
     (re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE),
-     frozenset({'propose_task', 'search_tasks', 'get_task', 'propose_google_task', 'search_google_tasks'})),
+     frozenset({'propose_task', 'search_tasks', 'get_task', 'propose_google_task', 'search_google_tasks', 'collect_daily_briefing'})),
     (re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE),
-     frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence'})),
+     frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
     (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
      frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels'})),
 )
 
 
+# Creating or changing a task or appointment needs the proposing tool, not a read tool.
+_WRITE_STEP = re.compile(r'eintrag|anleg|erstell|hinzufüg|verschieb|ändern|\badd\b|create|schedule|reschedule|\bput\b|\bset up\b', re.IGNORECASE)
+_TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
+_CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
+    if _WRITE_STEP.search(text):
+        if _CALENDAR_WORDS.search(text): wanted.append(frozenset({'propose_calendar_change'}))
+        if _TASK_WORDS.search(text): wanted.append(frozenset({'propose_task', 'propose_google_task'}))
+        # A write needs every matching write tool family, not just one of the read ones.
+        writes = [tools for tools in wanted if tools <= {'propose_calendar_change', 'propose_task', 'propose_google_task'}]
+        if writes:
+            return any(tool in tools for tools in writes)
     return not wanted or any(tool in tools for tools in wanted)
 
 
