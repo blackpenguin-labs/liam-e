@@ -3226,8 +3226,11 @@ async def test_deeply_nested_object_arguments_run_no_tool(store, server, monkeyp
     forbid_mistral(monkeypatch)
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
     monkeypatch.setattr(agent, 'execute_tool', tool)
-    call = ('{"index": 0, "id": "call_a", "function": {"name": "search_messages", '
-            '"arguments": {"query": "invoice", "extra": ' + deep_value(levels) + '}}}')
+    # Only declared, open fields, and the agent's own bound lifted: the provider's bound must refuse.
+    monkeypatch.setattr(agent, 'MAX_ARGUMENT_DEPTH', 100_000)
+    step = '{"id": "s", "title": "T", "description": "D", "extra": ' + deep_value(levels) + '}'
+    call = ('{"index": 0, "id": "call_a", "function": {"name": "propose_skill", '
+            '"arguments": {"workflow_steps": [' + step + ']}}}')
     server.answers.append([Raw('{"choices": [{"index": 0, "delta": {"tool_calls": [' + call + ']}}]}'),
                            finish('tool_calls')])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
@@ -3248,3 +3251,18 @@ async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(sto
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
     assert ''.join(e.text for e in events if e.event == 'delta') == 'Fertig'
+
+
+@pytest.mark.parametrize('levels, refused', [(32, False), (33, True)])
+def test_both_argument_paths_count_depth_from_the_arguments_object(levels, refused):
+    from api.llm import openai_compatible
+    text = deep_value(levels)  # its innermost value sits ``levels`` below the arguments object
+    call = {'id': 'a', 'function': {'name': 'probe', 'arguments': text}}
+    if refused:
+        with pytest.raises(ChatProviderResponseError):
+            openai_compatible._exact_json(json.loads(text))
+        with pytest.raises(ChatProviderResponseError):
+            agent.check_tool_round([call], declared=lambda name: {'a': {}})
+    else:
+        assert json.loads(openai_compatible._exact_json(json.loads(text))) == json.loads(text)
+        agent.check_tool_round([call], declared=lambda name: {'a': {}})

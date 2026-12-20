@@ -908,7 +908,8 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
                 # tool's default.
                 if any(key not in allowed for key in values):
                     raise _Mismatch()
-                normalised = {key: _normalised(value, allowed[key]) for key, value in values.items()}
+                # Depth counts from the arguments object, as in the provider's ``_exact_json``.
+                normalised = {key: _normalised(value, allowed[key], 1) for key, value in values.items()}
             except (ValueError, ArithmeticError, RecursionError):
                 # ArithmeticError: ``decimal.InvalidOperation`` for an exponent beyond Decimal's range;
                 # RecursionError: nesting too deep for the JSON decoder.
