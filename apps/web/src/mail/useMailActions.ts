@@ -1,7 +1,7 @@
 import { useQueryClient, type InfiniteData, type QueryKey } from '@tanstack/react-query'
 import { createContext, createElement, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { mailActionsUndo, mailMessageAction, mailMessagesBulkAction } from '../api/generated/sdk.gen'
-import type { MessageDetailOut, MessageListItemOut, MessagePageOut } from '../api/generated/types.gen'
+import type { MailSummaryOut, MessageDetailOut, MessageListItemOut, MessagePageOut } from '../api/generated/types.gen'
 import { useI18n } from '../i18n/I18n'
 import { errorCode } from '../api/unwrap'
 import { useBreakpoint } from '../shell/useBreakpoint'
@@ -10,7 +10,11 @@ import { z } from 'zod'
 export type Clock = { now(): number; setTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout>; clearTimeout(id: ReturnType<typeof setTimeout>): void }
 const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) }
 type Removal = 'archive' | 'trash' | 'spam'
-type Kind = Removal | 'mark_read' | 'mark_unread'
+type BulkKind = Removal | 'mark_read' | 'mark_unread'
+type Kind = BulkKind | 'flag' | 'unflag'
+// The message field a non-removing action changes, and the value it gets.
+const changed = (kind: Kind): { is_flagged: boolean } | { is_read: boolean } =>
+  kind === 'flag' || kind === 'unflag' ? { is_flagged: kind === 'flag' } : { is_read: kind === 'mark_read' }
 const removes = (kind: Kind | 'remove'): kind is Removal => kind === 'archive' || kind === 'trash' || kind === 'spam'
 type MailNotice = { tone: 'success' | 'danger'; text: string; wrap: boolean }
 type Retry = { label: string; resume: (onAdmitted: () => void) => void }
@@ -84,7 +88,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     if (timer.current !== undefined) clock.clearTimeout(timer.current)
     if (noticeTimer.current !== undefined) clock.clearTimeout(noticeTimer.current)
   }, [clock])
-  const restore = (changes: Change[], removal: boolean) => {
+  const restore = (changes: Change[], removal: boolean, flag = false) => {
     for (const { key, page, index, row } of changes) {
       client.setQueryData<InfiniteData<MessagePageOut>>(key, data => {
         if (!data) return data
@@ -95,7 +99,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
             items.splice(Math.min(index, items.length), 0, row)
             return { ...p, items }
           }
-          return removal ? p : { ...p, items: p.items.map(item => item.id === row.id ? { ...item, is_read: row.is_read } : item) }
+          return removal ? p : { ...p, items: p.items.map(item => item.id === row.id ? { ...item, ...(flag ? { is_flagged: row.is_flagged } : { is_read: row.is_read }) } : item) }
         }) }
       })
     }
@@ -104,7 +108,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     client.setQueriesData<InfiniteData<MessagePageOut>>({ queryKey: ['messages'] }, data => data && ({
       ...data, pages: data.pages.map(page => ({ ...page, items: removes(kind) || kind === 'remove'
         ? page.items.filter(item => item.id !== id)
-        : page.items.map(item => item.id === id ? { ...item, is_read: kind === 'mark_read' } : item) })),
+        : page.items.map(item => item.id === id ? { ...item, ...changed(kind) } : item) })),
     }))
   }
   // Both mutations and undo share the per-message queue. Reserve capacity before enqueueing.
@@ -151,17 +155,22 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     const changes: Change[] = []
     const removal = removes(kind)
     let previousRead: boolean | undefined
+    let previousFlag: boolean | undefined
+    const flag = kind === 'flag' || kind === 'unflag'
     const rollback = () => {
-      restore(changes, removal)
+      restore(changes, removal, flag)
       if (previousRead !== undefined) client.setQueryData<MessageDetailOut>(['message', id], data => data && { ...data, is_read: previousRead! })
+      if (previousFlag !== undefined) client.setQueryData<MessageDetailOut>(['message', id], data => data && { ...data, is_flagged: previousFlag! })
       reconcile.current = true
     }
     try {
       await client.cancelQueries({ queryKey: ['messages'] })
       if (!removal) {
         await client.cancelQueries({ queryKey: ['message', id], exact: true })
-        previousRead = client.getQueryData<MessageDetailOut>(['message', id])?.is_read
-        client.setQueryData<MessageDetailOut>(['message', id], data => data && { ...data, is_read: kind === 'mark_read' })
+        const detail = client.getQueryData<MessageDetailOut>(['message', id])
+        if (flag) previousFlag = detail?.is_flagged
+        else previousRead = detail?.is_read
+        client.setQueryData<MessageDetailOut>(['message', id], data => data && { ...data, ...changed(kind) })
       }
       for (const [key, data] of client.getQueriesData<InfiniteData<MessagePageOut>>({ queryKey: ['messages'] })) {
         data?.pages.forEach((page, pageIndex) => page.items.forEach((row, index) => {
@@ -187,7 +196,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         const parsed = partialFolder.safeParse(result.error)
         const folder = parsed.success ? parsed.data.detail.folder : undefined
         const retained = folder && changes.filter(change => inFolder(change, folder))
-        if (retained) restore(retained, removal)
+        if (retained) restore(retained, removal, flag)
         reconcile.current = true
         const reconciled = parsed.success && parsed.data.detail.reconciled === true
         const partial = reconciled ? texts.inbox.providerReconciled : folder ? texts.inbox.providerPartial[folder] : texts.errors.provider_partial
@@ -209,6 +218,16 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
           const unsupported = errorCode(result.error) === 'provider_action_unsupported'
           notify(unsupported ? texts.errors.provider_action_unsupported : texts.proposalErrors.action_unsupported, 'danger', unsupported)
         }
+        // A refused flag can switch the capability off on the server; drop the cached offer.
+        if (flag && code === 'provider_action_unsupported') {
+          // Switched off here too: if the reload fails, the old offer must not come back.
+          const accountId = client.getQueryData<MessageDetailOut>(['message', id])?.account_id
+          await client.cancelQueries({ queryKey: ['summary'] })
+          client.setQueriesData<MailSummaryOut>({ queryKey: ['summary'] }, data => data && { ...data, accounts: data.accounts.map(account =>
+            account.id === accountId ? { ...account, action_capabilities: { ...account.action_capabilities, flag: false, unflag: false } } : account) })
+          void client.invalidateQueries({ queryKey: ['accounts'] })
+          void client.invalidateQueries({ queryKey: ['summary'] })
+        }
         return changes.length > 0
       } else if (!result.data || result.response?.status !== 200) {
         rollback()
@@ -220,7 +239,8 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         } else if (!options?.silent) notify(result.response?.status === 502 && code === 'provider_failed' ? texts.errors.provider_failed : texts.errors.action_uncertain)
         return changes.length > 0
       } else {
-        if (removal) reconcile.current = true
+        // A list filtered to important mail has to drop or add the row.
+        if (removal || flag) reconcile.current = true
         if (!options?.silent) {
           const text = breakpoint === 'mobile' ? texts.inbox.doneShort[kind] : texts.inbox.done[kind](result.data.message.subject)
           setNotice(null)
@@ -238,7 +258,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
       settle()
     }
   }
-  const runBulk = (ids: string[], kind: Kind, savedSubjects?: Map<string, string | undefined>, onAdmitted?: () => void) => {
+  const runBulk = (ids: string[], kind: BulkKind, savedSubjects?: Map<string, string | undefined>, onAdmitted?: () => void) => {
     if (!ids.length || !checkCapacity()) return Promise.resolve()
     reservations.current++; setReserved(reservations.current)
     const previous = ids.map(id => queues.current.get(id)).filter((p): p is Promise<unknown> => Boolean(p))
@@ -390,7 +410,8 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
             if (feedback.length) notify(feedback.join(' '), 'danger', !!unsupported.size || unconfirmed.length > 0)
           }
         } else if (result.data?.restored.includes(selected.actionId)) {
-          restore(selected.changes, removes(selected.kind))
+          // The server may keep a mark the browser did not know about; the reload below shows it.
+          if (selected.kind !== 'flag' && selected.kind !== 'unflag') restore(selected.changes, removes(selected.kind))
           if (!removes(selected.kind) && selected.previousRead !== undefined) client.setQueryData<MessageDetailOut>(['message', selected.messageId], data => data && { ...data, is_read: selected.previousRead! })
         } else if (!retry.length) {
           if (unconfirmed.length) notify(texts.inbox.providerRateUnconfirmed, 'danger', true)

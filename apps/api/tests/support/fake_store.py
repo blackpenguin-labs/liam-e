@@ -106,6 +106,9 @@ class FakeStore:
         monkeypatch.setattr(mail_reference_snapshot, "read", no_snapshot)
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
+        async def publish_flag(message, updates):
+            await self.set_message_state(message.id, **updates)
+        monkeypatch.setattr(mail_message, "publish_flag", publish_flag)
         monkeypatch.setattr(mail_message, "stale_body_texts", self.stale_body_texts)
         monkeypatch.setattr(mail_message, "stale_bodies", self.stale_bodies)
         monkeypatch.setattr(mail_message, "set_body", self.set_body)

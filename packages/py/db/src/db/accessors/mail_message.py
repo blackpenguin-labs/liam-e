@@ -330,6 +330,13 @@ async def set_state(message_id: str, *, session: AsyncSession | None = None, fol
         return row
 
 
+async def publish_flag(message: MailMessage, updates: dict) -> None:
+    """Publish a confirmed flag change and discard a poll that may still carry the old flag."""
+    async with get_session_maker().begin() as session:
+        await mail_sync_state.fence_folder_change(session, message.account_id)
+        await set_state(message.id, session=session, **updates)
+
+
 async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, keep_id: str, rfc_message_id: str) -> bool:
     """Remove only a sync copy of the same identified message, never another mail."""
     if not rfc_message_id:

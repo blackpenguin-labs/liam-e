@@ -2460,6 +2460,10 @@ export type MailActionCapabilities = {
      */
     archive: boolean;
     /**
+     * Flag
+     */
+    flag: boolean;
+    /**
      * Label
      */
     label: boolean;
@@ -2487,6 +2491,10 @@ export type MailActionCapabilities = {
      * Trash
      */
     trash: boolean;
+    /**
+     * Unflag
+     */
+    unflag: boolean;
 };
 
 /**
@@ -2762,7 +2770,7 @@ export type MessageActionIn = {
     /**
      * Kind
      */
-    kind: 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread' | 'restore';
+    kind: 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread' | 'restore' | 'flag' | 'unflag';
 };
 
 /**
@@ -3584,7 +3592,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes

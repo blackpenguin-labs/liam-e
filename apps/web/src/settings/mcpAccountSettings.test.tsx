@@ -36,6 +36,8 @@ const accountFixture = (id: string, name: string, email: string, active = true):
     label: true,
     mark_read: true,
     mark_unread: true,
+    flag: true,
+    unflag: true,
     move: true,
     restore: true,
     spam: true,

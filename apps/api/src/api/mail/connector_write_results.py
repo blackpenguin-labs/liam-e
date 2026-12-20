@@ -7,6 +7,8 @@ from typing import Any
 LABEL_TOOLS = frozenset({"label_message", "unlabel_message", "label_thread", "unlabel_thread"})
 PERMISSION_MISSING = "provider_permission_missing"
 _PERMISSION_TEXT = re.compile(r"\b(?:insufficient (?:authentication scopes|permissions?)|permission denied)\b", re.I)
+_LABEL_REFUSAL_TEXT = re.compile(
+    r"\b(?:unsupported|invalid|unknown) label\b|\blabel\b[^.\n]{0,60}\b(?:unsupported|invalid|not (?:supported|allowed))\b", re.I)
 _PERMISSION_CODES = {403, "403", "PERMISSION_DENIED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"}
 
 
@@ -28,6 +30,14 @@ class PermissionMissing(WriteRefused):
 
 class WriteUnconfirmed(WriteRefused):
     code = "connector_write_unconfirmed"
+
+
+class FlagUnsupported(WriteRefused):
+    """The connector does not offer the STARRED label."""
+
+
+def refuses_flag(args: dict, diagnostic: str) -> bool:
+    return "STARRED" in (args.get("labelIds") or ()) and _LABEL_REFUSAL_TEXT.search(diagnostic) is not None
 
 
 def text_parts(envelope: dict) -> list[str]:
@@ -112,6 +122,8 @@ def confirm(tool: str, args: dict, envelope: Any) -> None:
         return
     if any(_PERMISSION_TEXT.search(text) for text in diagnostics):
         raise PermissionMissing()
+    if any(refuses_flag(args, text) for text in diagnostics):
+        raise FlagUnsupported()
     if refused:
         raise WriteRefused()
     raise WriteUnconfirmed()
