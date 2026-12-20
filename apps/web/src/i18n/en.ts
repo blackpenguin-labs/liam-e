@@ -478,6 +478,7 @@ export const en = {
     unreadableNames: (names: string) => `Calendars without read access (excluded): ${names}.`,
     refreshFailed: (names: string) => `Last fetch failed for ${names}. Saved events may be incomplete.`,
   },
+  shortcutsTest: { title: 'Test Apple Shortcuts', action: 'Start shortcut', description: 'Starts “LIAM Notiz” on this device with fixed test text. Then return to the app and paste the result.' },
   settingsUi: {
     title: 'Swipe gestures',
     intro: 'Choose what happens when you swipe across an email. Your choices apply on all your devices.',
