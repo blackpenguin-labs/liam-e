@@ -555,7 +555,7 @@ async def trash_origins(account_id: str, uids: Collection[str], *, check_existin
     stmt = select(source, MailMessage.id).join_from(MailAction, MailMessage, MailAction.message_id == MailMessage.id).where(
         MailAction.account_id == account_id, MailMessage.account_id == account_id,
         or_(recorded.is_not(None), and_(MailAction.kind == "trash", previous["folder"].astext == "INBOX")),
-        or_(MailMessage.folder == "TRASH", MailMessage.provider_uid != source))
+        or_(MailMessage.folder != "INBOX", MailMessage.provider_uid != source))
     if imap_validity is not None:
         validity = func.coalesce(MailAction.imap_source_uidvalidity, previous["imap_source_uidvalidity"].astext)
         stmt = stmt.with_only_columns(source, case((validity == imap_validity, MailMessage.id))).where(
@@ -607,7 +607,7 @@ async def imap_inbox_moves_in_generation(session: AsyncSession, account_id: str,
     rows = await session.execute(select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id,
         MailMessage.folder == "INBOX", MailMessage.imap_uidvalidity == validity,
         exists(select(MailAction.id).where(MailAction.account_id == account_id, MailAction.message_id == MailMessage.id,
-            MailAction.kind.in_(("trash", "restore"))))))
+            MailAction.kind.in_(("trash", "restore", "move"))))))
     return dict(rows.all())
 
 
@@ -616,7 +616,7 @@ async def reconcile_native_trash(session: AsyncSession, account_id: str, uid: st
     keep = await session.get(MailMessage, original)
     if keep is None or keep.account_id != account_id:
         return False
-    if in_inbox and (not graph or keep.folder != "TRASH"):
+    if in_inbox and (not graph or keep.folder == "INBOX"):
         return True
     duplicate = await session.scalar(select(MailMessage).where(MailMessage.account_id == account_id,
         MailMessage.provider_uid == uid, MailMessage.folder == "INBOX", MailMessage.id != keep.id))
@@ -680,11 +680,11 @@ async def commit_trash_move(
         stable_uid = account.auth_type == "mistral_connector" or account.provider == "google"
         updates = updates.copy()
         validity = updates.pop("imap_source_uidvalidity", None)
-        left_inbox = message.folder == "INBOX" and updates["folder"] == "TRASH"
+        left_inbox = message.folder == "INBOX" and updates["folder"] != "INBOX"
         if left_inbox and not stable_uid and account.provider in ("microsoft", "imap"):
             record = await session.get(MailAction, undo_id) if undo_id else action
             if record is None:
-                raise LookupError("Trash move has no action record")
+                raise LookupError("Folder move has no action record")
             record.inbox_source_uid = message.provider_uid
             record.imap_source_uidvalidity = validity
         keep = await get_message(message.id, session)

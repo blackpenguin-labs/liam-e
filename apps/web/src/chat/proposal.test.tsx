@@ -664,6 +664,29 @@ test('app filing card names its destination and changes nothing until confirmed'
   expect(screen.queryByText(/wartet auf Bestätigung/)).toBeNull()
 })
 
+test.each([
+  ['folder', 'Mails dem Ordner „Steuern“ zuordnen?', 'Der Ordner wird bei Bedarf angelegt.'],
+  ['label', 'Mails das Label „Steuern“ zuweisen?', 'Das Label wird bei Bedarf angelegt.'],
+] as const)('filing card names the new %s and submits only the selected mail', async (kind, title, detail) => {
+  const initial = message()
+  initial.proposal = { kind: 'filing', reason: '', filing: { set_folder: false, new_destination: { kind, name: 'Steuern' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: '' }, { id: 'n', kind: 'mail', title: 'Beleg', subtitle: '' }] }
+  const destinations = spyOn(sdk, 'mailFoldersList')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1 } },
+  } } as never)
+  const client = setup(initial), invalidate = spyOn(client, 'invalidateQueries')
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  expect(screen.getByText(text => text.includes(detail))).toBeTruthy()
+  expect(destinations).not.toHaveBeenCalled()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Beleg' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Zuordnen' }))
+  expect(await screen.findByText('Mails zugeordnet.')).toBeTruthy()
+  expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['m'] }, throwOnError: true })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-folders'] })
+})
+
 test('filing card with a missing label remains cancellable', async () => {
   const initial = message()
   initial.proposal = { kind: 'filing', reason: 'Einordnen', items: [{ id: 'm', kind: 'mail', title: 'Beispiel', subtitle: '' }], filing: { set_folder: false, add_labels: ['gone'], remove_labels: [] } }
@@ -918,4 +941,35 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: button }))
   expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
   expect(confirm.mock.calls[0]?.[0]?.body).toMatchObject({ selected_ids: ['m'] })
+})
+
+test('provider move names the folder, waits for confirmation and offers undo', async () => {
+  const initial = message()
+  initial.proposal = {
+    kind: 'move', reason: '', provider_folders: { work: { id: 'opaque', name: 'Projekte/Planung' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
+    data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
+  } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: '1 Mail neu einsortieren?' })).toBeTruthy()
+  expect(screen.getByText('Beim Mailanbieter in den Ordner „Projekte/Planung“ legen')).toBeTruthy()
+  expect(screen.queryByText(/Gmail/)).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '1 Mail neu einsortieren' }))
+  expect(await screen.findByText('1 Mail neu einsortiert.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+})
+
+test('a stale provider move suggests requesting another proposal', async () => {
+  const initial = message('failed')
+  initial.proposal = {
+    kind: 'move', reason: '', provider_folders: { work: { id: 'opaque', name: 'Projekte' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+    result: { done: 0, failed: [{ id: 'm', code: 'provider_folder_changed' }] },
+  }
+  setup(initial)
+  expect(await screen.findByText(/Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })

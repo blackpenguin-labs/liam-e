@@ -139,6 +139,8 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
             sync_state = await mail_sync_state.get_state(account.id)
             capabilities = action_capabilities.for_account(account, sync_state)
             available_actions.update(action for action, allowed in capabilities.model_dump().items() if allowed)
+            if capabilities.move and not capabilities.label:
+                available_actions.add('provider_folders')
             open_job = await mail_job.latest_for_account(account.id, kind='sync', open_only=True)
             account_state = state.account_status(account, sync_state, open_job)
             if account_state.state != 'ok':
@@ -911,9 +913,9 @@ def keep_valid_followup_steps(calls: list[dict]) -> None:
         steps = values.get('steps')
         kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
                 and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
-        cleaned = json.dumps({'steps': kept}, ensure_ascii=False)
-        if cleaned != json.dumps(values, ensure_ascii=False):
-            call['function']['arguments'] = cleaned
+        # Well-formed arguments keep their exact text; only a changed value is rewritten.
+        if {'steps': kept} != values:
+            call['function']['arguments'] = json.dumps({'steps': kept}, ensure_ascii=False)
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:

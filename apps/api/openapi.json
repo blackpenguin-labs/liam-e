@@ -3502,6 +3502,16 @@
             ],
             "title": "Folder Id"
           },
+          "new_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewFilingDestination"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "remove_labels": {
             "items": {
               "type": "string"
@@ -5449,6 +5459,32 @@
         "title": "ModelRecipientOut",
         "type": "object"
       },
+      "NewFilingDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "title": "NewFilingDestination",
+        "type": "object"
+      },
       "OAuthAuthorizeOut": {
         "properties": {
           "authorization_url": {
@@ -6378,6 +6414,13 @@
             "title": "Provider Changes",
             "type": "object"
           },
+          "provider_folders": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderFolder"
+            },
+            "title": "Provider Folders",
+            "type": "object"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
@@ -6594,6 +6637,17 @@
             "title": "Selected",
             "type": "boolean"
           },
+          "source_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Folder"
+          },
           "subtitle": {
             "title": "Subtitle",
             "type": "string"
@@ -6756,6 +6810,41 @@
           }
         },
         "title": "ProposalResult",
+        "type": "object"
+      },
+      "ProviderFolder": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "special": {
+            "anyOf": [
+              {
+                "enum": [
+                  "INBOX",
+                  "ARCHIVE",
+                  "TRASH",
+                  "SPAM"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Special"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "ProviderFolder",
         "type": "object"
       },
       "ProviderLabelChange": {

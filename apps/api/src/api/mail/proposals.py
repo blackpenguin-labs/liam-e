@@ -3,7 +3,7 @@
 import json
 import logging
 from datetime import datetime
-from typing import Literal, Sequence
+from typing import Annotated, Literal, Sequence
 
 from db.accessors import chat_settings
 from db.accessors import chat_message as message_access
@@ -15,10 +15,11 @@ from db.models.mail_account import ProviderActionPermissionMissing, ProviderActi
 from db.models.chat_message import ChatMessage
 from db.engine import get_session_maker
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
+from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
 from api.mail import attachments as attachments_module
 from api.mail.rule_schemas import RuleIn
 from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
@@ -54,6 +55,7 @@ class ProposalItem(BaseModel):
     method: str | None = None
     target: str | None = None
     selected: bool = True
+    source_folder: str | None = None
 
 
 class DraftAttachment(BaseModel):
@@ -89,11 +91,25 @@ class SendDraft(BaseModel):
     attachments_supported: bool = True
 
 
+class NewFilingDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
+    kind: Literal["folder", "label"]
+
+
 class FilingCommand(BaseModel):
     folder_id: str | None = None
     set_folder: bool = True
     add_labels: list[str] = Field(default_factory=list, max_length=100)
     remove_labels: list[str] = Field(default_factory=list, max_length=100)
+    new_destination: NewFilingDestination | None = None
+
+    @model_validator(mode="after")
+    def validate_destination(self):
+        if self.new_destination is not None and (self.folder_id is not None or self.set_folder or self.add_labels or self.remove_labels):
+            raise ValueError("A new destination cannot be combined with other filing changes")
+        return self
 
 
 class ProviderLabelChange(BaseModel):
@@ -147,14 +163,17 @@ class Proposal(BaseModel):
     rule: RuleIn | None = None
     skill: SkillDraft | None = None
     provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
+    provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
     excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
     result: ProposalResult | None = None
 
     @model_validator(mode="after")
     def validate_kind(self):
-        if (self.kind in action_capabilities.DESTINATION_ACTIONS) != bool(self.provider_changes):
-            raise ValueError("provider destination actions require account-specific labels")
+        if self.provider_folders and (self.kind != "move" or self.provider_folders.keys() & self.provider_changes.keys()):
+            raise ValueError("provider folders require a move and one destination per account")
+        if (self.kind in action_capabilities.DESTINATION_ACTIONS) != bool(self.provider_changes or self.provider_folders):
+            raise ValueError("provider destination actions require account-specific destinations")
         if self.kind == "move" and any(len(change.add) != 1 or change.remove for change in self.provider_changes.values()):
             raise ValueError("a provider move requires one destination label per account")
         if (self.kind == "filing") != (self.filing is not None):
@@ -404,7 +423,7 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
 
 
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
-                 label_lists: dict[str, dict[str, str]]) -> None:
+                 label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]]) -> None:
     kind = proposal.kind
     def fail(code: str):
         result.failed.append(ItemProblem(id=item.id, code=code))
@@ -438,13 +457,29 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
             item.selected = False
             return
         mail_targets.add(mail.id)
-        if mail.folder not in MAIL_ACTION_FOLDERS[kind] or mail.unverified_connector:
+        folder = proposal.provider_folders.get(mail.account_id) if kind == "move" else None
+        if mail.unverified_connector or (folder is None and mail.folder not in MAIL_ACTION_FOLDERS[kind]):
             fail("item_gone")
             return
-        if kind in ("move", "label"):
+        if folder is not None:
+            account = await account_access.get_account(mail.account_id)
+            if account is None:
+                fail("item_gone")
+                return
+            if mail.folder != item.source_folder:
+                fail("provider_folder_changed")
+                return
+            await action_capabilities.require_action(account, "move")
+            if account.id not in folder_lists:
+                folder_lists[account.id] = await action_backends.folder_backend(account).list_folders()
+            if resolve_folder(folder_lists[account.id], folder.name) != folder:
+                fail("provider_folder_changed")
+                return
+            action = await actions.apply_provider_move(mail, account, folder)
+        elif kind in ("move", "label"):
             change = proposal.provider_changes.get(mail.account_id)
             account = await account_access.get_account(mail.account_id)
-            if change is None or account is None:
+            if change is None or account is None or account.provider != providers.GOOGLE:
                 fail("item_gone")
                 return
             await action_capabilities.require_action(account, kind)
@@ -544,7 +579,12 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str]) -> Chat
         if command.set_folder:
             kwargs["folder_id"] = command.folder_id
         try:
-            await mail_filing.assign(list(selected), session=session, account_ids=permitted, **kwargs)
+            if command.new_destination is not None:
+                target = command.new_destination
+                await mail_filing.create_and_assign(list(selected), target.name, target.kind,
+                                                    session=session, account_ids=permitted, reuse_existing=True)
+            else:
+                await mail_filing.assign(list(selected), session=session, account_ids=permitted, **kwargs)
         except LookupError:
             raise ProposalContextRevokedError from None
         except ValueError:
@@ -886,9 +926,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         else:
             mail_targets: set[str] = set()
             label_lists: dict[str, dict[str, str]] = {}
+            folder_lists: dict[str, list[ProviderFolder]] = {}
             for item in proposal.items:
                 if item.selected:
-                    await _apply(item, proposal, result, mail_targets, label_lists)
+                    await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
         status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
     finally:
         updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)

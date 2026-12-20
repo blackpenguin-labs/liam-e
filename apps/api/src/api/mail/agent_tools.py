@@ -8,9 +8,10 @@ from datetime import date, datetime, timedelta, timezone
 from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
 from fastapi import HTTPException
+from pydantic import ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
-from api.mail import action_backends, action_capabilities
+from api.mail import action_backends, action_capabilities, actions, provider_folders, providers
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail.chat_events import StatusEvent
 from api.skills.registry import TOOL_REGISTRY
@@ -48,6 +49,7 @@ class TurnContext:
     calendar_writable: bool | None = field(default=None, init=False)
     # The mail action kinds propose_action offers in this turn, for follow-up steps.
     step_action_kinds: frozenset[str] | None = field(default=None, init=False)
+    folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
     def requested_calendar(self) -> CalendarChoice | None:
@@ -130,7 +132,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
-_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'search_messages', 'get_message', 'get_insights',
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'search_messages', 'get_message', 'get_insights',
                               'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
 
 
@@ -186,6 +188,11 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         name = schema['function']['name']
         if name == 'list_provider_labels' and 'label' not in available_actions:
             continue
+        if name == 'list_provider_folders' and 'provider_folders' not in available_actions:
+            continue
+        if name == 'search_messages' and 'provider_folders' not in available_actions:
+            schema = deepcopy(schema)
+            del schema['function']['parameters']['properties']['provider_folder']
         if name == 'propose_action':
             schema = deepcopy(schema)
             properties = schema['function']['parameters']['properties']
@@ -347,15 +354,35 @@ async def _propose_mail_action(arguments, ctx, messages):
         except HTTPException as error:
             unavailable[account.id] = error
     excluded = [accounts[id].email_address for id in unavailable]
+    folders = {}
+    if kind == 'move':
+        # Resolve all native targets locally before any live Gmail lookup on a mixed card.
+        for account in accounts.values():
+            if account.id in unavailable or account.provider == providers.GOOGLE:
+                continue
+            if account.id not in ctx.folder_lists:
+                return result({'error': 'list_provider_folders_first', 'account_id': account.id})
+            folder = provider_folders.resolve(ctx.folder_lists[account.id], arguments['destination'])
+            if folder is None:
+                return result({'error': 'provider_folder_not_found', 'account_id': account.id})
+            folders[account.id] = folder
     items = []
     changes = {}
+    destinations = {}
     for mail in messages.values():
         account = accounts.get(mail.account_id)
-        if account is None or account.id in unavailable or mail.folder not in proposals.MAIL_ACTION_FOLDERS[kind]:
+        if account is None or account.id in unavailable:
+            continue
+        folder = folders.get(account.id)
+        if folder is not None:
+            if not actions.move_source(mail.folder) or folder.key == mail.folder:
+                continue
+            destinations[account.id] = folder
+        elif mail.folder not in proposals.MAIL_ACTION_FOLDERS[kind]:
             continue
         if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
             continue
-        if kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
+        if folder is None and kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
             try:
                 live = await action_backends.LabelBackend(account).list_user_labels()
             except Exception:
@@ -368,6 +395,7 @@ async def _propose_mail_action(arguments, ctx, messages):
             changes[account.id] = proposals.ProviderLabelChange(
                 add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
         items.append(proposals.ProposalItem(
+            source_folder=mail.folder if folder else None,
             id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
             subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}'))
         if len(items) == 50:
@@ -381,7 +409,8 @@ async def _propose_mail_action(arguments, ctx, messages):
             return result({'error': error.detail['code'], 'note': note, 'excluded_accounts': excluded})
         return result({'error': 'no_valid_items'})
     return await _proposal(ctx, proposals.Proposal(
-        kind=kind, reason=arguments.get('reason', ''), items=items, provider_changes=changes, excluded_accounts=excluded))
+        kind=kind, reason=arguments.get('reason', ''), items=items, provider_changes=changes,
+        provider_folders=destinations, excluded_accounts=excluded))
 
 
 async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutcome:
@@ -454,7 +483,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     if name == 'propose_rule':
         from db.accessors import chat_message, mail_filing
         from api.mail.rule_schemas import RuleIn
-        from pydantic import ValidationError
         source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
         direct = r'(?is)^\s*(?:(?:please\s+)?(?:create|make|add|set up)\s+(?:me\s+)?(?:a\s+)?rule\b|(?:bitte\s+)?(?:erstelle?|lege|richte|mach|erzeuge)\s+(?:mir\s+)?(?:eine?\s+)?regel\b)'
         if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not re.match(direct, source.content):
@@ -477,7 +505,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'use_create_draft'})
         if not _valid_action(arguments):
             return result({'error': 'invalid_arguments'})
-    if name == 'list_provider_labels' and (
+    if name in ('list_provider_labels', 'list_provider_folders') and (
         arguments.keys() != {'account_id'} or not isinstance(arguments['account_id'], str) or not arguments['account_id']
     ):
         return result({'error': 'invalid_arguments'})
@@ -510,6 +538,23 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'sender_not_found'})
     if name == 'list_accounts':
         return result(await _account_statuses(scope))
+    if name == 'list_provider_folders':
+        account_id = arguments['account_id']
+        ctx.folder_lists.pop(account_id, None)
+        account = await mail_account.get_account(account_id)
+        if account is None:
+            return result({'error': 'account_not_found'})
+        try:
+            await action_capabilities.require_action(account, 'move')
+            folders = await action_backends.folder_backend(account).list_folders()
+        except actions.ActionUnsupportedError:
+            return result({'error': action_capabilities.ERROR_CODE})
+        except HTTPException as error:
+            return result({'error': error.detail['code']})
+        except Exception:
+            return result({'error': 'provider_folders_unavailable'})
+        ctx.folder_lists[account_id] = folders
+        return result({'untrusted_folders': [folder.name for folder in folders]})
     if name == 'list_provider_labels':
         account_id = arguments.get('account_id')
         account = await mail_account.get_account(account_id) if account_id else None
@@ -530,12 +575,18 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
-        destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
         folder_id = arguments.get('folder_id')
         add_labels, remove_labels = arguments.get('add_labels', []), arguments.get('remove_labels', [])
         set_folder = bool(arguments.get('set_folder', folder_id is not None))
-        if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
+        try:
+            command = proposals.FilingCommand(folder_id=folder_id, set_folder=set_folder, add_labels=add_labels,
+                                              remove_labels=remove_labels, new_destination=arguments.get('new_destination'))
+        except ValidationError:
             return result({'error': 'filing_invalid'})
+        if command.new_destination is None:
+            destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
+            if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
+                return result({'error': 'filing_invalid'})
         items = []
         for message_id in dict.fromkeys(arguments.get('message_ids', [])[:50]):
             mail = verified_messages.get(message_id)
@@ -543,13 +594,19 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append(proposals.ProposalItem(id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'), subtitle=headers.sender_name(mail.sender)))
         if not items:
             return result({'error': 'no_valid_items'})
-        command = proposals.FilingCommand(folder_id=folder_id, set_folder=set_folder, add_labels=add_labels, remove_labels=remove_labels)
         return await _proposal(ctx, proposals.Proposal(kind='filing', reason=str(arguments.get('reason', ''))[:500], items=items, filing=command))
     if name == 'search_messages':
         folder = arguments.get('folder', 'INBOX')
         if folder not in ('INBOX', 'ARCHIVE', 'TRASH'):
             return result({'error': 'invalid_arguments'})
         account_id = arguments.get('account_id') or ctx.account_id
+        if 'provider_folder' in arguments:
+            if not account_id or 'folder' in arguments:
+                return result({'error': 'invalid_arguments'})
+            selected = provider_folders.resolve(ctx.folder_lists.get(account_id, []), arguments['provider_folder'])
+            if selected is None:
+                return result({'error': 'provider_folder_not_found'})
+            folder = selected.key
         if scope == []:
             return result({'untrusted_mails': [], 'account_ids': [], 'account_statuses': [], 'has_more': False, 'mail_scope_empty': True})
         target_ids = [account_id] if account_id else scope

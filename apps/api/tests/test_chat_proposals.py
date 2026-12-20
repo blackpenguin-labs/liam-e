@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from db.models.chat_message import ChatMessage
@@ -101,6 +101,108 @@ async def test_revoked_context_confirm_is_rejected_and_cancel_allowed(store, mon
     assert row.proposal_status == "pending"
     send.assert_not_awaited()
     assert client.post(f"/proposals/{row.id}/cancel").status_code == 200
+
+
+@pytest.mark.parametrize(("kind", "action", "existing_name"), [
+    ("folder", "confirm", None),
+    ("label", "confirm", None),
+    ("folder", "confirm", "tAXES"),
+    ("label", "confirm", "taxes"),
+    ("folder", "cancel", None),
+])
+async def test_named_filing_proposal(store, fake_store, monkeypatch, kind, action, existing_name):
+    from datetime import date
+    from db.accessors import mail_filing
+    from db.models.mail_folder import MailFolder
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    for id in ("receipt", "invoice"):
+        fake_store.messages[id] = MailMessage(id=id, account_id=store.id, provider_uid=id, subject=id.title())
+    context = SimpleNamespace(account_scope_json=json.dumps({"account_ids": [store.id]}), revoked=False, conversation_id="chat")
+    monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
+    monkeypatch.setattr(proposals.context_access, "get_context_in_session", AsyncMock(return_value=context))
+    monkeypatch.setattr(mail_filing.user_preference, "lock", AsyncMock())
+    assign = AsyncMock()
+    monkeypatch.setattr(mail_filing, "assign", assign)
+    existing = MailFolder(name=existing_name, kind=kind, color="plum") if existing_name else None
+    session = MagicMock()
+    session.scalars = AsyncMock(return_value=[existing] if existing else [])
+    session.flush = AsyncMock()
+    session.commit = AsyncMock()
+    session_manager = MagicMock()
+    session_manager.__aenter__.return_value = session
+    open_session = MagicMock(return_value=session_manager)
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: open_session)
+
+    turn = TurnContext("chat", None, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_filing", {"message_ids": ["receipt", "invoice"],
+        "new_destination": {"name": "  Taxes ", "kind": kind}, "reason": "File receipts"}, turn)
+    row = outcome.proposal_message
+    assert row is not None and row.proposal_status == "pending"
+    card = to_message_out(row).proposal
+    assert card.filing.new_destination.model_dump() == {"name": "Taxes", "kind": kind}
+    assert [item.title for item in card.items] == ["Receipt", "Invoice"]
+    open_session.assert_not_called()
+    assign.assert_not_awaited()
+
+    async def finish(current_session, proposal_id, *, proposal_json):
+        assert current_session is session and proposal_id == row.id
+        assert assign.await_count == 1
+        row.proposal_json = proposal_json
+        row.proposal_status = "done"
+        return row
+
+    claim = AsyncMock(side_effect=lambda _, proposal_id: row if proposal_id == row.id and row.proposal_status == "pending" else None)
+    monkeypatch.setattr(proposals.message_access, "claim_proposal_in_session", claim)
+    monkeypatch.setattr(proposals.message_access, "finish_proposal_in_session", finish)
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    client = TestClient(app)
+    path = f"/proposals/{row.id}"
+    selection = {"selected_ids": ["receipt"]}
+    if action == "cancel":
+        assert client.post(f"{path}/cancel").json()["proposal_status"] == "cancelled"
+        assert client.post(f"{path}/confirm", json=selection).status_code == 409
+        session.add.assert_not_called()
+        assign.assert_not_awaited()
+        return
+
+    assert client.post(f"{path}/confirm", json={"selected_ids": ["outside"]}).status_code == 422
+    assign.assert_not_awaited()
+    response = client.post(f"{path}/confirm", json=selection)
+    assert response.status_code == 200
+    assert response.json()["proposal"]["result"]["done"] == 1
+    if existing is None:
+        session.add.assert_called_once()
+        target = session.add.call_args.args[0]
+        assert (target.name, target.kind) == ("Taxes", kind)
+        session.flush.assert_awaited_once()
+    else:
+        session.add.assert_not_called()
+        target = existing
+    filing = {"folder_id": target.id} if kind == "folder" else {"add_labels": [target.id]}
+    assign.assert_awaited_once_with(["receipt"], session=session, account_ids=[store.id], **filing)
+    session.commit.assert_awaited_once()
+    assert client.post(f"{path}/confirm", json=selection).status_code == 409
+    assert assign.await_count == 1
+
+
+@pytest.mark.parametrize("arguments", [
+    {"new_destination": {"name": " ", "kind": "folder"}},
+    {"new_destination": {"name": "Taxes", "kind": "provider_folder"}},
+    {"new_destination": {"name": "Taxes", "kind": "label"}, "set_folder": True},
+    {"new_destination": {"name": "Taxes", "kind": "folder"}, "add_labels": ["label"]},
+])
+async def test_invalid_named_filing_proposal_is_refused(store, fake_store, monkeypatch, arguments):
+    from datetime import date
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    fake_store.messages["receipt"] = MailMessage(id="receipt", account_id=store.id, provider_uid="receipt")
+    monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
+    turn = TurnContext("chat", None, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_filing", {"message_ids": ["receipt"], **arguments}, turn)
+    assert outcome.proposal_message is None
+    assert json.loads(outcome.content) == {"error": "filing_invalid"}
 
 
 async def test_confirm_twice_runs_once(store, monkeypatch):
