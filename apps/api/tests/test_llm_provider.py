@@ -977,6 +977,29 @@ async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_
     assert live.await_count == 3
 
 
+async def test_the_token_limit_fallback_leaves_both_generation_attempts(server, stored_insights, monkeypatch,
+                                                                          fresh_json_mode):
+    """#278: after the capped request's 400, an invalid uncapped answer still gets a second generation."""
+    live = AsyncMock(return_value=True)
+    monkeypatch.setattr(insights.chat_context, 'is_live', live)
+    server.answers += [400, 400, completion('{}'), completion(json.dumps(
+        {'points': ['Kurz'], 'deadline': None, 'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert json.loads(row.points_json) == ['Kurz']
+    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None, None]
+    # The grant is checked before every send of the mail.
+    assert live.await_count == 4
+
+
+async def test_two_invalid_generations_after_the_fallback_still_fail(server, stored_insights, monkeypatch,
+                                                                     fresh_json_mode):
+    monkeypatch.setattr(insights.chat_context, 'is_live', AsyncMock(return_value=True))
+    server.answers += [400, 400, completion('{}'), completion('{}')]
+    with pytest.raises(insights.InsightError):
+        await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert len(server.requests) == 4
+
+
 async def test_unreadable_completion_is_a_response_error(server):
     server.answers.append({'unexpected': True})
     with pytest.raises(ChatProviderResponseError):
@@ -3069,12 +3092,15 @@ def mistral_usage_trailer(completion_id):
         prompt_tokens=10, completion_tokens=2, total_tokens=12)))
 
 
-async def test_a_mistral_usage_trailer_after_stop_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('trailer_id', ['cmpl-a', 'cmpl-other', None, 7])
+async def test_a_mistral_usage_trailer_after_stop_keeps_the_answer(store, studio, monkeypatch, trailer_id):  # noqa: F811
+    # Any trailer id, also another completion's, none or an unreadable one (#340): a chunk without
+    # choices is skipped before the completion-id check.
     from types import SimpleNamespace
     answer = SimpleNamespace(content='Fertig', tool_calls=None)
     end = SimpleNamespace(content='', tool_calls=None)
     fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', answer), mistral_chunk('cmpl-a', end, 'stop'),
-                                 mistral_usage_trailer('cmpl-a')]])
+                                 mistral_usage_trailer(trailer_id)]])
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
@@ -3237,13 +3263,16 @@ async def test_deeply_nested_object_arguments_run_no_tool(store, server, monkeyp
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
-async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+# The trailer's id differs from the answer's (#340): a chunk without choices is skipped before the
+# completion-id check, so these tests fail if that order were reversed.
+@pytest.mark.parametrize('trailer_id', ['cmpl-a', 'cmpl-other'])
+async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(store, studio, monkeypatch, trailer_id):  # noqa: F811
     from mistralai.client.models import CompletionEvent
 
     def event(choices):
         return CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': choices}})
 
-    trailer = CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': [],
+    trailer = CompletionEvent.model_validate({'data': {'id': trailer_id, 'model': 'mistral-small-latest', 'choices': [],
                                                        'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12}}})
     fake = FakeMistral(streams=[[event([{'index': 0, 'delta': {'content': 'Fertig'}, 'finish_reason': None}]),
                                  event([{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'stop'}]), trailer]])
@@ -3266,3 +3295,141 @@ def test_both_argument_paths_count_depth_from_the_arguments_object(levels, refus
     else:
         assert json.loads(openai_compatible._exact_json(json.loads(text))) == json.loads(text)
         agent.check_tool_round([call], declared=lambda name: {'a': {}})
+
+
+# --- Issues #268 and #270: exact message indices and repeated keys in raw stream bytes ------------------------------------
+
+def _message_index_stream(second_index):
+    return [
+        Raw('{"id": "A", "choices": [{"index": 0, "delta": {"index": 1, "tool_calls": [{"index": 0, "id": "call_a", '
+            '"function": {"name": "search_messages", "arguments": "{\\"query\\": "}}]}}]}'),
+        Raw('{"id": "A", "choices": [{"index": 0, "delta": {"index": ' + second_index + ', "tool_calls": [{"index": 0, '
+            '"function": {"arguments": "\\"invoice\\"}"}}]}, "finish_reason": "tool_calls"}]}'),
+    ]
+
+
+@pytest.mark.parametrize('second_index', ['1', '1.0', '1e0'])
+async def test_an_exactly_integral_message_index_joins_the_message(store, server, monkeypatch, second_index):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(return_value={'messages': []})
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.extend([_message_index_stream(second_index), text_chunks('Keine Treffer.')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+    assert tool.call_count == 1 and tool.call_args.args[1] == {'query': 'invoice'}
+
+
+@pytest.mark.parametrize('second_index', ['1.0000000000000001', '0.9999999999999999', '1e400', '1e-400'])
+async def test_a_near_integer_message_index_fails_the_stream(store, server, monkeypatch, second_index):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(_message_index_stream(second_index))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_repeated_key_in_object_arguments_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append([
+        Raw('{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a", "function": '
+            '{"name": "search_messages", "arguments": {"query": "invoice", "query": ""}}}]}}]}'),
+        finish('tool_calls')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+# --- Issues #266 and #269: inference per identifier, closed empty calls by index -------------------------------------------
+
+async def test_a_call_addressed_by_its_own_id_after_a_late_index_keeps_its_arguments(store, server, monkeypatch):  # noqa: F811
+    """#266: every fragment names its call by id; only the index arrives late. The id is the call's
+    own, so its arguments are attributed and the next call may open."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'id': 'a', 'index': 0}],
+        [{'id': 'a', 'function': {'arguments': '{}'}}],
+        [{'id': 'b', 'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+async def test_arguments_through_a_late_index_alone_still_count_as_inferred(store, server, monkeypatch):  # noqa: F811
+    """The late index itself stays inferred: arguments matched only through it never let a new call open."""
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'id': 'a', 'index': 0}],
+        [{'index': 0, 'function': {'arguments': '{}'}}],
+        [{'id': 'b', 'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+@pytest.mark.parametrize('later', [
+    # #269: a new id reuses the closed call's index, then a query arrives at that index.
+    [[{'index': 0, 'id': 'call_c', 'function': {'name': 'search_messages'}}],
+     [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]],
+    # The closed call's own id brings arguments.
+    [[{'id': 'call_a', 'function': {'arguments': '{"query": "invoice"}'}}]],
+])
+async def test_a_closed_empty_call_takes_nothing_more(store, server, monkeypatch, later):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'search_messages', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'list_accounts', 'arguments': '{}'}}],
+        *later))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+async def test_a_closed_empty_call_still_runs_as_an_empty_call(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_accounts', 'arguments': ''}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+# --- Issue #273: a thought signature inside the call id is never stored ----------------------------------------------------
+
+async def test_a_signature_in_the_call_id_serves_the_live_follow_up_only(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    provider_id = 'call_a__thought__synthetic-signature'
+    events, ran = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': provider_id, 'type': 'function',
+            'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done' and ran == [('list_accounts', {})]
+    # The live follow-up sends the provider id in the call and its result.
+    follow_up = server.bodies[1]['messages']
+    (sent,) = [c for m in follow_up if m['role'] == 'assistant' for c in m.get('tool_calls') or []]
+    (result,) = [m for m in follow_up if m['role'] == 'tool']
+    assert sent['id'] == provider_id and result['tool_call_id'] == provider_id
+    # Both stored rows carry one matching local id without the signature.
+    (assistant,) = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
+    (tool_row,) = [row for row in store.rows if row.role == 'tool']
+    stored_id = json.loads(assistant.tool_payload_json)[0]['id']
+    assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == stored_id
+    assert '__thought__' not in stored_id and 'synthetic-signature' not in stored_id
+    assert 'synthetic-signature' not in assistant.tool_payload_json + tool_row.tool_payload_json
+
+
+async def test_an_ordinary_call_id_is_stored_as_sent(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, _ = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_plain', 'type': 'function',
+            'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done'
+    (assistant,) = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
+    (tool_row,) = [row for row in store.rows if row.role == 'tool']
+    assert json.loads(assistant.tool_payload_json)[0]['id'] == 'call_plain'
+    assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == 'call_plain'

@@ -29,6 +29,7 @@ headers such as a gateway's session cookie) are dropped while a model request ru
 """
 import contextlib
 import contextvars
+import decimal
 import functools
 import json
 import logging
@@ -193,8 +194,8 @@ class OpenAICompatibleProvider:
                     # A delta of another message must never complete this one's tool calls.
                     raw_delta = choice.get("delta")
                     message = raw_delta.get("index") if isinstance(raw_delta, dict) else None
-                    if isinstance(message, float) and message.is_integer():
-                        message = int(message)  # JSON ``1.0`` is the integer 1
+                    if isinstance(message, float) and _exact_integer(message) is not None:
+                        message = _exact_integer(message)  # JSON ``1.0`` is the integer 1
                     elif message is not None and (isinstance(message, bool) or not isinstance(message, int)):
                         raise ChatProviderResponseError("Unreadable stream chunk")
                     if message is not None:
@@ -353,6 +354,35 @@ class _JsonFloat(float):
 MAX_ARGUMENT_DEPTH = 32
 
 
+def _exact_integer(value: float) -> int | None:
+    """The integer a decoded JSON number is exactly, judged by its original spelling: ``1.0`` is 1,
+    but ``1.0000000000000001`` (which the float rounds to ``1.0``) is none (#268)."""
+    text = value.text if isinstance(value, _JsonFloat) else repr(value)
+    try:
+        exact = decimal.Decimal(text)
+    except decimal.InvalidOperation:
+        return None
+    if not exact.is_finite():
+        return None
+    if exact == 0:
+        return 0
+    if exact.adjusted() > 18 or exact != exact.to_integral_value():
+        return None  # beyond any index (and never a huge integer built from an exponent)
+    return int(exact)
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object that names no key twice. A repeated key fails the stream at the first decode:
+    the decoder would otherwise keep only its last copy, so ``{"query": "invoice", "query": ""}``
+    in tool arguments sent as an object would run an unfiltered search (#270)."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("repeated key")
+        result[key] = value
+    return result
+
+
 def _exact_json(value: Any, depth: int = 0) -> str:
     """``value`` as JSON text, every number decoded from the stream in its original spelling."""
     if depth > MAX_ARGUMENT_DEPTH:
@@ -372,7 +402,7 @@ def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
     as a usage chunk). Malformed choices fail the stream, so a partial answer is never taken as
     complete."""
     try:
-        chunk = json.loads(data, parse_float=_JsonFloat)
+        chunk = json.loads(data, parse_float=_JsonFloat, object_pairs_hook=_unique_keys)
     except (ValueError, ArithmeticError, RecursionError):
         raise ChatProviderResponseError("Unreadable stream chunk") from None
     if not isinstance(chunk, dict):
