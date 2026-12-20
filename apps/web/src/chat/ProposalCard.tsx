@@ -191,7 +191,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const current = updated && canApplyResult(message, updated) ? updated : message
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
-  const destinations = useQuery({ ...foldersQuery(), enabled: proposal?.kind === 'filing' || proposal?.kind === 'rule' })
+  const newDestination = proposal?.filing?.new_destination
+  const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' })
   useEffect(() => {
     if (current.proposal_status !== 'running') return
@@ -219,6 +220,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {
         void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
         if (proposal.kind === 'filing') void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
+        if (newDestination && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
       }
       if (proposal?.kind === 'preference') {
         for (const key of ['preference-candidates', 'preferences', 'personalization']) void client.invalidateQueries({ queryKey: [key] })
@@ -337,10 +339,20 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const saved = cardState(client, current.id), rows = destinations.data ?? []
     const target = command.folder_id ? rows.find(row => row.id === command.folder_id) : undefined
     const added = (command.add_labels ?? []).map(id => rows.find(row => row.id === id)), removed = (command.remove_labels ?? []).map(id => rows.find(row => row.id === id))
-    const missingDestination = !destinations.isPending && !destinations.isError && (Boolean(command.folder_id && !target) || added.some(row => !row) || removed.some(row => !row))
-    const unavailable = destinations.isPending || destinations.isError || missingDestination
-    const details = [texts.mailFiling.filingPending, proposal.reason, command.set_folder ? command.folder_id ? target ? `${texts.mailFiling.folder}: ${target.name}` : '' : texts.mailFiling.clearFolder : '', ...sortNamed(added.filter(row => row !== undefined), locale).map(row => texts.mailFiling.addLabel(row.name)), ...sortNamed(removed.filter(row => row !== undefined), locale).map(row => texts.mailFiling.removeLabel(row.name))].filter(Boolean).join(' · ')
-    return <><ConfirmCard title={texts.mailFiling.filingConfirm} reason={details} items={proposal.items} confirmLabel={() => texts.mailFiling.file} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} busy={busy} confirmDisabled={unavailable} onConfirm={selected_ids => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{(error || destinations.isError) && <Notice tone="danger">{texts.mailFiling.error}</Notice>}{missingDestination && <Notice tone="info">{texts.mailFiling.missingDestination}</Notice>}</>
+    const loadError = !newDestination && destinations.isError
+    const missingDestination = !newDestination && !destinations.isPending && !loadError && (Boolean(command.folder_id && !target) || added.some(row => !row) || removed.some(row => !row))
+    const unavailable = !newDestination && (destinations.isPending || loadError || missingDestination)
+    const t = texts.mailFiling
+    const title = newDestination
+      ? newDestination.kind === 'folder' ? t.fileToNamedFolder(newDestination.name) : t.fileToNamedLabel(newDestination.name)
+      : t.filingConfirm
+    const destinationDetails = newDestination
+      ? [newDestination.kind === 'folder' ? t.createFolderIfMissing : t.createLabelIfMissing]
+      : [command.set_folder ? command.folder_id ? target ? `${t.folder}: ${target.name}` : '' : t.clearFolder : '',
+        ...sortNamed(added.filter(row => row !== undefined), locale).map(row => t.addLabel(row.name)),
+        ...sortNamed(removed.filter(row => row !== undefined), locale).map(row => t.removeLabel(row.name))]
+    const details = [t.filingPending, ...destinationDetails, proposal.reason].filter(Boolean).join(' · ')
+    return <><ConfirmCard title={title} reason={details} items={proposal.items} confirmLabel={() => t.file} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} busy={busy} confirmDisabled={unavailable} onConfirm={selected_ids => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{(error || loadError) && <Notice tone="danger">{t.error}</Notice>}{missingDestination && <Notice tone="info">{t.missingDestination}</Notice>}</>
   }
   const saved = cardState(client, current.id)
   const items = proposal.items.map(item => item.kind === 'sender' && !['one_click', 'one-click', 'post', 'mailto'].includes(item.method ?? '') ? { ...item, subtitle: `${item.subtitle} · ${texts.proposal.manualSubtitle}` } : item)

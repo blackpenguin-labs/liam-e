@@ -9,6 +9,7 @@ from typing import get_args
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from db.accessors import user_preference
 from db.engine import get_session_maker
 from db.models.mail_filing import MailFiling
 from db.models.mail_folder import DestinationColor, MailFolder
@@ -30,26 +31,41 @@ async def create_destination(name: str, kind: str, color: DestinationColor = 'no
         raise ValueError("Invalid folder or label")
     row = MailFolder(name=name, kind=kind, color=color)
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
         session.add(row)
     return row
 
 
-async def create_and_assign(message_id: str, name: str, kind: str, color: DestinationColor = 'none') -> MailFolder:
+async def create_and_assign(message_id: str | list[str], name: str, kind: str, color: DestinationColor = 'none',
+                            *, session=None, account_ids: list[str] | None = None,
+                            reuse_existing: bool = False) -> MailFolder:
+    """Create and file in one transaction, optionally reusing a name within its kind."""
     name = name.strip()
-    if not name or len(name) > 120 or kind not in ('folder', 'label') or color not in get_args(DestinationColor):
+    ids = [message_id] if isinstance(message_id, str) else message_id
+    if not ids or not name or len(name) > 120 or kind not in ('folder', 'label') or color not in get_args(DestinationColor):
         raise ValueError('Invalid folder or label')
-    async with get_session_maker().begin() as session:
-        from db.accessors import mail_message, user_preference
-        from db.models.mail_account import MailAccount
-        await user_preference.lock(session)  # Serialize with account removal.
-        candidates = list((await session.scalars(select(MailMessage).where(mail_message.matches_ids([message_id])).order_by(MailMessage.id).with_for_update())).all())
-        source = next((row for row in candidates if row.id == message_id), None) or (candidates[0] if len(candidates) == 1 else None)
-        if source is None or await session.get(MailAccount, source.account_id) is None:
-            raise LookupError('Source mail not found')
-        row = MailFolder(name=name, kind=kind, color=color)
-        session.add(row)
-        await session.flush()
-        await assign([message_id], session=session, **({'folder_id': row.id} if kind == 'folder' else {'add_labels': [row.id]}))
+    async with _writer(session) as session:
+        # Serialize name resolution with other creations, renames and account removal.
+        await user_preference.lock(session)
+        if isinstance(message_id, str):
+            from db.accessors import mail_message
+            from db.models.mail_account import MailAccount
+            candidates = list((await session.scalars(select(MailMessage).where(mail_message.matches_ids(ids)).order_by(MailMessage.id).with_for_update())).all())
+            source = next((row for row in candidates if row.id == message_id), None) or (candidates[0] if len(candidates) == 1 else None)
+            if source is None or await session.get(MailAccount, source.account_id) is None:
+                raise LookupError('Source mail not found')
+        row = None
+        if reuse_existing:
+            rows = await session.scalars(select(MailFolder).where(MailFolder.kind == kind).order_by(MailFolder.id))
+            folded_name = name.casefold()
+            matches = [destination for destination in rows if destination.name.casefold() == folded_name]
+            row = next((destination for destination in matches if destination.name == name), matches[0] if matches else None)
+        if row is None:
+            row = MailFolder(name=name, kind=kind, color=color)
+            session.add(row)
+            await session.flush()
+        filing = {'folder_id': row.id} if kind == 'folder' else {'add_labels': [row.id]}
+        await assign(ids, session=session, account_ids=account_ids, **filing)
         return row
 
 
@@ -81,6 +97,7 @@ async def rename_destination(destination_id: str, name: str, color: DestinationC
     if not name or len(name) > 120 or (color is not None and color not in get_args(DestinationColor)):
         raise ValueError("Invalid name")
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
         row = (await session.scalars(select(MailFolder).where(MailFolder.id == destination_id).with_for_update())).one_or_none()
         if row is None:
             raise LookupError("Destination not found")
