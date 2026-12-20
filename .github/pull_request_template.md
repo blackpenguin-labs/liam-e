@@ -23,6 +23,7 @@ Closes #
 - `RUN_PG_CONTRACT=1 bunx nx run db:test-pg-contract`:
 - `git diff --check`:
 - Targeted or live checks:
+- UI changes in `apps/web`: screenshots of each changed view at 390 px with touch emulation (Playwright `hasTouch`, `isMobile`), light and dark theme, seed or synthetic data only. Write "none (no UI change)" otherwise. The independent review looks at them and says so.
 
 ## Contracts
 
@@ -45,5 +46,6 @@ Closes #
 
 - Created by:
 - Independent review:
+- Review looked at the touch screenshots (UI changes only):
 
 - [ ] This PR contains no credentials, real mail or calendar content, Mistral IDs, local paths or raw provider responses.

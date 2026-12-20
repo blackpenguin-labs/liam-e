@@ -117,6 +117,16 @@ describe('Menu placement', () => {
     expect(Number.parseFloat(menu.style.top)).toBe(700 - 8 - MENU.height)
   })
 
+  test('keeps clear of a trigger whose touch target reaches beyond its anchor (#374 review)', () => {
+    // The anchor holds one text line; the trigger's 44 px hit area reaches 10 px above and below it.
+    layout(() => box(300, 712, 80, 24))
+    spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return this.tagName === 'BUTTON' ? box(300, 702, 80, 44) : box(300, 712, 80, 24)
+    })
+    const menu = open()
+    expect(Number.parseFloat(menu.style.top) + MENU.height).toBe(702 - 8)
+  })
+
   test('moves the focus in only once it is placed and visible', () => {
     layout(() => box(16, 54, 120, 36))
     const visibility: string[] = []
