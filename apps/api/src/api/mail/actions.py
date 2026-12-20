@@ -13,11 +13,12 @@ from db.accessors import mail_message as message_access
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount, gmail_studio
 from fastapi import HTTPException
-from db.models.mail_message import IMAP_RETIRED, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
 from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
+from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore"]
 FOLDER_ACTION_SOURCES = {
@@ -140,6 +141,25 @@ async def apply_action(message_id: str, kind: ActionKind) -> MailAction:
     return await _apply_action(message, account, kind)
 
 
+def move_source(folder: str) -> bool:
+    return folder in {"INBOX", "ARCHIVE", "TRASH"} or folder.startswith(PROVIDER_FOLDER)
+
+
+async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
+    """Keep the original row and bind Undo to the confirmed destination."""
+    from api.mail.action_backends import folder_backend
+
+    await action_capabilities.require_action(account, "move")
+    if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
+            or message.folder == folder.key):
+        raise ActionUnsupportedError()
+    updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
+                        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}))
+    await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
+    return action
+
+
 async def apply_provider_labels(
     message: MailMessage, kind: Literal["move", "label"], *, add: set[str], remove: set[str],
 ) -> MailAction:
@@ -148,7 +168,8 @@ async def apply_provider_labels(
     account = await account_access.get_account(message.account_id)
     if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
         raise ActionUnsupportedError()
-    await action_capabilities.require_action(account, kind)
+    # A move alone no longer implies that this account can write Gmail labels.
+    await action_capabilities.require_action(account, "label")
     updates, inverse = await LabelBackend(account).change_user_labels(
         message, add=add, remove=remove | ({"INBOX"} if kind == "move" else set()), move=kind == "move")
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind,
@@ -279,7 +300,12 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
-        if action.kind in action_capabilities.DESTINATION_ACTIONS:
+        if action.kind == "move" and "moved_to" in previous:
+            if message.account_id != account.id or message.folder != previous.pop("moved_to"):
+                raise ActionUnsupportedError()
+            updates = await action_backends.folder_backend(account).move(message, previous["folder"])
+        elif action.kind in action_capabilities.DESTINATION_ACTIONS:
+            await action_capabilities.require_action(account, "label")
             inverse = previous.pop("label_inverse")
             updates, _ = await action_backends.LabelBackend(account).change_user_labels(
                 message, add=set(inverse["add"]), remove=set(inverse["remove"]))
