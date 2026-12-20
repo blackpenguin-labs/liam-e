@@ -149,12 +149,17 @@ test('two disabled swipe directions do not capture a touch', async () => {
 
 test('coarse pointer inbox controls use the large touch target token', async () => {
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
-  const rule = css.match(/@media \(pointer: coarse\) \{ (\.le-inbox-filters[^{}]+)\{ ([^{}]+) \} \.le-inbox-toast \.le-link \{ ([^{}]+) \} \}/u)
+  const rule = css.match(/@media \(pointer: coarse\) \{ (\.le-inbox-filters[^{}]+)\{ ([^{}]+) \} \}/u)
   expect(rule).toBeTruthy()
-  for (const selector of ['.le-inbox-filters .le-chip', '.le-inbox-control', '.le-inbox-toast .le-link']) expect(rule?.[1]).toContain(selector)
+  for (const selector of ['.le-inbox-filters .le-chip', '.le-inbox-control']) expect(rule?.[1]).toContain(selector)
   expect(rule?.[2]).toContain('min-width: var(--control-height-lg)')
   expect(rule?.[2]).toContain('min-height: var(--control-height-lg)')
-  for (const property of ['display: inline-flex', 'align-items: center', 'justify-content: center']) expect(rule?.[3]).toContain(property)
+  // The toast's undo link is a notice link (#373): 44 px hit area, kept out of the layout by a
+  // negative block margin so its label stays on the text line. tests/pwa_matrix.cjs (case 5b)
+  // measures the drawn result.
+  const link = css.match(/\.le-notice \.le-link \{ ([^{}]+) \}/u)?.[1]
+  for (const property of ['display: inline-flex', 'align-items: center', 'justify-content: center', 'min-width: var(--control-height-lg)',
+    'min-height: var(--control-height-lg)', 'margin-block: calc((1lh - var(--control-height-lg)) / 2)']) expect(link).toContain(property)
   expect(css).toMatch(/\.le-inbox-scroll \{[^}]*padding-bottom: calc\(var\(--control-height-lg\) \+ 2 \* var\(--space-4\)\)/u)
   setup('row', '/mail', true)
   await screen.findByText('Termin')
