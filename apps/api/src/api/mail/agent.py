@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from decimal import Decimal
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import datetime
@@ -825,18 +826,50 @@ _JSON_TYPES = {
 }
 
 
-def _matches(value, schema: dict) -> bool:
-    """Whether ``value`` has the schema's declared type (and enum, and item type), one level deep."""
+# Nesting deeper than any tool schema declares fails the round instead of exhausting the stack.
+MAX_ARGUMENT_DEPTH = 32
+
+
+class _Mismatch(ValueError):
+    """A supplied tool argument does not have its declared schema."""
+
+
+def _normalised(value, schema: dict, depth: int = 0):
+    """``value`` checked against its declared schema (type, enum, array items and object properties,
+    recursively) and normalised: a number decoded as ``Decimal`` becomes an ``int`` where the schema
+    declares an integer and the value is exactly integral (``5.0``; JSON Schema counts it as an
+    integer), otherwise a ``float``. Raises ``_Mismatch`` when a value does not fit or nests deeper
+    than ``MAX_ARGUMENT_DEPTH``."""
+    if depth > MAX_ARGUMENT_DEPTH:
+        raise _Mismatch()
     declared = schema.get('type')
     types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
+    if isinstance(value, Decimal):
+        # A bounded exponent: ``1e999999`` must never turn into a huge int.
+        integral = value.is_finite() and (value.is_zero() or value.adjusted() < 19) \
+            and value == value.to_integral_value()
+        value = int(value) if integral and types is not None and 'integer' in types else float(value)
     if types is not None and not any(_JSON_TYPES.get(kind, lambda _: False)(value) for kind in types):
-        return False
+        raise _Mismatch()
     if 'enum' in schema and value not in schema['enum']:
-        return False
+        raise _Mismatch()
     items = schema.get('items')
-    if isinstance(value, list) and isinstance(items, dict):
-        return all(_matches(item, items) for item in value)
-    return True
+    if isinstance(value, list):
+        return [_normalised(item, items if isinstance(items, dict) else {}, depth + 1) for item in value]
+    if isinstance(value, dict):
+        properties = schema.get('properties')
+        properties = properties if isinstance(properties, dict) else {}
+        extra = schema.get('additionalProperties', True)
+        result = {}
+        for key, item in value.items():
+            if key in properties:
+                result[key] = _normalised(item, properties[key] if isinstance(properties[key], dict) else {}, depth + 1)
+            elif extra is False:
+                raise _Mismatch()
+            else:
+                result[key] = _normalised(item, extra if isinstance(extra, dict) else {}, depth + 1)
+        return result
+    return value
 
 
 def _unique_keys(pairs):
@@ -854,9 +887,11 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
     empty or one JSON object. A leftover fragment (a nameless call, two names or two objects joined
     in one call) means the stream could not be assembled unambiguously, so no call of the round may
     run with a filter missing. With ``declared``, an argument the tool does not declare, a value of
-    another type than declared (``null`` included, unless declared) and a repeated key fail the
-    round too: a filter wrapped once more (Ollama has sent ``{"name": ..., "arguments": {...}}``),
-    a ``null`` filter or one of two copies would otherwise run the tool without the filter meant."""
+    another type than declared (``null`` included, unless declared; nested object properties and
+    array items too) and a repeated key fail the round too: a filter wrapped once more (Ollama has
+    sent ``{"name": ..., "arguments": {...}}``), a ``null`` filter or one of two copies would
+    otherwise run the tool without the filter meant. An exactly integral number for an integer
+    (``5.0``) is rewritten as that integer in the call's arguments before dispatch."""
     for call in calls:
         arguments, name = call['function']['arguments'], call['function']['name']
         if not name or (known is not None and not known(name)) or (arguments and _incomplete(arguments)):
@@ -866,18 +901,27 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
             if allowed is None:
                 continue
             try:
-                values = json.loads(arguments, object_pairs_hook=_unique_keys)
-            except ValueError:
+                # Numbers as ``Decimal``: only an exactly integral value may count as an integer.
+                values = json.loads(arguments, object_pairs_hook=_unique_keys, parse_float=Decimal)
+                # Every supplied value must have its declared type, nested values included:
+                # ``"query": null`` would run an unfiltered search. An omitted argument keeps the
+                # tool's default.
+                if any(key not in allowed for key in values):
+                    raise _Mismatch()
+                # Depth counts from the arguments object, as in the provider's ``_exact_json``.
+                normalised = {key: _normalised(value, allowed[key], 1) for key, value in values.items()}
+            except (ValueError, ArithmeticError, RecursionError):
+                # ArithmeticError: ``decimal.InvalidOperation`` for an exponent beyond Decimal's range;
+                # RecursionError: nesting too deep for the JSON decoder.
                 raise ChatProviderResponseError("Malformed tool call round") from None
-            # Every supplied value must have its declared type: ``"query": null`` would run an
-            # unfiltered search. An omitted argument keeps the tool's default.
-            if any(key not in allowed or not _matches(value, allowed[key]) for key, value in values.items()):
-                raise ChatProviderResponseError("Malformed tool call round")
+            if json.dumps(normalised) != json.dumps(json.loads(arguments)):
+                # An integral decimal for an integer (``5.0``) runs as that integer.
+                call['function']['arguments'] = json.dumps(normalised, ensure_ascii=False)
 
 
 def _incomplete(arguments: str) -> bool:
     """Whether streamed arguments still lack the end of their JSON object."""
     try:
         return not isinstance(json.loads(arguments), dict)
-    except ValueError:
+    except (ValueError, RecursionError):
         return True

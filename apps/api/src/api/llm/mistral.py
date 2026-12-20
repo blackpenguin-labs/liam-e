@@ -7,7 +7,8 @@ is kept only as stopped and no half-streamed tool call runs. Tool call ids that 
 (stored from another provider) are mapped to nine-character ids in each request. So does a stream that ends without a
 finish reason on its last choice, a chunk with more than one choice or another choice than index 0,
 and a completion whose choice did not finish successfully (its
-content is never returned, so no insight or extraction is stored from it).
+content is never returned, so no insight or extraction is stored from it). A chunk without choices
+(a usage-only trailer) is skipped before these checks and never counts as a finish.
 """
 import hashlib
 import re
@@ -80,6 +81,12 @@ class MistralChatProvider:
             completion_id = None  # one stream is one completion: every chunk carries the same id
             message_index = None  # ... and one message
             async for event in stream:
+                choices = getattr(event.data, "choices", None)
+                if not choices:
+                    # A usage-only trailer (vLLM and other OpenAI-style servers send one after the
+                    # finish when usage reporting is on) carries nothing of the answer: it neither
+                    # finishes the round nor undoes the finish reached before it.
+                    continue
                 chunk_id = getattr(event.data, "id", None)
                 if chunk_id is not None and not isinstance(chunk_id, str):
                     raise ChatProviderResponseError("Unreadable stream chunk")
@@ -88,7 +95,6 @@ class MistralChatProvider:
                     if completion_id is not None and chunk_id != completion_id:
                         raise ChatProviderResponseError("Stream mixed completions")
                     completion_id = chunk_id
-                choices = event.data.choices
                 # The request asks for one choice: another choice's deltas or finish reason must never
                 # be read as this one's.
                 if len(choices) != 1 or getattr(choices[0], "index", 0) not in (0, None):
