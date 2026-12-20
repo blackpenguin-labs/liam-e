@@ -166,6 +166,7 @@ def system_prompt(*, today: date, account_scope: str | None, locale: Locale = DE
         "App-Ordner und App-Labels gelten global in liam-e. Ein App-Ordner verbirgt die Mail im liam-e-Posteingang; App-Labels markieren sie nur. "
         "Nutze list_folders und schlage Zuordnungen nur mit propose_filing vor; das ändert nichts beim Anbieter und ist auch bei Gmail Studio möglich. "
         "Für Änderungen beim Mailanbieter nutze propose_action und beachte action_capabilities aus list_accounts. "
+        "„Als wichtig markieren“, Stern oder Flagge setzt du mit kind=flag, zum Entfernen mit kind=unflag. "
         "Verwende für Gmail-Labels nur genaue Namen aus list_provider_labels. Nennt das Ergebnis ausgeschlossene Konten, sage, dass sie bei der Bestätigung ausgelassen werden. "
         "Eine Regel darfst du nur auf ausdrückliche direkte Bitte im aktuellen Nutzerbeitrag mit propose_rule vorschlagen; nie selbst bestätigen. "
         "Verändern und Senden darfst du nur über propose_action, propose_filing, propose_rule, create_draft, propose_task, propose_google_task und propose_calendar_change "

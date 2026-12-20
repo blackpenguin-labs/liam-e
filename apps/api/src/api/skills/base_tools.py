@@ -236,11 +236,12 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "Propose a mail action for confirmation. Use message_ids for mail and sender_ids for unsubscribe. "
             "Check action_capabilities from list_accounts. For move (from Inbox) or label, use exact names from "
             "list_provider_labels on each applicable account. Move adds the destination label and removes Inbox. "
-            "Use destination for move, and add_labels or remove_labels for label."
+            "Use destination for move, and add_labels or remove_labels for label. "
+            "flag marks mail as important (star or flag at the provider); unflag removes that mark."
         ),
         parameters=_params(
             {
-                "kind": {"type": "string", "enum": ["archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label", "unsubscribe"]},
+                "kind": {"type": "string", "enum": ["archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label", "unsubscribe", "flag", "unflag"]},
                 "message_ids": _A,
                 "sender_ids": _A,
                 "destination": _S,

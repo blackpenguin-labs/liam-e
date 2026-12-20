@@ -49,7 +49,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag'] satisfies Proposal['kind'][])
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null

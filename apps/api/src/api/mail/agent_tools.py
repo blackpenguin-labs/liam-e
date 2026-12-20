@@ -234,6 +234,8 @@ async def _propose_mail_action(arguments, ctx, messages):
             continue
         if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
             continue
+        if (kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged):
+            continue
         if kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
             try:
                 live = await action_backends.LabelBackend(account).list_user_labels()

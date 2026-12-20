@@ -13,7 +13,9 @@ from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import IMAP_RETIRED, MailMessage
 
 from api.mail import connectors, providers, service, transport
-from api.mail.actions import FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, write_connector_labels
+from api.mail.actions import (
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, write_connector_labels,
+)
 from api.mail.seed_ids import is_seed_account
 
 
@@ -112,6 +114,12 @@ class LabelBackend:
             desired = sorted((current - {"INBOX"}) | {"SPAM"})
         elif kind == "restore":
             desired = sorted((current - {"TRASH"}) | {"INBOX"} | (set() if message.is_read else {"UNREAD"}))
+        elif kind == "flag":
+            current.discard("STARRED")
+            desired = sorted(current | {"STARRED"})
+        elif kind == "unflag":
+            current.add("STARRED")
+            desired = sorted(current - {"STARRED"})
         elif kind == "mark_read":
             current.add("UNREAD")
             desired = sorted(current - {"UNREAD"})
@@ -203,11 +211,17 @@ class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
 
-    async def _change(self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None) -> dict:
+    async def _change(
+        self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None, is_flagged: bool | None = None,
+    ) -> dict:
         headers = await _headers(self.account)
         uid = message.provider_uid
         updates = {}
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            if is_flagged is not None:
+                response = await client.patch(f"/me/messages/{quote(uid, safe='')}",
+                                              json={"flag": {"flagStatus": "flagged" if is_flagged else "notFlagged"}})
+                response.raise_for_status()
             if is_read is not None:
                 response = await client.patch(f"/me/messages/{quote(uid, safe='')}", json={"isRead": is_read})
                 response.raise_for_status()
@@ -226,6 +240,8 @@ class GraphBackend:
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         if kind in ("mark_read", "mark_unread"):
             return await self._change(message, is_read=kind == "mark_read")
+        if kind in FLAG_ACTIONS:
+            return await self._change(message, is_flagged=kind == "flag")
         return await self._change(message, folder={"archive": "ARCHIVE", "trash": "TRASH", "spam": "SPAM", "restore": "INBOX"}[kind])
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
@@ -321,12 +337,13 @@ class ImapBackend:
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         folder = {"archive": "ARCHIVE", "trash": "TRASH", "spam": "SPAM", "restore": "INBOX"}.get(kind, message.folder)
         is_read = kind == "mark_read" if kind in ("mark_read", "mark_unread") else None
-        return await self._run(message, folder, is_read)
+        is_flagged = kind == "flag" if kind in FLAG_ACTIONS else None
+        return await self._run(message, folder, is_read, is_flagged)
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return await self._run(message, previous["folder"], previous["is_read"])
 
-    async def _run(self, message: MailMessage, folder: str, is_read: bool | None) -> dict:
+    async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None) -> dict:
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         expected = message.imap_uidvalidity
@@ -336,9 +353,10 @@ class ImapBackend:
         host = credentials["imap_host"]
         await transport.check_mail_host(host)
         password = await service.imap_password(credentials)
-        return await asyncio.to_thread(self._change, host, int(credentials.get("imap_port", 993)), password, message, folder, is_read, expected)
+        return await asyncio.to_thread(self._change, host, int(credentials.get("imap_port", 993)), password, message, folder, is_read, expected, is_flagged)
 
-    def _change(self, host: str, port: int, password: str, message: MailMessage, folder: str, is_read: bool | None, expected: str | None) -> dict:
+    def _change(self, host: str, port: int, password: str, message: MailMessage, folder: str, is_read: bool | None,
+                expected: str | None, is_flagged: bool | None = None) -> dict:
         connection = transport.open_imap(host, port)
         try:
             _ok(connection.login(self.account.email_address, password))
@@ -367,6 +385,8 @@ class ImapBackend:
                 updates["imap_uidvalidity"] = None
             if is_read is not None:
                 _ok(connection.uid("STORE", uid, "+FLAGS" if is_read else "-FLAGS", "(\\Seen)"))
+            if is_flagged is not None:
+                _ok(connection.uid("STORE", uid, "+FLAGS" if is_flagged else "-FLAGS", "(\\Flagged)"))
             stored_uid = message.provider_uid
             if moving:
                 _ok(connection.uid("MOVE" if "MOVE" in capabilities else "COPY", uid, _quoted(target)))

@@ -385,6 +385,20 @@ async def test_mail_proposal_without_subject(store, locale, expected):
     assert proposal_view(outcome.proposal_message).items[0].title == expected
 
 
+@pytest.mark.parametrize('kind, flagged', [('flag', False), ('unflag', True)])
+async def test_flag_proposal_lists_only_mail_it_would_change(store, kind, flagged):
+    from api.mail.agent_tools import execute_tool, TurnContext
+    from api.mail.proposals import proposal_view
+    change = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged)
+    done = MailMessage(account_id=store.account.id, provider_uid='2', subject='Schon so', folder='INBOX', is_flagged=not flagged)
+    store.mail.messages.update({change.id: change, done.id: done})
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [change.id, done.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    proposal = proposal_view(outcome.proposal_message)
+    assert proposal.kind == kind and [item.id for item in proposal.items] == [change.id]
+    assert store.mail.messages[change.id].is_flagged is flagged
+
+
 async def test_model_failure_persists_partial_answer(store, monkeypatch):
     events, _ = await run(store, monkeypatch, [['Anfang', RuntimeError('secret')]])
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'

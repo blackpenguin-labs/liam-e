@@ -50,7 +50,9 @@ Confirmation checks the same names and IDs again. A move adds the target label a
 `INBOX`; Undo reverses only the labels changed by the action. Unavailable accounts are named
 on mixed cards and have no selectable items. App folders and labels use `propose_filing`.
 
-A verified Gmail Studio binding can change read status, archive, move to Trash and restore.
+`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark.
+
+A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored
 write evidence applies to that binding. Folder actions and their inverses check the live source
 before dispatch. Restore uses that source and preserves the observed read flag. Folder Undo plans

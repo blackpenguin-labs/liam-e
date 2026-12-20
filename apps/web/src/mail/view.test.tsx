@@ -220,6 +220,25 @@ test('manual unread waits for pending automatic read and remains unread in both 
   expect(client.getQueriesData<{ pages: { items: { id: string; is_read: boolean }[] }[] }>({ queryKey: ['messages'] }).some(([, data]) => data?.pages.some(page => page.items.some(row => row.id === 'm1' && !row.is_read)))).toBe(true)
 })
 
+test('the more menu marks mail as important and then offers to remove the mark', async () => {
+  const { action, get, client } = setup()
+  let flagged = false
+  get.mockImplementation((async () => ({ data: { ...mail, is_flagged: flagged } })) as never)
+  action.mockImplementation((async (options: { body: { kind: string } }) => {
+    flagged = options.body.kind === 'flag'
+    return { data: { action_id: options.body.kind, message: { ...mail, is_flagged: flagged } }, response: { status: 200 } }
+  }) as never)
+  const more = await screen.findByRole('button', { name: de.mail.more })
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
+  await waitFor(() => expect(action.mock.calls[0]?.[0]?.body).toEqual({ kind: 'flag' }))
+  await waitFor(() => expect(client.getQueryData<{ is_flagged: boolean }>(['message', 'm1'])?.is_flagged).toBe(true))
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Wichtig-Markierung entfernen' }))
+  await waitFor(() => expect(action.mock.calls[1]?.[0]?.body).toEqual({ kind: 'unflag' }))
+  await settle()
+})
+
 test('mobile bars contain the requested actions; desktop has no back button', async () => {
   setup({ mobile: true }); await screen.findByRole('heading', { name: 'Termin' })
   for (const name of ['Zurück zum Posteingang', 'Archivieren', 'Als ungelesen markieren', 'In den Papierkorb', 'Weitere Aktionen', 'Im Chat fragen', 'Antwort entwerfen']) expect(screen.getByRole('button', { name })).toBeTruthy()

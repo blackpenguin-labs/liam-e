@@ -34,12 +34,13 @@ from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
-                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill"]
+                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag"]
 
 MAIL_ACTION_FOLDERS = {
     "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
     "spam": actions.FOLDER_ACTION_SOURCES["spam"], "restore": actions.FOLDER_ACTION_SOURCES["restore"],
     "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
+    "flag": ("INBOX", "ARCHIVE", "TRASH"), "unflag": ("INBOX", "ARCHIVE", "TRASH"),
 }
 
 

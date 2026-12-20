@@ -19,7 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from api.errors import refuse
 from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
 
-ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore"]
+ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
+FLAG_ACTIONS = frozenset({"flag", "unflag"})
 FOLDER_ACTION_SOURCES = {
     "archive": ("INBOX",),
     "trash": ("INBOX", "ARCHIVE"),
@@ -171,6 +172,11 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     backend = action_backends.backend_for(account)
     previous = {key: getattr(message, key) for key in ("folder", "is_read", "provider_uid", "labels_json")}
     changes = {"folder": FOLDER_ACTION_DESTINATIONS[kind]} if kind in FOLDER_ACTION_SOURCES else {"is_read": kind == "mark_read"}
+    if kind in FLAG_ACTIONS:
+        changes = {"is_flagged": kind == "flag"}
+        # Undo reverses the flag alone; a read state synced in the meantime stays.
+        previous["is_flagged"] = message.is_flagged
+        del previous["is_read"]
     if gmail_studio(account) or kind == "trash" or (kind == "restore" and message.folder == "TRASH"):
         try:
             updates = await backend.apply(message, kind)
@@ -196,7 +202,10 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         except Exception as error:
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
-        previous.update(updates.pop("connector_previous", {}))
+        observed = updates.pop("connector_previous", {})
+        if kind in FLAG_ACTIONS:
+            observed.pop("is_read", None)
+        previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
         await message_access.commit_trash_move(message, changes | updates, action=action)
         return action
@@ -279,7 +288,13 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
-        if action.kind in action_capabilities.DESTINATION_ACTIONS:
+        if action.kind in FLAG_ACTIONS:
+            # The inverse is a flag action on the message where it is now; folder and read state stay.
+            previous = {"is_flagged": previous["is_flagged"]}
+            updates = await action_backends.backend_for(account).apply(
+                message, "flag" if previous["is_flagged"] else "unflag")
+            updates.pop("connector_previous", None)
+        elif action.kind in action_capabilities.DESTINATION_ACTIONS:
             inverse = previous.pop("label_inverse")
             updates, _ = await action_backends.LabelBackend(account).change_user_labels(
                 message, add=set(inverse["add"]), remove=set(inverse["remove"]))
@@ -317,5 +332,5 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
                 or action.kind == "trash" or (action.kind == "restore" and previous["folder"] == "TRASH")):
             await message_access.commit_trash_move(message, previous | updates, undo_id=action.id)
         else:
-            await _write_provider_state(message, previous | updates, folder=previous["folder"])
+            await _write_provider_state(message, previous | updates, folder=previous.get("folder", message.folder))
         result.restored.append(action.id)

@@ -25,7 +25,7 @@ class ProviderActionPermissionMissing(ValueError):
     """The bound credential needs reauthentication before another attempt."""
 
 
-GMAIL_STUDIO_ACTIONS = frozenset({"archive", "trash", "restore", "mark_read", "mark_unread"})
+GMAIL_STUDIO_ACTIONS = frozenset({"archive", "trash", "restore", "mark_read", "mark_unread", "flag", "unflag"})
 
 
 def gmail_studio(account: "MailAccount") -> bool:

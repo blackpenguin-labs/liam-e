@@ -257,7 +257,8 @@ async def change_gmail_labels(
     from api.mail.connector_mailbox import MailboxUnavailable, bound_mailbox
 
     allowed = {"archive": {"INBOX"}, "trash": {"INBOX", "TRASH"},
-               "restore": {"INBOX", "TRASH", "UNREAD"}, "mark_read": {"UNREAD"}, "mark_unread": {"UNREAD"}}
+               "restore": {"INBOX", "TRASH", "UNREAD"}, "mark_read": {"UNREAD"}, "mark_unread": {"UNREAD"},
+               "flag": {"STARRED"}, "unflag": {"STARRED"}}
     if (action not in allowed or not set(added + removed) <= allowed[action]
             or message.account_id != account.id or message.unverified_connector
             or not message.thread_id or not message.provider_uid):
