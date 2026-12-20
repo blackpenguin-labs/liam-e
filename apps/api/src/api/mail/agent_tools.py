@@ -63,7 +63,7 @@ TOOLS = TOOL_REGISTRY.base_schemas()
 # The server cannot tell whether a step's text matches its tool. As a backstop for the prompt rule it drops
 # steps that ask for what no tool of the app does: payments, calls and websites (#342).
 _OFF_APP_STEP = re.compile(r'\b(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)\b'
-                           r'|\b(open|öffne|öffnen)\b.*\blink|\blink\b.*\b(öffnen|aufrufen|anklicken)\b|\bclick\b|\bklicke?n?\b', re.IGNORECASE)
+                           r'|\b(open|follow|öffne|öffnen|folge|folgen)\b.*\blink|\blink\b.*\b(öffnen|aufrufen|anklicken|folgen)\b|\bclick\b|\bklicke?n?\b', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'search_messages', 'get_message', 'get_insights',

@@ -350,7 +350,7 @@ function HistoryReference({ id, accounts, draft, version, contextId }: { id: str
 const isQuestion = (text: string) => /[?？]\s*["'»«„“”‚‘’)\]]*\s*$/.test(text) // i18n-exempt
 // Mirrors the server backstop for steps no tool can carry out (payments, calls, websites, opening links),
 // so chips saved before it are hidden too.
-const OFF_APP_STEP = /(?<!\p{L})(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)(?!\p{L})|(?<!\p{L})(open|öffne|öffnen)(?!\p{L}).*(?<!\p{L})link(?!\p{L})|(?<!\p{L})link(?!\p{L}).*(?<!\p{L})(öffnen|aufrufen|anklicken)(?!\p{L})|(?<!\p{L})click(?!\p{L})|(?<!\p{L})klicke?n?(?!\p{L})/iu // i18n-exempt
+const OFF_APP_STEP = /(?<!\p{L})(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)(?!\p{L})|(?<!\p{L})(open|follow|öffne|öffnen|folge|folgen)(?!\p{L}).*(?<!\p{L})link(?!\p{L})|(?<!\p{L})link(?!\p{L}).*(?<!\p{L})(öffnen|aufrufen|anklicken|folgen)(?!\p{L})|(?<!\p{L})click(?!\p{L})|(?<!\p{L})klicke?n?(?!\p{L})/iu // i18n-exempt
 export function Suggestions({ items, onSend }: { items: string[]; onSend: (text: string) => void }) {
   const steps = items.filter(text => !isQuestion(text) && !OFF_APP_STEP.test(text)).slice(0, 3)
   if (!steps.length) return null
@@ -383,7 +383,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   // a new conversation gets the app default instead.
   const canPickModel = models.some(item => (item.availability ?? 'available') === 'available')
   const skills = useQuery(skillsQuery())
-  const { state, send, retry, retryWithoutPreferences, audioDraftLocked, selectedSkills, turnSkills } = useChatSession()
+  const { state, send, retry, retryWithoutPreferences, audioDraftLocked, selectedSkills } = useChatSession()
   const tts = useAudioCapabilities()?.tts
   const { scope, ready } = useConversationScope(conversationId)
   const sources = useQuery(chatCalendarSourcesQuery())
@@ -436,7 +436,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const userIndex = state.userMessageId ? messages.findIndex(message => message.id === state.userMessageId) : -1
   const savedPartial = (state.phase === 'stopped' || state.phase === 'error') && userIndex >= 0 && messages.slice(userIndex + 1).some(message => message.role === 'assistant')
   const busy = state.phase === 'working' || state.phase === 'streaming'
-  // A saved chip belongs to the turn that offered it, so it runs with that turn's skill (or none).
+  // A chip belongs to the turn that offered it, so it runs with that turn's skill (or none).
   const sendFollowUp = (text: string, contextMessageId?: string, turnSkill?: { id: string; revision_id: string } | null) => {
     if (audioDraftLocked || !ready) return
     const skill = turnSkill === undefined ? selectedSkills[conversationId]?.skill : turnSkill
@@ -445,20 +445,18 @@ export function Conversation({ conversationId }: { conversationId: string }) {
       ...(skill ? { skill_id: skill.id, skill_revision_id: skill.revision_id } : {}),
     })
   }
-  // A chip runs with the owner's selected skill; without one, with the one-turn skill its turn ran
-  // with, or (for a reloaded conversation the owner has not touched) the skill saved with the answer.
-  // Ending a skill means none. While the skill is unknown, disabled or deleted, the chips stay hidden
-  // rather than start a turn the API refuses.
+  // A chip runs with exactly the skill revision of the turn that offered it, never with another
+  // selection. It stays hidden while that revision is not the skill's active one, or while the owner
+  // has chosen a different skill for this conversation.
   const selection = selectedSkills[conversationId]
-  const chipSkill = (saved?: { id: string } | null): { id: string; revision_id: string } | null | undefined | 'unavailable' => {
-    const ref = selection ? selection.skill : turnSkills[conversationId] ?? (selection === null ? null : saved ?? null)
+  const chipSkill = (ref?: { id: string; revision_id: string } | null): { id: string; revision_id: string } | null | 'unavailable' => {
     if (!ref) return null
-    if (selection?.skill === ref) return undefined  // the selected skill is sent as usual
     const current = skills.data?.find(item => item.id === ref.id && item.status === 'active')
-    return current ? { id: current.id, revision_id: current.revision_id } : 'unavailable'
+    if (!current || current.revision_id !== ref.revision_id || (selection && selection.skill.id !== ref.id)) return 'unavailable'
+    return { id: ref.id, revision_id: ref.revision_id }
   }
   const savedChipSkill = chipSkill(lastAssistant?.extras.skill)
-  const liveChipSkill = chipSkill(null)
+  const liveChipSkill = chipSkill(state.request?.skill_id && state.request.skill_revision_id ? { id: state.request.skill_id, revision_id: state.request.skill_revision_id } : null)
   const draft: Draft = { onDraft: id => sendFollowUp(texts.mail.draftPrompt, id), disabled: oldGrant || !ready || busy || audioDraftLocked }
   const modelLabel = (id?: string) => id ? models.find(model => model.id === id)?.label ?? id : undefined
   const skillLabel = (skill?: { id: string; slug: string; version: number } | null) => {

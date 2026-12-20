@@ -229,8 +229,12 @@ test('a saved suggestion runs with the skill of the turn that offered it', async
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(screen.queryByRole('button', { name: 'Skill speichern' })).toBeNull()
   act(() => { client.setQueryData(skillsQuery().queryKey, live('active') as never) })
+  // A newer revision is not the one that offered the chip.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: 'Skill speichern' })).toBeNull()
+  act(() => { client.setQueryData(skillsQuery().queryKey, live('active').map(item => ({ ...item, revision_id: 'rev-1' })) as never) })
   fireEvent.click(await screen.findByRole('button', { name: 'Skill speichern' }))
-  expect(requestBody).toMatchObject({ skill_id: 'skill-creator', skill_revision_id: 'rev-2' })
+  expect(requestBody).toMatchObject({ skill_id: 'skill-creator', skill_revision_id: 'rev-1' })
 })
 
 test('reload restores the saved account for the composer', async () => {
@@ -1200,7 +1204,7 @@ test('saved question chips are hidden, steps stay clickable', () => {
   expect([...container.querySelectorAll('.le-chip')].map(chip => chip.textContent)).toEqual(['Antwort entwerfen', 'Mails zeigen'])
   fireEvent.click(screen.getByRole('button', { name: 'Mails zeigen' }))
   expect(sent).toEqual(['Mails zeigen'])
-  rerender(<Suggestions items={['Rechnung bezahlen', 'Open the link', 'Link öffnen', 'Pay the invoice', 'Mails zeigen']} onSend={() => {}} />)
+  rerender(<Suggestions items={['Rechnung bezahlen', 'Open the link', 'Follow the link', 'Link öffnen', 'Pay the invoice', 'Mails zeigen']} onSend={() => {}} />)
   expect([...container.querySelectorAll('.le-chip')].map(chip => chip.textContent)).toEqual(['Mails zeigen'])
   rerender(<Suggestions items={['Nur eine Frage?']} onSend={() => {}} />)
   expect(container.querySelector('.le-chat-suggestions')).toBeNull()

@@ -236,7 +236,7 @@ async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
              {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Rechnung bezahlen', 'tool': 'search_messages'},
-             {'text': 'Call the sender', 'tool': 'create_draft'}, {'text': 'Open the link', 'tool': 'search_messages'},
+             {'text': 'Call the sender', 'tool': 'create_draft'}, {'text': 'Open the link', 'tool': 'search_messages'}, {'text': 'Follow the link', 'tool': 'search_messages'},
              {'text': 'Link öffnen', 'tool': 'get_message'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
     events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
@@ -304,6 +304,8 @@ async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkey
     array = [chunk('suggest_followups', [{'text': 'Mail lesen', 'tool': 'get_message'}]), chunk('list_accounts', {}, 'call2', 1)]
     events, fake = await run(store, monkeypatch, [array, ['Fertig']])
     assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    events, _ = await run(store, monkeypatch, [[chunk('list_accounts', [])], ['Fertig']])
+    assert [(e.event, e.code) for e in events if e.event == 'error'] == [('error', 'model_unavailable')]
 
 
 def test_chat_tools_explain_results_and_follow_ups():
