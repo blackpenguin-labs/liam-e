@@ -474,7 +474,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             try:
                 insight = await insights.get_or_compute(id, locale=ctx.browser_locale, context_id=ctx.context_id)
-                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':json.loads(insight.followups_json)})
+                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':insights.stored_followups(insight.followups_json)})
             except insights.InsightContextRevoked:
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:

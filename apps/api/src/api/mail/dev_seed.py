@@ -226,7 +226,7 @@ async def seed(now: datetime | None = None) -> SeedResult:
         points=["Du sollst für 2025 184,20 € nachzahlen; der Betrag wird am 15.12. abgebucht.",
                 "Grund sind vor allem die Heizkosten, sie sind um 18 % gestiegen.",
                 "Einwände nimmt die Hausverwaltung bis Fr., 20.11. an."],
-        followups=["Einwand entwerfen", "Mit der Abrechnung 2024 vergleichen"])
+        followups=["create_task", "sender_mails"])
     started = (local_now - timedelta(minutes=1)).astimezone(UTC)
     jobs = [MailJob(id=seed_id("job", "familie"), kind="sync", status="running",
                     payload_json=json.dumps({"account_id": by_key["familie"].id}),

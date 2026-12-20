@@ -731,7 +731,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 
 - Every open mail starts with the assistant's **„Kurz gefasst“** box (`surface-soft`, mark
   `le-ai-mark`): at most three points, a deadline as a `warm-soft` badge with `clock`. Below it,
-  up to two follow-up suggestions as chips.
+  up to two follow-up suggestions as chips. They come from a fixed list the mail view can carry out
+  („Aufgabe anlegen“, „Termin eintragen“, „Newsletter abbestellen“ only with an unsubscribe route,
+  „Mails vom Absender“), never free text from the model.
 - There is no direct „Antworten“. The primary action is „Antwort entwerfen“: the draft is created
   in chat and sent only after confirmation (§9.2). Beside it is „Im Chat fragen“, opening chat with
   this mail as context.

@@ -579,7 +579,7 @@ test('other load errors can retry or return to the filtered inbox', async () => 
 })
 
 
-const insightData: InsightOut = { points: ['Erster Punkt', '**fett**', 'Dritter Punkt', 'Vierter Punkt'], deadline: '2026-11-20', followups: ['Was ist wichtig?', 'Termin prüfen', 'Dritter Vorschlag'], needs_reply: false, model: 'm', created_at: '' }
+const insightData: InsightOut = { points: ['Erster Punkt', '**fett**', 'Dritter Punkt', 'Vierter Punkt'], deadline: '2026-11-20', followups: ['sender_mails', 'add_to_calendar', 'create_task'], needs_reply: false, model: 'm', created_at: '' }
 
 test('insight shows loading then up to three literal points and a deadline', async () => {
   let finish!: (value: { data: InsightOut }) => void
@@ -594,7 +594,8 @@ test('insight shows loading then up to three literal points and a deadline', asy
   expect(section.querySelector('strong')).toBeNull()
   expect(within(section).getByText('Frist Fr., 20.11.')).toBeTruthy()
   expect(within(section).queryByText('Vierter Punkt')).toBeNull()
-  expect(within(section).queryByText('Dritter Vorschlag')).toBeNull()
+  expect(within(section).getByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+  expect(within(section).queryByText('Aufgabe anlegen')).toBeNull()
   expect(view.container.querySelector('.le-mail-header')?.nextElementSibling?.classList.contains('le-mail-filing')).toBe(true)
   expect(view.container.querySelector('.le-mail-filing')?.nextElementSibling).toBe(section)
   expect(section.nextElementSibling?.classList.contains('le-mail-text')).toBe(true)
@@ -620,12 +621,30 @@ test('blocked model access says that reopening will not help, without retry', as
   expect(getInsight.mock.calls.length).toBe(1)
 })
 
-test('insight followup sends context and disables chips while working', async () => {
+test('insight followup sends its fixed prompt with context and disables chips while working', async () => {
   const { request } = setup({ insight: async () => ({ data: insightData }) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Was ist wichtig?' }))
-  await waitFor(() => expect(request()).toMatchObject({ text: 'Was ist wichtig?', context_message_id: 'm1' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Mails vom Absender' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.senderMailsPrompt, context_message_id: 'm1' }))
   expect(request()?.account_id).toBe('a')
-  expect((screen.getByRole('button', { name: 'Termin prüfen' }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: 'Termin eintragen' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('the task followup starts the task-enabled turn for the mail account', async () => {
+  const { request } = setup({ insight: async () => ({ data: { ...insightData, followups: ['create_task'] } }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Aufgabe anlegen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.taskChat.prompt, context_message_id: 'm1', task_source: 'account', task_source_account_id: 'a' }))
+})
+
+test('stale free-text followups and an unsubscribe without a route show no chip', async () => {
+  const original = mail.can_unsubscribe
+  mail.can_unsubscribe = false
+  try {
+    setup({ insight: async () => ({ data: { ...insightData, points: ['Punkt'], followups: ['Rechnung bezahlen', 'unsubscribe'] as never } }) })
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    await within(section).findByText('Punkt')
+    expect(section.querySelector('.le-suggestions')).toBeNull()
+    expect(within(section).queryByText('Rechnung bezahlen')).toBeNull()
+  } finally { mail.can_unsubscribe = original }
 })
 
 test('empty insight renders no box', async () => {
@@ -638,8 +657,8 @@ test('empty insight renders no box', async () => {
 
 test('insight followup opens the conversation when the turn starts', async () => {
   const { router, request } = setup({ stream: true, insight: async () => ({ data: insightData }) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Was ist wichtig?' }))
-  await waitFor(() => expect(request()).toMatchObject({ text: 'Was ist wichtig?', context_message_id: 'm1' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Termin eintragen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.calendarPrompt, context_message_id: 'm1' }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/chat/c1'))
 })
 

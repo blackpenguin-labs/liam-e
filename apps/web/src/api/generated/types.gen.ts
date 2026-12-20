@@ -2226,8 +2226,10 @@ export type InsightOut = {
     deadline: string | null;
     /**
      * Followups
+     *
+     * Follow-up action keys from a fixed catalogue; free text is never returned.
      */
-    followups: Array<string>;
+    followups: Array<'create_task' | 'add_to_calendar' | 'unsubscribe' | 'sender_mails'>;
     /**
      * Model
      */
