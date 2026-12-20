@@ -112,7 +112,8 @@
 @media (max-width: 1023px) { .le-accounts-layout { display: block; } .le-accounts-connect { max-width: none; margin-top: var(--space-6); } }
 /* On phones only a visible button („Erneut anmelden“) moves the actions below the content; „Weitere Aktionen“ alone stays beside it. */
 @media (max-width: 639px) { .le-account:has(.le-account-actions .le-btn) { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions:has(.le-btn) { grid-column: 2; flex-direction: row; } }
-@media (pointer: coarse) { .le-accounts-refresh, .le-account-actions .le-btn, .le-account-rename .le-btn, .le-dialog-actions .le-btn, .le-connect-option, .le-connect-actions .le-btn { min-height: var(--control-height-lg); } .le-notice .le-link { display: inline-flex; align-items: center; min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
+@media (pointer: coarse) { .le-accounts-refresh, .le-account-actions .le-btn, .le-account-rename .le-btn, .le-dialog-actions .le-btn, .le-connect-option, .le-connect-actions .le-btn { min-height: var(--control-height-lg); } .le-notice .le-link { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-height-lg); min-height: var(--control-height-lg); margin-block: calc((1lh - var(--control-height-lg)) / 2); } }
+/* The negative block margin keeps that 44 px hit area out of the layout: the link takes one text line, so its label stays on the notice text's line (DESIGN.md §7.2). */
 .le-connect-options, .le-imap-form, .le-connect-detail { display: flex; flex-direction: column; gap: var(--space-3); }
 .le-connect-options { margin-top: var(--space-4); }
 .le-connect-option { width: 100%; height: auto; border-radius: var(--radius-md); justify-content: flex-start; text-align: left; padding: var(--space-3); }
@@ -263,7 +264,7 @@
 /* The app-wide identity pause (#229): one calm overlay notice above the page, never over the inbox toast. */
 .le-identity-pause { position: fixed; z-index: 20; top: var(--space-3); left: 50%; transform: translateX(-50%); width: max-content; max-width: min(36rem, calc(100vw - 2 * var(--space-4))); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast--inline { position: static; flex: 0 0 auto; margin: 0 var(--space-3) var(--space-2); }
-@media (pointer: coarse) { .le-inbox-filters .le-chip, .le-inbox-control, .le-inbox-toast .le-link { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } .le-inbox-toast .le-link { display: inline-flex; align-items: center; justify-content: center; } }
+@media (pointer: coarse) { .le-inbox-filters .le-chip, .le-inbox-control { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
 .le-mailrow--placeholder { min-height: var(--space-7); align-items: center; }
 .le-mailrow--placeholder span { display: block; height: var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); }
 .le-mailrow--placeholder span:first-child { width: var(--space-7); height: var(--space-7); }
