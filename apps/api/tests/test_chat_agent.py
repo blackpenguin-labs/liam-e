@@ -1510,10 +1510,15 @@ def test_action_words_need_a_tool_that_performs_them():
 async def test_follow_up_steps_respect_action_kinds_and_scope(store):
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
-    tools_for_context(ctx, available_actions=set())
+    tools_for_context(ctx, available_actions={'archive', 'trash', 'mark_read'})
     steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},
              {'text': 'Termine von morgen zeigen', 'tool': 'get_message'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'get_message'}]
     assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Archivieren']
+    paused = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(paused, available_actions=set())  # provider writes paused
+    steps = [{'text': 'Archivieren', 'tool': 'propose_action'}, {'text': 'In den Papierkorb', 'tool': 'propose_action'},
+             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, paused)).suggestions == ['Newsletter abbestellen']
     calendar = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
     tools_for_context(calendar)
     steps = [{'text': 'Show meeting schedule', 'tool': 'search_calendar'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'search_calendar'}]

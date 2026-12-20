@@ -95,7 +95,8 @@ def test_archived_newsletter_offers_no_unsubscribe(client, access):
 
 @pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none"), SimpleNamespace(method="mailto", link="mailto:"),
     SimpleNamespace(method="link", link="https:///u"), SimpleNamespace(method="one_click", link=None),
-    SimpleNamespace(method="link", link="https://[::1/u"), SimpleNamespace(method="one_click", link="https://example.test:abc/u")])
+    SimpleNamespace(method="link", link="https://[::1/u"), SimpleNamespace(method="one_click", link="https://example.test:abc/u"),
+    SimpleNamespace(method="one_click", link="https://user@example.test/u"), SimpleNamespace(method="one_click", link="http://example.test/u")])
 def test_unsubscribe_follows_the_sender_the_chat_resolves(client, access, sender):
     # The opened mail has a header, but the chat resolves the sender from its newest inbox mail.
     access.get.return_value = message(folder="INBOX", sender_address="news@example.test", list_unsubscribe="<https://example.test/u>")

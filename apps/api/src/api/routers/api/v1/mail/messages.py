@@ -224,6 +224,9 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
             if not parts.hostname:
                 return False
             parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+            # The one-click request goes only to HTTPS without credentials in the URL (netguard).
+            if sender.method == "one_click" and (parts.scheme != "https" or parts.username is not None or parts.password is not None):
+                return False
         except ValueError:
             return False
     # A mailto route the app cannot parse would only fail at confirmation.

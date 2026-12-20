@@ -84,6 +84,9 @@ _ACTION_STEPS = (
 _WRITE_STEP = re.compile(r'eintrag|anleg|erstell|hinzufüg|verschieb|ändern|absag|streich|lösch|\badd\b|create|reschedule|cancel|delete|\bput\b|\bset up\b', re.IGNORECASE)
 # Words that ask propose_action for a particular kind, which the account in scope may not support.
 _ACTION_KIND_WORDS = (
+    (re.compile(r'archiv', re.IGNORECASE), 'archive'),
+    (re.compile(r'papierkorb|lösch|\btrash|delete', re.IGNORECASE), 'trash'),
+    (re.compile(r'(?<!un)gelesen|mark(ed)? as read|\bmark read', re.IGNORECASE), 'mark_read'),
     (re.compile(r'\bspam', re.IGNORECASE), 'spam'),
     (re.compile(r'verschieb|\bmove\b', re.IGNORECASE), 'move'),
     (re.compile(r'\blabel', re.IGNORECASE), 'label'),
@@ -112,6 +115,9 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
     kind the account supports, and calendars or tasks to read for a briefing step."""
     if tool == 'propose_action' and ctx.step_action_kinds is not None:
         if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
+            return False
+        # With provider writes paused or unsupported only unsubscribing is left to propose.
+        if not ctx.step_action_kinds - {'unsubscribe'} and not re.search(r'abbestell|abmeld|unsubscribe', text, re.IGNORECASE):
             return False
     if _CALENDAR_WORDS.search(text) and not ctx.calendar_source_ids:
         return False
@@ -151,12 +157,16 @@ def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str
     return [name for name in names if name not in unusable and ((tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui')]
 
 
-def _bind_steps(ctx: TurnContext, tools: list[dict]) -> list[dict]:
+def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str] | None = None) -> list[dict]:
     """Limit follow-up steps to this turn's tools, in the schema the model sees and in the handler."""
     allowed = _step_tools(tools, ctx)
     ctx.step_tools = frozenset(allowed)
     action = next((schema for schema in tools if schema['function']['name'] == 'propose_action'), None)
-    ctx.step_action_kinds = frozenset(action['function']['parameters']['properties']['kind']['enum']) if action else None
+    kinds = frozenset(action['function']['parameters']['properties']['kind']['enum']) if action else None
+    if kinds is not None and available_actions is not None:
+        # The tool keeps archive, trash and mark_read for every account; a step needs one that can do them.
+        kinds = frozenset(kind for kind in kinds if kind in available_actions or kind == 'unsubscribe')
+    ctx.step_action_kinds = kinds
     bound = []
     for schema in tools:
         if schema['function']['name'] == 'suggest_followups':
@@ -186,7 +196,7 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
             if 'label' not in available_actions:
                 del properties['add_labels'], properties['remove_labels']
         tools.append(schema)
-    return _bind_steps(ctx, tools)
+    return _bind_steps(ctx, tools, available_actions)
 
 
 async def tool_status(name, arguments, ctx):
