@@ -651,17 +651,30 @@ async function run() {
     pass("5 Portrait, compact, keyboard-open & landscape viewports + menu bounds");
 
     // 5b. Notice links with a coarse pointer (#373): the 44 px hit area must not move the drawn
-    // label. Archive the synthetic mail, then measure the toast's "Rückgängig" against its text,
-    // in the light and the dark theme.
+    // label, must take taps over its whole height, and the "Letzte Aktionen" menu must not cover
+    // it. Archive the synthetic mail, then measure the toast's "Rückgängig" against its text, in the
+    // light and the dark theme; then mark it read and archive it, and open the menu of both actions.
     await page.setViewportSize({ width: 390, height: 844 });
+    const settle = () => page.evaluate(() => Promise.all(document.getAnimations().map(animation => animation.finished)));
+    const rowAction = async name => {
+      await page.getByRole("button", { name: /^Weitere Aktionen zu / }).first().click();
+      await page.getByRole("menuitem", { name }).click();
+    };
+    // Whether every point down the middle of the target, edge to edge, hits the target itself.
+    const takesTaps = selector => page.evaluate(selector => {
+      const target = document.querySelector(selector);
+      const hit = target.getBoundingClientRect();
+      const x = hit.left + hit.width / 2;
+      const points = [hit.top + 0.5, hit.top + hit.height / 2, hit.bottom - 0.5];
+      return points.every(y => target.contains(document.elementFromPoint(x, y)));
+    }, selector);
     for (const theme of ["light", "dark"]) {
       await page.goto(`${origin}/mail`, { waitUntil: "networkidle" });
       await page.evaluate(value => localStorage.setItem("liam-e-theme", value), theme);
       await page.reload({ waitUntil: "networkidle" });
-      await page.getByRole("button", { name: /^Weitere Aktionen zu / }).first().click();
-      await page.getByRole("menuitem", { name: "Archivieren" }).click();
-      const undo = page.locator(".le-inbox-toast .le-notice .le-link").first();
-      await undo.waitFor();
+      await rowAction("Archivieren");
+      await page.locator(".le-inbox-toast .le-notice .le-link").first().waitFor();
+      await settle();
       const toast = await page.evaluate(() => {
         const link = document.querySelector(".le-inbox-toast .le-notice .le-link");
         const text = document.querySelector(".le-inbox-toast .le-notice .le-inbox-toast-text");
@@ -688,12 +701,30 @@ async function run() {
       }
       assert.equal(toast.coarse, true, `coarse pointer (${theme})`);
       assert.ok(toast.offset <= 2, `undo label ${toast.offset.toFixed(1)} px off the toast text (${theme})`);
-      assert.ok(toast.hit[0] >= 43.5 && toast.hit[1] >= 43.5, `undo hit area ${toast.hit.join(" x ")} (${theme})`);
+      assert.ok(toast.hit[0] >= 44 - 0.01 && toast.hit[1] >= 44 - 0.01, `undo hit area ${toast.hit.join(" x ")} (${theme})`);
+      assert.equal(await takesTaps(".le-inbox-toast .le-notice .le-link"), true, `undo takes taps over its full height (${theme})`);
       assert.equal(toast.oneLine, true, `toast keeps one text line (${theme})`);
       assert.equal(toast.inside, true, `toast inside the viewport (${theme})`);
+
+      // Two actions: the toast offers "Letzte Aktionen (2)", whose menu opens above it.
+      await page.reload({ waitUntil: "networkidle" });
+      await rowAction("Als gelesen markieren");
+      await page.locator(".le-inbox-toast .le-notice .le-link").first().waitFor();
+      await rowAction("Archivieren");
+      const recent = page.getByRole("button", { name: "Letzte Aktionen (2)" });
+      await recent.click();
+      await page.getByRole("menu").waitFor();
+      await settle();
+      const overlap = await page.evaluate(() => {
+        const trigger = [...document.querySelectorAll(".le-inbox-toast .le-link")].find(link => link.getAttribute("aria-haspopup") === "menu").getBoundingClientRect();
+        const menu = document.querySelector('[role="menu"]').getBoundingClientRect();
+        return Math.max(0, Math.min(trigger.bottom, menu.bottom) - Math.max(trigger.top, menu.top));
+      });
+      assert.equal(overlap, 0, `the recent-actions menu covers ${overlap.toFixed(1)} px of its trigger (${theme})`);
+      await page.keyboard.press("Escape");
     }
     await page.evaluate(() => localStorage.removeItem("liam-e-theme"));
-    pass("5b Notice links: label on the text line, 44 px hit area, light and dark");
+    pass("5b Notice links: label on the text line, 44 px hit area taking taps, menu clear of it, light and dark");
 
     // 6. Update v1 -> v2 across multiple open tabs (SW skipWaiting + no reload during typing/requests + stale chunk recovery)
     await page.setViewportSize({ width: 390, height: 844 });
