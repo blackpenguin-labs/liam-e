@@ -137,12 +137,14 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
     # matched by the provider's stable attachment ID (names can repeat), so exactly the
     # selected files remain on the draft.
     existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
+    # A file the listing names without an ID can be neither matched nor removed: fail rather
+    # than leave a possibly deselected file on the draft.
+    if not all(item.get("id") for item in existing):
+        raise attachments_module.AttachmentUnavailableError()
     wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
     kept: set[str] = set()
     for item in existing:
-        item_id = item.get("id")
-        if not item_id:
-            continue
+        item_id = item["id"]
         if str(item_id) in wanted_ids:
             kept.add(str(item_id))
         else:

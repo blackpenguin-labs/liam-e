@@ -47,6 +47,23 @@ class DraftUnconfirmedError(RuntimeError):
     """The provider may hold the draft: the write got no answer, or a partial draft stayed behind."""
 
 
+def authentication_failed(error: Exception) -> bool:
+    """Whether a provider answer confirms that the account's sign-in no longer works.
+
+    HTTP 401 refuses the access token itself; ``invalid_grant`` is the token endpoint rejecting
+    the refresh. A retry cannot help with either, signing in again does.
+    """
+    if not isinstance(error, httpx.HTTPStatusError):
+        return False
+    if error.response.status_code == 401:
+        return True
+    try:
+        answer = error.response.json()
+    except (ValueError, httpx.StreamError):
+        return False
+    return isinstance(answer, dict) and answer.get("error") == "invalid_grant"
+
+
 def provider_stores_drafts(account: MailAccount) -> bool:
     """Whether this kind of account has a draft path here at all; says nothing about its folders.
 

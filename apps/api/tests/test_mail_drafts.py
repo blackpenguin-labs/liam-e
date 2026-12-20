@@ -17,7 +17,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 from sqlalchemy.exc import IntegrityError
 
-from api.mail import attachments, connectors, drafts, proposals, send, service, transport
+from api.mail import attachments, connectors, drafts, proposals, providers, send, service, transport
 from api.mail.seed_ids import seed_id
 
 pytestmark = pytest.mark.anyio
@@ -59,6 +59,11 @@ def http_fake(monkeypatch, handle):
 
 def never_sent(requests) -> bool:
     return not any(request.url.path.endswith(("/send", "/sendMail")) for request in requests)
+
+
+def refusal(status, answer=None):
+    """A provider answer that definitely refused the request."""
+    return httpx.HTTPStatusError(str(status), request=httpx.Request("POST", "https://provider.example.org"), response=httpx.Response(status, json=answer or {}))
 
 
 def gmail_message(request):
@@ -205,6 +210,29 @@ async def test_graph_forward_draft_keeps_selected_and_drops_deselected_files(mon
     assert never_sent(requests)
 
 
+@pytest.mark.parametrize("listing", [
+    [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, {"name": "Foto.png"}],
+    [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, {"id": "", "name": "Foto.png"}],
+    [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, "Foto.png"],
+])
+async def test_graph_forward_draft_with_an_incomplete_attachment_listing_is_removed(monkeypatch, listing):
+    def handle(request):
+        if request.url.path.endswith("/createForward"):
+            return httpx.Response(201, json={"id": "draft-id"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": listing})
+        return httpx.Response(204)
+    requests = http_fake(monkeypatch, handle)
+    # "Foto.png" was deselected, but the listing gives nothing to remove it by.
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await drafts.save_draft(MailAccount(**MICROSOFT), to=["toni@example.org"], subject="Hallo", body="Text", forward_of=original(),
+                                credentials={}, attachments=[resolved(attachment_id="at-1")])
+    # Nothing is reconciled against the partial listing, and the unfinished draft is removed.
+    assert [(request.method, request.url.path) for request in requests][-2:] == [
+        ("GET", "/me/messages/draft-id/attachments"), ("DELETE", "/me/messages/draft-id")]
+    assert never_sent(requests)
+
+
 async def test_graph_removes_a_half_filled_draft_so_a_failed_save_leaves_none(monkeypatch):
     def handle(request):
         if request.url.path.endswith("/createReply"):
@@ -300,7 +328,8 @@ class FakeDraftIMAP:
         return "BYE", []
 
 
-LISTING = [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Sent) "/" "Gesendet"', b'(\\HasNoChildren \\Drafts) "/" "Entw&APw-rfe"']
+# The drafts folder's name matches no fallback name: only its special-use flag identifies it.
+LISTING = [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Sent) "/" "Gesendet"', b'(\\HasNoChildren \\Drafts) "/" "Konzepte"']
 
 
 def imap_patches(monkeypatch, connection):
@@ -323,7 +352,7 @@ async def test_imap_appends_one_draft_to_the_special_use_folder(monkeypatch):
     assert result == {"status": "saved", "via": "imap"}
     assert connection.commands == ["login", "list", "append", "logout"]
     [(mailbox, flags, date_time, raw)] = connection.appended
-    assert mailbox == '"Entw&APw-rfe"' and flags == "(\\Draft \\Seen)" and date_time
+    assert mailbox == '"Konzepte"' and flags == "(\\Draft \\Seen)" and date_time
     message = message_from_bytes(raw)
     assert message["In-Reply-To"] == "<original@example.org>"
     assert message["References"] == "<older@example.org> <original@example.org>"
@@ -536,7 +565,7 @@ async def test_provider_error_leaves_the_card_open_and_unchanged(store, fake_sto
     fake_store.rows[card.id].proposal_json = send_card(store, mode="new", quote="", reply_to_message_id=None, attachments=[proposals.DraftAttachment(
         id=f"upload-{upload.id}", name="Notiz.txt", size=5, content_type="text/plain", source="uploaded", upload_id=upload.id)]).model_dump_json(context={"storage": True})
     stored = fake_store.rows[card.id].proposal_json
-    provider.saved.side_effect = httpx.HTTPStatusError("500", request=httpx.Request("POST", "https://provider.example.org"), response=httpx.Response(500))
+    provider.saved.side_effect = refusal(403)
     with pytest.raises(proposals.DraftSaveError) as failure:
         await proposals.save_draft(card.id, body="Anders", attachment_ids=[f"upload-{upload.id}"])
     assert failure.value.code == "draft_save_failed"
@@ -559,6 +588,10 @@ async def test_provider_error_leaves_the_card_open_and_unchanged(store, fake_sto
     (attachments.AttachmentUnavailableError(), "attachment_unavailable"),
     (send.SeedAccountError(), "draft_save_failed"),
     (RuntimeError("IMAP command failed"), "draft_save_failed"),
+    (refusal(401, {"error": {"code": 401}}), "draft_credentials_invalid"),
+    (refusal(400, {"error": "invalid_grant"}), "draft_credentials_invalid"),
+    (refusal(403, {"error": {"code": 403}}), "draft_save_failed"),
+    (refusal(400, {"error": {"code": "invalidRequest"}}), "draft_save_failed"),
 ])
 async def test_certain_failures_keep_the_card_open_with_their_code(store, fake_store, provider, error, code):
     card = await proposals.create_proposal("chat", send_card(store))
@@ -567,6 +600,35 @@ async def test_certain_failures_keep_the_card_open_with_their_code(store, fake_s
         await proposals.save_draft(card.id)
     assert failure.value.code == code and fake_store.rows[card.id].proposal_status == "pending"
     provider.sent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("via", ["gmail", "graph"])
+async def test_a_token_the_provider_refuses_asks_for_a_new_sign_in(store, fake_store, monkeypatch, via):
+    """The whole path with a fake provider answering 401: a retry would fail the same way."""
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    if via == "graph":
+        store.provider = "microsoft"
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(401, json={"error": {"code": 401}}))
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "draft_credentials_invalid" and fake_store.rows[card.id].proposal_status == "pending"
+    assert len(requests) == 1 and never_sent(requests)
+
+
+async def test_a_rejected_token_refresh_asks_for_a_new_sign_in(store, fake_store, monkeypatch):
+    """The stored token expired and the token endpoint rejects the refresh: no provider is reached."""
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"access_token": "old", "refresh_token": "revoked", "expires_at": 0}))
+    refresh = AsyncMock(side_effect=refusal(400, {"error": "invalid_grant"}))
+    monkeypatch.setattr(providers, "refresh_access_token", refresh)
+    client = Mock()
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "draft_credentials_invalid" and fake_store.rows[card.id].proposal_status == "pending"
+    refresh.assert_awaited_once()
+    client.assert_not_called()
 
 
 async def test_a_save_without_a_drafts_folder_reopens_the_card_without_the_choice(store, fake_store, provider):

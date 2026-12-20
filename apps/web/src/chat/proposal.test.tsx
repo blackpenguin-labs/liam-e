@@ -896,6 +896,43 @@ test('the send card saves the edited draft with the selected attachments and nev
   expect(confirm).not.toHaveBeenCalled()
 })
 
+test('the draft text and the attachment selection are locked while the save runs', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const saved = { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } }
+  let answer!: (value: unknown) => void
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((() => new Promise(resolve => { answer = resolve })) as never)
+  setup(initial)
+  const editor = await screen.findByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement
+  const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+  expect(editor.disabled).toBe(false)
+  expect(checkboxes.map(box => box.disabled)).toEqual([false, false])
+  fireEvent.change(editor, { target: { value: 'Hallo Anna' } })
+  fireEvent.click(checkboxes[1]!)
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+  // Nothing can change while the request is out, so the stored draft is what the card shows.
+  expect(editor.disabled).toBe(true)
+  expect(checkboxes.map(box => box.disabled)).toEqual([true, true])
+  expect(editor.value).toBe('Hallo Anna')
+  expect(checkboxes.map(box => box.checked)).toEqual([true, false])
+  answer({ data: saved })
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+})
+
+test('an upload leaves the draft text and the attachment selection editable', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const upload = spyOn(sdk, 'chatProposalAttachmentUpload').mockImplementation((() => new Promise(() => {})) as never)
+  setup(initial)
+  const editor = await screen.findByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement
+  Object.defineProperty(input, 'files', { value: [new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })], configurable: true })
+  fireEvent.change(input)
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1))
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(editor.disabled).toBe(false)
+  expect((screen.getAllByRole('checkbox') as HTMLInputElement[]).map(box => box.disabled)).toEqual([false, false])
+})
+
 test.each([
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],

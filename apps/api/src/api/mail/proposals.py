@@ -464,7 +464,8 @@ async def _store_draft(draft: SendDraft) -> None:
         raise DraftSaveError("draft_save_unsupported") from None
     except Exception as error:
         logger.warning("%s", type(error).__name__)
-        raise DraftSaveError("draft_save_failed") from None
+        # A refused token or a rejected refresh fails again until the owner signs in anew.
+        raise DraftSaveError("draft_credentials_invalid" if drafts.authentication_failed(error) else "draft_save_failed") from None
 
 
 async def save_draft(proposal_id: str, *, body: str | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
