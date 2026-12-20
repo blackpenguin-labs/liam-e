@@ -43,6 +43,10 @@ class Cut(list):
     """A stream whose connection drops before ``data: [DONE]``."""
 
 
+class Raw(str):
+    """A stream chunk sent exactly as written, not re-encoded from a dict."""
+
+
 class FakeServer:
     """A queued OpenAI-compatible /v1/chat/completions server.
 
@@ -65,7 +69,7 @@ class FakeServer:
         if isinstance(answer, int):
             return httpx.Response(answer, json={'error': {'message': PROVIDER_TEXT}})
         if isinstance(answer, list):
-            body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in answer)
+            body = ''.join(f'data: {chunk if isinstance(chunk, Raw) else json.dumps(chunk)}\n\n' for chunk in answer)
             if not isinstance(answer, Cut):
                 body += 'data: [DONE]\n\n'
             return httpx.Response(200, content=body.encode(), headers={'content-type': 'text/event-stream'})
@@ -3127,7 +3131,7 @@ async def test_an_integral_decimal_limit_runs_as_an_integer(store, server, monke
     assert type(ran[0][1]['limit']) is int
 
 
-@pytest.mark.parametrize('limit', ['5.5', 'true', '5.0000000000000001', '1e400'])
+@pytest.mark.parametrize('limit', ['5.5', 'true', '5.0000000000000001', '1e400', '1e9999999999999999999'])
 async def test_a_fractional_or_boolean_limit_runs_no_tool(store, server, monkeypatch, limit):  # noqa: F811
     forbid_mistral(monkeypatch)
     tool = AsyncMock(side_effect=AssertionError('no tool may run'))
@@ -3137,3 +3141,64 @@ async def test_a_fractional_or_boolean_limit_runs_no_tool(store, server, monkeyp
           '{"query": "invoice", "limit": ' + limit + '}'}}]))
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def object_arguments_answer(limit):
+    """A search whose arguments arrive as a JSON object, its limit spelled exactly as given."""
+    call = ('{"index": 0, "id": "call_a", "function": {"name": "search_messages", '
+            '"arguments": {"query": "invoice", "limit": ' + limit + '}}}')
+    return [Raw('{"choices": [{"index": 0, "delta": {"tool_calls": [' + call + ']}}]}'), finish('tool_calls')]
+
+
+async def test_an_integral_decimal_in_object_arguments_runs_as_an_integer(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, object_arguments_answer('5.0'))
+    assert events[-1].event == 'done'
+    assert ran == [('search_messages', {'query': 'invoice', 'limit': 5})] and type(ran[0][1]['limit']) is int
+
+
+@pytest.mark.parametrize('limit', ['5.0000000000000001', '5.5', '1e9999999999999999999'])
+async def test_a_near_integer_in_object_arguments_runs_no_tool(store, server, monkeypatch, limit):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(object_arguments_answer(limit))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def test_a_zero_with_a_large_exponent_is_the_integer_zero():
+    call = {'id': 'a', 'function': {'name': 'search_messages', 'arguments': '{"limit": 0e19}'}}
+    agent.check_tool_round([call], declared=agent.declared_parameters)
+    assert json.loads(call['function']['arguments']) == {'limit': 0}
+
+
+async def test_a_mistral_chunk_without_a_choices_field_is_skipped(store, studio, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    answer = SimpleNamespace(content='Fertig', tool_calls=None)
+    end = SimpleNamespace(content='', tool_calls=None)
+    trailer = SimpleNamespace(data=SimpleNamespace(id='cmpl-a', usage=SimpleNamespace(total_tokens=12)))
+    fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', answer), mistral_chunk('cmpl-a', end, 'stop'), trailer]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'done'
+
+
+NESTED_SCHEMA = {'type': 'object', 'properties': {
+    'open': {'type': 'object', 'properties': {'a': {'type': 'string'}}},
+    'closed': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'additionalProperties': False},
+    'nullable': {'type': 'object', 'properties': {'a': {'type': ['string', 'null']}}},
+}}
+
+
+def test_nested_undeclared_keys_fail_only_in_closed_objects():
+    assert agent._normalised({'open': {'a': 'x', 'b': 1}}, NESTED_SCHEMA) == {'open': {'a': 'x', 'b': 1}}
+    with pytest.raises(ValueError):
+        agent._normalised({'closed': {'a': 'x', 'b': 1}}, NESTED_SCHEMA)
+    assert agent._normalised({'closed': {'a': 'x'}}, NESTED_SCHEMA) == {'closed': {'a': 'x'}}
+
+
+def test_a_nullable_nested_property_takes_null_and_others_do_not():
+    assert agent._normalised({'nullable': {'a': None}}, NESTED_SCHEMA) == {'nullable': {'a': None}}
+    with pytest.raises(ValueError):
+        agent._normalised({'open': {'a': None}}, NESTED_SCHEMA)
