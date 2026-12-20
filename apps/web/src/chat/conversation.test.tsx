@@ -216,6 +216,16 @@ test('a history suggestion after reload uses the saved account', async () => {
   act(() => { client.setQueryData(['history', 'c'], [historyRow('answer', 'assistant', { suggestions: ['Weiter fragen'] })]) })
   fireEvent.click(await screen.findByRole('button', { name: 'Weiter fragen' }))
   expect(requestBody.account_id).toBe('a')
+  expect(requestBody.skill_id).toBeUndefined()
+})
+
+test('a saved suggestion runs with the skill of the turn that offered it', async () => {
+  const { client } = setup('/chat/c', false, 'a')
+  await screen.findByRole('button', { name: 'Senden' })
+  const skill = { id: 'skill-creator', origin: 'builtin' as const, revision_id: 'rev-1', slug: 'skill-creator', version: 1 }
+  act(() => { client.setQueryData(['history', 'c'], [historyRow('answer', 'assistant', { suggestions: ['Skill speichern'], skill })]) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Skill speichern' }))
+  expect(requestBody).toMatchObject({ skill_id: 'skill-creator', skill_revision_id: 'rev-1' })
 })
 
 test('reload restores the saved account for the composer', async () => {

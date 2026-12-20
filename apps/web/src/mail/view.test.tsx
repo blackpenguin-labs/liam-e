@@ -730,6 +730,7 @@ test('mail the chat cannot reference disables chat actions and shows no chips, e
     await within(section).findByText('Erster Punkt')
     await settle()
     expect(section.querySelector('.le-suggestions')).toBeNull()
+    expect(screen.getByRole('note').textContent).toBe(de.mail.chatUnverified)
     for (const name of ['Antwort entwerfen', de.mail.askInChat]) {
       const button = screen.getByRole('button', { name }) as HTMLButtonElement
       expect(button.disabled).toBe(true)
@@ -744,6 +745,18 @@ test('the ask button is disabled outside the chat grant', async () => {
   setup()
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
   await waitFor(() => expect((screen.getByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement).disabled).toBe(true))
+})
+
+test('a failed grant refresh keeps chat actions disabled for an excluded account', async () => {
+  const { client } = setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  const ask = await screen.findByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement
+  await waitFor(() => expect(ask.disabled).toBe(true))
+  spyOn(sdk, 'chatSettingsGet').mockRejectedValue(new Error('down') as never)
+  await act(async () => { await client.refetchQueries() })
+  await settle()
+  expect((screen.getByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByRole('note').textContent).toBe(de.errors.chat_account_not_granted)
 })
 
 test('refused model access in the reader explains itself without a retry', async () => {

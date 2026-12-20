@@ -94,13 +94,19 @@ def test_archived_newsletter_offers_no_unsubscribe(client, access):
 
 
 @pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none"), SimpleNamespace(method="mailto", link="mailto:"),
-    SimpleNamespace(method="link", link="https:///u"), SimpleNamespace(method="one_click", link=None)])
+    SimpleNamespace(method="link", link="https:///u"), SimpleNamespace(method="one_click", link=None),
+    SimpleNamespace(method="link", link="https://[::1/u")])
 def test_unsubscribe_follows_the_sender_the_chat_resolves(client, access, sender):
     # The opened mail has a header, but the chat resolves the sender from its newest inbox mail.
     access.get.return_value = message(folder="INBOX", sender_address="news@example.test", list_unsubscribe="<https://example.test/u>")
     access.sender.return_value = sender
     assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
     access.sender.assert_awaited_once_with("a1|news@example.test", chat_only=True)
+
+
+def test_unverified_connector_mail_is_no_chat_reference(client, access):
+    access.get.return_value = message(unverified_connector=True)
+    assert client.get("/api/v1/mail/messages/m1").json()["chat_reference"] is False
 
 
 def test_missing_message_and_invalid_limits(client, access):
