@@ -349,12 +349,18 @@ class _JsonFloat(float):
         return value
 
 
-def _exact_json(value: Any) -> str:
+# Tool arguments nested deeper than this fail the stream instead of exhausting the stack.
+MAX_ARGUMENT_DEPTH = 32
+
+
+def _exact_json(value: Any, depth: int = 0) -> str:
     """``value`` as JSON text, every number decoded from the stream in its original spelling."""
+    if depth > MAX_ARGUMENT_DEPTH:
+        raise ChatProviderResponseError("Unreadable tool call")
     if isinstance(value, dict):
-        return "{" + ", ".join(f"{json.dumps(key)}: {_exact_json(item)}" for key, item in value.items()) + "}"
+        return "{" + ", ".join(f"{json.dumps(key)}: {_exact_json(item, depth + 1)}" for key, item in value.items()) + "}"
     if isinstance(value, list):
-        return "[" + ", ".join(_exact_json(item) for item in value) + "]"
+        return "[" + ", ".join(_exact_json(item, depth + 1) for item in value) + "]"
     if isinstance(value, _JsonFloat):
         return value.text
     return json.dumps(value)
@@ -367,7 +373,7 @@ def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
     complete."""
     try:
         chunk = json.loads(data, parse_float=_JsonFloat)
-    except (ValueError, ArithmeticError):
+    except (ValueError, ArithmeticError, RecursionError):
         raise ChatProviderResponseError("Unreadable stream chunk") from None
     if not isinstance(chunk, dict):
         raise ChatProviderResponseError("Unreadable stream chunk")

@@ -826,15 +826,22 @@ _JSON_TYPES = {
 }
 
 
+# Nesting deeper than any tool schema declares fails the round instead of exhausting the stack.
+MAX_ARGUMENT_DEPTH = 32
+
+
 class _Mismatch(ValueError):
     """A supplied tool argument does not have its declared schema."""
 
 
-def _normalised(value, schema: dict):
+def _normalised(value, schema: dict, depth: int = 0):
     """``value`` checked against its declared schema (type, enum, array items and object properties,
     recursively) and normalised: a number decoded as ``Decimal`` becomes an ``int`` where the schema
     declares an integer and the value is exactly integral (``5.0``; JSON Schema counts it as an
-    integer), otherwise a ``float``. Raises ``_Mismatch`` when a value does not fit."""
+    integer), otherwise a ``float``. Raises ``_Mismatch`` when a value does not fit or nests deeper
+    than ``MAX_ARGUMENT_DEPTH``."""
+    if depth > MAX_ARGUMENT_DEPTH:
+        raise _Mismatch()
     declared = schema.get('type')
     types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
     if isinstance(value, Decimal):
@@ -848,7 +855,7 @@ def _normalised(value, schema: dict):
         raise _Mismatch()
     items = schema.get('items')
     if isinstance(value, list):
-        return [_normalised(item, items if isinstance(items, dict) else {}) for item in value]
+        return [_normalised(item, items if isinstance(items, dict) else {}, depth + 1) for item in value]
     if isinstance(value, dict):
         properties = schema.get('properties')
         properties = properties if isinstance(properties, dict) else {}
@@ -856,11 +863,11 @@ def _normalised(value, schema: dict):
         result = {}
         for key, item in value.items():
             if key in properties:
-                result[key] = _normalised(item, properties[key] if isinstance(properties[key], dict) else {})
+                result[key] = _normalised(item, properties[key] if isinstance(properties[key], dict) else {}, depth + 1)
             elif extra is False:
                 raise _Mismatch()
             else:
-                result[key] = _normalised(item, extra if isinstance(extra, dict) else {})
+                result[key] = _normalised(item, extra if isinstance(extra, dict) else {}, depth + 1)
         return result
     return value
 
@@ -902,8 +909,9 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
                 if any(key not in allowed for key in values):
                     raise _Mismatch()
                 normalised = {key: _normalised(value, allowed[key]) for key, value in values.items()}
-            except (ValueError, ArithmeticError):
-                # ArithmeticError: ``decimal.InvalidOperation`` for an exponent beyond Decimal's range.
+            except (ValueError, ArithmeticError, RecursionError):
+                # ArithmeticError: ``decimal.InvalidOperation`` for an exponent beyond Decimal's range;
+                # RecursionError: nesting too deep for the JSON decoder.
                 raise ChatProviderResponseError("Malformed tool call round") from None
             if json.dumps(normalised) != json.dumps(json.loads(arguments)):
                 # An integral decimal for an integer (``5.0``) runs as that integer.
@@ -914,5 +922,5 @@ def _incomplete(arguments: str) -> bool:
     """Whether streamed arguments still lack the end of their JSON object."""
     try:
         return not isinstance(json.loads(arguments), dict)
-    except ValueError:
+    except (ValueError, RecursionError):
         return True
