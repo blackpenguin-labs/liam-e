@@ -230,6 +230,26 @@ async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypa
     assert [e.event for e in events if e.event in {'delta', 'mails', 'suggestions', 'done'}] == ['delta', 'mails', 'suggestions', 'done']
 
 
+async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
+    # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
+    texts = ['Antwort entwerfen', 'Soll ich antworten?', 'Antwort entwerfen', '  ', 'Newsletter abbestellen', 'Mehr zeigen']
+    events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'texts': texts})], ['Antwort']])
+    assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
+
+
+def test_chat_tools_explain_results_and_follow_ups():
+    from api.skills.base_tools import BASE_TOOLS
+    described = {tool.name: tool.description for tool in BASE_TOOLS}
+    assert 'sender_id' in described['find_newsletters'] and 'propose_action' in described['find_newsletters']
+    assert all(method in described['find_newsletters'] for method in ('one_click', 'mailto', 'link', 'manual', 'none'))
+    assert 'needs_reply' in described['get_insights'] and 'add_to_calendar' in described['get_insights']
+    assert "user's next message" in described['suggest_followups'] and 'your own tools' in described['suggest_followups']
+    for name in ('get_message', 'show_mails'): assert len(described[name]) > 40
+    from api.mail.agent_prompt import system_prompt
+    prompt = system_prompt(today=date(2026, 2, 1), account_scope=None)
+    assert 'Biete nie Zahlungen, Anrufe, Webseiten' in prompt and 'find_newsletters' in prompt and 'kind unsubscribe' in prompt
+
+
 async def test_a_new_conversation_takes_the_requested_model_and_an_existing_one_keeps_its_own(store, monkeypatch):
     events, fake = await run(store, monkeypatch, [['Hallo']], model='mistral-large-latest')
     conversation_id = next(e for e in events if e.event == 'start').conversation_id

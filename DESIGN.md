@@ -658,7 +658,8 @@ Quoted German labels and examples in this section are UI text.
 4. Mail cards and confirmation cards appear only once their content is complete. A mail card shows
    sender, account and time, followed by subject and one line of preview text in `small` and
    `ink-muted`, ending in an ellipsis.
-5. Then up to three follow-up suggestions as chips.
+5. Then up to three follow-up suggestions as chips. A chip is sent as the next user message, so it
+   names only a step the assistant can do with its own tools in that chat, never a question.
 
 During the answer, send becomes stop. A stopped answer remains and gets the notice „Angehalten –
 die Antwort ist unvollständig.“ The list follows only while you are at the bottom, at most 48 px

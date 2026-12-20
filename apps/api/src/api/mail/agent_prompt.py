@@ -5,7 +5,7 @@ from datetime import date
 from api.locales import DEFAULT_LOCALE, Locale
 
 
-APP_PROMPT_VERSION = "26"
+APP_PROMPT_VERSION = "27"
 MAIL_PROVIDER_ACTION_RULE = (
     "\nIf a mail action tool returns provider_action_unsupported or provider_permission_missing, "
     "explain the limit and the next step from the tool result in the user's language. "
@@ -174,6 +174,13 @@ def system_prompt(*, today: date, account_scope: str | None, locale: Locale = DE
         "und dass es erst nach Bestätigung ausgeführt wird. "
         "Biete höchstens drei Folgevorschläge über suggest_followups an. Formuliere sie als kurze Aktionen "
         "im Infinitiv mit Objekt und einem bis vier Wörtern, etwa „Antwort entwerfen“, niemals als Fragen. "
+        "Ein angeklickter Vorschlag kommt als nächster Nutzerbeitrag zu dir zurück: Biete nur Schritte an, die du "
+        "in diesem Chat mit deinen Werkzeugen im freigegebenen Umfang selbst erledigen kannst, also Mails lesen, "
+        "suchen, zusammenfassen, Entwürfe schreiben oder Aktionen, Aufgaben und Termine zur Bestätigung vorschlagen. "
+        "Biete nie Zahlungen, Anrufe, Webseiten, Vergleiche mit Unterlagen, die du nicht lesen kannst, "
+        "oder etwas an, das ein Werkzeug gerade abgelehnt hat. "
+        "Newsletter findest du mit find_newsletters; zum Abbestellen übergib deren sender_id an propose_action "
+        "mit kind unsubscribe. Bei method manual oder none kann die App nicht abbestellen: Verweise auf den Link im Newsletter. "
         "Biete auch im Text nichts als Frage an."
         f"{MAIL_PROVIDER_ACTION_RULE}"
         f"{TASK_INSTRUCTIONS}"

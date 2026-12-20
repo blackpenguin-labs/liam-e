@@ -555,6 +555,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if len(ids) == 10: break
         return result({'ok':True}, mails=ids)
     if name == 'suggest_followups':
-        texts = [s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip()][:3]
+        # A suggestion is sent back as the user's next message: a question or a repeat is no step (#342).
+        texts = list(dict.fromkeys(s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip() and not s.strip().endswith(('?', '？'))))[:3]
         return result({'ok':True}, suggestions=texts)
     return result({'error':'unknown_tool'})
