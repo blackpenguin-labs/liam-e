@@ -20,7 +20,8 @@ from api.errors import refuse
 from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
 from api.mail.provider_folders import ProviderFolder
 
-ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore"]
+ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
+FLAG_ACTIONS = frozenset({"flag", "unflag"})
 FOLDER_ACTION_SOURCES = {
     "archive": ("INBOX",),
     "trash": ("INBOX", "ARCHIVE"),
@@ -192,6 +193,11 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     backend = action_backends.backend_for(account)
     previous = {key: getattr(message, key) for key in ("folder", "is_read", "provider_uid", "labels_json")}
     changes = {"folder": FOLDER_ACTION_DESTINATIONS[kind]} if kind in FOLDER_ACTION_SOURCES else {"is_read": kind == "mark_read"}
+    if kind in FLAG_ACTIONS:
+        changes = {"is_flagged": kind == "flag"}
+        # Undo reverses the flag alone; a read state synced in the meantime stays.
+        previous["is_flagged"] = message.is_flagged
+        del previous["is_read"]
     if gmail_studio(account) or kind == "trash" or (kind == "restore" and message.folder == "TRASH"):
         try:
             updates = await backend.apply(message, kind)
@@ -217,10 +223,26 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         except Exception as error:
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
-        previous.update(updates.pop("connector_previous", {}))
+        observed = updates.pop("connector_previous", {})
+        # Undo restores only what the action changed, as the provider had it just before.
+        observed.pop("is_read" if kind in FLAG_ACTIONS else "is_flagged", None)
+        previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
         await message_access.commit_trash_move(message, changes | updates, action=action)
         return action
+    if kind in FLAG_ACTIONS:
+        # The index may be older than the provider; Undo must restore what the provider had.
+        try:
+            if isinstance(backend, action_backends.GraphBackend):
+                status = await backend.flag_status(message)
+                previous.update(is_flagged=status == "flagged", flag_status=status)
+            else:
+                previous["is_flagged"] = await backend.is_flagged(message)
+        except ActionUnsupportedError:
+            raise
+        except Exception as error:
+            _log_action_failure(account, kind, type(error).__name__)
+            raise ActionFailedError() from None
     optimistic_written = False
     try:
         await message_access.set_state(message_id, **changes)
@@ -228,12 +250,19 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         updates = await backend.apply(message, kind)
     except Exception as error:
         if optimistic_written:
-            await message_access.set_state(message_id, **previous)
+            # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.
+            await message_access.set_state(message_id, **(
+                {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
         if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing)):
             raise
         _log_action_failure(account, kind, type(error).__name__)
         raise ActionFailedError() from None
-    await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
+    if kind in FLAG_ACTIONS:
+        updates.pop("provider_uid", None)
+        # A poll may have committed the old flag while the provider was being changed.
+        await message_access.publish_flag(message, changes | updates)
+    else:
+        await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
     try:
         return await action_access.record(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
     except Exception as error:
@@ -300,7 +329,18 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
-        if action.kind == "move" and "moved_to" in previous:
+        if action.kind in FLAG_ACTIONS:
+            # The inverse is a flag action on the message where it is now; folder and read state stay.
+            status = previous.get("flag_status")
+            previous = {"is_flagged": previous["is_flagged"]}
+            backend = action_backends.backend_for(account)
+            if status is not None and isinstance(backend, action_backends.GraphBackend):
+                updates = await backend.restore_flag(message, status)
+            else:
+                updates = await backend.apply(message, "flag" if previous["is_flagged"] else "unflag")
+            updates.pop("connector_previous", None)
+            updates.pop("provider_uid", None)
+        elif action.kind == "move" and "moved_to" in previous:
             if message.account_id != account.id or message.folder != previous.pop("moved_to"):
                 raise ActionUnsupportedError()
             updates = await action_backends.folder_backend(account).move(message, previous["folder"])
@@ -342,6 +382,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         if (action.kind in action_capabilities.DESTINATION_ACTIONS or gmail_studio(account)
                 or action.kind == "trash" or (action.kind == "restore" and previous["folder"] == "TRASH")):
             await message_access.commit_trash_move(message, previous | updates, undo_id=action.id)
+        elif action.kind in FLAG_ACTIONS:
+            await message_access.publish_flag(message, previous | updates)
         else:
-            await _write_provider_state(message, previous | updates, folder=previous["folder"])
+            await _write_provider_state(message, previous | updates, folder=previous.get("folder", message.folder))
         result.restored.append(action.id)

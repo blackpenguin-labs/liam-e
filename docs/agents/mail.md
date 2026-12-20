@@ -51,6 +51,8 @@ Confirmation checks the same names and IDs again. A move adds the target label a
 `INBOX`; Undo reverses only the labels changed by the action. Unavailable accounts are named
 on mixed cards and have no selectable items. App folders and labels use `propose_filing`.
 
+`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
+
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
@@ -63,7 +65,7 @@ with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty dele
 before copying and only the selected UID flagged afterwards. Another client can still flag
 mail between the last check and EXPUNGE.
 
-A verified Gmail Studio binding can change read status, archive, move to Trash and restore.
+A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored
 write evidence applies to that binding. Folder actions and their inverses check the live source
 before dispatch. Restore uses that source and preserves the observed read flag. Folder Undo plans

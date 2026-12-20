@@ -54,6 +54,13 @@ class MailSyncState(SQLModel, table=True):
         binding = sha256(encoded.encode()).hexdigest()
         saved, _, tail = self.connector_write_evidence.partition(":")
         generation, _, outcome = tail.partition(":")
+        outcome = outcome.partition(":")[0]
         if saved != binding or outcome not in {"ready", "confirmed", "unchanged", "blocked"}:
             return binding, "", "ready"
         return binding, generation, outcome
+
+    def flags_refused(self) -> bool:
+        """Whether the connector of the current binding refused to change the flag label."""
+        evidence = self.write_evidence()
+        return (evidence is not None and self.connector_write_evidence.startswith(f"{evidence[0]}:")
+                and self.connector_write_evidence.endswith(":noflag"))

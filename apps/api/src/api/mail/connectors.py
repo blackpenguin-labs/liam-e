@@ -150,6 +150,8 @@ async def _call_tool(
         except httpx.HTTPStatusError as error:
             if writing and error.response.status_code == 403:
                 raise write_result.PermissionMissing() from None
+            if writing and error.response.status_code in (400, 422) and write_result.refuses_flag(arguments, error.response.text):
+                raise write_result.FlagUnsupported() from None
             if on_ambiguous_write is not None and error.response.status_code >= 500:
                 on_ambiguous_write()
             raise
@@ -257,7 +259,8 @@ async def change_gmail_labels(
     from api.mail.connector_mailbox import MailboxUnavailable, bound_mailbox
 
     allowed = {"archive": {"INBOX"}, "trash": {"INBOX", "TRASH"},
-               "restore": {"INBOX", "TRASH", "UNREAD"}, "mark_read": {"UNREAD"}, "mark_unread": {"UNREAD"}}
+               "restore": {"INBOX", "TRASH", "UNREAD"}, "mark_read": {"UNREAD"}, "mark_unread": {"UNREAD"},
+               "flag": {"STARRED"}, "unflag": {"STARRED"}}
     if (action not in allowed or not set(added + removed) <= allowed[action]
             or message.account_id != account.id or message.unverified_connector
             or not message.thread_id or not message.provider_uid):
@@ -385,6 +388,10 @@ async def change_gmail_labels(
             except write_result.PermissionMissing:
                 await mail_sync_state.record_connector_write(account.id, proof, outcome="blocked")
                 raise write_result.PermissionMissing(labels, provider_unchanged=not provider_changed) from None
+            except write_result.FlagUnsupported:
+                # Stop offering flag and unflag for this account; the mail keeps its state.
+                await mail_sync_state.record_flag_refusal(account.id, proof[0])
+                raise action_capabilities.unsupported() from None
             except write_result.WriteRefused:
                 if has_confirmed_step:
                     raise LabelChangeUnconfirmed(labels, provider_unchanged=not provider_changed) from None

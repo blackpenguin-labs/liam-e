@@ -220,6 +220,91 @@ test('manual unread waits for pending automatic read and remains unread in both 
   expect(client.getQueriesData<{ pages: { items: { id: string; is_read: boolean }[] }[] }>({ queryKey: ['messages'] }).some(([, data]) => data?.pages.some(page => page.items.some(row => row.id === 'm1' && !row.is_read)))).toBe(true)
 })
 
+test('the more menu marks mail as important and then offers to remove the mark', async () => {
+  const { action, get, client } = setup()
+  let flagged = false
+  get.mockImplementation((async () => ({ data: { ...mail, is_flagged: flagged } })) as never)
+  action.mockImplementation((async (options: { body: { kind: string } }) => {
+    flagged = options.body.kind === 'flag'
+    return { data: { action_id: options.body.kind, message: { ...mail, is_flagged: flagged } }, response: { status: 200 } }
+  }) as never)
+  const more = await screen.findByRole('button', { name: de.mail.more })
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
+  await waitFor(() => expect(action.mock.calls[0]?.[0]?.body).toEqual({ kind: 'flag' }))
+  await waitFor(() => expect(client.getQueryData<{ is_flagged: boolean }>(['message', 'm1'])?.is_flagged).toBe(true))
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Wichtig-Markierung entfernen' }))
+  await waitFor(() => expect(action.mock.calls[1]?.[0]?.body).toEqual({ kind: 'unflag' }))
+  await settle()
+})
+
+test('undoing a flag shows the mark the server kept, not the one the browser had before', async () => {
+  const { action, get, client } = setup()
+  let flagged = false
+  get.mockImplementation((async () => ({ data: { ...mail, is_flagged: flagged } })) as never)
+  action.mockImplementation((async () => {
+    flagged = true
+    return { data: { action_id: 'flag', message: { ...mail, is_flagged: true } }, response: { status: 200 } }
+  }) as never)
+  // The provider had the star already, so Undo leaves it set.
+  const undo = spyOn(sdk, 'mailActionsUndo').mockResolvedValue({ data: { restored: ['flag'], expired: [], skipped: [], failed: [] }, response: { status: 200 } } as never)
+  const more = await screen.findByRole('button', { name: de.mail.more })
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
+  fireEvent.click(await screen.findByText('Rückgängig'))
+  await waitFor(() => expect(undo).toHaveBeenCalled())
+  await settle()
+  expect(client.getQueryData<{ is_flagged: boolean }>(['message', 'm1'])?.is_flagged).toBe(true)
+  fireEvent.click(more)
+  expect(await screen.findByRole('menuitem', { name: 'Wichtig-Markierung entfernen' })).toBeTruthy()
+  await settle()
+})
+
+test.each(['succeeds', 'fails'])('a refused flag stops being offered when the capability reload %s', async reload => {
+  const { action, client } = setup()
+  let refused = false
+  const summary = spyOn(sdk, 'mailSummary').mockImplementation((async () => {
+    if (refused && reload === 'fails') throw new Error('down')
+    return { data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: 'connector', provider_actions_blocked: false, action_capabilities: { ...mailCapabilities(true), flag: !refused, unflag: !refused }, color_index: 0, state: 'ok' }], unread_total: 0, last_sync_at: null } }
+  }) as never)
+  action.mockImplementation((async () => {
+    refused = true
+    return { error: { detail: { code: 'provider_action_unsupported' } }, response: { status: 409 } }
+  }) as never)
+  const more = await screen.findByRole('button', { name: de.mail.more })
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
+  await waitFor(() => expect(client.getQueryData<{ accounts: { action_capabilities: { flag: boolean } }[] }>(['summary'])?.accounts[0]?.action_capabilities.flag).toBe(false))
+  await settle()
+  expect(summary.mock.calls.length).toBeGreaterThan(1)
+  fireEvent.click(more)
+  const item = await screen.findByRole('menuitem', { name: /Als wichtig markieren/ })
+  expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)
+  await settle()
+})
+
+test.each(['pending', 'failed'])('the flag action stays disabled while account capabilities are %s', async state => {
+  const { action } = setup()
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => {
+    if (state === 'failed') throw new Error('down')
+    return await new Promise(() => {})
+  }) as never)
+  await screen.findByRole('heading', { name: 'Termin' })
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
+  const item = await screen.findByRole('menuitem', { name: /Als wichtig markieren/ })
+  expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(item)
+  expect(action).not.toHaveBeenCalled()
+})
+
 test('mobile bars contain the requested actions; desktop has no back button', async () => {
   setup({ mobile: true }); await screen.findByRole('heading', { name: 'Termin' })
   for (const name of ['Zurück zum Posteingang', 'Archivieren', 'Als ungelesen markieren', 'In den Papierkorb', 'Weitere Aktionen', 'Im Chat fragen', 'Antwort entwerfen']) expect(screen.getByRole('button', { name })).toBeTruthy()
