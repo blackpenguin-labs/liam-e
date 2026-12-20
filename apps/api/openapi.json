@@ -3992,7 +3992,14 @@
             "title": "Deadline"
           },
           "followups": {
+            "description": "Follow-up action keys from a fixed catalogue; free text is never returned.",
             "items": {
+              "enum": [
+                "create_task",
+                "add_to_calendar",
+                "unsubscribe",
+                "sender_mails"
+              ],
               "type": "string"
             },
             "title": "Followups",

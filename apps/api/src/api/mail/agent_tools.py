@@ -474,7 +474,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             try:
                 insight = await insights.get_or_compute(id, locale=ctx.browser_locale, context_id=ctx.context_id)
-                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':json.loads(insight.followups_json)})
+                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':insights.stored_followups(insight.followups_json)})
             except insights.InsightContextRevoked:
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:
@@ -555,6 +555,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if len(ids) == 10: break
         return result({'ok':True}, mails=ids)
     if name == 'suggest_followups':
-        texts = [s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip()][:3]
+        # A suggestion is sent back as the user's next message: a question or a repeat is no step (#342).
+        texts = list(dict.fromkeys(s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip() and not s.strip().endswith(('?', '？'))))[:3]
         return result({'ok':True}, suggestions=texts)
     return result({'error':'unknown_tool'})
