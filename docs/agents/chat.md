@@ -205,6 +205,49 @@ summary (or the settings API) with every chat request. History shows the restart
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
 
+## Standing approvals
+
+**Rule under review, not implemented.** This section is the contract the implementation has to
+meet once the rule in [AGENTS.md](../../AGENTS.md#security) is accepted. Until then every proposal
+needs its click, and no code may execute one without it.
+
+The owner may approve an action kind once, for all later proposals of that kind in their own
+chat. Approvals are set under „Einstellungen → Chat → Freigaben“ or with „ab jetzt immer erlauben“
+on a proposal card of that kind.
+
+- **Default.** Every kind starts without approval, also on existing installations. Without an
+  approval nothing changes: the card stays pending until the owner confirms or cancels it.
+- **Execution.** The tool stores the proposal as a pending card exactly as today. If its kind is
+  approved, the same turn then calls the confirm path for it (`proposals.confirm`), with the full
+  selection the card offers and no edits. There is no second way to execute: the atomic claim, the
+  chat grant, account and calendar scopes, action capabilities and the revocation check are the
+  ones a click runs, and the result is stored and logged like a confirmed one. A card records that
+  a standing approval executed it.
+- **Revocation.** A revoked turn context blocks the automatic claim like any other. The card then
+  stays pending and can only be cancelled (`409 proposal_context_revoked` on a later click).
+- **Result.** A mail action shows as done with its undo (`undo_action_ids`). Task, Google Tasks
+  and calendar changes have no undo today; they show their usual result and keep their own
+  version and conflict checks (`expected_version`, the calendar write record and its card check).
+  A failed or partial automatic run is shown like a failed or partial confirmed one and is never
+  retried by itself.
+- **Approvable kinds.** The mail actions with undo (`archive`, `trash`, `mark_read`,
+  `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`), `filing`, `task`,
+  `google_task` and `calendar`.
+- **Never approvable.** `send` and `unsubscribe`; a deletion that cannot be undone, which today
+  means a calendar `delete` (the card is marked `irreversible`) and a Google Tasks `delete`, even
+  when their kind is approved; and `rule`, `preference` and `skill` cards, which change what the
+  agent does later. Both the settings route and the execution check refuse these, so a stored
+  approval for an excluded kind can never take effect.
+- **Who may change an approval.** Turning one on needs the bound owner's own browser session
+  (`api/owner_access.py`, as for the outside access switch) and the current revision; while the
+  identity cannot be checked it fails closed. Turning one off needs nothing and always succeeds.
+  The new operations are mutating and belong in `MUTATING_OPERATIONS`; reading the approvals is
+  browser-only.
+- **Never outside the owner's chat.** Agent callers on `/api/v1` may use only the read-only GETs,
+  so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
+  `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either
+  direction.
+
 ## Follow-up suggestions
 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
