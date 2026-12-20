@@ -674,6 +674,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   in the tooltip.
 - A provider action card shows each mail with its account. A Gmail move names the target label
   and that the mail leaves Gmail's inbox. A label change names each label being added or removed.
+  An Outlook or IMAP move names the destination folder at the provider, including its parent path.
   The card names accounts where the action is unavailable and omits their mails from the selection.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically, never two open cards at once.

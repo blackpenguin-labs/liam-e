@@ -3585,6 +3585,12 @@ export type Proposal = {
         [key: string]: ProviderLabelChange;
     };
     /**
+     * Provider Folders
+     */
+    provider_folders?: {
+        [key: string]: ProviderFolder;
+    };
+    /**
      * Reason
      */
     reason: string;
@@ -3666,6 +3672,10 @@ export type ProposalItem = {
      */
     selected?: boolean;
     /**
+     * Source Folder
+     */
+    source_folder?: string | null;
+    /**
      * Subtitle
      */
     subtitle: string;
@@ -3732,6 +3742,24 @@ export type ProposalResult = {
      * Undo Action Ids
      */
     undo_action_ids?: Array<string>;
+};
+
+/**
+ * ProviderFolder
+ */
+export type ProviderFolder = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Special
+     */
+    special?: 'INBOX' | 'ARCHIVE' | 'TRASH' | 'SPAM' | null;
 };
 
 /**
