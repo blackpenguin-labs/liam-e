@@ -115,7 +115,9 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
             return False
     if _CALENDAR_WORDS.search(text) and not ctx.calendar_source_ids:
         return False
-    if _TASK_WORDS.search(text) and ctx.task_scope.get('source', 'none') == 'none' and not ctx.google_tasks_scope:
+    if _TASK_WORDS.search(text) and ctx.task_scope.get('source', 'none') == 'none' and (
+            not ctx.google_tasks_scope or tool == 'collect_daily_briefing'):
+        # The briefing reads only the app's own tasks, never Google Tasks.
         return False
     return True
 
