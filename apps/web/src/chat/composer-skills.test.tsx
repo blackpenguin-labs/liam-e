@@ -591,8 +591,12 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
   fireEvent.click(screen.getByRole('button', { name: de.skills.endSkill }))
   fireEvent.click(await screen.findByRole('button', { name: label }))
   expect(sentBodies).toHaveLength(3)
-  expect(sentBodies[2]!.skill_id).toBeUndefined()
-  expect(sentBodies[2]!.skill_revision_id).toBeUndefined()
+  // A chip keeps the exact skill revision of the turn that offered it; the pencil follows the composer.
+  if (action === 'suggestion') expect(sentBodies[2]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
+  else {
+    expect(sentBodies[2]!.skill_id).toBeUndefined()
+    expect(sentBodies[2]!.skill_revision_id).toBeUndefined()
+  }
   await act(() => router.navigate({ to: '/', search: { about: 'mail1' } }))
   expect(await screen.findByText(de.skills.activeSkill(digestSkill.name))).toBeTruthy()
 })
@@ -613,6 +617,14 @@ test('a live chip after a one-turn skill keeps that skill and its tools', async 
   fireEvent.click(await screen.findByRole('button', { name: suggestion }))
   expect(sentBodies).toHaveLength(2)
   expect(sentBodies[1]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
+  await act(async () => {
+    emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: 'u2', model: 'm1' })
+    emitFrame({ event: 'suggestions', items: [suggestion] })
+    emitFrame({ event: 'done', conversation_id: 'c1', message_id: 'a2' })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: suggestion }))
+  expect(sentBodies).toHaveLength(3)
+  expect(sentBodies[2]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
 })
 
 test.each(['home', 'conversation'])('context_revoked clears only the sticky skill used in the turn from %s', async origin => {

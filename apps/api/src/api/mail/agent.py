@@ -939,6 +939,8 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
             try:
                 # Numbers as ``Decimal``: only an exactly integral value may count as an integer.
                 values = json.loads(arguments, object_pairs_hook=_unique_keys, parse_float=Decimal)
+                if not isinstance(values, dict):
+                    raise _Mismatch()
                 # Every supplied value must have its declared type, nested values included:
                 # ``"query": null`` would run an unfiltered search. An omitted argument keeps the
                 # tool's default.
