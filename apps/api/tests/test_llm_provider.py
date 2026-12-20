@@ -977,6 +977,29 @@ async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_
     assert live.await_count == 3
 
 
+async def test_the_token_limit_fallback_leaves_both_generation_attempts(server, stored_insights, monkeypatch,
+                                                                          fresh_json_mode):
+    """#278: after the capped request's 400, an invalid uncapped answer still gets a second generation."""
+    live = AsyncMock(return_value=True)
+    monkeypatch.setattr(insights.chat_context, 'is_live', live)
+    server.answers += [400, 400, completion('{}'), completion(json.dumps(
+        {'points': ['Kurz'], 'deadline': None, 'needs_reply': False, 'followups': []}))]
+    row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert json.loads(row.points_json) == ['Kurz']
+    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None, None]
+    # The grant is checked before every send of the mail.
+    assert live.await_count == 4
+
+
+async def test_two_invalid_generations_after_the_fallback_still_fail(server, stored_insights, monkeypatch,
+                                                                     fresh_json_mode):
+    monkeypatch.setattr(insights.chat_context, 'is_live', AsyncMock(return_value=True))
+    server.answers += [400, 400, completion('{}'), completion('{}')]
+    with pytest.raises(insights.InsightError):
+        await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
+    assert len(server.requests) == 4
+
+
 async def test_unreadable_completion_is_a_response_error(server):
     server.answers.append({'unexpected': True})
     with pytest.raises(ChatProviderResponseError):

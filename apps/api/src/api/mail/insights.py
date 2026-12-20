@@ -230,7 +230,10 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
     model = insight_model()
     limit: int | None = INSIGHT_MAX_TOKENS
-    for _ in range(2):
+    # Two generations may try for a valid answer; the one-time retry without a token limit after a
+    # 400 is not one of them (#278). So at most three sends, each after its own grant check.
+    generations = 0
+    while generations < 2:
         try:
             provider = chat_provider(mistral_client)
             # Credentials before the grant check, so no slow lookup sits between check and request.
@@ -265,6 +268,7 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
         if _access_pause:
             logger.info("Insight jobs resume: the model answered")
             _clear_access_pause()
+        generations += 1
         try:
             payload = InsightPayload.model_validate_json(content)
         except (ValidationError, ValueError, TypeError):
