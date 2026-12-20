@@ -285,7 +285,6 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     label_folders = connector or account.provider == providers.GOOGLE
     unverified = connector and not verified
     invalidated = []
-    known = await message_access.known_uids(account_id, "INBOX", session=session)
     moved = set(changes.moved_out) - changes.confirmed_inbox
     graph = account.provider == providers.MICROSOFT
     imap_validity = changes.cursor.partition(":")[0] if account.provider == providers.IMAP and not connector else None
@@ -294,6 +293,8 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         if await message_access.reconcile_native_trash(session, account_id, uid, original, in_inbox=in_inbox,
                                                       graph=graph, imap_validity=imap_validity):
             moved.discard(uid)
+    # A verified Graph return reuses an existing row. Do not schedule it as new mail.
+    known = await message_access.known_uids(account_id, "INBOX", session=session)
     imap_moves = {}
     imap_reset = False
     if changes.full_rebuild:
