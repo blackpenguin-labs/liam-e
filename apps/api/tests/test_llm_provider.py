@@ -3089,3 +3089,29 @@ async def test_a_mistral_usage_trailer_never_finishes_an_open_round(store, studi
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
+
+
+def skill_step(**changes):
+    return {'id': 'collect', 'title': 'Collect', 'description': 'Collect the mails.', 'tool_names': ['search_messages'], **changes}
+
+
+def test_nested_arguments_are_checked_against_their_schema():
+    def call(arguments):
+        return {'id': 'a', 'function': {'name': 'propose_skill', 'arguments': json.dumps(arguments)}}
+
+    agent.check_tool_round([call({'workflow_steps': [skill_step()]})], declared=agent.declared_parameters)
+    for step in (skill_step(tool_names=None), skill_step(tool_names=[3]), skill_step(title=None)):
+        with pytest.raises(ChatProviderResponseError):
+            agent.check_tool_round([call({'workflow_steps': [step]})], declared=agent.declared_parameters)
+
+
+async def test_a_null_nested_property_runs_no_tool(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    tool = AsyncMock(side_effect=AssertionError('no tool may run'))
+    monkeypatch.setattr(agent, 'execute_tool', tool)
+    server.answers.append(stream_answer(
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'list_authorable_tools', 'arguments': '{}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'propose_skill', 'arguments':
+          json.dumps({'workflow_steps': [skill_step(tool_names=None)]})}}]))
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
+    assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
