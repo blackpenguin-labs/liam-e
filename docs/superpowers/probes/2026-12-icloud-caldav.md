@@ -32,9 +32,12 @@ separate. Mark an unavailable runtime untested.
    ```
 
    Only this mode writes. It rechecks the selected collection, its privileges and emptiness,
-   then uses a fresh random member for all requests. A failed trial can leave a synthetic
-   series behind. Check the test calendar in the calendar app before another run. Remove
-   only that synthetic series if present. There is no unconditional cleanup or retry.
+   then uses a fresh random member for writes. If the trial stops after creating the
+   series, it makes one best-effort DELETE of that member with the last known strong
+   ETag, provided it has one and the final DELETE has yet to succeed. The `cleanup` line
+   records only the HTTP status (null if unavailable), followed by the original stop
+   reason. If cleanup was skipped or failed, check the test calendar in the calendar app
+   before another run and remove only the synthetic series if present.
 
 3. Create one synthetic, non-recurring appointment for tomorrow in the test calendar
    and wait for sync. Run the device trial in an interactive terminal.
@@ -141,6 +144,7 @@ Each rejected write must return 412 and leave the bytes and ETag unchanged.
 | PUT with If-None-Match: * and duplicate PUT | pending live run |
 | PUT with current and then stale If-Match | pending live run |
 | DELETE with stale and then current If-Match, followed by GET | pending live run |
+| Cleanup DELETE after an early stop, if attempted | pending live run |
 
 ## 7. Errors, rate limits and latency — pending live run
 

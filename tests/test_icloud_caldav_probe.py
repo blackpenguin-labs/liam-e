@@ -251,21 +251,107 @@ def test_expanded_requires_moved_time_and_correct_duration():
 
 
 @pytest.mark.parametrize("status", [200, 307, 412])
-def test_bad_precondition_result_stops_without_cleanup(server, capsys, status):
+def test_bad_precondition_result_cleans_up_with_latest_readback_tag(server, capsys, status):
     original = server.handle
+    deletes = []
 
     def misbehave(request):
         if request.method == "PUT" and server.version == 2:
             server.content = "private-unexpected-change"
             return response(status, location=HOME + "other/")
+        if request.method == "DELETE":
+            deletes.append((request.url.path, request.headers["if-match"]))
         return original(request)
 
     server.handle = misbehave
     assert probe.main(["--write"]) == 1
-    assert server.version == 2 and server.content == "private-unexpected-change"
-    assert output(capsys)[-1]["reason"] == {
+    assert deletes == [(server.path, '"private-2"')]
+    assert server.version == 3 and not server.content
+    cleanup, stop = output(capsys)[-2:]
+    assert cleanup == {"step": "cleanup", "status": 204}
+    assert stop["reason"] == {
         200: "expected_412", 307: "redirect_refused", 412: "member_changed",
     }[status]
+
+
+@pytest.mark.parametrize(("foreign_path", "reason"), [
+    (CALENDAR + "existing.ics", "unexpected_resources"),
+    (HOME + "other/existing.ics", "outside_collection"),
+])
+def test_cleanup_ignores_reported_members_and_redirects(server, capsys, foreign_path, reason):
+    original = server.handle
+    deletes = []
+
+    def misreport(request):
+        if b"time-range" in request.content:
+            return multi(row(foreign_path, "<c:calendar-data>private-text</c:calendar-data>"))
+        if request.method == "DELETE":
+            deletes.append((request.url, request.headers["if-match"]))
+            return response(307, location=foreign_path)
+        return original(request)
+
+    server.handle = misreport
+    assert probe.main(["--write"]) == 1
+    assert deletes == [(httpx.URL(f"https://{HOST}{server.path}"), server.tag)]
+    assert output(capsys)[-2:] == [
+        {"step": "cleanup", "status": 307}, {"step": "stopped", "reason": reason},
+    ]
+
+
+@pytest.mark.parametrize("cleanup_times_out", [False, True])
+def test_create_readback_timeout_cleans_up_with_put_tag(server, capsys, cleanup_times_out):
+    original = server.handle
+    deletes = []
+
+    def time_out(request):
+        if request.method == "GET":
+            raise TimeoutError(USER)
+        if request.method == "DELETE":
+            deletes.append((request.url.path, request.headers["if-match"]))
+            if cleanup_times_out:
+                raise TimeoutError(USER)
+        reply = original(request)
+        if request.method == "PUT":
+            reply.headers["etag"] = server.tag
+        return reply
+
+    server.handle = time_out
+    assert probe.main(["--write"]) == 1
+    assert deletes == [(server.path, '"private-1"')]
+    assert output(capsys)[-2:] == [
+        {"step": "cleanup", "status": None if cleanup_times_out else 204},
+        {"step": "stopped", "reason": "timeout"},
+    ]
+
+
+def test_failed_create_does_not_clean_up(server, capsys):
+    original = server.handle
+
+    def refuse_create(request):
+        if request.method == "PUT":
+            return response(412, etag=TAG)
+        return original(request)
+
+    server.handle = refuse_create
+    assert probe.main(["--write"]) == 1
+    assert not server.writes
+    assert output(capsys)[-1] == {"step": "stopped", "reason": "write_failed"}
+
+
+def test_stop_after_successful_delete_does_not_repeat_delete(server, capsys):
+    original = server.handle
+
+    def fail_verification(request):
+        if request.method == "GET" and server.version == 3:
+            raise TimeoutError(USER)
+        return original(request)
+
+    server.handle = fail_verification
+    assert probe.main(["--write"]) == 1
+    assert [path for method, path in server.writes if method == "DELETE"] == [server.path] * 2
+    events = output(capsys)
+    assert all(event["step"] != "cleanup" for event in events)
+    assert events[-1] == {"step": "stopped", "reason": "timeout"}
 
 
 def test_missing_credentials_or_invalid_arguments_do_not_start_discovery(server, monkeypatch, capsys):
@@ -306,13 +392,16 @@ def test_numbered_partition_host_only():
 
 
 @pytest.mark.parametrize("tag", ["", 'W/"weak"', "*"])
-def test_no_update_or_delete_without_strong_readback_validator(server, capsys, tag):
+def test_no_update_or_delete_without_any_strong_validator(server, capsys, tag):
     original = server.handle
 
     def weak(request):
         if request.method == "GET":
             return response(200, server.content, etag=tag)
-        return original(request)
+        reply = original(request)
+        if request.method == "PUT":
+            reply.headers["etag"] = tag
+        return reply
 
     server.handle = weak
     assert probe.main(["--write"]) == 1
