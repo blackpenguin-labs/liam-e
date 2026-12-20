@@ -3,7 +3,7 @@
 import json
 import logging
 from datetime import datetime
-from typing import Literal, Sequence
+from typing import Annotated, Literal, Sequence
 
 from db.accessors import chat_settings
 from db.accessors import chat_message as message_access
@@ -15,7 +15,7 @@ from db.models.mail_account import ProviderActionPermissionMissing, ProviderActi
 from db.models.chat_message import ChatMessage
 from db.engine import get_session_maker
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
@@ -91,11 +91,25 @@ class SendDraft(BaseModel):
     attachments_supported: bool = True
 
 
+class NewFilingDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
+    kind: Literal["folder", "label"]
+
+
 class FilingCommand(BaseModel):
     folder_id: str | None = None
     set_folder: bool = True
     add_labels: list[str] = Field(default_factory=list, max_length=100)
     remove_labels: list[str] = Field(default_factory=list, max_length=100)
+    new_destination: NewFilingDestination | None = None
+
+    @model_validator(mode="after")
+    def validate_destination(self):
+        if self.new_destination is not None and (self.folder_id is not None or self.set_folder or self.add_labels or self.remove_labels):
+            raise ValueError("A new destination cannot be combined with other filing changes")
+        return self
 
 
 class ProviderLabelChange(BaseModel):
@@ -565,7 +579,12 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str]) -> Chat
         if command.set_folder:
             kwargs["folder_id"] = command.folder_id
         try:
-            await mail_filing.assign(list(selected), session=session, account_ids=permitted, **kwargs)
+            if command.new_destination is not None:
+                target = command.new_destination
+                await mail_filing.create_and_assign(list(selected), target.name, target.kind,
+                                                    session=session, account_ids=permitted, reuse_existing=True)
+            else:
+                await mail_filing.assign(list(selected), session=session, account_ids=permitted, **kwargs)
         except LookupError:
             raise ProposalContextRevokedError from None
         except ValueError:
