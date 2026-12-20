@@ -1505,3 +1505,16 @@ def test_action_words_need_a_tool_that_performs_them():
     assert _step_fits_tool('Termine zeigen', 'search_calendar')
     assert _step_fits_tool('Aufgabe anlegen', 'propose_google_task') and not _step_fits_tool('Aufgabe anlegen', 'search_tasks')
     assert not _step_fits_tool('Antwort entwerfen', 'get_message') and _step_fits_tool('Mehr zeigen', 'search_messages')
+
+
+async def test_follow_up_steps_respect_action_kinds_and_scope(store):
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx, available_actions=set())
+    steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},
+             {'text': 'Termine von morgen zeigen', 'tool': 'get_message'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'get_message'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Archivieren']
+    calendar = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
+    tools_for_context(calendar)
+    steps = [{'text': 'Show meeting schedule', 'tool': 'search_calendar'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'search_calendar'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, calendar)).suggestions == ['Show meeting schedule']

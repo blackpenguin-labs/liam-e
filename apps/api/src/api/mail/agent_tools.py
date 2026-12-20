@@ -46,6 +46,8 @@ class TurnContext:
     step_tools: frozenset[str] | None = field(default=None, init=False)
     # Whether a calendar in scope accepts chat writes; None until the turn has checked it.
     calendar_writable: bool | None = field(default=None, init=False)
+    # The mail action kinds propose_action offers in this turn, for follow-up steps.
+    step_action_kinds: frozenset[str] | None = field(default=None, init=False)
 
     @property
     def requested_calendar(self) -> CalendarChoice | None:
@@ -79,7 +81,15 @@ _ACTION_STEPS = (
 
 
 # Creating or changing a task or appointment needs the proposing tool, not a read tool.
-_WRITE_STEP = re.compile(r'eintrag|anleg|erstell|hinzufüg|verschieb|ändern|\badd\b|create|schedule|reschedule|\bput\b|\bset up\b', re.IGNORECASE)
+_WRITE_STEP = re.compile(r'eintrag|anleg|erstell|hinzufüg|verschieb|ändern|absag|streich|lösch|\badd\b|create|reschedule|cancel|delete|\bput\b|\bset up\b', re.IGNORECASE)
+# Words that ask propose_action for a particular kind, which the account in scope may not support.
+_ACTION_KIND_WORDS = (
+    (re.compile(r'\bspam', re.IGNORECASE), 'spam'),
+    (re.compile(r'verschieb|\bmove\b', re.IGNORECASE), 'move'),
+    (re.compile(r'\blabel', re.IGNORECASE), 'label'),
+    (re.compile(r'ungelesen|unread', re.IGNORECASE), 'mark_unread'),
+    (re.compile(r'wiederherstell|restore', re.IGNORECASE), 'restore'),
+)
 _TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
 _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
 
@@ -95,6 +105,19 @@ def _step_fits_tool(text: str, tool: str) -> bool:
         if writes:
             return any(tool in tools for tools in writes)
     return not wanted or any(tool in tools for tools in wanted)
+
+
+def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
+    """Whether the conversation's scope lets the step's tool do what its words ask: a mail action
+    kind the account supports, and calendars or tasks to read for a briefing step."""
+    if tool == 'propose_action' and ctx.step_action_kinds is not None:
+        if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
+            return False
+    if _CALENDAR_WORDS.search(text) and not ctx.calendar_source_ids:
+        return False
+    if _TASK_WORDS.search(text) and ctx.task_scope.get('source', 'none') == 'none' and not ctx.google_tasks_scope:
+        return False
+    return True
 
 
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
@@ -130,6 +153,8 @@ def _bind_steps(ctx: TurnContext, tools: list[dict]) -> list[dict]:
     """Limit follow-up steps to this turn's tools, in the schema the model sees and in the handler."""
     allowed = _step_tools(tools, ctx)
     ctx.step_tools = frozenset(allowed)
+    action = next((schema for schema in tools if schema['function']['name'] == 'propose_action'), None)
+    ctx.step_action_kinds = frozenset(action['function']['parameters']['properties']['kind']['enum']) if action else None
     bound = []
     for schema in tools:
         if schema['function']['name'] == 'suggest_followups':
@@ -647,7 +672,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if not isinstance(step, dict) or step.get('tool') not in tools or not isinstance(step.get('text'), str):
                 continue
             text = step['text'].strip()[:120]
-            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text) and _step_fits_tool(text, step['tool']):
+            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text) and _step_fits_tool(text, step['tool']) and _step_in_scope(text, step['tool'], ctx):
                 texts.append(text)
         texts = texts[:3]
         return result({'ok':True}, suggestions=texts)
