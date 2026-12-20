@@ -20,7 +20,7 @@ function StartPageTasks({ scope }: { scope?: TaskScope }) {
   useEffect(() => { if (scope) setTaskScope('new', scope) }, [])
   return null
 }
-function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, startTasks, preferencesFail = false, limited = false, paused = false }: { mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; startTasks?: TaskScope; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
+function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, startTasks, preferencesFail = false, limited = false, paused = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; startTasks?: TaskScope; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -34,6 +34,8 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const rows = [{ ...mail, is_read: !unread }, { ...mail, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', is_active: true, chat_access: 'writable', capabilities: ['read', 'write'] }] } as never)
+  spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: calendarDefault } } as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: limited ? 'connector' : 'oauth', provider_actions_blocked: paused, action_capabilities: mailCapabilities(!limited), color_index: 0, state: 'ok' }], unread_total: unread ? 1 : 0, last_sync_at: null } })) as never)
   spyOn(sdk, 'mailMessagesList').mockImplementation((async () => ({ data: { items: rows, next_cursor: null } })) as never)
   const get = spyOn(sdk, 'mailMessageGet').mockImplementation((async (options: { path: { message_id: string } }) => { if (missing) return { error: { detail: 'Mail nicht gefunden.' }, response: new Response(null, { status: 404 }) }; if (failed) return { error: { detail: 'down' }, response: new Response(null, { status: 500 }) }; if (loading) return await new Promise(() => {}); if (referenceOnly) return { data: { ...mail, id: options.path.message_id, is_read: false, local_reference_only: true, can_unsubscribe: false, can_show_original: false } }; return { data: rows.find(row => row.id === options.path.message_id) ?? mail } }) as never)
@@ -633,6 +635,29 @@ test('the task followup starts the task-enabled turn for the mail account', asyn
   const { request } = setup({ insight: async () => ({ data: { ...insightData, followups: ['create_task'] } }) })
   fireEvent.click(await screen.findByRole('button', { name: 'Aufgabe anlegen' }))
   await waitFor(() => expect(request()).toMatchObject({ text: de.taskChat.prompt, context_message_id: 'm1', task_source: 'account', task_source_account_id: 'a' }))
+})
+
+test('the unsubscribe chip starts the unsubscribe turn', async () => {
+  const { request } = setup({ insight: async () => ({ data: { ...insightData, followups: ['unsubscribe'] } }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Newsletter abbestellen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.unsubscribePrompt, context_message_id: 'm1' }))
+})
+
+test('no calendar chip without a writable default calendar', async () => {
+  setup({ calendarDefault: null, insight: async () => ({ data: insightData }) })
+  const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+  expect(await within(section).findByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+  await settle()
+  expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
+})
+
+test('mail outside the chat grant shows no insight chips', async () => {
+  setup({ insight: async () => ({ data: insightData }) })
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+  await within(section).findByText('Erster Punkt')
+  await settle()
+  expect(section.querySelector('.le-suggestions')).toBeNull()
 })
 
 test('stale free-text followups and an unsubscribe without a route show no chip', async () => {

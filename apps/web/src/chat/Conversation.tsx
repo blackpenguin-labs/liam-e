@@ -345,8 +345,13 @@ function HistoryReference({ id, accounts, draft, version, contextId }: { id: str
   return data && accounts.some(account => account.id === data.account_id) ? <Reference mail={data} accounts={accounts} draft={draft} /> : null
 }
 // DESIGN.md §9.1: at most three follow-up suggestions, whatever the model sent.
-function Suggestions({ items, onSend }: { items: string[]; onSend: (text: string) => void }) {
-  return <div className="le-chat-suggestions">{items.slice(0, 3).map(text => <Chip key={text} onClick={() => onSend(text)}>{text}</Chip>)}</div>
+// A chip is sent as the next user message, so a question is no step; the server drops them since
+// #342, and this also hides those saved with older answers.
+const isQuestion = (text: string) => /[?？]\s*["'»«„“”‚‘’)\]]*\s*$/.test(text) // i18n-exempt
+export function Suggestions({ items, onSend }: { items: string[]; onSend: (text: string) => void }) {
+  const steps = items.filter(text => !isQuestion(text)).slice(0, 3)
+  if (!steps.length) return null
+  return <div className="le-chat-suggestions">{steps.map(text => <Chip key={text} onClick={() => onSend(text)}>{text}</Chip>)}</div>
 }
 
 // The agent saves a proposal while it works and its answer at the end of the turn. Live, the card

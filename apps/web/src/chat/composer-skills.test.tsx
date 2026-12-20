@@ -570,7 +570,7 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
   fireEvent.change(field, { target: { value: 'Briefing' } })
   fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
 
-  const suggestion = 'Was ist morgen fällig?'
+  const suggestion = 'Morgen Fälliges zeigen'
   const mail = { id: 'mail1', account_id: 'a', color_index: 0, sender_name: 'Anna', subject: 'Anfrage', snippet: '', is_flagged: false, internal_date: null, deadline: null }
   const finish = (turn: number) => act(async () => {
     emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: `u${turn}`, model: 'm1' })

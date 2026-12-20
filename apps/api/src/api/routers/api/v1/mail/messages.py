@@ -253,6 +253,7 @@ async def get_message(message_id: str) -> MessageDetailOut:
         **list_item(message, colors, insights.get(message.id), filing.get(message.id)).model_dump(),
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
-        thread_id=message.thread_id, can_unsubscribe=not local_reference and bool(message.list_unsubscribe),
+        thread_id=message.thread_id, # Chat finds newsletter senders only in the inbox, so archived mail offers no unsubscribe (#341).
+        can_unsubscribe=not local_reference and bool(message.list_unsubscribe) and message.folder == "INBOX",
         can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
     )

@@ -190,6 +190,14 @@ def test_insight_endpoint_computes_once_then_reuses(client, setup, monkeypatch):
     assert "plain English" in setup.requests[1]["messages"][0]["content"]
 
 
+def test_insight_endpoint_drops_stored_free_text_followups(client, monkeypatch):
+    stored = MailInsight(message_id="m1", points_json='["Punkt"]', followups_json='["Rechnung bezahlen", "sender_mails"]', model="m", locale="de")
+    monkeypatch.setattr(insights.mail_insight, "get", AsyncMock(return_value=stored))
+    monkeypatch.setattr(insights.mail_message, "get_message", AsyncMock(return_value=message()))
+    response = client.get("/api/v1/mail/messages/m1/insight", params={"locale": "de"})
+    assert response.status_code == 200 and response.json()["followups"] == ["sender_mails"]
+
+
 def test_insight_endpoint_returns_503_on_model_failure(client, setup, monkeypatch, caplog):
     class SDKError(Exception):
         pass

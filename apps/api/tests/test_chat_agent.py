@@ -226,24 +226,39 @@ async def test_tool_round_emits_status_then_continues(store, monkeypatch):
 async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypatch):
     m = MailMessage(account_id=store.account.id, provider_uid='1', subject='Hallo')
     store.mail.messages[m.id] = m
-    events, _ = await run(store, monkeypatch, [[chunk('show_mails', {'message_ids': [m.id]}), chunk('suggest_followups', {'texts': ['Mehr']}, 'call2', 1)], ['Antwort']])
+    events, _ = await run(store, monkeypatch, [[chunk('show_mails', {'message_ids': [m.id]}), chunk('suggest_followups', {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]}, 'call2', 1)], ['Antwort']])
     assert [e.event for e in events if e.event in {'delta', 'mails', 'suggestions', 'done'}] == ['delta', 'mails', 'suggestions', 'done']
 
 
 async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
-    texts = ['Antwort entwerfen', 'Soll ich antworten?', 'Antwort entwerfen', '  ', 'Newsletter abbestellen', 'Mehr zeigen']
-    events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'texts': texts})], ['Antwort']])
+    steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
+             {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
+             {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
+             {'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+    events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
+
+
+async def test_follow_up_steps_name_only_tools_of_the_turn(store):
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    ctx = TurnContext('c', None, date(2026, 2, 1), allowed_tools=('get_message', 'show_mails', 'suggest_followups'))
+    schema = next(t for t in tools_for_context(ctx) if t['function']['name'] == 'suggest_followups')
+    assert schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum'] == ['get_message']
+    outcome = await execute_tool('suggest_followups', {'steps': [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Mail lesen', 'tool': 'get_message'}]}, ctx)
+    assert outcome.suggestions == ['Mail lesen']
+    assert (await execute_tool('suggest_followups', {'texts': ['Freier Text']}, ctx)).suggestions == []
+    malformed = {'steps': ['  ', {'text': 'Ohne Werkzeug'}, {'text': 7, 'tool': 'get_message'}, {'text': '', 'tool': 'get_message'}]}
+    assert (await execute_tool('suggest_followups', malformed, ctx)).suggestions == []
 
 
 def test_chat_tools_explain_results_and_follow_ups():
     from api.skills.base_tools import BASE_TOOLS
     described = {tool.name: tool.description for tool in BASE_TOOLS}
     assert 'sender_id' in described['find_newsletters'] and 'propose_action' in described['find_newsletters']
-    assert all(method in described['find_newsletters'] for method in ('one_click', 'mailto', 'link', 'manual', 'none'))
+    assert all(method in described['find_newsletters'] for method in ('one_click', 'mailto', 'link', 'none')) and 'manual' not in described['find_newsletters']
     assert 'needs_reply' in described['get_insights'] and 'add_to_calendar' in described['get_insights']
-    assert "user's next message" in described['suggest_followups'] and 'your own tools' in described['suggest_followups']
+    assert "user's next message" in described['suggest_followups'] and 'names the tool' in described['suggest_followups']
     for name in ('get_message', 'show_mails'): assert len(described[name]) > 40
     from api.mail.agent_prompt import system_prompt
     prompt = system_prompt(today=date(2026, 2, 1), account_scope=None)
@@ -279,7 +294,7 @@ async def test_mail_cards_carry_the_priority_flag(store, monkeypatch):
 
 async def test_no_tool_path_sends_or_changes_mail(store, monkeypatch):
     for obj, name in [(send, 'send_message'), (actions, 'apply_action'), (connectors, 'call_write_tool'), (newsletters, 'unsubscribe')]: monkeypatch.setattr(obj, name, AsyncMock(side_effect=AssertionError('write')))
-    calls = [('list_accounts', {}), ('search_messages', {}), ('get_message', {'message_id':'missing'}), ('get_insights', {'message_ids': []}), ('find_newsletters', {}), ('propose_action', {'kind':'archive', 'message_ids':[], 'reason':'Aufräumen'}), ('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), ('show_mails', {'message_ids':[]}), ('suggest_followups', {'texts':[]})]
+    calls = [('list_accounts', {}), ('search_messages', {}), ('get_message', {'message_id':'missing'}), ('get_insights', {'message_ids': []}), ('find_newsletters', {}), ('propose_action', {'kind':'archive', 'message_ids':[], 'reason':'Aufräumen'}), ('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), ('show_mails', {'message_ids':[]}), ('suggest_followups', {'steps':[]})]
     await run(store, monkeypatch, [[chunk(n, a, str(i), i) for i, (n,a) in enumerate(calls)], ['Fertig']])
     assert sum(r.proposal_status == 'pending' for r in store.rows) == 1
     for obj, name in [(send, 'send_message'), (actions, 'apply_action'), (connectors, 'call_write_tool'), (newsletters, 'unsubscribe')]: getattr(obj, name).assert_not_called()
@@ -531,12 +546,12 @@ def sdk_delta(*calls):
 
 
 async def test_stream_assembles_fragmented_calls(store, monkeypatch):
-    first = ToolCall(id='callA1234', function=FunctionCall(name='suggest_followups', arguments='{"texts":'))
-    second = ToolCall(function=FunctionCall(name='suggest_followups', arguments='["Mehr"]}'))
+    first = ToolCall(id='callA1234', function=FunctionCall(name='suggest_followups', arguments='{"steps":'))
+    second = ToolCall(function=FunctionCall(name='suggest_followups', arguments='[{"text": "Mehr", "tool": "search_messages"}]}'))
     events, fake = await run(store, monkeypatch, [[sdk_delta(first), sdk_delta(second)], ['Fertig']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Mehr']
     assert [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool'] == ['callA1234']
-    assert json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments'] == '{"texts":["Mehr"]}'
+    assert json.loads(json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments']) == {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]}
 
 
 async def test_parallel_sdk_calls_with_default_indexes(store, monkeypatch):
@@ -775,6 +790,18 @@ async def test_insight_batch_stops_and_discards_prior_results_after_revocation(s
     result = await agent_tools.execute_tool('get_insights', {'message_ids': [m.id for m in rows]}, ctx)
     assert json.loads(result.content) == {'error': 'context_revoked'}
     cached.assert_awaited_once_with(rows[0].id, locale=ctx.browser_locale, context_id='turn')
+
+
+async def test_get_insights_returns_only_catalogue_followups(store, monkeypatch):
+    from api.mail import agent_tools, insights
+    from db.models.mail_insight import MailInsight
+    stored = MailInsight(message_id='m', points_json='[]', followups_json='["Rechnung bezahlen", "create_task"]')
+    monkeypatch.setattr(insights, 'get_or_compute', AsyncMock(return_value=stored))
+    monkeypatch.setattr(mail_message, 'get_message', AsyncMock(return_value=MailMessage(id='m', account_id=store.account.id, provider_uid='1')))
+    monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(return_value=True))
+    ctx = agent_tools.TurnContext('conversation', None, date.today(), [store.account.id], context_id='turn')
+    result = await agent_tools.execute_tool('get_insights', {'message_ids': ['m']}, ctx)
+    assert json.loads(result.content)['untrusted_insights'][0]['followups'] == ['create_task']
 
 
 @pytest.mark.parametrize('case', ['named', 'implicit', 'tool_clarification', 'write_revoked', 'fresh_request', 'independent_title', 'independent_location',

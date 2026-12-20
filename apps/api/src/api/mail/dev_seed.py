@@ -257,7 +257,7 @@ async def seed(now: datetime | None = None) -> SeedResult:
     extras = ChatExtrasOut(
         # Only mails of chat-eligible accounts, so the citations load within the seeded grant.
         mails=[seed_id("mail", key) for key in FIRST_ANSWER_MAILS],
-        suggestions=["Antworten entwerfen", "Nur die Meyer GmbH", "Was steht im Angebot?"],
+        suggestions=["Antworten entwerfen", "Nur die Meyer GmbH zeigen", "Angebot zusammenfassen"],
         model="mistral-medium-latest",
     )
     await chat_access.add_message(conversation_id=first.id, role="assistant", context_id=contexts[first.id], extras_json=extras.model_dump_json(),

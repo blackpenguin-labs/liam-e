@@ -82,6 +82,13 @@ def test_message_get_includes_attachments_and_insight_deadline(client, access):
     assert data["can_unsubscribe"] is True
 
 
+def test_archived_newsletter_offers_no_unsubscribe(client, access):
+    # Chat finds newsletter senders only in the inbox, so an archived mail cannot be unsubscribed there (#341).
+    access.get.return_value = message(folder="ARCHIVE", list_unsubscribe="<https://example.test/unsubscribe>")
+    access.insights.return_value = {}
+    assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
+
+
 def test_missing_message_and_invalid_limits(client, access):
     assert client.get("/api/v1/mail/messages/missing").status_code == 404
     for limit in (0, 101):

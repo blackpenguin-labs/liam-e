@@ -204,3 +204,11 @@ that already succeeded can finish. The browser sends the revision seen in its sc
 summary (or the settings API) with every chat request. History shows the restart action when a grant has changed. Changing the grant stops active or loading speech. An old reply is ineligible for speech synthesis. Quick actions, draft entry points and task account choices use
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
+
+## Follow-up suggestions
+
+`suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
+narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
+`TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
+legacy free `texts` (#342). A clicked chip is sent as the next user message. The web also hides question
+chips saved with older answers.
