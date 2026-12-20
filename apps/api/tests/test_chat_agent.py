@@ -442,11 +442,13 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
 
 
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])
-async def test_flag_proposal_covers_named_provider_folders(store, kind):
+@pytest.mark.parametrize('folder', ['PROVIDER:Projects', 'ARCHIVE', 'TRASH'])
+@pytest.mark.parametrize('cached', [True, False])
+async def test_flag_proposal_keeps_mail_outside_the_inbox_whatever_the_index_says(store, kind, folder, cached):
     from api.mail.agent_tools import execute_tool, TurnContext
     from api.mail.proposals import acts_in_folder, proposal_view
-    mail = MailMessage(account_id=store.account.id, provider_uid='9:1', subject='Termin', folder='PROVIDER:Projects',
-                       is_flagged=kind == 'unflag')
+    mail = MailMessage(account_id=store.account.id, provider_uid='9:1', subject='Termin', folder=folder,
+                       is_flagged=cached)
     store.mail.messages[mail.id] = mail
     outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
                                  TurnContext('chat', None, date.today(), account_ids=[store.account.id]))

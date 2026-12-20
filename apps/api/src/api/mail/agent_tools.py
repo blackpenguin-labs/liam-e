@@ -260,7 +260,8 @@ async def _propose_mail_action(arguments, ctx, messages):
             continue
         if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
             continue
-        if (kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged):
+        # Only the inbox is polled everywhere; elsewhere the indexed flag may be stale, and confirm reads the live one.
+        if mail.folder == 'INBOX' and ((kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged)):
             continue
         if folder is None and kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
             try:
