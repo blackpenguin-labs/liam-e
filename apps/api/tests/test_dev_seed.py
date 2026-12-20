@@ -207,7 +207,7 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         assert [row.role for row in first] == ["user", "assistant"]
         extras = ChatExtrasOut.model_validate_json(first[1].extras_json)
         assert extras.mails == [dev_seed.seed_id("mail", key) for key in ("meyer-angebot-4471", "kita-elternabend", "sportverein-hallenzeiten")]
-        assert extras.suggestions == ["Antworten entwerfen", "Nur die Meyer GmbH", "Was steht im Angebot?"]
+        assert extras.suggestions == ["Antworten entwerfen", "Nur die Meyer GmbH zeigen", "Angebot zusammenfassen"]
         assert extras.model == "mistral-medium-latest"
         assert first[1].content.startswith("Auf zwei Mails solltest du heute antworten.\n\n")
         # Every citation belongs to an account Settings → Chat can grant, so it loads within the seeded grant.

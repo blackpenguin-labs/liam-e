@@ -8,7 +8,8 @@ import { Route as StartRoute } from '../routes/_app/index'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
-import { Conversation, turnOrder } from './Conversation'
+import { Conversation, Suggestions, turnOrder } from './Conversation'
+import { skillsQuery } from '../api/queries'
 import { ChatSessionProvider, useChatSession } from './session'
 
 const currentContext = {
@@ -216,6 +217,17 @@ test('a history suggestion after reload uses the saved account', async () => {
   act(() => { client.setQueryData(['history', 'c'], [historyRow('answer', 'assistant', { suggestions: ['Weiter fragen'] })]) })
   fireEvent.click(await screen.findByRole('button', { name: 'Weiter fragen' }))
   expect(requestBody.account_id).toBe('a')
+  expect(requestBody.skill_id).toBeUndefined()
+})
+
+test('after a reload a saved skill chip stays hidden, since an ended skill looks the same', async () => {
+  const { client } = setup('/chat/c', false, 'a')
+  await screen.findByRole('button', { name: 'Senden' })
+  const skill = { id: 'skill-creator', origin: 'builtin' as const, revision_id: 'rev-1', slug: 'skill-creator', version: 1 }
+  const live = [{ id: 'skill-creator', origin: 'builtin', revision_id: 'rev-1', slug: 'skill-creator', status: 'active', name: 'Skill', description: '', instructions: '', allowed_tools: [], content_hash: '' }]
+  act(() => { client.setQueryData(skillsQuery().queryKey, live as never); client.setQueryData(['history', 'c'], [historyRow('answer', 'assistant', { suggestions: ['Skill speichern'], skill })]) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(screen.queryByRole('button', { name: 'Skill speichern' })).toBeNull()
 })
 
 test('reload restores the saved account for the composer', async () => {
@@ -935,6 +947,18 @@ test('history renders safe text, model, mail account and only the latest suggest
 
 const historyRow = (id: string, role: string, extras: ChatMessageOut['extras'] = {}): ChatMessageOut => ({ id, conversation_id: 'c', role, content: role === 'assistant' ? `Antwort ${id}` : role === 'user' ? `Frage ${id}` : '', created_at: '', extras, proposal: role === 'proposal' ? { kind: 'archive', reason: 'Erledigt.', items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }] } : null, proposal_status: role === 'proposal' ? 'pending' : '', stopped: false, context: currentContext, tool_name: '' })
 
+
+test('history hides question chips saved with the latest answer', async () => {
+  const { client } = setup('/chat/c')
+  const row = (id: string, content: string, extras: ChatMessageOut['extras']): ChatMessageOut => ({ id, conversation_id: 'c', role: 'assistant', content, created_at: '', extras, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' })
+  await screen.findByPlaceholderText('Frag etwas zu deinen Mails …')
+  await waitFor(() => expect(screen.queryByText('Unterhaltung wird geladen …')).toBeNull())
+  act(() => {
+    client.setQueryData(['history', 'c'], [row('new', 'Neu', { suggestions: ['Was steht im Angebot?', 'Angebot zusammenfassen'] })])
+  })
+  expect(await screen.findByRole('button', { name: 'Angebot zusammenfassen' })).toBeTruthy()
+  expect(screen.queryByText('Was steht im Angebot?')).toBeNull()
+})
 test('turn order puts a proposal after the answer of its turn', () => {
   const rows = ['u1:user', 'p1:proposal', 'a1:assistant', 'u2:user', 'a2:assistant', 'u3:user', 'p3:proposal'].map(entry => { const [id, role] = entry.split(':') as [string, string]; return historyRow(id, role) })
   expect(turnOrder(rows).map(row => row.id)).toEqual(['u1', 'a1', 'p1', 'u2', 'a2', 'u3', 'p3'])
@@ -1165,4 +1189,16 @@ test('restores Google Tasks from turn history and warns when changing the scope'
   fireEvent.click(off)
   await send()
   expect(requestBody).toMatchObject({ google_tasks_enabled: false, task_source: 'none' })
+})
+
+test('saved question chips are hidden, steps stay clickable', () => {
+  const sent: string[] = []
+  const { container, rerender } = render(<Suggestions items={['Antwort entwerfen', 'Was steht drin?', '„Soll ich antworten?“', 'Mails zeigen', 'Rechnung prüfen？']} onSend={text => sent.push(text)} />)
+  expect([...container.querySelectorAll('.le-chip')].map(chip => chip.textContent)).toEqual(['Antwort entwerfen', 'Mails zeigen'])
+  fireEvent.click(screen.getByRole('button', { name: 'Mails zeigen' }))
+  expect(sent).toEqual(['Mails zeigen'])
+  rerender(<Suggestions items={['Rechnung bezahlen', 'Open the link', 'Follow the link', 'Link öffnen', 'Pay the invoice', 'Mails zeigen']} onSend={() => {}} />)
+  expect([...container.querySelectorAll('.le-chip')].map(chip => chip.textContent)).toEqual(['Mails zeigen'])
+  rerender(<Suggestions items={['Nur eine Frage?']} onSend={() => {}} />)
+  expect(container.querySelector('.le-chat-suggestions')).toBeNull()
 })

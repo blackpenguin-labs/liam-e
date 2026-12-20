@@ -1,5 +1,6 @@
 """Detect newsletter senders and execute supported unsubscribe methods."""
 
+import ipaddress
 import json
 import logging
 import unicodedata
@@ -49,17 +50,59 @@ class UnsubscribeOutcome:
     error_code: str | None = None
 
 
+def one_click_url_usable(url: str | None) -> bool:
+    """Whether a one-click request may go to ``url``: HTTPS with a host and a numeric port, and no
+    credentials in the URL, as ``netguard`` requires at confirmation."""
+    try:
+        parts = urlsplit(url or '')
+        parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.password is not None:
+        return False
+    try:
+        ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        return True  # a name; netguard resolves and checks it at confirmation
+    return netguard.is_public_ip(parts.hostname)
+
+
+def _link_url_usable(url: str | None) -> bool:
+    """Whether ``url`` can be offered as a manual unsubscribe link: a web scheme, a host, a
+    numeric port and no credentials."""
+    try:
+        parts = urlsplit(url or '')
+        parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    return parts.scheme in ('http', 'https') and bool(parts.hostname) and parts.username is None and parts.password is None
+
+
+def route_usable(method: str, link: str | None) -> bool:
+    """Whether a sender's unsubscribe route can be confirmed: one-click as netguard accepts it,
+    a link with a web scheme and a host, a mailto the app can parse."""
+    if method == 'one_click':
+        return one_click_url_usable(link)
+    if method == 'link':
+        return _link_url_usable(link)
+    if method == 'mailto':
+        return parse_mailto(link) is not None
+    return False
+
+
 def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tuple[UnsubscribeMethod, str | None]:
     uris = headers.parse_list_unsubscribe(list_unsubscribe)
     https = next((u for u in uris if u.lower().startswith('https://')), None)
-    if list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click' and https:
+    if list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click' and https and one_click_url_usable(https):
         return 'one_click', https
     mailto = next((u for u in uris if u.lower().startswith('mailto:')), None)
     if mailto:
         return 'mailto', mailto
-    http = next((u for u in uris if u.lower().startswith('http://')), None)
-    if https or http:
-        return 'link', https or http
+    # A manual link only where it can be offered; a broken one-click URL never falls back to it.
+    link = next((u for u in uris if u.lower().startswith(('https://', 'http://')) and _link_url_usable(u)
+                 and not (u == https and list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click')), None)
+    if link:
+        return 'link', link
     return 'none', None
 
 
@@ -96,8 +139,9 @@ def parse_mailto(link: str | None) -> MailtoTarget | None:
     return MailtoTarget(recipient, _clean_mailto_text(query.get('subject')), _clean_mailto_text(query.get('body')))
 
 
-async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None) -> list[NewsletterSender]:
-    rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only)
+async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
+                           sender_address: str | None = None) -> list[NewsletterSender]:
+    rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only, sender_address=sender_address)
     connector_ids = {a.id for a in await mail_account.list_accounts() if a.auth_type == connectors.CONNECTOR}
     result = []
     for row in rows:
@@ -119,7 +163,7 @@ async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> Newsletter
     parts = sender_id.split('|', 1)
     if len(parts) != 2 or not all(parts):
         return None
-    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only) if s.address == parts[1]), None)
+    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1]) if s.address == parts[1]), None)
 
 
 async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:

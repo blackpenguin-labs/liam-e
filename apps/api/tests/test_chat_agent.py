@@ -226,8 +226,107 @@ async def test_tool_round_emits_status_then_continues(store, monkeypatch):
 async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypatch):
     m = MailMessage(account_id=store.account.id, provider_uid='1', subject='Hallo')
     store.mail.messages[m.id] = m
-    events, _ = await run(store, monkeypatch, [[chunk('show_mails', {'message_ids': [m.id]}), chunk('suggest_followups', {'texts': ['Mehr']}, 'call2', 1)], ['Antwort']])
+    events, _ = await run(store, monkeypatch, [[chunk('show_mails', {'message_ids': [m.id]}), chunk('suggest_followups', {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]}, 'call2', 1)], ['Antwort']])
     assert [e.event for e in events if e.event in {'delta', 'mails', 'suggestions', 'done'}] == ['delta', 'mails', 'suggestions', 'done']
+
+
+async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
+    # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
+    from api.mail import newsletters
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(method='mailto', link='mailto:news@example.test')]))
+    steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
+             {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
+             {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
+             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Rechnung bezahlen', 'tool': 'search_messages'},
+             {'text': 'Call the sender', 'tool': 'create_draft'}, {'text': 'Open the link', 'tool': 'search_messages'}, {'text': 'Follow the link', 'tool': 'search_messages'},
+             {'text': 'Link öffnen', 'tool': 'get_message'}, {'text': 'Draft a reply', 'tool': 'get_message'},
+             {'text': 'Als Aufgabe anlegen', 'tool': 'search_messages'}, {'text': 'Add a calendar event', 'tool': 'search_calendar'},
+             {'text': 'Aufgabe anlegen', 'tool': 'search_tasks'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+    events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
+    assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
+
+
+async def test_follow_up_steps_name_only_tools_of_the_turn(store):
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'], allowed_tools=('get_message', 'show_mails', 'suggest_followups'))
+    schema = next(t for t in tools_for_context(ctx) if t['function']['name'] == 'suggest_followups')
+    assert schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum'] == ['get_message']
+    outcome = await execute_tool('suggest_followups', {'steps': [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Mail lesen', 'tool': 'get_message'}]}, ctx)
+    assert outcome.suggestions == ['Mail lesen']
+    assert (await execute_tool('suggest_followups', {'texts': ['Freier Text']}, ctx)).suggestions == []
+    malformed = {'steps': ['  ', {'text': 'Ohne Werkzeug'}, {'text': 7, 'tool': 'get_message'}, {'text': '', 'tool': 'get_message'}]}
+    assert (await execute_tool('suggest_followups', malformed, ctx)).suggestions == []
+
+
+def test_follow_up_steps_skip_tools_without_scope():
+    from api.mail.agent_tools import TurnContext, tools_for_context
+    ctx = TurnContext('c', None, date(2026, 2, 1))
+    tools_for_context(ctx)
+    assert {'create_draft', 'propose_action', 'search_messages'}.isdisjoint(ctx.step_tools)  # no mail in the grant
+    assert {'propose_task', 'search_tasks', 'propose_google_task', 'propose_calendar_change', 'propose_rule', 'propose_preference'}.isdisjoint(ctx.step_tools)
+    scoped = TurnContext('c', None, date(2026, 2, 1), ['a'], calendar_source_ids=['s'], task_scope={'source': 'account', 'account_id': 'a'})
+    tools_for_context(scoped)
+    assert {'propose_task', 'propose_calendar_change', 'create_draft'} <= scoped.step_tools
+    read_only = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
+    newsletters_only = TurnContext('c', None, date(2026, 2, 1), ['a'], allowed_tools=('find_newsletters', 'suggest_followups'))
+    tools_for_context(newsletters_only)
+    assert newsletters_only.step_tools == frozenset()
+    read_only.calendar_writable = False
+    tools_for_context(read_only)
+    assert 'propose_calendar_change' not in read_only.step_tools and 'search_calendar' in read_only.step_tools
+
+
+@pytest.mark.parametrize('lookup', ['read_only', 'failed'])
+async def test_calendar_chips_need_a_writable_calendar_in_the_turn(store, monkeypatch, lookup):
+    from db.accessors import calendar_source
+    async def catalog(*, ids):
+        if lookup == 'failed':
+            raise RuntimeError('lookup failed')
+        return [(NS(id='s'), None)]
+    monkeypatch.setattr(calendar_source, 'catalog', catalog)
+    monkeypatch.setattr(calendar_source, 'chat_access', lambda source, state: 'read_only')
+    steps = [{'text': 'Termin eintragen', 'tool': 'propose_calendar_change'}, {'text': 'Termine zeigen', 'tool': 'search_calendar'}]
+    snapshot = store.snapshot('calendar-chips', account_scope_json=json.dumps({'account_ids': [store.account.id]}),
+        calendar_scope_json=json.dumps(['s']), revoked=False)
+    conversation = await store.create()
+    monkeypatch.setattr(agent.chat_context, 'get_contexts', AsyncMock(return_value={snapshot.id: snapshot}))
+    events, fake = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Fertig']],
+        calendar_source_ids=['s'], resolved_context=(conversation, snapshot, None))
+    assert next(e for e in events if e.event == 'suggestions').items == ['Termine zeigen']
+    schema = next(t for t in fake.requests[0]['tools'] if t['function']['name'] == 'suggest_followups')
+    assert 'propose_calendar_change' not in schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum']
+
+
+async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkeypatch):
+    calls = [chunk('suggest_followups', {'texts': ['Alt']}), chunk('list_accounts', {}, 'call2', 1)]
+    events, fake = await run(store, monkeypatch, [calls, ['Fertig']])
+    assert events[-1].event == 'done' and not any(e.event == 'suggestions' and e.items for e in events)
+    assert len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    malformed = [chunk('suggest_followups', {'steps': ['  ', {'text': 'Mail lesen', 'tool': 'get_message', 'x': 1}]})]
+    events, _ = await run(store, monkeypatch, [malformed, ['Fertig']])
+    assert events[-1].event == 'done'
+    array = [chunk('suggest_followups', [{'text': 'Mail lesen', 'tool': 'get_message'}]), chunk('list_accounts', {}, 'call2', 1)]
+    events, fake = await run(store, monkeypatch, [array, ['Fertig']])
+    assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    for value in (None, True, False):
+        scalar = [chunk('suggest_followups', value), chunk('list_accounts', {}, 'call2', 1)]
+        events, fake = await run(store, monkeypatch, [scalar, ['Fertig']])
+        assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    events, _ = await run(store, monkeypatch, [[chunk('list_accounts', [])], ['Fertig']])
+    assert [(e.event, e.code) for e in events if e.event == 'error'] == [('error', 'model_unavailable')]
+
+
+def test_chat_tools_explain_results_and_follow_ups():
+    from api.skills.base_tools import BASE_TOOLS
+    described = {tool.name: tool.description for tool in BASE_TOOLS}
+    assert 'sender_id' in described['find_newsletters'] and 'propose_action' in described['find_newsletters']
+    assert all(method in described['find_newsletters'] for method in ('one_click', 'mailto', 'link', 'none')) and 'manual' not in described['find_newsletters']
+    assert 'needs_reply' in described['get_insights'] and 'add_to_calendar' in described['get_insights']
+    assert "user's next message" in described['suggest_followups'] and 'names the tool' in described['suggest_followups']
+    for name in ('get_message', 'show_mails'): assert len(described[name]) > 40
+    from api.mail.agent_prompt import system_prompt
+    prompt = system_prompt(today=date(2026, 2, 1), account_scope=None)
+    assert 'Biete nie Zahlungen, Anrufe, Webseiten' in prompt and 'find_newsletters' in prompt and 'kind unsubscribe' in prompt
 
 
 async def test_a_new_conversation_takes_the_requested_model_and_an_existing_one_keeps_its_own(store, monkeypatch):
@@ -259,7 +358,7 @@ async def test_mail_cards_carry_the_priority_flag(store, monkeypatch):
 
 async def test_no_tool_path_sends_or_changes_mail(store, monkeypatch):
     for obj, name in [(send, 'send_message'), (actions, 'apply_action'), (connectors, 'call_write_tool'), (newsletters, 'unsubscribe')]: monkeypatch.setattr(obj, name, AsyncMock(side_effect=AssertionError('write')))
-    calls = [('list_accounts', {}), ('search_messages', {}), ('get_message', {'message_id':'missing'}), ('get_insights', {'message_ids': []}), ('find_newsletters', {}), ('propose_action', {'kind':'archive', 'message_ids':[], 'reason':'Aufräumen'}), ('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), ('show_mails', {'message_ids':[]}), ('suggest_followups', {'texts':[]})]
+    calls = [('list_accounts', {}), ('search_messages', {}), ('get_message', {'message_id':'missing'}), ('get_insights', {'message_ids': []}), ('find_newsletters', {}), ('propose_action', {'kind':'archive', 'message_ids':[], 'reason':'Aufräumen'}), ('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), ('show_mails', {'message_ids':[]}), ('suggest_followups', {'steps':[]})]
     await run(store, monkeypatch, [[chunk(n, a, str(i), i) for i, (n,a) in enumerate(calls)], ['Fertig']])
     assert sum(r.proposal_status == 'pending' for r in store.rows) == 1
     for obj, name in [(send, 'send_message'), (actions, 'apply_action'), (connectors, 'call_write_tool'), (newsletters, 'unsubscribe')]: getattr(obj, name).assert_not_called()
@@ -351,7 +450,7 @@ async def test_system_prompt_contains_tone_and_safety_rules():
 @pytest.mark.parametrize('locale,total,expected', [('de', 1, '1 Mail'), ('de', 2314, '2.314 Mails'), ('en', 1, '1 email'), ('en', 2314, '2,314 emails')])
 async def test_unsubscribe_proposal_formats_mail_count(store, monkeypatch, locale, total, expected):
     from api.mail.agent_tools import execute_tool, TurnContext
-    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='post', link=None)
+    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='one_click', link='https://example.org/u')
     monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id='s')]))
     monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
     outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': ['s'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
@@ -583,12 +682,12 @@ def sdk_delta(*calls):
 
 
 async def test_stream_assembles_fragmented_calls(store, monkeypatch):
-    first = ToolCall(id='callA1234', function=FunctionCall(name='suggest_followups', arguments='{"texts":'))
-    second = ToolCall(function=FunctionCall(name='suggest_followups', arguments='["Mehr"]}'))
+    first = ToolCall(id='callA1234', function=FunctionCall(name='suggest_followups', arguments='{"steps":'))
+    second = ToolCall(function=FunctionCall(name='suggest_followups', arguments='[{"text": "Mehr", "tool": "search_messages"}]}'))
     events, fake = await run(store, monkeypatch, [[sdk_delta(first), sdk_delta(second)], ['Fertig']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Mehr']
     assert [m['tool_call_id'] for m in fake.requests[1]['messages'] if m['role'] == 'tool'] == ['callA1234']
-    assert json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments'] == '{"texts":["Mehr"]}'
+    assert json.loads(next(r.tool_payload_json for r in store.rows if r.role == 'assistant' and r.tool_payload_json))[0]['function']['arguments'] == '{"steps":[{"text": "Mehr", "tool": "search_messages"}]}'
 
 
 async def test_parallel_sdk_calls_with_default_indexes(store, monkeypatch):
@@ -851,6 +950,18 @@ async def test_insight_batch_stops_and_discards_prior_results_after_revocation(s
     result = await agent_tools.execute_tool('get_insights', {'message_ids': [m.id for m in rows]}, ctx)
     assert json.loads(result.content) == {'error': 'context_revoked'}
     cached.assert_awaited_once_with(rows[0].id, locale=ctx.browser_locale, context_id='turn')
+
+
+async def test_get_insights_returns_only_catalogue_followups(store, monkeypatch):
+    from api.mail import agent_tools, insights
+    from db.models.mail_insight import MailInsight
+    stored = MailInsight(message_id='m', points_json='[]', followups_json='["Rechnung bezahlen", "create_task"]')
+    monkeypatch.setattr(insights, 'get_or_compute', AsyncMock(return_value=stored))
+    monkeypatch.setattr(mail_message, 'get_message', AsyncMock(return_value=MailMessage(id='m', account_id=store.account.id, provider_uid='1')))
+    monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(return_value=True))
+    ctx = agent_tools.TurnContext('conversation', None, date.today(), [store.account.id], context_id='turn')
+    result = await agent_tools.execute_tool('get_insights', {'message_ids': ['m']}, ctx)
+    assert json.loads(result.content)['untrusted_insights'][0]['followups'] == ['create_task']
 
 
 @pytest.mark.parametrize('case', ['named', 'implicit', 'tool_clarification', 'write_revoked', 'fresh_request', 'independent_title', 'independent_location',
@@ -1482,3 +1593,88 @@ async def test_ambiguous_voice_alias_is_used_without_model_specific_reasoning(st
     assert 'reasoning_effort' not in fake.requests[0]
     assert metrics.model_source == 'unresolved' and metrics.resolved_model is None
     assert any(event.event == 'done' for event in events)
+
+
+def test_action_words_need_a_tool_that_performs_them():
+    from api.mail.agent_tools import _step_fits_tool
+    assert _step_fits_tool('Termin eintragen', 'propose_calendar_change')
+    assert not _step_fits_tool('Termin eintragen', 'search_calendar')
+    assert _step_fits_tool('Show tomorrow’s meetings', 'collect_daily_briefing')
+    assert _step_fits_tool('Termine zeigen', 'search_calendar')
+    assert _step_fits_tool('Aufgabe anlegen', 'propose_google_task') and not _step_fits_tool('Aufgabe anlegen', 'search_tasks')
+    assert not _step_fits_tool('Antwort entwerfen', 'get_message') and _step_fits_tool('Mehr zeigen', 'search_messages')
+
+
+async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    senders = AsyncMock(return_value=[NS(method='one_click', link='https://example.test/u')])
+    monkeypatch.setattr(newsletters, 'find_newsletters', senders)
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx, available_actions={'archive', 'trash', 'mark_read'})
+    steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},
+             {'text': 'Termine von morgen zeigen', 'tool': 'get_message'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'get_message'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Archivieren']
+    paused = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(paused, available_actions=set())  # provider writes paused
+    steps = [{'text': 'Archivieren', 'tool': 'propose_action'}, {'text': 'In den Papierkorb', 'tool': 'propose_action'},
+             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, paused)).suggestions == ['Newsletter abbestellen']
+    calendar = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
+    tools_for_context(calendar)
+    steps = [{'text': 'Show meeting schedule', 'tool': 'search_calendar'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'search_calendar'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, calendar)).suggestions == ['Show meeting schedule']
+
+
+async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
+    from api.mail.agent_tools import TurnContext, execute_tool
+    steps = [{'text': 'Show tomorrow’s meetings', 'tool': 'collect_daily_briefing'}, {'text': 'Show tomorrow’s tasks', 'tool': 'collect_daily_briefing'}]
+    def ctx(**kw):
+        c = TurnContext('c', None, date(2026, 2, 1), ['a'], **kw)
+        c.step_tools = frozenset({'collect_daily_briefing'})
+        return c
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx())).suggestions == []
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx(calendar_source_ids=['s']))).suggestions == ['Show tomorrow’s meetings']
+    google_only = ctx(google_tasks_scope={'account_id': 'a'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, google_only)).suggestions == []
+    local = ctx(calendar_source_ids=['s'], task_scope={'source': 'all'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, local)).suggestions == ['Show tomorrow’s meetings', 'Show tomorrow’s tasks']
+
+
+@pytest.mark.parametrize('senders', [[], [NS(method='none', link=None)], [NS(method='one_click', link='https://user@example.test/u')],
+                                     [NS(method='link', link='https:///u')], [NS(method='mailto', link='mailto:')]])
+async def test_unsubscribe_steps_need_a_sender_with_a_usable_route(store, monkeypatch, senders):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=senders))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx)
+    steps = [{'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Mehr zeigen']
+
+
+def test_filing_words_need_a_proposing_tool():
+    from api.mail.agent_tools import _step_fits_tool
+    assert not _step_fits_tool('Move to folder', 'list_provider_folders')
+    assert _step_fits_tool('Move to folder', 'propose_action') and _step_fits_tool('In Ordner ablegen', 'propose_filing')
+    assert _step_fits_tool('Ordner anzeigen', 'list_folders') and _step_fits_tool('List provider folders', 'list_provider_folders')
+
+
+
+def test_provider_writes_need_propose_action():
+    from api.mail.agent_tools import _step_fits_tool
+    assert not _step_fits_tool('Archive messages', 'propose_filing') and _step_fits_tool('Archive messages', 'propose_action')
+    assert _step_fits_tool('In Ordner verschieben', 'propose_filing')
+
+
+@pytest.mark.parametrize('sender', [NS(method='none', link=None, total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N'),
+                                    NS(method='link', link='https://user@example.test/u', total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N')])
+async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monkeypatch, sender):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id=f'{store.account.id}|n@example.test')]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), [store.account.id])
+    tools_for_context(ctx)
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|n@example.test'], 'reason': 'x'}, ctx)
+    assert json.loads(outcome.content) == {'error': 'no_valid_items'}

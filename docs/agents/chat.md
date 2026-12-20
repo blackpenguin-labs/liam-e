@@ -204,3 +204,11 @@ that already succeeded can finish. The browser sends the revision seen in its sc
 summary (or the settings API) with every chat request. History shows the restart action when a grant has changed. Changing the grant stops active or loading speech. An old reply is ineligible for speech synthesis. Quick actions, draft entry points and task account choices use
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
+
+## Follow-up suggestions
+
+`suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
+narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
+`TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
+legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it; the chip is hidden while that revision is not the skill's active one or the owner has chosen another skill. The web also hides question
+chips saved with older answers.

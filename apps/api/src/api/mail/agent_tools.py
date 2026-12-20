@@ -44,6 +44,12 @@ class TurnContext:
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
     completed_calendar_requests: set[str] = field(default_factory=set, init=False)
     calendar_sequence_id: str | None = field(default=None, init=False)
+    # Tools offered to the model in this turn; a follow-up step must name one of them (#342).
+    step_tools: frozenset[str] | None = field(default=None, init=False)
+    # Whether a calendar in scope accepts chat writes; None until the turn has checked it.
+    calendar_writable: bool | None = field(default=None, init=False)
+    # The mail action kinds propose_action offers in this turn, for follow-up steps.
+    step_action_kinds: frozenset[str] | None = field(default=None, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
@@ -58,11 +64,140 @@ def result(value, **kwargs):
 TOOLS = TOOL_REGISTRY.base_schemas()
 
 
+# Tools a chip must not lead to: rules and preferences need the owner's own explicit request.
+# The server cannot tell whether a step's text matches its tool. As a backstop for the prompt rule it drops
+# steps that ask for what no tool of the app does: payments, calls and websites (#342).
+_OFF_APP_STEP = re.compile(r'\b(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)\b'
+                           r'|\b(open|follow|öffne|öffnen|folge|folgen)\b.*\blink|\blink\b.*\b(öffnen|aufrufen|anklicken|folgen)\b|\bclick\b|\bklicke?n?\b', re.IGNORECASE)
+# Steps whose words name a core action must name a tool that performs it, so a chip such as
+# "Draft a reply" tagged with a read tool is dropped where the turn cannot draft (#342).
+_ACTION_STEPS = (
+    (re.compile(r'entw[eu]rf|draft|reply|beantwort|antworten', re.IGNORECASE), frozenset({'create_draft'})),
+    (re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE),
+     frozenset({'propose_task', 'search_tasks', 'get_task', 'propose_google_task', 'search_google_tasks', 'collect_daily_briefing'})),
+    (re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE),
+     frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
+    (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
+    (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
+     frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
+)
+
+
+# Creating or changing a task or appointment needs the proposing tool, not a read tool.
+_WRITE_STEP = re.compile(r'eintrag|anleg|erstell|hinzufüg|verschieb|ändern|absag|streich|lösch|\badd\b|create|reschedule|cancel|delete|\bput\b|\bset up\b', re.IGNORECASE)
+# Words that ask propose_action for a particular kind, which the account in scope may not support.
+_ACTION_KIND_WORDS = (
+    (re.compile(r'archiv', re.IGNORECASE), 'archive'),
+    (re.compile(r'papierkorb|lösch|\btrash|delete', re.IGNORECASE), 'trash'),
+    (re.compile(r'(?<!un)gelesen|mark(ed)? as read|\bmark read', re.IGNORECASE), 'mark_read'),
+    (re.compile(r'\bspam', re.IGNORECASE), 'spam'),
+    (re.compile(r'verschieb|\bmove\b', re.IGNORECASE), 'move'),
+    (re.compile(r'\blabel', re.IGNORECASE), 'label'),
+    (re.compile(r'ungelesen|unread', re.IGNORECASE), 'mark_unread'),
+    (re.compile(r'wiederherstell|restore', re.IGNORECASE), 'restore'),
+)
+_TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
+_CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
+
+
+# Filing words that change mail need a proposing tool; listing folders or labels does not do it.
+_FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
+
+
+_PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
+
+
+def _step_fits_tool(text: str, tool: str) -> bool:
+    """Whether a step naming a core action names a tool that performs it."""
+    wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
+    if _FILING_WRITE.search(text) and not (_CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
+        # Archive, delete and spam act on the provider through propose_action; propose_filing only
+        # moves mail into app folders and labels.
+        writers = {'propose_action'} if _PROVIDER_WRITE.search(text) else {'propose_action', 'propose_filing'}
+        if tool not in writers:
+            return False
+    if _WRITE_STEP.search(text):
+        if _CALENDAR_WORDS.search(text): wanted.append(frozenset({'propose_calendar_change'}))
+        if _TASK_WORDS.search(text): wanted.append(frozenset({'propose_task', 'propose_google_task'}))
+        # A write needs every matching write tool family, not just one of the read ones.
+        writes = [tools for tools in wanted if tools <= {'propose_calendar_change', 'propose_task', 'propose_google_task'}]
+        if writes:
+            return any(tool in tools for tools in writes)
+    return not wanted or any(tool in tools for tools in wanted)
+
+
+def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
+    """Whether the conversation's scope lets the step's tool do what its words ask: a mail action
+    kind the account supports, and calendars or tasks to read for a briefing step."""
+    if tool == 'propose_action' and ctx.step_action_kinds is not None:
+        if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
+            return False
+        # With provider writes paused or unsupported only unsubscribing is left to propose.
+        if not ctx.step_action_kinds - {'unsubscribe'} and not _UNSUBSCRIBE_WORDS.search(text):
+            return False
+    if _CALENDAR_WORDS.search(text) and not ctx.calendar_source_ids:
+        return False
+    if _TASK_WORDS.search(text) and ctx.task_scope.get('source', 'none') == 'none' and (
+            not ctx.google_tasks_scope or tool == 'collect_daily_briefing'):
+        # The briefing reads only the app's own tasks, never Google Tasks.
+        return False
+    return True
+
+
+_UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
+_NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
+# Tools that need at least one mail account in the conversation's grant.
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'search_messages', 'get_message', 'get_insights',
+                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
+
+
+def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
+    """Tools a follow-up step may name: what this turn offers and can actually use, without the
+    display tools. Task, Google Tasks and calendar tools need their scope in this conversation."""
+    unusable = set(_NEVER_STEPS)
+    if ctx is not None:
+        if ctx.task_scope.get('source', 'none') == 'none':
+            unusable |= {'search_tasks', 'get_task', 'propose_task'}
+        if not ctx.google_tasks_scope:
+            unusable |= {'search_google_tasks', 'propose_google_task'}
+        if not ctx.calendar_source_ids:
+            unusable |= {'search_calendar', 'get_calendar_occurrence', 'propose_calendar_change'}
+        elif ctx.calendar_writable is False:
+            unusable.add('propose_calendar_change')
+        if not ctx.account_ids:
+            unusable |= _MAIL_STEP_TOOLS
+    names = [schema['function']['name'] for schema in schemas]
+    if 'propose_action' not in names:
+        # Without propose_action a newsletter lookup cannot lead to unsubscribing, the step a chip
+        # on it would promise (a custom skill may offer the lookup alone).
+        unusable.add('find_newsletters')
+    return [name for name in names if name not in unusable and ((tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui')]
+
+
+def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str] | None = None) -> list[dict]:
+    """Limit follow-up steps to this turn's tools, in the schema the model sees and in the handler."""
+    allowed = _step_tools(tools, ctx)
+    ctx.step_tools = frozenset(allowed)
+    action = next((schema for schema in tools if schema['function']['name'] == 'propose_action'), None)
+    kinds = frozenset(action['function']['parameters']['properties']['kind']['enum']) if action else None
+    if kinds is not None and available_actions is not None:
+        # The tool keeps archive, trash and mark_read for every account; a step needs one that can do them.
+        kinds = frozenset(kind for kind in kinds if kind in available_actions or kind == 'unsubscribe')
+    ctx.step_action_kinds = kinds
+    bound = []
+    for schema in tools:
+        if schema['function']['name'] == 'suggest_followups':
+            schema = deepcopy(schema)
+            schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum'] = allowed
+        bound.append(schema)
+    return bound
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
     if available_actions is None:
-        return schemas
+        return _bind_steps(ctx, schemas)
     tools = []
     for schema in schemas:
         name = schema['function']['name']
@@ -83,7 +218,7 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
             if 'label' not in available_actions:
                 del properties['add_labels'], properties['remove_labels']
         tools.append(schema)
-    return tools
+    return _bind_steps(ctx, tools, available_actions)
 
 
 async def tool_status(name, arguments, ctx):
@@ -535,7 +670,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             try:
                 insight = await insights.get_or_compute(id, locale=ctx.browser_locale, context_id=ctx.context_id)
-                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':json.loads(insight.followups_json)})
+                items.append({'message_id':id, 'points':json.loads(insight.points_json), 'deadline':insight.deadline, 'needs_reply':insight.needs_reply, 'followups':insights.stored_followups(insight.followups_json)})
             except insights.InsightContextRevoked:
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:
@@ -552,7 +687,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         items = []
         for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
             sender = await newsletters.sender_by_id(id, chat_only=True)
-            if sender is None:
+            if sender is None or not newsletters.route_usable(sender.method, sender.link):
+                # Without a route confirmation accepts, the card would only archive mail (#342).
                 continue
             subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
                                             sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
@@ -617,6 +753,24 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if len(ids) == 10: break
         return result({'ok':True}, mails=ids)
     if name == 'suggest_followups':
-        texts = [s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip()][:3]
+        # A suggestion is sent back as the user's next message (#342): keep a step only when it names a
+        # tool this turn offers, and never a question or a repeat. Free text without a tool is dropped.
+        tools = ctx.step_tools if ctx.step_tools is not None else frozenset(_step_tools(TOOLS))
+        texts = []
+        unsubscribable: bool | None = None
+        for step in arguments.get('steps', []) if isinstance(arguments.get('steps'), list) else []:
+            if not isinstance(step, dict) or step.get('tool') not in tools or not isinstance(step.get('text'), str):
+                continue
+            text = step['text'].strip()[:120]
+            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text) and _step_fits_tool(text, step['tool']) and _step_in_scope(text, step['tool'], ctx):
+                if _UNSUBSCRIBE_WORDS.search(text):
+                    # Only when a sender in scope has a route that confirmation accepts.
+                    if unsubscribable is None:
+                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True) if ctx.account_ids else []
+                        unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
+                    if not unsubscribable:
+                        continue
+                texts.append(text)
+        texts = texts[:3]
         return result({'ok':True}, suggestions=texts)
     return result({'error':'unknown_tool'})

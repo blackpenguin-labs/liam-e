@@ -357,7 +357,8 @@ async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, k
         return True
 
 
-async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None) -> list[NewsletterRow]:
+async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None,
+                             sender_address: str | None = None) -> list[NewsletterRow]:
     partition = (MailMessage.account_id, MailMessage.sender_address)
     date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
     ranked = select(
@@ -370,6 +371,8 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
     ).where(MailMessage.folder == "INBOX", MailMessage.sender_address != "")
     if account_ids is not None:
         ranked = ranked.where(MailMessage.account_id.in_(account_ids))
+    if sender_address is not None:
+        ranked = ranked.where(MailMessage.sender_address == sender_address)
     if chat_only:
         ranked = ranked.where(MailMessage.unverified_connector.is_(False))
     ranked = ranked.subquery()

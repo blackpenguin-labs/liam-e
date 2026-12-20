@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+from urllib.parse import urlsplit
 import logging
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -20,7 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from api.errors import refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, original
+from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, newsletters, original
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
@@ -204,7 +205,18 @@ async def message_insight(message_id: str, locale: Locale | None = None) -> Insi
         logger.warning("Insight failed: %s status=%s", *insights.failure_codes(error))
         raise refuse(503, "insight_unavailable", "Das Modell antwortet gerade nicht, deshalb fehlt die Zusammenfassung. Öffne die Mail gleich noch mal.") from None
     return InsightOut(points=json.loads(row.points_json), deadline=row.deadline, needs_reply=row.needs_reply,
-                      followups=json.loads(row.followups_json), model=row.model, created_at=row.created_at)
+                      followups=insights.stored_followups(row.followups_json), model=row.model, created_at=row.created_at)
+
+
+async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
+    """Whether the chat can propose unsubscribing this mail's sender. It resolves senders from their
+    newest inbox mail, so the opened mail's own header is not enough: archived mail, or a sender
+    whose newest inbox mail has no usable route, offers no unsubscribe (#341)."""
+    if local_reference or not message.list_unsubscribe or message.folder != "INBOX" or not message.sender_address:
+        return False
+    sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
+    # A route that confirmation would refuse offers nothing to unsubscribe with.
+    return sender is not None and newsletters.route_usable(sender.method, sender.link)
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")
@@ -253,6 +265,7 @@ async def get_message(message_id: str) -> MessageDetailOut:
         **list_item(message, colors, insights.get(message.id), filing.get(message.id)).model_dump(),
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
-        thread_id=message.thread_id, can_unsubscribe=not local_reference and bool(message.list_unsubscribe),
+        thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
         can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
+        chat_reference=not local_reference and not message.unverified_connector,
     )

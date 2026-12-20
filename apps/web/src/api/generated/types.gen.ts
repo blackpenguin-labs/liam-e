@@ -2227,8 +2227,10 @@ export type InsightOut = {
     deadline: string | null;
     /**
      * Followups
+     *
+     * Follow-up action keys from a fixed catalogue; free text is never returned.
      */
-    followups: Array<string>;
+    followups: Array<'create_task' | 'add_to_calendar' | 'unsubscribe' | 'sender_mails'>;
     /**
      * Model
      */
@@ -2818,6 +2820,12 @@ export type MessageDetailOut = {
      * Cc
      */
     cc: Array<string>;
+    /**
+     * Chat Reference
+     *
+     * Whether chat may use this mail as its reference; false for local references and unverified connector mail.
+     */
+    chat_reference?: boolean;
     /**
      * Color Index
      */

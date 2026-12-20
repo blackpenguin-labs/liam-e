@@ -20,7 +20,7 @@ function StartPageTasks({ scope }: { scope?: TaskScope }) {
   useEffect(() => { if (scope) setTaskScope('new', scope) }, [])
   return null
 }
-function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, startTasks, preferencesFail = false, limited = false, paused = false }: { mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; startTasks?: TaskScope; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
+function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, startTasks, preferencesFail = false, limited = false, paused = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; startTasks?: TaskScope; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -34,6 +34,8 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const rows = [{ ...mail, is_read: !unread }, { ...mail, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', is_active: true, chat_access: 'writable', capabilities: ['read', 'write'] }] } as never)
+  spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: calendarDefault } } as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: limited ? 'connector' : 'oauth', provider_actions_blocked: paused, action_capabilities: mailCapabilities(!limited), color_index: 0, state: 'ok' }], unread_total: unread ? 1 : 0, last_sync_at: null } })) as never)
   spyOn(sdk, 'mailMessagesList').mockImplementation((async () => ({ data: { items: rows, next_cursor: null } })) as never)
   const get = spyOn(sdk, 'mailMessageGet').mockImplementation((async (options: { path: { message_id: string } }) => { if (missing) return { error: { detail: 'Mail nicht gefunden.' }, response: new Response(null, { status: 404 }) }; if (failed) return { error: { detail: 'down' }, response: new Response(null, { status: 500 }) }; if (loading) return await new Promise(() => {}); if (referenceOnly) return { data: { ...mail, id: options.path.message_id, is_read: false, local_reference_only: true, can_unsubscribe: false, can_show_original: false } }; return { data: rows.find(row => row.id === options.path.message_id) ?? mail } }) as never)
@@ -664,7 +666,7 @@ test('other load errors can retry or return to the filtered inbox', async () => 
 })
 
 
-const insightData: InsightOut = { points: ['Erster Punkt', '**fett**', 'Dritter Punkt', 'Vierter Punkt'], deadline: '2026-11-20', followups: ['Was ist wichtig?', 'Termin prüfen', 'Dritter Vorschlag'], needs_reply: false, model: 'm', created_at: '' }
+const insightData: InsightOut = { points: ['Erster Punkt', '**fett**', 'Dritter Punkt', 'Vierter Punkt'], deadline: '2026-11-20', followups: ['sender_mails', 'add_to_calendar', 'create_task'], needs_reply: false, model: 'm', created_at: '' }
 
 test('insight shows loading then up to three literal points and a deadline', async () => {
   let finish!: (value: { data: InsightOut }) => void
@@ -679,7 +681,8 @@ test('insight shows loading then up to three literal points and a deadline', asy
   expect(section.querySelector('strong')).toBeNull()
   expect(within(section).getByText('Frist Fr., 20.11.')).toBeTruthy()
   expect(within(section).queryByText('Vierter Punkt')).toBeNull()
-  expect(within(section).queryByText('Dritter Vorschlag')).toBeNull()
+  expect(within(section).getByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+  expect(within(section).queryByText('Aufgabe anlegen')).toBeNull()
   expect(view.container.querySelector('.le-mail-header')?.nextElementSibling?.classList.contains('le-mail-filing')).toBe(true)
   expect(view.container.querySelector('.le-mail-filing')?.nextElementSibling).toBe(section)
   expect(section.nextElementSibling?.classList.contains('le-mail-text')).toBe(true)
@@ -705,12 +708,64 @@ test('blocked model access says that reopening will not help, without retry', as
   expect(getInsight.mock.calls.length).toBe(1)
 })
 
-test('insight followup sends context and disables chips while working', async () => {
+test('insight followup sends its fixed prompt with context and disables chips while working', async () => {
   const { request } = setup({ insight: async () => ({ data: insightData }) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Was ist wichtig?' }))
-  await waitFor(() => expect(request()).toMatchObject({ text: 'Was ist wichtig?', context_message_id: 'm1' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Mails vom Absender' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.senderMailsPrompt, context_message_id: 'm1' }))
   expect(request()?.account_id).toBe('a')
-  expect((screen.getByRole('button', { name: 'Termin prüfen' }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: 'Termin eintragen' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('the task followup starts the task-enabled turn for the mail account', async () => {
+  const { request } = setup({ insight: async () => ({ data: { ...insightData, followups: ['create_task'] } }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Aufgabe anlegen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.taskChat.prompt, context_message_id: 'm1', task_source: 'account', task_source_account_id: 'a' }))
+})
+
+test('the unsubscribe chip starts the unsubscribe turn', async () => {
+  const { request } = setup({ insight: async () => ({ data: { ...insightData, followups: ['unsubscribe'] } }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Newsletter abbestellen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.unsubscribePrompt, context_message_id: 'm1' }))
+})
+
+test('no calendar chip without a writable default calendar', async () => {
+  setup({ calendarDefault: null, insight: async () => ({ data: insightData }) })
+  const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+  expect(await within(section).findByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+  await settle()
+  expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
+})
+
+for (const source of [{ is_active: false, chat_access: 'paused' }, { is_active: true, chat_access: 'read_only' }]) {
+  test(`no calendar chip when the default calendar is ${source.chat_access}`, async () => {
+    setup({ insight: async () => ({ data: insightData }) })
+    spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', capabilities: ['read'], ...source }] } as never)
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    expect(await within(section).findByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
+    await settle()
+    expect(within(section).queryByRole('button', { name: 'Termin eintragen' })).toBeNull()
+  })
+}
+
+test('mail outside the chat grant shows no insight chips', async () => {
+  setup({ insight: async () => ({ data: insightData }) })
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+  await within(section).findByText('Erster Punkt')
+  await settle()
+  expect(section.querySelector('.le-suggestions')).toBeNull()
+})
+
+test('stale free-text followups and an unsubscribe without a route show no chip', async () => {
+  const original = mail.can_unsubscribe
+  mail.can_unsubscribe = false
+  try {
+    setup({ insight: async () => ({ data: { ...insightData, points: ['Punkt'], followups: ['Rechnung bezahlen', 'unsubscribe'] as never } }) })
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    await within(section).findByText('Punkt')
+    expect(section.querySelector('.le-suggestions')).toBeNull()
+    expect(within(section).queryByText('Rechnung bezahlen')).toBeNull()
+  } finally { mail.can_unsubscribe = original }
 })
 
 test('empty insight renders no box', async () => {
@@ -723,8 +778,8 @@ test('empty insight renders no box', async () => {
 
 test('insight followup opens the conversation when the turn starts', async () => {
   const { router, request } = setup({ stream: true, insight: async () => ({ data: insightData }) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Was ist wichtig?' }))
-  await waitFor(() => expect(request()).toMatchObject({ text: 'Was ist wichtig?', context_message_id: 'm1' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Termin eintragen' }))
+  await waitFor(() => expect(request()).toMatchObject({ text: de.mail.calendarPrompt, context_message_id: 'm1' }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/chat/c1'))
 })
 
@@ -732,9 +787,61 @@ test('insight followup opens the conversation when the turn starts', async () =>
 test('an excluded mail cannot start a reply from the reader', async () => {
   const { requests } = setup()
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
-  fireEvent.click(await screen.findByRole('button', { name: 'Antwort entwerfen' }))
-  expect(await screen.findByText(de.errors.chat_account_not_granted)).toBeTruthy()
+  const draft = await screen.findByRole('button', { name: 'Antwort entwerfen' }) as HTMLButtonElement
+  await waitFor(() => expect(draft.disabled).toBe(true))
+  expect(screen.getByRole('note').textContent).toBe(de.errors.chat_account_not_granted)
+  fireEvent.click(draft)
+  await settle()
   expect(requests).toHaveLength(0)
+})
+
+test('chat-started menu actions are disabled outside the chat grant, with the reason', async () => {
+  setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Antwort entwerfen' }) as HTMLButtonElement).disabled).toBe(true))
+  fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen' }))
+  for (const name of [de.taskChat.ask, 'Weiterleiten', 'Newsletter abbestellen']) {
+    const item = await screen.findByRole('menuitem', { name: new RegExp(name) })
+    expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)
+  }
+})
+
+test('mail the chat cannot reference disables chat actions and shows no chips, even inside the grant', async () => {
+  const original = (mail as { chat_reference?: boolean }).chat_reference
+  ;(mail as { chat_reference?: boolean }).chat_reference = false
+  try {
+    const { requests } = setup({ insight: async () => ({ data: insightData }) })
+    const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
+    await within(section).findByText('Erster Punkt')
+    await settle()
+    expect(section.querySelector('.le-suggestions')).toBeNull()
+    expect(screen.getByRole('note').textContent).toBe(de.mail.chatUnverified)
+    for (const name of ['Antwort entwerfen', de.mail.askInChat]) {
+      const button = screen.getByRole('button', { name }) as HTMLButtonElement
+      expect(button.disabled).toBe(true)
+      fireEvent.click(button)
+    }
+    await settle()
+    expect(requests).toHaveLength(0)
+  } finally { (mail as { chat_reference?: boolean }).chat_reference = original }
+})
+
+test('the ask button is disabled outside the chat grant', async () => {
+  setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  await waitFor(() => expect((screen.getByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement).disabled).toBe(true))
+})
+
+test('a failed grant refresh keeps chat actions disabled for an excluded account', async () => {
+  const { client } = setup()
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  const ask = await screen.findByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement
+  await waitFor(() => expect(ask.disabled).toBe(true))
+  spyOn(sdk, 'chatSettingsGet').mockRejectedValue(new Error('down') as never)
+  await act(async () => { await client.refetchQueries() })
+  await settle()
+  expect((screen.getByRole('button', { name: de.mail.askInChat }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByRole('note').textContent).toBe(de.errors.chat_account_not_granted)
 })
 
 test('refused model access in the reader explains itself without a retry', async () => {

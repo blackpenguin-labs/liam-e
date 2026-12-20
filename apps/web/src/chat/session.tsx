@@ -117,7 +117,9 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
               setSelectedSkills(previous => {
                 const current = previous[composerKey]
                 if (!current || current.skill.id !== request.skill_id) return previous
-                const next: Record<string, SelectedSkillEntry | null> = { ...previous, [composerKey]: null }
+                // Consumed, not ended: the key goes away, so null keeps meaning the owner cleared it.
+                const next: Record<string, SelectedSkillEntry | null> = { ...previous }
+                delete next[composerKey]
                 if (current.persistence === 'until_stopped') next[event.conversation_id] = current
                 return next
               })

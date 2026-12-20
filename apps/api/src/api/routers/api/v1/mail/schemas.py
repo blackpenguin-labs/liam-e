@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.mail.actions import ActionKind
+from api.mail.insights import InsightFollowup
 
 
 class AttachmentOut(BaseModel):
@@ -36,7 +37,7 @@ class InsightOut(BaseModel):
     points: list[str]
     deadline: date | None
     needs_reply: bool
-    followups: list[str]
+    followups: list[InsightFollowup] = Field(description="Follow-up action keys from a fixed catalogue; free text is never returned.")
     model: str
     created_at: datetime
 
@@ -65,6 +66,7 @@ class MessageDetailOut(MessageListItemOut):
     thread_id: str
     can_unsubscribe: bool
     can_show_original: bool
+    chat_reference: bool = Field(default=True, description="Whether chat may use this mail as its reference; false for local references and unverified connector mail.")
 
 
 class MessagePageOut(BaseModel):

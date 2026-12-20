@@ -345,6 +345,15 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         messages[0]['content'] += '\nKalender-Zeitzone für lokale Datumsfenster: ' + calendar_timezone
         messages[0]['content'] += '\nGewählter Aufgabenumfang: ' + json.dumps(ctx.task_scope)
         scope_note, available_actions = await _turn_scope_note(ctx)
+        # A follow-up step may only lead to a calendar change where a calendar in scope accepts one.
+        # Only chips depend on this, so a failed lookup never ends the turn.
+        try:
+            ctx.calendar_writable = bool(ctx.calendar_source_ids) and any(
+                calendar_source.chat_access(*entry) == 'writable' for entry in await calendar_source.catalog(ids=ctx.calendar_source_ids))
+        except Exception:
+            # Unknown counts as not writable: a chip must not promise a change that may fail.
+            logger.warning('Calendar write check for follow-ups failed')
+            ctx.calendar_writable = False
         messages[0]['content'] += '\n' + scope_note
         messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None
@@ -415,6 +424,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 raise _ModelCallFailed() from error
                     try:
                         check_merged_round(calls, calls_by_index)
+                        keep_valid_followup_steps(calls)
                         check_tool_round(calls, TOOL_REGISTRY.has, declared_parameters)
                     except ChatProviderResponseError as error:
                         raise _ModelCallFailed() from error
@@ -882,6 +892,32 @@ def _unique_keys(pairs):
     return dict(pairs)
 
 
+def keep_valid_followup_steps(calls: list[dict]) -> None:
+    """Reduce ``suggest_followups`` arguments to well-formed steps before the round is checked.
+
+    Suggestions only display buttons, so a malformed one must not cost the whole round: older free
+    ``texts`` (as in replayed history) or a step that is not a text/tool object is dropped here, and
+    the handler then keeps only steps whose tool this turn offers (#342). Unreadable arguments are
+    left for ``check_tool_round`` to refuse."""
+    for call in calls:
+        if call['function']['name'] != 'suggest_followups' or not call['function']['arguments']:
+            continue
+        try:
+            values = json.loads(call['function']['arguments'])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(values, dict):
+            # Valid JSON of the wrong shape carries no step; it must not cost the other calls of the round.
+            call['function']['arguments'] = json.dumps({'steps': []})
+            continue
+        steps = values.get('steps')
+        kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
+                and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
+        # Well-formed arguments keep their exact text; only a changed value is rewritten.
+        if {'steps': kept} != values:
+            call['function']['arguments'] = json.dumps({'steps': kept}, ensure_ascii=False)
+
+
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
     """Refuse a tool round that did not assemble cleanly before any tool runs.
 
@@ -905,6 +941,8 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
             try:
                 # Numbers as ``Decimal``: only an exactly integral value may count as an integer.
                 values = json.loads(arguments, object_pairs_hook=_unique_keys, parse_float=Decimal)
+                if not isinstance(values, dict):
+                    raise _Mismatch()
                 # Every supplied value must have its declared type, nested values included:
                 # ``"query": null`` would run an unfiltered search. An omitted argument keeps the
                 # tool's default.
@@ -922,8 +960,13 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
 
 
 def _incomplete(arguments: str) -> bool:
-    """Whether streamed arguments still lack the end of their JSON object."""
+    """Whether streamed arguments still lack the end of their JSON object.
+
+    A complete JSON array, string, boolean or ``null`` also counts as ended: it is the wrong shape, which the round check refuses
+    (or ``keep_valid_followup_steps`` empties for suggestions), not a fragment still streaming."""
     try:
-        return not isinstance(json.loads(arguments), dict)
+        # A complete number may still grow ("1" before "12"); any other complete value has ended.
+        value = json.loads(arguments)
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     except (ValueError, RecursionError):
         return True

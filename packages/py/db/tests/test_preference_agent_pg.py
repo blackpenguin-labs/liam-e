@@ -176,7 +176,7 @@ def test_paused_stream_actual_revocation(pg_db, monkeypatch, action):
                 yield delta('Teil')
                 entered.set()
                 await release.wait()
-                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"texts":["Weiter"]}'))], finish='tool_calls')
+                yield delta(calls=[NS(index=0, id='call', function=NS(name='suggest_followups', arguments='{"steps":[{"text":"Weiter","tool":"search_messages"}]}'))], finish='tool_calls')
         requests = []
         async def stream_async(**kw):
             requests.append(kw)

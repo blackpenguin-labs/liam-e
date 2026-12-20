@@ -357,7 +357,7 @@ async def test_unsubscribe_binds_latest_sender_target(store, monkeypatch, old, n
     from db.accessors.mail_message import NewsletterRow
 
     latest = [old]
-    async def rows(*, account_ids=None, chat_only=False):
+    async def rows(*, account_ids=None, chat_only=False, sender_address=None):
         return [NewsletterRow(store.id, "news@example.org", "News", len(latest), 0, None, f"<{latest[-1]}>", "", "[]")]
 
     monkeypatch.setattr(proposals.newsletters.mail_message, "newsletter_senders", rows)

@@ -570,7 +570,7 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
   fireEvent.change(field, { target: { value: 'Briefing' } })
   fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
 
-  const suggestion = 'Was ist morgen fällig?'
+  const suggestion = 'Morgen Fälliges zeigen'
   const mail = { id: 'mail1', account_id: 'a', color_index: 0, sender_name: 'Anna', subject: 'Anfrage', snippet: '', is_flagged: false, internal_date: null, deadline: null }
   const finish = (turn: number) => act(async () => {
     emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: `u${turn}`, model: 'm1' })
@@ -589,12 +589,43 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
 
   await finish(2)
   fireEvent.click(screen.getByRole('button', { name: de.skills.endSkill }))
-  fireEvent.click(await screen.findByRole('button', { name: label }))
-  expect(sentBodies).toHaveLength(3)
-  expect(sentBodies[2]!.skill_id).toBeUndefined()
-  expect(sentBodies[2]!.skill_revision_id).toBeUndefined()
+  if (action === 'suggestion') {
+    // Ending the skill takes its chips with it; they never run without the tools they need.
+    await waitFor(() => expect(screen.queryByRole('button', { name: label })).toBeNull())
+  } else {
+    fireEvent.click(await screen.findByRole('button', { name: label }))
+    expect(sentBodies).toHaveLength(3)
+    expect(sentBodies[2]!.skill_id).toBeUndefined()
+    expect(sentBodies[2]!.skill_revision_id).toBeUndefined()
+  }
   await act(() => router.navigate({ to: '/', search: { about: 'mail1' } }))
   expect(await screen.findByText(de.skills.activeSkill(digestSkill.name))).toBeTruthy()
+})
+
+test('a live chip after a one-turn skill keeps that skill and its tools', async () => {
+  setup()
+  const field = await screen.findByPlaceholderText(de.chat.placeholder)
+  fireEvent.change(field, { target: { value: '/daily', selectionStart: 6 } })
+  fireEvent.click(await screen.findByRole('option', { name: new RegExp(dailySkill.name) }))
+  fireEvent.change(field, { target: { value: 'Briefing' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  const suggestion = 'Morgen Fälliges zeigen'
+  await act(async () => {
+    emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: 'u1', model: 'm1' })
+    emitFrame({ event: 'suggestions', items: [suggestion] })
+    emitFrame({ event: 'done', conversation_id: 'c1', message_id: 'a1' })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: suggestion }))
+  expect(sentBodies).toHaveLength(2)
+  expect(sentBodies[1]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
+  await act(async () => {
+    emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: 'u2', model: 'm1' })
+    emitFrame({ event: 'suggestions', items: [suggestion] })
+    emitFrame({ event: 'done', conversation_id: 'c1', message_id: 'a2' })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: suggestion }))
+  expect(sentBodies).toHaveLength(3)
+  expect(sentBodies[2]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
 })
 
 test.each(['home', 'conversation'])('context_revoked clears only the sticky skill used in the turn from %s', async origin => {

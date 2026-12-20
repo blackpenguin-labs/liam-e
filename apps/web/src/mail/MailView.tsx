@@ -3,7 +3,7 @@ import { useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { retryUnlessIdentityRefused } from '../api/callerIdentity'
 import type { MessagePageOut } from '../api/generated/types.gen'
-import { MessageNotFoundError, messageQuery, messagesInfiniteQuery, summaryQuery } from '../api/queries'
+import { calendarSettingsQuery, chatCalendarSourcesQuery, chatSettingsQuery, MessageNotFoundError, messageQuery, messagesInfiniteQuery, summaryQuery } from '../api/queries'
 import { retryHelps, useChatSession } from '../chat/session'
 import { Avatar, Button, Icon, IconButton, Menu, Notice, Tag, Tooltip } from '../ds'
 import { providerLabel } from '../ds/providerLabel'
@@ -11,7 +11,7 @@ import { useI18n } from '../i18n/I18n'
 import { formatBytes, formatMailTime } from '../i18n/format'
 import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
 import { toMessageFilters, type InboxSearch } from './filters'
-import { InsightBox } from './InsightBox'
+import { InsightBox, type FollowupHandlers } from './InsightBox'
 import { OriginalDialog } from './OriginalDialog'
 import { gmailActionHint } from './gmailActionHint'
 import { ActionToast } from './ActionToast'
@@ -33,6 +33,9 @@ export function MailView({ id }: { id: string }) {
   const message = useQuery({ ...messageQuery(id), retry: retryUnlessIdentityRefused(2, error => !(error instanceof MessageNotFoundError)) })
   const summary = useQuery(summaryQuery())
   const destinations = useQuery(foldersQuery())
+  // Insight chips start a chat turn about this mail: offer them only where that turn can act (#341).
+  const chatGrant = useQuery(chatSettingsQuery())
+  const calendarSettings = useQuery(calendarSettingsQuery()), calendarSources = useQuery(chatCalendarSourcesQuery())
   const { run, checkCapacity, notify } = useMailActionsContext()
   const { state, send, retry, retryWithoutPreferences } = useChatSession()
   const [started, setStarted] = useState(false)
@@ -91,16 +94,29 @@ export function MailView({ id }: { id: string }) {
       task_source: 'account', task_source_account_id: data.account_id })
   }
   const iconSize = !split || coarse ? 'lg' : 'md'
+  const inChat = Boolean(data && chatGrant.data?.account_ids.includes(data.account_id))
+  // Known to be outside the chat grant: chat-started actions are disabled with the reason instead of failing on click.
+  // Cached grant data still counts after a failed refresh.
+  const unverified = data?.chat_reference === false
+  const outsideChat = (chatGrant.data !== undefined && !inChat) || unverified
+  const outsideReason = unverified ? texts.mail.chatUnverified : texts.errors.chat_account_not_granted
+  const defaultCalendar = calendarSources.data?.find(source => source.id === calendarSettings.data?.default_source_id)
+  const calendarWritable = Boolean(defaultCalendar?.is_active && defaultCalendar.chat_access === 'writable')
+  const followups: FollowupHandlers = !inChat || outsideChat ? {} : {
+    create_task: proposeTask, sender_mails: () => start(texts.mail.senderMailsPrompt),
+    ...(calendarWritable ? { add_to_calendar: () => start(texts.mail.calendarPrompt) } : {}),
+    ...(data?.can_unsubscribe ? { unsubscribe: () => start(texts.mail.unsubscribePrompt) } : {}),
+  }
   const actions = data && !data.local_reference_only && <>
     <FilingMenu ids={[id]} messages={[data]} compact iconSize={iconSize} showShortcuts={split} create={[{ label: texts.mailFiling.createFolderForMail, icon: 'folder', onSelect: () => setCreateFiling({ messageId: id, kind: 'folder' }) }, { label: texts.mailFiling.createLabelForMail, icon: 'tag', onSelect: () => setCreateFiling({ messageId: id, kind: 'label' }) }, { label: texts.mailFiling.createRuleForMail, icon: 'list-checks', onSelect: () => { void navigate({ to: '/settings/rules/new', search: { source_mail: id } }) } }]} />
     <IconButton label={texts.controls.archive} icon="archive" size={iconSize} shortcut={split ? shortcutHint('archive', locale) : undefined} disabled={capabilities?.archive === false} tip={capabilities?.archive === false ? hint : undefined} onClick={() => remove('archive')} />
     <IconButton label={data.is_read ? texts.controls.markUnread : texts.controls.markRead} icon="mail-open" size={iconSize} shortcut={split ? shortcutHint('read', locale) : undefined} disabled={capabilities?.[readKind] === false} tip={capabilities?.[readKind] === false ? hint : undefined} onClick={() => { void run(id, readKind) }} />
     <IconButton label={texts.controls.trash} icon="trash-2" size={iconSize} tone="danger" shortcut={split ? shortcutHint('trash', locale) : undefined} disabled={capabilities?.trash === false} tip={capabilities?.trash === false ? hint : undefined} onClick={() => remove('trash')} />
-    <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', onSelect: proposeTask }, { label: texts.mail[flagKind], icon: 'flag', disabled: capabilities?.[flagKind] !== true, hint: capabilities?.[flagKind] === false ? hint : undefined, onSelect: () => { void run(id, flagKind) } }, { label: texts.mail.forward, icon: 'forward', onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper', disabled: !data.can_unsubscribe, hint: data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }, { label: texts.mail.spam, icon: 'ban', disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }, { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
+    <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: proposeTask }, { label: texts.mail[flagKind], icon: 'flag', disabled: capabilities?.[flagKind] !== true, hint: capabilities?.[flagKind] === false ? hint : undefined, onSelect: () => { void run(id, flagKind) } }, { label: texts.mail.forward, icon: 'forward', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper', disabled: outsideChat || !data.can_unsubscribe, hint: outsideChat ? outsideReason : data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }, { label: texts.mail.spam, icon: 'ban', disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }, { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
   </>
   const chatButtons = data && !data.local_reference_only && <>
-    <Tooltip content={texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>
-    <Tooltip content={texts.mail.draftTip}><Button variant="primary" icon="pencil" className={split ? 'le-btn--sm' : ''} disabled={busy} onClick={() => start(texts.mail.draftPrompt)}>{texts.mail.draftReply}</Button></Tooltip>
+    <Tooltip content={outsideChat ? outsideReason : texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>
+    <Tooltip content={outsideChat ? outsideReason : texts.mail.draftTip}><Button variant="primary" icon="pencil" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={() => start(texts.mail.draftPrompt)}>{texts.mail.draftReply}</Button></Tooltip>
   </>
   // Phones put account and time below the sender, so the name keeps the first line.
   const meta = data && <>{account && <Tag tone="on-surface" dot={data.color_index}>{providerLabel(account)}</Tag>}{data.internal_date && <time className="small le-muted le-num" dateTime={data.internal_date}>{formatMailTime(new Date(data.internal_date), new Date(), undefined, locale)}</time>}</>
@@ -117,7 +133,8 @@ export function MailView({ id }: { id: string }) {
       {message.isError && <div className="le-mail-error">{message.error instanceof MessageNotFoundError ? <Notice tone="danger" action={{ label: texts.mail.toInbox, onClick: back }}>{texts.proposalErrors.item_gone}</Notice> : <><Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void message.refetch() } }}>{texts.mail.loadError}</Notice><Button variant="secondary" className="le-mail-to-inbox" onClick={back}>{texts.mail.toInbox}</Button></>}</div>}
       {data && <article className="le-mail-article"><h1 className="title">{texts.mail.subjectText(data.subject)}</h1><div className="le-mail-header"><Avatar name={data.sender_name || data.sender_address} address={data.sender_address} colorIndex={data.color_index} size="lg" /><div className="le-mail-sender"><div className="body-strong">{data.sender_name || data.sender_address}</div>{breakpoint === 'mobile' ? <div className="le-mail-meta">{meta}</div> : <div className="small le-muted le-mail-address">{data.to.length ? texts.mail.addressTo(data.sender_address, data.to.join(', ')) : data.sender_address}</div>}</div>{breakpoint !== 'mobile' && meta}</div>
         <div className="le-mail-filing"><FilingTags folderId={data.app_folder_id} labelIds={data.app_label_ids} destinations={destinations.data ?? []} />{!data.local_reference_only && <QuickActions messages={[data]} showEmpty labelled onSuccess={() => notify(texts.mailFiling.done, 'success')} />}</div>
-        {data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} onFollowup={start} />}
+        {outsideChat && !data.local_reference_only && <p className="le-hint" role="note">{outsideReason}</p>}
+        {data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} followups={followups} />}
         <MailHtml key={id} id={id} text={data.body_text} localOnly={data.local_reference_only ?? false} />
         {data.attachments.length > 0 && <div className="le-mail-attachments">{data.attachments.map((attachment, index) => <span key={index} className="le-mail-attachment"><Icon name="paperclip" size="sm" /><span className="le-mail-attachment-name">{attachment.name}</span><span className="le-mail-attachment-size">{formatBytes(attachment.size, locale)}</span></span>)}</div>}
       </article>}
