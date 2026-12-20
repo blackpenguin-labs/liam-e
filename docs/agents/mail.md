@@ -50,7 +50,7 @@ Confirmation checks the same names and IDs again. A move adds the target label a
 `INBOX`; Undo reverses only the labels changed by the action. Unavailable accounts are named
 on mixed cards and have no selectable items. App folders and labels use `propose_filing`.
 
-`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark.
+`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. Gmail Studio takes the mark before the action from the live labels. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID.
 
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored

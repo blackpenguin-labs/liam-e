@@ -42,6 +42,8 @@ def provider_action_state(account: "MailAccount", state: MailSyncState | None, a
     evidence = state.write_evidence() if state else None
     if action not in GMAIL_STUDIO_ACTIONS or not account.is_active or inbox_only(account) or evidence is None:
         return "unsupported"
+    if action in {"flag", "unflag"} and state.flags_refused():
+        return "unsupported"
     return "blocked" if evidence[2] == "blocked" else "available"
 
 

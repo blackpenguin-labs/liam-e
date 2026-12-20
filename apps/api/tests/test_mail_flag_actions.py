@@ -1,15 +1,18 @@
 """Flag and unflag: index state, undo, refusal and the provider requests."""
 
 import json
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 import respx
+from db.accessors import mail_sync_state
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
+from db.models.mail_sync_state import MailSyncState
 
-from api.mail import action_backends, providers, transport
+from api.mail import action_backends, action_capabilities, connector_mailbox, connectors, providers, transport
 from api.routers.api.v1.mail import messages
 
 
@@ -91,7 +94,8 @@ def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged
     connection = MagicMock()
     connection.capabilities = ()
     connection.login.return_value = connection.select.return_value = ('OK', [])
-    connection.uid.return_value = (status, [])
+    fetched = b'1 (UID 7 FLAGS (\\Flagged))' if flagged else b'1 (UID 7 FLAGS (\\Seen))'
+    connection.uid.side_effect = lambda command, *args: (status, [fetched] if command == 'FETCH' else [])
     monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
     account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
     message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
@@ -105,4 +109,76 @@ def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged
     else:
         with pytest.raises(RuntimeError):
             change()
-    connection.uid.assert_called_once_with('STORE', '7', operation, '(\\Flagged)')
+    assert connection.uid.call_args_list[0].args == ('STORE', '7', operation, '(\\Flagged)')
+
+
+@pytest.mark.parametrize('fetched', [[None], [b'1 (UID 7 FLAGS (\\Seen))'], [b'1 (UID 70 FLAGS (\\Flagged))']])
+def test_imap_ok_for_a_vanished_uid_is_not_a_flag_change(monkeypatch, fetched):
+    connection = MagicMock()
+    connection.capabilities = ()
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.uid.side_effect = lambda command, *args: ('OK', fetched if command == 'FETCH' else [None])
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
+    message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
+
+    with pytest.raises(RuntimeError, match='unconfirmed'):
+        action_backends.ImapBackend(account)._change('imap.example.test', 993, 'test-only', message, 'INBOX', None, None, True)
+
+
+def studio_gmail(fake_store):
+    """A verified Studio Gmail account and its sync state."""
+    account = MailAccount(id='a', provider='gmail', auth_type='mistral_connector', email_address='me@example.test')
+    state = MailSyncState(account_id='a', connector_verified=True,
+                          connector_cursor=connector_mailbox.encode(('named', 'thread', 'proof'), ''))
+    fake_store.accounts['a'] = account
+    fake_store.states['a'] = state
+    return account, state
+
+
+@pytest.mark.parametrize('answer', [
+    {'isError': True, 'content': [{'type': 'text', 'text': 'Unsupported label: STARRED'}]},
+    {'content': [{'type': 'text', 'text': 'Label STARRED is not supported.'}]},
+])
+def test_connector_refusing_starred_stops_offering_flags(client, fake_store, monkeypatch, answer):
+    account, state = studio_gmail(fake_store)
+    fake_store.messages['one'] = MailMessage(id='one', account_id='a', provider_uid='uid', thread_id='thread',
+                                             folder='INBOX', labels_json='["INBOX"]')
+    post = AsyncMock(return_value=answer)
+    monkeypatch.setattr(connectors, '_post', post)
+    monkeypatch.setattr(connectors, 'thread_labels', AsyncMock(return_value={'uid': ['INBOX']}))
+    monkeypatch.setattr(connector_mailbox, 'bound_mailbox', lambda *args, **kwargs: nullcontext())
+
+    async def refuse_flags(account_id, binding):
+        assert binding == state.write_evidence()[0]
+        state.connector_write_evidence = f"{':'.join(state.write_evidence())}:noflag"
+
+    monkeypatch.setattr(mail_sync_state, 'record_flag_refusal', refuse_flags)
+    assert action_capabilities.for_account(account, state).flag
+
+    response = client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'})
+
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'provider_action_unsupported'
+    assert not fake_store.messages['one'].is_flagged and not fake_store.actions
+    capabilities = action_capabilities.for_account(account, state)
+    assert not capabilities.flag and not capabilities.unflag and capabilities.mark_read
+    assert client.post('/api/v1/mail/messages/one/actions', json={'kind': 'unflag'}).status_code == 409
+    post.assert_awaited_once()
+
+
+def test_undo_keeps_a_star_that_gmail_had_before_the_flag(client, fake_store, monkeypatch):
+    studio_gmail(fake_store)
+    # Starred in Gmail after the last sync: the index does not know yet.
+    fake_store.messages['one'] = MailMessage(id='one', account_id='a', provider_uid='uid', thread_id='thread',
+                                             folder='INBOX', labels_json='["INBOX"]')
+    live = ['INBOX', 'STARRED']
+    change = AsyncMock(return_value=(live, live))
+    monkeypatch.setattr(connectors, 'change_gmail_labels', change)
+    monkeypatch.setattr(messages.insight_access, 'get_for_messages', AsyncMock(return_value={}))
+
+    action_id = client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'}).json()['action_id']
+    assert client.post('/api/v1/mail/actions/undo', json={'action_ids': [action_id]}).json()['restored'] == [action_id]
+
+    assert fake_store.messages['one'].is_flagged
+    assert [call.kwargs['action'] for call in change.await_args_list] == ['flag', 'flag']

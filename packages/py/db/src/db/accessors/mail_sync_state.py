@@ -143,8 +143,20 @@ async def record_connector_write(
         assert state is not None
         if outcome == evidence[2] == "unchanged":
             outcome = "blocked"
-        state.connector_write_evidence = f"{proof[0]}:{proof[1]}:{outcome}"
+        suffix = ":noflag" if state.flags_refused() else ""
+        state.connector_write_evidence = f"{proof[0]}:{proof[1]}:{outcome}{suffix}"
         return outcome == "blocked"
+
+
+async def record_flag_refusal(account_id: str, binding: str) -> None:
+    """Remember that this binding's connector refuses the flag label."""
+    async with get_session_maker().begin() as session:
+        state = await session.scalar(select(MailSyncState).where(MailSyncState.account_id == account_id).with_for_update())
+        evidence = state.write_evidence() if state else None
+        if evidence is None or evidence[0] != binding:
+            return
+        assert state is not None
+        state.connector_write_evidence = f"{':'.join(evidence)}:noflag"
 
 
 async def retry_connector_writes(account_id: str) -> bool:
@@ -156,5 +168,6 @@ async def retry_connector_writes(account_id: str) -> bool:
             return False
         assert state is not None
         if evidence[2] == "blocked":
-            state.connector_write_evidence = f"{evidence[0]}:{uuid4().hex}:ready"
+            suffix = ":noflag" if state.flags_refused() else ""
+            state.connector_write_evidence = f"{evidence[0]}:{uuid4().hex}:ready{suffix}"
         return True

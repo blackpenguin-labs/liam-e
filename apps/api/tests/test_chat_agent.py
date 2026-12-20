@@ -399,6 +399,41 @@ async def test_flag_proposal_lists_only_mail_it_would_change(store, kind, flagge
     assert store.mail.messages[change.id].is_flagged is flagged
 
 
+@pytest.mark.parametrize('kind, flagged', [('flag', False), ('unflag', True)])
+async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeypatch, kind, flagged):
+    from api.mail import action_backends, proposals
+    from api.mail.agent_tools import execute_tool, TurnContext
+
+    async def claim(id, **_):
+        row = next(r for r in store.rows if r.id == id)
+        row.proposal_status = 'running'
+        return row
+
+    async def set_proposal(id, **fields):
+        row = next(r for r in store.rows if r.id == id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        return row
+
+    backend = AsyncMock()
+    backend.apply.return_value = {}
+    monkeypatch.setattr(action_backends, 'backend_for', lambda _: backend)
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged)
+    store.mail.messages[mail.id] = mail
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    backend.apply.assert_not_awaited()
+
+    result = await proposals.confirm(outcome.proposal_message.id, selected_ids=[mail.id])
+
+    assert result.proposal_status == 'done'
+    assert backend.apply.await_args.args[1] == kind
+    assert store.mail.messages[mail.id].is_flagged is not flagged
+
+
 async def test_model_failure_persists_partial_answer(store, monkeypatch):
     events, _ = await run(store, monkeypatch, [['Anfang', RuntimeError('secret')]])
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'

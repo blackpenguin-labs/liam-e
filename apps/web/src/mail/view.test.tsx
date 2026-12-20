@@ -229,6 +229,8 @@ test('the more menu marks mail as important and then offers to remove the mark',
     return { data: { action_id: options.body.kind, message: { ...mail, is_flagged: flagged } }, response: { status: 200 } }
   }) as never)
   const more = await screen.findByRole('button', { name: de.mail.more })
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
   fireEvent.click(more)
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
   await waitFor(() => expect(action.mock.calls[0]?.[0]?.body).toEqual({ kind: 'flag' }))
@@ -237,6 +239,21 @@ test('the more menu marks mail as important and then offers to remove the mark',
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Wichtig-Markierung entfernen' }))
   await waitFor(() => expect(action.mock.calls[1]?.[0]?.body).toEqual({ kind: 'unflag' }))
   await settle()
+})
+
+test.each(['pending', 'failed'])('the flag action stays disabled while account capabilities are %s', async state => {
+  const { action } = setup()
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => {
+    if (state === 'failed') throw new Error('down')
+    return await new Promise(() => {})
+  }) as never)
+  await screen.findByRole('heading', { name: 'Termin' })
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
+  const item = await screen.findByRole('menuitem', { name: /Als wichtig markieren/ })
+  expect(item.getAttribute('aria-disabled') === 'true' || (item as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(item)
+  expect(action).not.toHaveBeenCalled()
 })
 
 test('mobile bars contain the requested actions; desktop has no back button', async () => {

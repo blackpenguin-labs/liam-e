@@ -183,7 +183,7 @@ class LabelBackend:
             if kind is not None:
                 updates["connector_previous"] = {
                     "folder": connectors.observed_folder(before), "is_read": "UNREAD" not in before,
-                    "labels_json": json.dumps(sorted(before)),
+                    "labels_json": json.dumps(sorted(before)), "is_flagged": "STARRED" in before,
                 }
             return updates
         if self.connector:
@@ -330,6 +330,15 @@ def _uidvalidity(connection) -> str:
     return values[0].decode()
 
 
+def _confirm_flagged(connection, uid: str, flagged: bool) -> None:
+    # STORE answers OK for a UID that no longer exists, so read the flags back.
+    for line in _ok(connection.uid("FETCH", uid, "(FLAGS)")):
+        if isinstance(line, bytes) and re.search(rb"\bUID " + uid.encode() + rb"\b", line):
+            if (b"\\flagged" in (flag.lower() for flag in imaplib.ParseFlags(line))) == flagged:
+                return
+    raise RuntimeError("IMAP flag change unconfirmed")
+
+
 class ImapBackend:
     def __init__(self, account: MailAccount):
         self.account = account
@@ -387,6 +396,7 @@ class ImapBackend:
                 _ok(connection.uid("STORE", uid, "+FLAGS" if is_read else "-FLAGS", "(\\Seen)"))
             if is_flagged is not None:
                 _ok(connection.uid("STORE", uid, "+FLAGS" if is_flagged else "-FLAGS", "(\\Flagged)"))
+                _confirm_flagged(connection, uid, is_flagged)
             stored_uid = message.provider_uid
             if moving:
                 _ok(connection.uid("MOVE" if "MOVE" in capabilities else "COPY", uid, _quoted(target)))

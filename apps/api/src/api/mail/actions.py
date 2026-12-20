@@ -203,8 +203,8 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
         observed = updates.pop("connector_previous", {})
-        if kind in FLAG_ACTIONS:
-            observed.pop("is_read", None)
+        # Undo restores only what the action changed, as the provider had it just before.
+        observed.pop("is_read" if kind in FLAG_ACTIONS else "is_flagged", None)
         previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
         await message_access.commit_trash_move(message, changes | updates, action=action)
