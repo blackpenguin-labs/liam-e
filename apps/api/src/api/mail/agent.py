@@ -964,6 +964,7 @@ def _incomplete(arguments: str) -> bool:
     (or ``keep_valid_followup_steps`` empties for suggestions), not a fragment still streaming."""
     try:
         # A complete number may still grow ("1" before "12"); any other complete value has ended.
-        return isinstance(json.loads(arguments), (int, float))
+        value = json.loads(arguments)
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     except (ValueError, RecursionError):
         return True

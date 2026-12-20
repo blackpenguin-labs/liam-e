@@ -238,7 +238,8 @@ async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
              {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Rechnung bezahlen', 'tool': 'search_messages'},
              {'text': 'Call the sender', 'tool': 'create_draft'}, {'text': 'Open the link', 'tool': 'search_messages'}, {'text': 'Follow the link', 'tool': 'search_messages'},
              {'text': 'Link öffnen', 'tool': 'get_message'}, {'text': 'Draft a reply', 'tool': 'get_message'},
-             {'text': 'Als Aufgabe anlegen', 'tool': 'search_messages'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+             {'text': 'Als Aufgabe anlegen', 'tool': 'search_messages'}, {'text': 'Add a calendar event', 'tool': 'search_calendar'},
+             {'text': 'Aufgabe anlegen', 'tool': 'search_tasks'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
     events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
 
@@ -305,9 +306,10 @@ async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkey
     array = [chunk('suggest_followups', [{'text': 'Mail lesen', 'tool': 'get_message'}]), chunk('list_accounts', {}, 'call2', 1)]
     events, fake = await run(store, monkeypatch, [array, ['Fertig']])
     assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
-    scalar = [chunk('suggest_followups', None), chunk('list_accounts', {}, 'call2', 1)]
-    events, fake = await run(store, monkeypatch, [scalar, ['Fertig']])
-    assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
+    for value in (None, True, False):
+        scalar = [chunk('suggest_followups', value), chunk('list_accounts', {}, 'call2', 1)]
+        events, fake = await run(store, monkeypatch, [scalar, ['Fertig']])
+        assert events[-1].event == 'done' and len([m for m in fake.requests[1]['messages'] if m['role'] == 'tool']) == 2
     events, _ = await run(store, monkeypatch, [[chunk('list_accounts', [])], ['Fertig']])
     assert [(e.event, e.code) for e in events if e.event == 'error'] == [('error', 'model_unavailable')]
 
@@ -1493,3 +1495,13 @@ async def test_ambiguous_voice_alias_is_used_without_model_specific_reasoning(st
     assert 'reasoning_effort' not in fake.requests[0]
     assert metrics.model_source == 'unresolved' and metrics.resolved_model is None
     assert any(event.event == 'done' for event in events)
+
+
+def test_action_words_need_a_tool_that_performs_them():
+    from api.mail.agent_tools import _step_fits_tool
+    assert _step_fits_tool('Termin eintragen', 'propose_calendar_change')
+    assert not _step_fits_tool('Termin eintragen', 'search_calendar')
+    assert _step_fits_tool('Show tomorrow’s meetings', 'collect_daily_briefing')
+    assert _step_fits_tool('Termine zeigen', 'search_calendar')
+    assert _step_fits_tool('Aufgabe anlegen', 'propose_google_task') and not _step_fits_tool('Aufgabe anlegen', 'search_tasks')
+    assert not _step_fits_tool('Antwort entwerfen', 'get_message') and _step_fits_tool('Mehr zeigen', 'search_messages')
