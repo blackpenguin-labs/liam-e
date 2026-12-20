@@ -218,6 +218,11 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
           const unsupported = errorCode(result.error) === 'provider_action_unsupported'
           notify(unsupported ? texts.errors.provider_action_unsupported : texts.proposalErrors.action_unsupported, 'danger', unsupported)
         }
+        // A refused flag can switch the capability off on the server; drop the cached offer.
+        if (flag && code === 'provider_action_unsupported') {
+          void client.invalidateQueries({ queryKey: ['accounts'] })
+          void client.invalidateQueries({ queryKey: ['summary'] })
+        }
         return changes.length > 0
       } else if (!result.data || result.response?.status !== 200) {
         rollback()

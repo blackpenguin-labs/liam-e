@@ -256,7 +256,7 @@ async def _propose_mail_action(arguments, ctx, messages):
             if not actions.move_source(mail.folder) or folder.key == mail.folder:
                 continue
             destinations[account.id] = folder
-        elif mail.folder not in proposals.MAIL_ACTION_FOLDERS[kind]:
+        elif not proposals.acts_in_folder(kind, mail.folder):
             continue
         if (kind == 'mark_read' and mail.is_read) or (kind == 'mark_unread' and not mail.is_read):
             continue

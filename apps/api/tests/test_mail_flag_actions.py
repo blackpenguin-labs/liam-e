@@ -94,6 +94,7 @@ def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged
     connection = MagicMock()
     connection.capabilities = ()
     connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
     fetched = b'1 (UID 7 FLAGS (\\Flagged))' if flagged else b'1 (UID 7 FLAGS (\\Seen))'
     connection.uid.side_effect = lambda command, *args: (status, [fetched] if command == 'FETCH' else [])
     monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
@@ -102,7 +103,7 @@ def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged
 
     def change():
         return action_backends.ImapBackend(account)._change(
-            'imap.example.test', 993, 'test-only', message, 'INBOX', None, None, flagged)
+            'imap.example.test', 993, 'test-only', message, 'INBOX', None, '9', flagged)
 
     if status == 'OK':
         assert change() == {'provider_uid': '7'}
@@ -118,12 +119,48 @@ def test_imap_ok_for_a_vanished_uid_is_not_a_flag_change(monkeypatch, fetched):
     connection.capabilities = ()
     connection.login.return_value = connection.select.return_value = ('OK', [])
     connection.uid.side_effect = lambda command, *args: ('OK', fetched if command == 'FETCH' else [None])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
     monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
     account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
     message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
 
     with pytest.raises(RuntimeError, match='unconfirmed'):
-        action_backends.ImapBackend(account)._change('imap.example.test', 993, 'test-only', message, 'INBOX', None, None, True)
+        action_backends.ImapBackend(account)._change('imap.example.test', 993, 'test-only', message, 'INBOX', None, '9', True)
+
+
+@pytest.mark.parametrize('kind', ['flag', 'unflag'])
+@pytest.mark.parametrize('generation', ['8', None], ids=['mailbox-reset', 'unknown-generation'])
+async def test_imap_flags_no_legacy_row_outside_its_mailbox_generation(monkeypatch, kind, generation):
+    connection = MagicMock()
+    connection.capabilities = ()
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    monkeypatch.setattr(action_backends.ImapBackend, '_credentials',
+                        AsyncMock(return_value=('imap.example.test', 993, 'test-only')))
+    lookup = AsyncMock(return_value=generation)
+    monkeypatch.setattr(action_backends.message_access, 'legacy_imap_uidvalidity', lookup)
+    account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
+    message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
+
+    with pytest.raises(RuntimeError, match='UIDVALIDITY'):
+        await action_backends.ImapBackend(account).apply(message, kind)
+
+    lookup.assert_awaited_once_with(message)
+    connection.uid.assert_not_called()
+
+
+def test_failed_flag_keeps_a_move_that_finished_meanwhile(client, flag_store):
+    store, backend = flag_store
+
+    async def move_then_fail(message, kind):
+        store.messages['one'].folder, store.messages['one'].provider_uid = 'PROVIDER:projects', 'moved'
+        raise RuntimeError('old provider id')
+
+    backend.apply.side_effect = move_then_fail
+    assert client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'}).status_code == 502
+    row = store.messages['one']
+    assert (row.folder, row.provider_uid, row.is_flagged) == ('PROVIDER:projects', 'moved', False)
 
 
 def studio_gmail(fake_store):

@@ -50,7 +50,7 @@ Confirmation checks the same names and IDs again. A move adds the target label a
 `INBOX`; Undo reverses only the labels changed by the action. Unavailable accounts are named
 on mixed cards and have no selectable items. App folders and labels use `propose_filing`.
 
-`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. Gmail Studio takes the mark before the action from the live labels. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID.
+`flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. Gmail Studio takes the mark before the action from the live labels. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as

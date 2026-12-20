@@ -401,7 +401,7 @@ async def test_flag_proposal_lists_only_mail_it_would_change(store, kind, flagge
 
 @pytest.mark.parametrize('kind, flagged', [('flag', False), ('unflag', True)])
 async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeypatch, kind, flagged):
-    from api.mail import action_backends, proposals
+    from api.mail import action_backends, proposals, transport
     from api.mail.agent_tools import execute_tool, TurnContext
 
     async def claim(id, **_):
@@ -415,23 +415,43 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
             setattr(row, key, value)
         return row
 
-    backend = AsyncMock()
-    backend.apply.return_value = {}
-    monkeypatch.setattr(action_backends, 'backend_for', lambda _: backend)
+    connection = Mock(capabilities=())
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
+    fetched = b'1 (UID 1 FLAGS ())' if flagged else b'1 (UID 1 FLAGS (\\Flagged))'
+    connection.uid.side_effect = lambda command, *args: ('OK', [fetched] if command == 'FETCH' else [])
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    monkeypatch.setattr(action_backends.ImapBackend, '_credentials',
+                        AsyncMock(return_value=('imap.example.test', 993, 'test-only')))
     monkeypatch.setattr(chat_message, 'claim_proposal', claim)
     monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
     monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
-    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged)
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX', is_flagged=flagged,
+                       imap_uidvalidity='9')
     store.mail.messages[mail.id] = mail
     outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
                                  TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
-    backend.apply.assert_not_awaited()
+    connection.uid.assert_not_called()
 
     result = await proposals.confirm(outcome.proposal_message.id, selected_ids=[mail.id])
 
     assert result.proposal_status == 'done'
-    assert backend.apply.await_args.args[1] == kind
+    assert connection.uid.call_args_list[0].args == ('STORE', '1', '-FLAGS' if flagged else '+FLAGS', '(\\Flagged)')
     assert store.mail.messages[mail.id].is_flagged is not flagged
+
+
+@pytest.mark.parametrize('kind', ['flag', 'unflag'])
+async def test_flag_proposal_covers_named_provider_folders(store, kind):
+    from api.mail.agent_tools import execute_tool, TurnContext
+    from api.mail.proposals import acts_in_folder, proposal_view
+    mail = MailMessage(account_id=store.account.id, provider_uid='9:1', subject='Termin', folder='PROVIDER:Projects',
+                       is_flagged=kind == 'unflag')
+    store.mail.messages[mail.id] = mail
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+    assert [item.id for item in proposal_view(outcome.proposal_message).items] == [mail.id]
+    # The confirm step uses the same rule; other actions still leave named folders alone.
+    assert acts_in_folder(kind, mail.folder) and not acts_in_folder('archive', mail.folder)
 
 
 async def test_model_failure_persists_partial_answer(store, monkeypatch):

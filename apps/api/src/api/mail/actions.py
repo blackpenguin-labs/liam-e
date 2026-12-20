@@ -237,11 +237,15 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         updates = await backend.apply(message, kind)
     except Exception as error:
         if optimistic_written:
-            await message_access.set_state(message_id, **previous)
+            # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.
+            await message_access.set_state(message_id, **(
+                {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
         if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing)):
             raise
         _log_action_failure(account, kind, type(error).__name__)
         raise ActionFailedError() from None
+    if kind in FLAG_ACTIONS:
+        updates.pop("provider_uid", None)
     await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
     try:
         return await action_access.record(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
@@ -315,6 +319,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
             updates = await action_backends.backend_for(account).apply(
                 message, "flag" if previous["is_flagged"] else "unflag")
             updates.pop("connector_previous", None)
+            updates.pop("provider_uid", None)
         elif action.kind == "move" and "moved_to" in previous:
             if message.account_id != account.id or message.folder != previous.pop("moved_to"):
                 raise ActionUnsupportedError()

@@ -406,7 +406,7 @@ class ImapBackend:
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         expected = message.imap_uidvalidity
-        if message.folder == "INBOX" and (folder == "TRASH" or named) and expected is None:
+        if message.folder == "INBOX" and (folder == "TRASH" or named or is_flagged is not None) and expected is None:
             expected = await message_access.legacy_imap_uidvalidity(message)
         return await asyncio.to_thread(self._change, *await self._credentials(), message, folder, is_read, expected, is_flagged, named=named)
 
@@ -432,6 +432,9 @@ class ImapBackend:
                 if _ok(connection.uid("SEARCH", None, "HEADER", "Message-ID", _quoted(message.rfc_message_id))) != [b""]:
                     raise ActionUnsupportedError()
             _ok(connection.select(_quoted(source)))
+            if is_flagged is not None and message.folder == "INBOX" and not expected:
+                # A mailbox reset reuses UIDs: without the generation this could flag another message.
+                raise RuntimeError("Missing indexed IMAP UIDVALIDITY")
             uid = _message_uid(connection, message, expected=expected)
             if not uid.isdigit():
                 raise ActionUnsupportedError()

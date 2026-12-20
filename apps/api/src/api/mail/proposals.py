@@ -13,6 +13,7 @@ from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
+from db.models.mail_message import PROVIDER_FOLDER
 from db.engine import get_session_maker
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
@@ -43,6 +44,11 @@ MAIL_ACTION_FOLDERS = {
     "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
     "flag": ("INBOX", "ARCHIVE", "TRASH"), "unflag": ("INBOX", "ARCHIVE", "TRASH"),
 }
+
+
+def acts_in_folder(kind: str, folder: str) -> bool:
+    """Flags stay with the message, so named provider folders allow them too."""
+    return folder in MAIL_ACTION_FOLDERS[kind] or (kind in actions.FLAG_ACTIONS and folder.startswith(PROVIDER_FOLDER))
 
 
 class ProposalItem(BaseModel):
@@ -445,7 +451,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
             return
         mail_targets.add(mail.id)
         folder = proposal.provider_folders.get(mail.account_id) if kind == "move" else None
-        if mail.unverified_connector or (folder is None and mail.folder not in MAIL_ACTION_FOLDERS[kind]):
+        if mail.unverified_connector or (folder is None and not acts_in_folder(kind, mail.folder)):
             fail("item_gone")
             return
         if folder is not None:
