@@ -1518,3 +1518,18 @@ async def test_follow_up_steps_respect_action_kinds_and_scope(store):
     tools_for_context(calendar)
     steps = [{'text': 'Show meeting schedule', 'tool': 'search_calendar'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'search_calendar'}]
     assert (await execute_tool('suggest_followups', {'steps': steps}, calendar)).suggestions == ['Show meeting schedule']
+
+
+async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
+    from api.mail.agent_tools import TurnContext, execute_tool
+    steps = [{'text': 'Show tomorrow’s meetings', 'tool': 'collect_daily_briefing'}, {'text': 'Show tomorrow’s tasks', 'tool': 'collect_daily_briefing'}]
+    def ctx(**kw):
+        c = TurnContext('c', None, date(2026, 2, 1), ['a'], **kw)
+        c.step_tools = frozenset({'collect_daily_briefing'})
+        return c
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx())).suggestions == []
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx(calendar_source_ids=['s']))).suggestions == ['Show tomorrow’s meetings']
+    google_only = ctx(google_tasks_scope={'account_id': 'a'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, google_only)).suggestions == []
+    local = ctx(calendar_source_ids=['s'], task_scope={'source': 'all'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, local)).suggestions == ['Show tomorrow’s meetings', 'Show tomorrow’s tasks']
