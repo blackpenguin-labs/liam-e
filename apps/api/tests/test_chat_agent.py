@@ -232,6 +232,8 @@ async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypa
 
 async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
+    from api.mail import newsletters
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(method='mailto', link='mailto:news@example.test')]))
     steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
@@ -1507,8 +1509,11 @@ def test_action_words_need_a_tool_that_performs_them():
     assert not _step_fits_tool('Antwort entwerfen', 'get_message') and _step_fits_tool('Mehr zeigen', 'search_messages')
 
 
-async def test_follow_up_steps_respect_action_kinds_and_scope(store):
+async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch):
+    from api.mail import newsletters
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    senders = AsyncMock(return_value=[NS(method='one_click', link='https://example.test/u')])
+    monkeypatch.setattr(newsletters, 'find_newsletters', senders)
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx, available_actions={'archive', 'trash', 'mark_read'})
     steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},
@@ -1538,3 +1543,15 @@ async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
     assert (await execute_tool('suggest_followups', {'steps': steps}, google_only)).suggestions == []
     local = ctx(calendar_source_ids=['s'], task_scope={'source': 'all'})
     assert (await execute_tool('suggest_followups', {'steps': steps}, local)).suggestions == ['Show tomorrow’s meetings', 'Show tomorrow’s tasks']
+
+
+@pytest.mark.parametrize('senders', [[], [NS(method='none', link=None)], [NS(method='one_click', link='https://user@example.test/u')],
+                                     [NS(method='link', link='https:///u')], [NS(method='mailto', link='mailto:')]])
+async def test_unsubscribe_steps_need_a_sender_with_a_usable_route(store, monkeypatch, senders):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=senders))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx)
+    steps = [{'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+    assert (await execute_tool('suggest_followups', {'steps': steps}, ctx)).suggestions == ['Mehr zeigen']

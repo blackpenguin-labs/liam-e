@@ -93,7 +93,7 @@ def test_archived_newsletter_offers_no_unsubscribe(client, access):
     access.sender.assert_not_awaited()
 
 
-@pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none"), SimpleNamespace(method="mailto", link="mailto:"),
+@pytest.mark.parametrize("sender", [None, SimpleNamespace(method="none", link=None), SimpleNamespace(method="mailto", link="mailto:"),
     SimpleNamespace(method="link", link="https:///u"), SimpleNamespace(method="one_click", link=None),
     SimpleNamespace(method="link", link="https://[::1/u"), SimpleNamespace(method="one_click", link="https://example.test:abc/u"),
     SimpleNamespace(method="one_click", link="https://user@example.test/u"), SimpleNamespace(method="one_click", link="http://example.test/u")])

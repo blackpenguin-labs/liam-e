@@ -78,7 +78,7 @@ _ACTION_STEPS = (
      frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
     (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
-     frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels'})),
+     frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
 )
 
 
@@ -119,7 +119,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
         if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
             return False
         # With provider writes paused or unsupported only unsubscribing is left to propose.
-        if not ctx.step_action_kinds - {'unsubscribe'} and not re.search(r'abbestell|abmeld|unsubscribe', text, re.IGNORECASE):
+        if not ctx.step_action_kinds - {'unsubscribe'} and not _UNSUBSCRIBE_WORDS.search(text):
             return False
     if _CALENDAR_WORDS.search(text) and not ctx.calendar_source_ids:
         return False
@@ -130,6 +130,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
     return True
 
 
+_UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'search_messages', 'get_message', 'get_insights',
@@ -737,11 +738,19 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # tool this turn offers, and never a question or a repeat. Free text without a tool is dropped.
         tools = ctx.step_tools if ctx.step_tools is not None else frozenset(_step_tools(TOOLS))
         texts = []
+        unsubscribable: bool | None = None
         for step in arguments.get('steps', []) if isinstance(arguments.get('steps'), list) else []:
             if not isinstance(step, dict) or step.get('tool') not in tools or not isinstance(step.get('text'), str):
                 continue
             text = step['text'].strip()[:120]
             if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text) and _step_fits_tool(text, step['tool']) and _step_in_scope(text, step['tool'], ctx):
+                if _UNSUBSCRIBE_WORDS.search(text):
+                    # Only when a sender in scope has a route that confirmation accepts.
+                    if unsubscribable is None:
+                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True) if ctx.account_ids else []
+                        unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
+                    if not unsubscribable:
+                        continue
                 texts.append(text)
         texts = texts[:3]
         return result({'ok':True}, suggestions=texts)

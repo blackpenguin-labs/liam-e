@@ -215,21 +215,8 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     if local_reference or not message.list_unsubscribe or message.folder != "INBOX" or not message.sender_address:
         return False
     sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
-    if sender is None or sender.method == "none":
-        return False
-    if sender.method in ("one_click", "link"):
-        # A route without a host, or one that does not parse, would leave the confirmation without a working link.
-        try:
-            parts = urlsplit(sender.link or "")
-            if not parts.hostname:
-                return False
-            parts.port  # noqa: B018 - raises ValueError for a port that is not a number
-            if sender.method == "one_click" and not newsletters.one_click_url_usable(sender.link):
-                return False
-        except ValueError:
-            return False
-    # A mailto route the app cannot parse would only fail at confirmation.
-    return sender.method != "mailto" or newsletters.parse_mailto(sender.link) is not None
+    # A route that confirmation would refuse offers nothing to unsubscribe with.
+    return sender is not None and newsletters.route_usable(sender.method, sender.link)
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")
