@@ -64,6 +64,26 @@ TOOLS = TOOL_REGISTRY.base_schemas()
 # steps that ask for what no tool of the app does: payments, calls and websites (#342).
 _OFF_APP_STEP = re.compile(r'\b(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)\b'
                            r'|\b(open|follow|öffne|öffnen|folge|folgen)\b.*\blink|\blink\b.*\b(öffnen|aufrufen|anklicken|folgen)\b|\bclick\b|\bklicke?n?\b', re.IGNORECASE)
+# Steps whose words name a core action must name a tool that performs it, so a chip such as
+# "Draft a reply" tagged with a read tool is dropped where the turn cannot draft (#342).
+_ACTION_STEPS = (
+    (re.compile(r'entw[eu]rf|draft|reply|beantwort|antworten', re.IGNORECASE), frozenset({'create_draft'})),
+    (re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE),
+     frozenset({'propose_task', 'search_tasks', 'get_task', 'propose_google_task', 'search_google_tasks'})),
+    (re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE),
+     frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence'})),
+    (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
+    (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
+     frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels'})),
+)
+
+
+def _step_fits_tool(text: str, tool: str) -> bool:
+    """Whether a step naming a core action names a tool that performs it."""
+    wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
+    return not wanted or any(tool in tools for tools in wanted)
+
+
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'search_messages', 'get_message', 'get_insights',
@@ -614,7 +634,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if not isinstance(step, dict) or step.get('tool') not in tools or not isinstance(step.get('text'), str):
                 continue
             text = step['text'].strip()[:120]
-            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text):
+            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts and not _OFF_APP_STEP.search(text) and _step_fits_tool(text, step['tool']):
                 texts.append(text)
         texts = texts[:3]
         return result({'ok':True}, suggestions=texts)
