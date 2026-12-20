@@ -450,7 +450,7 @@ async def test_system_prompt_contains_tone_and_safety_rules():
 @pytest.mark.parametrize('locale,total,expected', [('de', 1, '1 Mail'), ('de', 2314, '2.314 Mails'), ('en', 1, '1 email'), ('en', 2314, '2,314 emails')])
 async def test_unsubscribe_proposal_formats_mail_count(store, monkeypatch, locale, total, expected):
     from api.mail.agent_tools import execute_tool, TurnContext
-    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='post', link=None)
+    sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='one_click', link='https://example.org/u')
     monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id='s')]))
     monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
     outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': ['s'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
@@ -1586,3 +1586,23 @@ def test_filing_words_need_a_proposing_tool():
     assert not _step_fits_tool('Move to folder', 'list_provider_folders')
     assert _step_fits_tool('Move to folder', 'propose_action') and _step_fits_tool('In Ordner ablegen', 'propose_filing')
     assert _step_fits_tool('Ordner anzeigen', 'list_folders') and _step_fits_tool('List provider folders', 'list_provider_folders')
+
+
+
+def test_provider_writes_need_propose_action():
+    from api.mail.agent_tools import _step_fits_tool
+    assert not _step_fits_tool('Archive messages', 'propose_filing') and _step_fits_tool('Archive messages', 'propose_action')
+    assert _step_fits_tool('In Ordner verschieben', 'propose_filing')
+
+
+@pytest.mark.parametrize('sender', [NS(method='none', link=None, total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N'),
+                                    NS(method='link', link='https://user@example.test/u', total=1, unread=0, last_read_at=None, address='n@example.test', display_name='N')])
+async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monkeypatch, sender):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id=f'{store.account.id}|n@example.test')]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), [store.account.id])
+    tools_for_context(ctx)
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|n@example.test'], 'reason': 'x'}, ctx)
+    assert json.loads(outcome.content) == {'error': 'no_valid_items'}

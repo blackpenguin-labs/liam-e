@@ -33,6 +33,7 @@ def test_unsubscribe_method_http_link_is_manual_only():
     assert newsletters.unsubscribe_method('<https://example.test:abc/u>', 'List-Unsubscribe=One-Click') == ('none', None)
     assert newsletters.unsubscribe_method('<https://user@example.test/u>', '') == ('none', None)
     assert newsletters.unsubscribe_method('<https://192.0.2.10/u>', 'List-Unsubscribe=One-Click') == ('none', None)
+    assert newsletters.unsubscribe_method('<https://192.0.2.10/u>, <https://192.0.2.10/u>', 'List-Unsubscribe=One-Click') == ('none', None)
     assert not newsletters.route_usable('one_click', 'https://198.51.100.7/u') and newsletters.route_usable('one_click', 'https://example.test/u')
 
 

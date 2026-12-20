@@ -100,7 +100,7 @@ def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tup
         return 'mailto', mailto
     # A manual link only where it can be offered; a broken one-click URL never falls back to it.
     link = next((u for u in uris if u.lower().startswith(('https://', 'http://')) and _link_url_usable(u)
-                 and not (u is https and list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click')), None)
+                 and not (u == https and list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click')), None)
     if link:
         return 'link', link
     return 'none', None
