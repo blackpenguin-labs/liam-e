@@ -363,6 +363,19 @@ def test_newsletter_senders_takes_headers_from_newest_mail(pg_db):
         assert len(statements) == 1
         assert "body_text" not in statements[0].lower()
         assert "count(" in statements[0].lower()
+        assert rows[0].older_headers == (("old", ""),)
+    asyncio.run(run())
+
+
+def test_newsletter_senders_lists_older_headers_newest_first(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+
+        for uid, day, header in (("m1", 1, "h1"), ("m2", 2, ""), ("m3", 3, "h3"), ("m4", 4, "")):
+            await m.upsert_message(account_id="a", folder="INBOX", provider_uid=uid, sender_address="news@example.com", sender="S", internal_date=datetime(2025, 1, day, tzinfo=UTC), list_unsubscribe=header)
+        rows = await m.newsletter_senders()
+        assert len(rows) == 1 and rows[0].total == 4 and rows[0].list_unsubscribe == ""
+        assert rows[0].older_headers == (("h3", ""), ("h1", ""))
     asyncio.run(run())
 
 
