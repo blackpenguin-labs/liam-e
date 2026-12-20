@@ -587,6 +587,20 @@ async def test_reply_draft_ignores_model_to_header(store, monkeypatch):
     assert draft['to'] == ['mira@example.org'] and draft['cc'] == ['cc@example.org']
 
 
+async def test_draft_card_offers_saving_only_where_the_account_can_store_drafts(store, monkeypatch):
+    from unittest.mock import AsyncMock
+    from api.mail import attachments
+    from api.mail.agent_tools import execute_tool, TurnContext
+    monkeypatch.setattr(attachments, 'connector_offers_attachments', AsyncMock(return_value=False))
+    connector = await store.mail.create_account(provider='gmail', auth_type='connector', email_address='studio@example.test')
+    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id, connector.id])
+    fields = {'to': ['toni@example.org'], 'subject': 'Hallo', 'body': 'Text'}
+    own = await execute_tool('create_draft', fields | {'account_id': store.account.id}, ctx)
+    assert json.loads(own.proposal_message.proposal_json)['draft']['draft_save_supported'] is True
+    studio = await execute_tool('create_draft', fields | {'account_id': connector.id}, ctx)
+    assert json.loads(studio.proposal_message.proposal_json)['draft']['draft_save_supported'] is False
+
+
 async def test_last_round_ignores_tool_calls(store, monkeypatch):
     monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 1)
     events, fake = await run(store, monkeypatch, [[chunk('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), 'Ende']])

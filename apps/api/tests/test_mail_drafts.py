@@ -1,0 +1,585 @@
+"""Saving a confirmed chat draft in the provider's drafts folder, with fake providers.
+
+Every backend test also asserts the negative: no send endpoint and no SMTP connection is used.
+"""
+
+import base64
+import imaplib
+import json
+from datetime import datetime, timezone
+from email import message_from_bytes
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from db.models.chat_message import ChatMessage
+from db.models.mail_account import MailAccount
+from db.models.mail_message import MailMessage
+from sqlalchemy.exc import IntegrityError
+
+from api.mail import attachments, drafts, proposals, send, service, transport
+from api.mail.seed_ids import seed_id
+
+pytestmark = pytest.mark.anyio
+
+PDF = b"%PDF-1.4 fake invoice bytes"
+
+
+def original(**fields):
+    message = MailMessage(
+        account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025",
+        sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example",
+        rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread",
+        body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc),
+        recipients_json=json.dumps(["mira@example.org"]),
+    )
+    for key, value in fields.items():
+        setattr(message, key, value)
+    return message
+
+
+def resolved(name="Abrechnung_2025.pdf", content_type="application/pdf", data=PDF, attachment_id=None):
+    return attachments.ResolvedAttachment(name=name, content_type=content_type, data=data, attachment_id=attachment_id)
+
+
+def http_fake(monkeypatch, handle):
+    """Route every provider request of the module through ``handle`` and record it."""
+    requests = []
+
+    def record(request):
+        requests.append(request)
+        return handle(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="https://provider.example.org")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    return requests
+
+
+def never_sent(requests) -> bool:
+    return not any(request.url.path.endswith(("/send", "/sendMail")) for request in requests)
+
+
+def gmail_message(request):
+    raw = json.loads(request.content)["message"]["raw"]
+    return message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+
+
+GOOGLE = dict(provider="google", auth_type="oauth2", email_address="mira@example.org")
+MICROSOFT = dict(provider="microsoft", auth_type="oauth2", email_address="mira@example.org")
+IMAP = dict(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+
+
+# --- Gmail: users.drafts.create ------------------------------------------------
+
+
+async def test_gmail_saves_exactly_one_draft_and_never_sends(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "draft-1"}))
+    result = await drafts.save_draft(MailAccount(**GOOGLE), to=["toni@example.org"], cc=["cc@example.org"], subject="Hallo", body="Text", credentials={})
+    assert [(request.method, request.url.path) for request in requests] == [("POST", "/drafts")]
+    assert never_sent(requests)
+    message = gmail_message(requests[0])
+    assert (message["From"], message["To"], message["Cc"], message["Subject"]) == ("mira@example.org", "toni@example.org", "cc@example.org", "Hallo")
+    assert "threadId" not in json.loads(requests[0].content)["message"]
+    assert result == {"status": "saved", "via": "gmail", "id": "draft-1"}
+
+
+async def test_gmail_reply_draft_keeps_thread_and_threading_headers(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "draft-1"}))
+    await drafts.save_draft(MailAccount(**GOOGLE), to=["info@hv-kurz.example"], subject="Nebenkostenabrechnung 2025", body="Antwort",
+                            reply_to=original(), credentials={})
+    message = gmail_message(requests[0])
+    assert message["In-Reply-To"] == "<original@example.org>"
+    assert message["References"] == "<older@example.org> <original@example.org>"
+    assert message["Subject"] == "Re: Nebenkostenabrechnung 2025"
+    assert json.loads(requests[0].content)["message"]["threadId"] == "thread"
+    assert never_sent(requests)
+
+
+async def test_gmail_draft_carries_the_attachments(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "draft-1"}))
+    await drafts.save_draft(MailAccount(**GOOGLE), to=["toni@example.org"], subject="Hallo", body="Text", forward_of=original(),
+                            credentials={}, attachments=[resolved()])
+    message = gmail_message(requests[0])
+    assert message["Subject"] == "Wg: Hallo" and message["In-Reply-To"] is None
+    attached = [part for part in message.walk() if part.get_filename()]
+    assert [(part.get_filename(), part.get_content_type(), part.get_payload(decode=True)) for part in attached] == [
+        ("Abrechnung_2025.pdf", "application/pdf", PDF)]
+
+
+async def test_gmail_refusal_is_a_certain_failure(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(403, json={"error": {"code": 403}}))
+    with pytest.raises(httpx.HTTPStatusError):
+        await drafts.save_draft(MailAccount(**GOOGLE), to=["toni@example.org"], subject="Hallo", body="Text", credentials={})
+    assert len(requests) == 1 and never_sent(requests)
+
+
+async def test_gmail_write_without_an_answer_is_unconfirmed(monkeypatch):
+    def timeout(request):
+        raise httpx.ReadTimeout("no answer", request=request)
+    http_fake(monkeypatch, timeout)
+    with pytest.raises(drafts.DraftUnconfirmedError):
+        await drafts.save_draft(MailAccount(**GOOGLE), to=["toni@example.org"], subject="Hallo", body="Text", credentials={})
+
+
+async def test_gmail_request_that_never_left_is_a_certain_failure(monkeypatch):
+    def refused(request):
+        raise httpx.ConnectError("refused", request=request)
+    http_fake(monkeypatch, refused)
+    with pytest.raises(httpx.ConnectError):
+        await drafts.save_draft(MailAccount(**GOOGLE), to=["toni@example.org"], subject="Hallo", body="Text", credentials={})
+
+
+# --- Graph: a created message is a draft; createReply for replies ---------------
+
+
+async def test_graph_new_mail_is_created_as_a_draft_and_never_sent(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(201, json={"id": "draft-id", "isDraft": True}))
+    await drafts.save_draft(MailAccount(**MICROSOFT), to=["toni@example.org"], cc=["cc@example.org"], subject="Hallo", body="Text",
+                            credentials={}, attachments=[resolved()])
+    assert [(request.method, request.url.path) for request in requests] == [("POST", "/me/messages")]
+    assert never_sent(requests)
+    payload = json.loads(requests[0].content)
+    assert payload["subject"] == "Hallo" and payload["body"] == {"contentType": "Text", "content": "Text"}
+    assert payload["toRecipients"] == [{"emailAddress": {"address": "toni@example.org"}}]
+    assert payload["ccRecipients"] == [{"emailAddress": {"address": "cc@example.org"}}]
+    assert [item["name"] for item in payload["attachments"]] == ["Abrechnung_2025.pdf"]
+
+
+@pytest.mark.parametrize(("reply_all", "operation"), [(False, "createReply"), (True, "createReplyAll")])
+async def test_graph_reply_draft_comes_from_create_reply_and_is_not_sent(monkeypatch, reply_all, operation):
+    def handle(request):
+        if request.method == "POST" and request.url.path.endswith(f"/{operation}"):
+            return httpx.Response(201, json={"id": "draft-id"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(200, json={})
+    requests = http_fake(monkeypatch, handle)
+    await drafts.save_draft(MailAccount(**MICROSOFT), to=["info@hv-kurz.example"], subject="Nebenkostenabrechnung 2025", body="Antwort",
+                            reply_to=original(), reply_all=reply_all, credentials={})
+    # The provider's reply draft carries the conversation and its threading headers.
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("GET", "/me/messages/draft-id/attachments")]
+    assert never_sent(requests)
+    patched = json.loads(requests[1].content)
+    assert patched["subject"] == "Re: Nebenkostenabrechnung 2025"
+    assert patched["toRecipients"] == [{"emailAddress": {"address": "info@hv-kurz.example"}}] and patched["bccRecipients"] == []
+
+
+async def test_graph_forward_draft_keeps_selected_and_drops_deselected_files(monkeypatch):
+    state = {"existing": [{"id": "at-1", "name": "Abrechnung_2025.pdf"}, {"id": "at-2", "name": "Foto.png"}]}
+
+    def handle(request):
+        if request.method == "POST" and request.url.path.endswith("/createForward"):
+            return httpx.Response(201, json={"id": "draft-id"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": state["existing"]})
+        return httpx.Response(200, json={})
+    requests = http_fake(monkeypatch, handle)
+    await drafts.save_draft(MailAccount(**MICROSOFT), to=["toni@example.org"], subject="Hallo", body="Text", forward_of=original(),
+                            credentials={}, attachments=[resolved(attachment_id="at-1"), resolved(name="Notiz.txt", content_type="text/plain", data=b"hallo")])
+    deleted = [request.url.path for request in requests if request.method == "DELETE"]
+    added = [json.loads(request.content)["name"] for request in requests if request.method == "POST" and request.url.path == "/me/messages/draft-id/attachments"]
+    assert deleted == ["/me/messages/draft-id/attachments/at-2"] and added == ["Notiz.txt"]
+    assert never_sent(requests)
+
+
+async def test_graph_removes_a_half_filled_draft_so_a_failed_save_leaves_none(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-id"})
+        if request.method == "PATCH":
+            return httpx.Response(500, json={})
+        return httpx.Response(204)
+    requests = http_fake(monkeypatch, handle)
+    with pytest.raises(httpx.HTTPStatusError):
+        await drafts.save_draft(MailAccount(**MICROSOFT), to=["info@hv-kurz.example"], subject="Hallo", body="Antwort", reply_to=original(), credentials={})
+    assert [(request.method, request.url.path) for request in requests][-1] == ("DELETE", "/me/messages/draft-id")
+    assert never_sent(requests)
+
+
+async def test_graph_draft_that_cannot_be_removed_is_unconfirmed(monkeypatch):
+    def handle(request):
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-id"})
+        return httpx.Response(500, json={})
+    requests = http_fake(monkeypatch, handle)
+    with pytest.raises(drafts.DraftUnconfirmedError):
+        await drafts.save_draft(MailAccount(**MICROSOFT), to=["info@hv-kurz.example"], subject="Hallo", body="Antwort", reply_to=original(), credentials={})
+    assert never_sent(requests)
+
+
+async def test_graph_create_reply_without_an_answer_is_unconfirmed(monkeypatch):
+    def timeout(request):
+        raise httpx.ReadTimeout("no answer", request=request)
+    http_fake(monkeypatch, timeout)
+    with pytest.raises(drafts.DraftUnconfirmedError):
+        await drafts.save_draft(MailAccount(**MICROSOFT), to=["info@hv-kurz.example"], subject="Hallo", body="Antwort", reply_to=original(), credentials={})
+
+
+# --- IMAP: APPEND to the drafts folder with \Draft ------------------------------
+
+
+class FakeDraftIMAP:
+    def __init__(self, listing, *, append=("OK", [b"APPEND completed"])):
+        self.listing = listing
+        self.append_answer = append
+        self.appended = []
+        self.commands = []
+
+    def login(self, *args):
+        self.commands.append("login")
+        return "OK", []
+
+    def list(self, *args):
+        self.commands.append("list")
+        return "OK", self.listing
+
+    def append(self, mailbox, flags, date_time, message):
+        self.commands.append("append")
+        if isinstance(self.append_answer, BaseException):
+            raise self.append_answer
+        self.appended.append((mailbox, flags, date_time, message))
+        return self.append_answer
+
+    def logout(self):
+        self.commands.append("logout")
+        return "BYE", []
+
+
+LISTING = [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren \\Sent) "/" "Gesendet"', b'(\\HasNoChildren \\Drafts) "/" "Entw&APw-rfe"']
+
+
+def imap_patches(monkeypatch, connection):
+    monkeypatch.setattr(transport, "open_imap", Mock(return_value=connection))
+    smtp = Mock()
+    monkeypatch.setattr(transport, "open_smtp", smtp)
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="password"))
+    return smtp
+
+
+IMAP_CREDENTIALS = {"imap_host": "imap.example.org", "imap_port": 993, "smtp_host": "smtp.example.org"}
+
+
+async def test_imap_appends_one_draft_to_the_special_use_folder(monkeypatch):
+    connection = FakeDraftIMAP(LISTING)
+    smtp = imap_patches(monkeypatch, connection)
+    result = await drafts.save_draft(MailAccount(**IMAP), to=["info@hv-kurz.example"], subject="Nebenkostenabrechnung 2025", body="Antwort",
+                                     reply_to=original(), credentials=IMAP_CREDENTIALS, attachments=[resolved()])
+    assert result == {"status": "saved", "via": "imap"}
+    assert connection.commands == ["login", "list", "append", "logout"]
+    [(mailbox, flags, date_time, raw)] = connection.appended
+    assert mailbox == '"Entw&APw-rfe"' and flags == "(\\Draft \\Seen)" and date_time
+    message = message_from_bytes(raw)
+    assert message["In-Reply-To"] == "<original@example.org>"
+    assert message["References"] == "<older@example.org> <original@example.org>"
+    assert message["Subject"] == "Re: Nebenkostenabrechnung 2025" and message["To"] == "info@hv-kurz.example"
+    assert [part.get_filename() for part in message.walk() if part.get_filename()] == ["Abrechnung_2025.pdf"]
+    smtp.assert_not_called()
+
+
+async def test_imap_falls_back_to_a_folder_named_drafts(monkeypatch):
+    connection = FakeDraftIMAP([b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren) "/" "Drafts"'])
+    imap_patches(monkeypatch, connection)
+    await drafts.save_draft(MailAccount(**IMAP), to=["toni@example.org"], subject="Hallo", body="Text", credentials=IMAP_CREDENTIALS)
+    assert connection.appended[0][0] == '"Drafts"'
+
+
+async def test_imap_without_a_drafts_folder_writes_nothing(monkeypatch):
+    connection = FakeDraftIMAP([b'(\\HasNoChildren) "/" "INBOX"'])
+    smtp = imap_patches(monkeypatch, connection)
+    with pytest.raises(drafts.DraftsUnsupportedError):
+        await drafts.save_draft(MailAccount(**IMAP), to=["toni@example.org"], subject="Hallo", body="Text", credentials=IMAP_CREDENTIALS)
+    assert connection.appended == [] and "logout" in connection.commands
+    smtp.assert_not_called()
+
+
+async def test_imap_refused_append_is_a_certain_failure(monkeypatch):
+    connection = FakeDraftIMAP(LISTING, append=("NO", [b"quota exceeded"]))
+    imap_patches(monkeypatch, connection)
+    with pytest.raises(RuntimeError) as failure:
+        await drafts.save_draft(MailAccount(**IMAP), to=["toni@example.org"], subject="Hallo", body="Text", credentials=IMAP_CREDENTIALS)
+    assert not isinstance(failure.value, drafts.DraftUnconfirmedError)
+
+
+@pytest.mark.parametrize("failure", [imaplib.IMAP4.abort("connection lost"), TimeoutError()])
+async def test_imap_append_without_an_answer_is_unconfirmed(monkeypatch, failure):
+    connection = FakeDraftIMAP(LISTING, append=failure)
+    imap_patches(monkeypatch, connection)
+    with pytest.raises(drafts.DraftUnconfirmedError):
+        await drafts.save_draft(MailAccount(**IMAP), to=["toni@example.org"], subject="Hallo", body="Text", credentials=IMAP_CREDENTIALS)
+
+
+# --- accounts without a drafts folder path ---------------------------------------
+
+
+async def test_connector_account_is_unsupported_before_any_call(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={}))
+    account = MailAccount(provider="gmail", auth_type="connector", email_address="mira@example.org")
+    assert not drafts.account_supports_drafts(account)
+    with pytest.raises(drafts.DraftsUnsupportedError):
+        await drafts.save_draft(account, to=["toni@example.org"], subject="Hallo", body="Text")
+    assert requests == []
+
+
+async def test_seed_account_never_reaches_a_provider(monkeypatch):
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={}))
+    with pytest.raises(send.SeedAccountError):
+        await drafts.save_draft(MailAccount(id=seed_id("account", "privat"), **GOOGLE), to=["toni@example.org"], subject="Hallo", body="Text")
+    assert requests == []
+
+
+@pytest.mark.parametrize("account", [GOOGLE, MICROSOFT, IMAP])
+def test_own_accounts_offer_saving_drafts(account):
+    assert drafts.account_supports_drafts(MailAccount(**account))
+
+
+# --- proposal flow -----------------------------------------------------------------
+
+
+@pytest.fixture
+async def store(fake_store, monkeypatch):
+    rows = {}
+
+    async def add(**kwargs):
+        row = ChatMessage(**kwargs)
+        rows[row.id] = row
+        return row
+
+    async def get(id):
+        return rows.get(id)
+
+    async def claim(id, **targets):
+        row = rows.get(id)
+        if row and row.proposal_status == "pending":
+            row.proposal_status = "running"
+            return row
+        return None
+
+    async def cancel_open(conversation_id):
+        for row in rows.values():
+            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+                row.proposal_status = "cancelled"
+
+    async def update(id, *, proposal_json, proposal_status, expected_statuses=None):
+        row = rows[id]
+        if expected_statuses is not None and row.proposal_status not in expected_statuses:
+            return None
+        # Mirrors the partial unique index: one open card per conversation.
+        if proposal_status == "pending" and any(
+                other.id != id and other.conversation_id == row.conversation_id and other.proposal_status == "pending" for other in rows.values()):
+            raise IntegrityError("uq_chat_message_open_proposal", {}, Exception())
+        row.proposal_json, row.proposal_status = proposal_json, proposal_status
+        return row
+
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_open_proposals", cancel_open), ("set_proposal", update)]:
+        monkeypatch.setattr(proposals.message_access, name, fn)
+    fake_store.rows = rows
+    fake_store.messages["orig"] = original(id="orig")
+    return await fake_store.create_account(**GOOGLE)
+
+
+def send_card(account, **overrides):
+    fields = dict(account_id=account.id, mode="reply", to=["info@hv-kurz.example"], cc=[], subject="Nebenkostenabrechnung 2025",
+                  body="Antwort", quote="Zitat", reply_to_message_id="orig")
+    return proposals.Proposal(kind="send", reason="Antwort", items=[], draft=proposals.SendDraft(**(fields | overrides)))
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    """The provider seam of the flow: ``saved`` stores drafts, ``sent`` must stay untouched."""
+    saved = AsyncMock(return_value={"status": "saved"})
+    sent = AsyncMock(return_value={"status": "sent"})
+    monkeypatch.setattr(proposals.drafts, "save_draft", saved)
+    monkeypatch.setattr(proposals.send, "send_message", sent)
+    return Mock(saved=saved, sent=sent)
+
+
+async def test_saving_settles_the_card_with_one_draft_and_sends_nothing(store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    result = await proposals.save_draft(card.id, body="Geänderte Antwort")
+    view = proposals.proposal_view(result)
+    assert result.proposal_status == "done" and view.result.draft_saved and view.result.done == 1 and view.result.failed == []
+    provider.saved.assert_awaited_once()
+    provider.sent.assert_not_awaited()
+    kwargs = provider.saved.call_args.kwargs
+    assert kwargs["to"] == ["info@hv-kurz.example"] and kwargs["body"] == "Geänderte Antwort\n\nZitat"
+    assert kwargs["reply_to"].id == "orig" and kwargs["forward_of"] is None and kwargs["reply_all"] is False
+    # The settled card cannot store a second draft, and it can no longer be sent either.
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.save_draft(card.id)
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card.id, selected_ids=[])
+    provider.saved.assert_awaited_once()
+    provider.sent.assert_not_awaited()
+
+
+async def test_sending_a_card_does_not_mark_a_saved_draft(store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    result = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(result).result.draft_saved is False
+    provider.saved.assert_not_awaited()
+
+
+async def test_provider_error_leaves_the_card_open_and_unchanged(store, fake_store, provider):
+    from db.accessors import mail_draft_attachment as draft_attachment
+    card = await proposals.create_proposal("chat", send_card(store, mode="new", quote="", reply_to_message_id=None, attachments=[]))
+    upload = await draft_attachment.add(proposal_id=card.id, name="Notiz.txt", content_type="text/plain", content=b"hallo")
+    fake_store.rows[card.id].proposal_json = send_card(store, mode="new", quote="", reply_to_message_id=None, attachments=[proposals.DraftAttachment(
+        id=f"upload-{upload.id}", name="Notiz.txt", size=5, content_type="text/plain", source="uploaded", upload_id=upload.id)]).model_dump_json(context={"storage": True})
+    stored = fake_store.rows[card.id].proposal_json
+    provider.saved.side_effect = httpx.HTTPStatusError("500", request=httpx.Request("POST", "https://provider.example.org"), response=httpx.Response(500))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id, body="Anders", attachment_ids=[f"upload-{upload.id}"])
+    assert failure.value.code == "draft_save_failed"
+    row = fake_store.rows[card.id]
+    assert row.proposal_status == "pending" and row.proposal_json == stored
+    assert list(fake_store.draft_attachments) == [upload.id]
+    provider.sent.assert_not_awaited()
+    # The open card can be saved again, and then stores exactly one draft with its upload.
+    provider.saved.side_effect = None
+    result = await proposals.save_draft(card.id, attachment_ids=[f"upload-{upload.id}"])
+    assert result.proposal_status == "done" and proposals.proposal_view(result).result.draft_saved
+    assert [(item.name, item.data) for item in provider.saved.call_args.kwargs["attachments"]] == [("Notiz.txt", b"hallo")]
+    assert fake_store.draft_attachments == {}
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    (drafts.DraftsUnsupportedError(), "draft_save_unsupported"),
+    (service.CredentialError("expired"), "draft_credentials_invalid"),
+    (transport.MailHostNotAllowedError("host"), "host_not_allowed"),
+    (attachments.AttachmentUnavailableError(), "attachment_unavailable"),
+    (send.SeedAccountError(), "draft_save_failed"),
+    (RuntimeError("IMAP command failed"), "draft_save_failed"),
+])
+async def test_certain_failures_keep_the_card_open_with_their_code(store, fake_store, provider, error, code):
+    card = await proposals.create_proposal("chat", send_card(store))
+    provider.saved.side_effect = error
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == code and fake_store.rows[card.id].proposal_status == "pending"
+    provider.sent.assert_not_awaited()
+
+
+async def test_unconfirmed_save_settles_the_card_instead_of_inviting_a_second_draft(store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    provider.saved.side_effect = drafts.DraftUnconfirmedError()
+    result = await proposals.save_draft(card.id)
+    view = proposals.proposal_view(result)
+    assert result.proposal_status == "failed" and not view.result.draft_saved and view.result.done == 0
+    assert [(problem.id, problem.code) for problem in view.result.failed] == [("draft", "draft_save_unconfirmed")]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.save_draft(card.id)
+    provider.saved.assert_awaited_once()
+    provider.sent.assert_not_awaited()
+
+
+async def test_missing_original_or_account_fails_before_the_provider(store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    del fake_store.messages["orig"]
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "item_gone"
+    del fake_store.accounts[store.id]
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "draft_account_gone"
+    provider.saved.assert_not_awaited()
+
+
+async def test_unsupported_and_seed_accounts_fail_before_the_provider(store, fake_store, provider):
+    connector = await fake_store.create_account(provider="gmail", auth_type="connector", email_address="studio@example.org")
+    card = await proposals.create_proposal("chat", send_card(connector, mode="new", quote="", reply_to_message_id=None))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "draft_save_unsupported"
+    seed = await fake_store.create_account(**GOOGLE)
+    del fake_store.accounts[seed.id]
+    seed.id = seed_id("account", "privat")
+    fake_store.accounts[seed.id] = seed
+    card = await proposals.create_proposal("chat", send_card(seed, mode="new", quote="", reply_to_message_id=None))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    assert failure.value.code == "draft_save_failed"
+    provider.saved.assert_not_awaited()
+
+
+async def test_a_replaced_card_is_cancelled_rather_than_reopened(store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+
+    async def fail_after_a_newer_card(*args, **kwargs):
+        fake_store.rows["newer"] = ChatMessage(id="newer", conversation_id="chat", role="proposal", proposal_status="pending")
+        raise RuntimeError("provider refused")
+    provider.saved.side_effect = fail_after_a_newer_card
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.save_draft(card.id)
+    assert fake_store.rows[card.id].proposal_status == "cancelled" and fake_store.rows["newer"].proposal_status == "pending"
+
+
+async def test_only_pending_send_cards_with_known_attachments_can_be_saved(store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(proposals.ProposalSelectionError):
+        await proposals.save_draft(card.id, attachment_ids=["nope"])
+    assert fake_store.rows[card.id].proposal_status == "pending"
+    archive = await proposals.create_proposal("chat", proposals.Proposal(kind="archive", reason="Aufräumen", items=[
+        proposals.ProposalItem(id="orig", kind="mail", title="Mail", subtitle="")]))
+    with pytest.raises(proposals.ProposalSelectionError):
+        await proposals.save_draft(archive.id)
+    with pytest.raises(proposals.ProposalNotFoundError):
+        await proposals.save_draft("missing")
+    provider.saved.assert_not_awaited()
+
+
+async def test_revoked_or_ungranted_context_cannot_save(store, fake_store, provider, monkeypatch):
+    from db.accessors import chat_settings
+    card = await proposals.create_proposal("chat", send_card(store))
+    claim = AsyncMock(side_effect=chat_settings.AccountNotGranted)
+    monkeypatch.setattr(proposals.message_access, "claim_proposal", claim)
+    with pytest.raises(proposals.ProposalContextRevokedError):
+        await proposals.save_draft(card.id)
+    # The claim is bound to the sender account and the original mail, like a send.
+    assert claim.await_args.kwargs == {"required_accounts": {store.id}, "mail_ids": {"orig"}}
+    provider.saved.assert_not_awaited()
+
+
+# --- route ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def client(store):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.routers.api.v1.chat.proposals import router
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    return TestClient(app)
+
+
+async def test_route_saves_the_draft_and_returns_the_settled_card(client, store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    response = client.post(f"/proposals/{card.id}/save-draft", json={"body": "Antwort"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["proposal_status"] == "done" and body["proposal"]["result"]["draft_saved"] is True
+    provider.sent.assert_not_awaited()
+    assert client.post(f"/proposals/{card.id}/save-draft", json={}).status_code == 409
+
+
+async def test_route_answers_a_provider_error_with_its_code_and_keeps_the_card(client, store, fake_store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    provider.saved.side_effect = RuntimeError("provider refused")
+    response = client.post(f"/proposals/{card.id}/save-draft", json={})
+    assert response.status_code == 502 and response.json()["detail"]["code"] == "draft_save_failed"
+    assert fake_store.rows[card.id].proposal_status == "pending"
+    provider.saved.side_effect = drafts.DraftsUnsupportedError()
+    response = client.post(f"/proposals/{card.id}/save-draft", json={})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "draft_save_unsupported"
+    provider.sent.assert_not_awaited()
+
+
+async def test_route_rejects_unknown_fields_and_missing_cards(client, store, provider):
+    card = await proposals.create_proposal("chat", send_card(store))
+    assert client.post(f"/proposals/{card.id}/save-draft", json={"selected_ids": []}).status_code == 422
+    assert client.post("/proposals/missing/save-draft", json={}).status_code == 404
+    provider.saved.assert_not_awaited()

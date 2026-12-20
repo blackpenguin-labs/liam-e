@@ -250,7 +250,7 @@ def _ok(result):
 def _folder(folder: str, listing: list) -> str:
     if folder == "INBOX":
         return "INBOX"
-    special = {"ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk"}.get(folder)
+    special = {"ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
     if special is None:
         raise ActionUnsupportedError()
     parsed = []
@@ -268,7 +268,9 @@ def _folder(folder: str, listing: list) -> str:
     for flags, name in parsed:
         if special in flags:
             return name
-    for fallback in {"ARCHIVE": ("Archive", "Archiv"), "TRASH": ("Trash", "Papierkorb", "Deleted Items"), "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail")}[folder]:
+    for fallback in {"ARCHIVE": ("Archive", "Archiv"), "TRASH": ("Trash", "Papierkorb", "Deleted Items"), "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
+                     # "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
+                     "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts")}[folder]:
         if any(name == fallback for _, name in parsed):
             return fallback
     raise ActionUnsupportedError()

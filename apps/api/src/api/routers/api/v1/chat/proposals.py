@@ -56,6 +56,25 @@ class ProposalConfirmIn(BaseModel):
     attachment_ids: list[str] = []
 
 
+class ProposalSaveDraftIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    body: str | None = None
+    attachment_ids: list[str] = []
+
+
+# Certain failures of "save as draft": the card stays open, so the answer names the next step.
+_DRAFT_SAVE_REFUSALS = {
+    "draft_save_failed": (502, "Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal."),
+    "draft_save_unsupported": (409, "Für dieses Konto lassen sich hier keine Entwürfe speichern."),
+    "draft_credentials_invalid": (409, "Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an."),
+    "draft_account_gone": (409, "Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist."),
+    "item_gone": (409, "Die Mail ist nicht mehr da."),
+    "attachment_unavailable": (409, "Ein Anhang ließ sich nicht mehr abrufen. Es wurde nichts gespeichert."),
+    "attachment_unsupported": (409, "Anhänge sind für dieses Konto nicht verfügbar."),
+    "host_not_allowed": (409, "Der Mailserver dieses Kontos ist nicht freigegeben."),
+}
+
+
 def _refuse(error: Exception):
     if isinstance(error, proposals.ProposalNotFoundError):
         raise refuse(404, "proposal_not_found", "Der Vorschlag ist nicht mehr da. Lade die Unterhaltung neu.")
@@ -75,6 +94,19 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
         return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
                                                       preference_decision=body.preference_decision, skill_edit=body.skill_edit,
                                                       attachment_ids=body.attachment_ids))
+    except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
+        _refuse(error)
+
+
+@router.post("/{proposal_id}/save-draft", operation_id="chat_proposal_save_draft",
+             description="Speichert den Entwurf einer offenen Sendekarte nach Bestätigung im Entwurfsordner des Kontos. Sendet nichts.")
+async def save_draft(proposal_id: str, body: ProposalSaveDraftIn) -> ChatMessageOut:
+    """Store a pending send card's draft at the provider; a certain failure keeps the card open."""
+    try:
+        return to_message_out(await proposals.save_draft(proposal_id, body=body.body, attachment_ids=body.attachment_ids))
+    except proposals.DraftSaveError as error:
+        status, text = _DRAFT_SAVE_REFUSALS.get(error.code, _DRAFT_SAVE_REFUSALS["draft_save_failed"])
+        raise refuse(status, error.code, text) from None
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
 

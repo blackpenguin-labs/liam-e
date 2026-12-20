@@ -874,6 +874,79 @@ test('a card of an account without attachment support says so and offers no uplo
   expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
 })
 
+test('the send card saves the edited draft with the selected attachments and never confirms the send', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const saved = { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } }
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => ({ data: saved })) as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  setup(initial)
+  const send = await screen.findByRole('button', { name: 'Senden' })
+  const button = screen.getByRole('button', { name: 'Als Entwurf speichern' })
+  // Sending stays the primary action; saving sits between it and "Abbrechen".
+  expect(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(button.compareDocumentPosition(screen.getByRole('button', { name: 'Abbrechen' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  fireEvent.change(screen.getByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getAllByRole('checkbox')[1]!)
+  fireEvent.click(button)
+  await waitFor(() => expect(save).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { body: 'Hallo Anna', attachment_ids: ['original-0'] }, throwOnError: true }))
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+  expect(screen.queryByText('Mail gesendet.')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+})
+
+test.each([
+  ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
+  ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
+  ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],
+  ['draft_save_unsupported', 'Für dieses Konto lassen sich hier keine Entwürfe speichern.'],
+])('a refused draft save (%s) leaves the card open with its edits and a clear message', async (code, text) => {
+  const initial = sendMessage([])
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code } } }) as never)
+  setup(initial)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(save).toHaveBeenCalledTimes(1)
+  expect((screen.getByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement).value).toBe('Hallo Anna')
+  // The card is still open: it can be saved again or sent.
+  expect((screen.getByRole('button', { name: 'Als Entwurf speichern' }) as HTMLButtonElement).disabled).toBe(false)
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('an unconfirmed draft save closes the card and points to the drafts folder', async () => {
+  const initial = sendMessage([])
+  const unknown = { ...initial, proposal_status: 'failed', proposal: { ...initial.proposal!, result: { done: 0, failed: [{ id: 'draft', code: 'draft_save_unconfirmed' }] } } }
+  spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => ({ data: unknown })) as never)
+  setup(initial)
+  fireEvent.click(await screen.findByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Der Anbieter hat das Speichern nicht bestätigt. Schau im Entwurfsordner nach, bevor du den Entwurf erneut speicherst.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+})
+
+test('a card of an account that cannot store drafts offers only sending', async () => {
+  const initial = sendMessage([])
+  initial.proposal!.draft!.draft_save_supported = false
+  setup(initial)
+  expect(await screen.findByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+})
+
+test('only the send card offers saving a draft', async () => {
+  setup(message())
+  expect(await screen.findByRole('button', { name: '2 abbestellen und archivieren' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+})
+
+test('a history row of a saved draft shows the saved notice, not a sent mail', async () => {
+  const initial = sendMessage([])
+  setup({ ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } })
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+  expect(screen.queryByText('Mail gesendet.')).toBeNull()
+})
+
 test.each(['before', 'after'])('a cancellation %s the upload response keeps the replaced card closed', async order => {
   const initial = sendMessage([])
   const cancelled = { ...initial, proposal_status: 'cancelled' }
