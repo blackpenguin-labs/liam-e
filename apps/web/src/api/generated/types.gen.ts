@@ -2812,6 +2812,12 @@ export type MessageDetailOut = {
      */
     cc: Array<string>;
     /**
+     * Chat Reference
+     *
+     * Whether chat may use this mail as its reference; false for local references and unverified connector mail.
+     */
+    chat_reference?: boolean;
+    /**
      * Color Index
      */
     color_index: number;

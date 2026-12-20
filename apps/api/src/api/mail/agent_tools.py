@@ -61,6 +61,9 @@ TOOLS = TOOL_REGISTRY.base_schemas()
 
 # Tools a chip must not lead to: rules and preferences need the owner's own explicit request.
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
+# Tools that need at least one mail account in the conversation's grant.
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'search_messages', 'get_message', 'get_insights',
+                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
 
 
 def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
@@ -76,7 +79,13 @@ def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str
             unusable |= {'search_calendar', 'get_calendar_occurrence', 'propose_calendar_change'}
         elif ctx.calendar_writable is False:
             unusable.add('propose_calendar_change')
+        if not ctx.account_ids:
+            unusable |= _MAIL_STEP_TOOLS
     names = [schema['function']['name'] for schema in schemas]
+    if 'propose_action' not in names:
+        # Without propose_action a newsletter lookup cannot lead to unsubscribing, the step a chip
+        # on it would promise (a custom skill may offer the lookup alone).
+        unusable.add('find_newsletters')
     return [name for name in names if name not in unusable and ((tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui')]
 
 

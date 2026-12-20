@@ -242,7 +242,7 @@ async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
 
 async def test_follow_up_steps_name_only_tools_of_the_turn(store):
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
-    ctx = TurnContext('c', None, date(2026, 2, 1), allowed_tools=('get_message', 'show_mails', 'suggest_followups'))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'], allowed_tools=('get_message', 'show_mails', 'suggest_followups'))
     schema = next(t for t in tools_for_context(ctx) if t['function']['name'] == 'suggest_followups')
     assert schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum'] == ['get_message']
     outcome = await execute_tool('suggest_followups', {'steps': [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Mail lesen', 'tool': 'get_message'}]}, ctx)
@@ -256,14 +256,39 @@ def test_follow_up_steps_skip_tools_without_scope():
     from api.mail.agent_tools import TurnContext, tools_for_context
     ctx = TurnContext('c', None, date(2026, 2, 1))
     tools_for_context(ctx)
+    assert {'create_draft', 'propose_action', 'search_messages'}.isdisjoint(ctx.step_tools)  # no mail in the grant
     assert {'propose_task', 'search_tasks', 'propose_google_task', 'propose_calendar_change', 'propose_rule', 'propose_preference'}.isdisjoint(ctx.step_tools)
-    scoped = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'], task_scope={'source': 'account', 'account_id': 'a'})
+    scoped = TurnContext('c', None, date(2026, 2, 1), ['a'], calendar_source_ids=['s'], task_scope={'source': 'account', 'account_id': 'a'})
     tools_for_context(scoped)
     assert {'propose_task', 'propose_calendar_change', 'create_draft'} <= scoped.step_tools
     read_only = TurnContext('c', None, date(2026, 2, 1), calendar_source_ids=['s'])
+    newsletters_only = TurnContext('c', None, date(2026, 2, 1), ['a'], allowed_tools=('find_newsletters', 'suggest_followups'))
+    tools_for_context(newsletters_only)
+    assert newsletters_only.step_tools == frozenset()
     read_only.calendar_writable = False
     tools_for_context(read_only)
     assert 'propose_calendar_change' not in read_only.step_tools and 'search_calendar' in read_only.step_tools
+
+
+@pytest.mark.parametrize('lookup', ['read_only', 'failed'])
+async def test_calendar_chips_need_a_writable_calendar_in_the_turn(store, monkeypatch, lookup):
+    from db.accessors import calendar_source
+    async def catalog(*, ids):
+        if lookup == 'failed':
+            raise RuntimeError('lookup failed')
+        return [(NS(id='s'), None)]
+    monkeypatch.setattr(calendar_source, 'catalog', catalog)
+    monkeypatch.setattr(calendar_source, 'chat_access', lambda source, state: 'read_only')
+    steps = [{'text': 'Termin eintragen', 'tool': 'propose_calendar_change'}, {'text': 'Termine zeigen', 'tool': 'search_calendar'}]
+    snapshot = store.snapshot('calendar-chips', account_scope_json=json.dumps({'account_ids': [store.account.id]}),
+        calendar_scope_json=json.dumps(['s']), revoked=False)
+    conversation = await store.create()
+    monkeypatch.setattr(agent.chat_context, 'get_contexts', AsyncMock(return_value={snapshot.id: snapshot}))
+    events, fake = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Fertig']],
+        calendar_source_ids=['s'], resolved_context=(conversation, snapshot, None))
+    assert next(e for e in events if e.event == 'suggestions').items == ['Termine zeigen']
+    schema = next(t for t in fake.requests[0]['tools'] if t['function']['name'] == 'suggest_followups')
+    assert 'propose_calendar_change' not in schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum']
 
 
 async def test_legacy_or_malformed_follow_ups_do_not_fail_the_turn(store, monkeypatch):
