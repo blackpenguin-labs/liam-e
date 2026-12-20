@@ -235,11 +235,16 @@ class GraphBackend:
         self.account = account
 
     async def is_flagged(self, message: MailMessage) -> bool:
+        return await self.flag_status(message) == "flagged"
+
+    async def flag_status(self, message: MailMessage) -> str:
+        """The exact Graph status; `complete` is a third state that Undo has to restore."""
         headers = await _headers(self.account)
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
             response = await client.get(f"/me/messages/{quote(message.provider_uid, safe='')}", params={"$select": "flag"})
             response.raise_for_status()
-            return response.json()["flag"]["flagStatus"].lower() == "flagged"
+            status = response.json()["flag"]["flagStatus"].lower()
+            return {"flagged": "flagged", "notflagged": "notFlagged", "complete": "complete"}[status]
 
     async def list_folders(self) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account))
@@ -248,14 +253,14 @@ class GraphBackend:
         return await self._change(message, folder=folder, target_id=target_id)
 
     async def _change(self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None,
-                      is_flagged: bool | None = None, target_id: str | None = None) -> dict:
+                      flag_status: str | None = None, target_id: str | None = None) -> dict:
         headers = await _headers(self.account)
         uid = message.provider_uid
         updates = {}
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
-            if is_flagged is not None:
+            if flag_status is not None:
                 response = await client.patch(f"/me/messages/{quote(uid, safe='')}",
-                                              json={"flag": {"flagStatus": "flagged" if is_flagged else "notFlagged"}})
+                                              json={"flag": {"flagStatus": flag_status}})
                 response.raise_for_status()
             if is_read is not None:
                 response = await client.patch(f"/me/messages/{quote(uid, safe='')}", json={"isRead": is_read})
@@ -281,8 +286,11 @@ class GraphBackend:
         if kind in ("mark_read", "mark_unread"):
             return await self._change(message, is_read=kind == "mark_read")
         if kind in FLAG_ACTIONS:
-            return await self._change(message, is_flagged=kind == "flag")
+            return await self._change(message, flag_status="flagged" if kind == "flag" else "notFlagged")
         return await self._change(message, folder={"archive": "ARCHIVE", "trash": "TRASH", "spam": "SPAM", "restore": "INBOX"}[kind])
+
+    async def restore_flag(self, message: MailMessage, status: str) -> dict:
+        return await self._change(message, flag_status=status)
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         updates = await self._change(message, folder=previous["folder"], is_read=previous["is_read"])

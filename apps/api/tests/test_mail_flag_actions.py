@@ -130,6 +130,24 @@ async def test_graph_patches_the_flag_status(token, kind, status):
     assert json.loads(route.calls.last.request.content) == {'flag': {'flagStatus': status}}
 
 
+@pytest.mark.parametrize('kind, status', [('flag', 'flagged'), ('unflag', 'notFlagged')])
+def test_graph_undo_restores_a_completed_follow_up(client, fake_store, token, monkeypatch, kind, status):
+    fake_store.accounts['a'] = MailAccount(id='a', provider='microsoft', auth_type='oauth2', email_address='me@example.test')
+    fake_store.messages['one'] = MailMessage(id='one', account_id='a', provider_uid='uid', folder='INBOX')
+    monkeypatch.setattr(messages.insight_access, 'get_for_messages', AsyncMock(return_value={}))
+    url = f'{providers.GRAPH_API}/me/messages/uid'
+    with respx.mock as router:
+        router.get(url).mock(return_value=httpx.Response(200, json={'flag': {'flagStatus': 'complete'}}))
+        patch = router.patch(url).mock(return_value=httpx.Response(200, json={}))
+        action_id = client.post('/api/v1/mail/messages/one/actions', json={'kind': kind}).json()['action_id']
+        result = client.post('/api/v1/mail/actions/undo', json={'action_ids': [action_id]}).json()
+
+    assert result['restored'] == [action_id]
+    assert [json.loads(call.request.content) for call in patch.calls] == [
+        {'flag': {'flagStatus': status}}, {'flag': {'flagStatus': 'complete'}}]
+    assert not fake_store.messages['one'].is_flagged
+
+
 @pytest.mark.parametrize('kind, body', [
     ('flag', {'addLabelIds': ['STARRED'], 'removeLabelIds': []}),
     ('unflag', {'addLabelIds': [], 'removeLabelIds': ['STARRED']}),

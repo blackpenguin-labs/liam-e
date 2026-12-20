@@ -20,7 +20,7 @@ type MailNotice = { tone: 'success' | 'danger'; text: string; wrap: boolean }
 type Retry = { label: string; resume: (onAdmitted: () => void) => void }
 type RetryNotice = { id: number; text: string; label: string; retry: () => void }
 type Change = { key: QueryKey; page: number; index: number; row: MessageListItemOut }
-type GroupItem = { actionId: string; messageId: string; changes: Change[]; previousRead?: boolean; previousFlag?: boolean; subject?: string }
+type GroupItem = { actionId: string; messageId: string; changes: Change[]; previousRead?: boolean; subject?: string }
 export type UndoEntry = GroupItem & { kind: Kind; group?: GroupItem[]; partial?: boolean; wrap?: boolean; text: string; label: string; deadline: number; pending: boolean }
 const LIMIT = 20
 const rateLimit = z.object({ detail: z.object({ retryable: z.literal(true) }) })
@@ -244,7 +244,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         if (!options?.silent) {
           const text = breakpoint === 'mobile' ? texts.inbox.doneShort[kind] : texts.inbox.done[kind](result.data.message.subject)
           setNotice(null)
-          publish([...entriesRef.current, { actionId: result.data.action_id, messageId: id, kind, changes, previousRead, previousFlag, subject: result.data.message.subject, text, label: texts.inbox.done[kind](result.data.message.subject), deadline: clock.now() + 10_000, pending: false }])
+          publish([...entriesRef.current, { actionId: result.data.action_id, messageId: id, kind, changes, previousRead, subject: result.data.message.subject, text, label: texts.inbox.done[kind](result.data.message.subject), deadline: clock.now() + 10_000, pending: false }])
         }
         void client.invalidateQueries({ queryKey: ['summary'] })
         void client.invalidateQueries({ queryKey: ['message', id] })
@@ -410,9 +410,9 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
             if (feedback.length) notify(feedback.join(' '), 'danger', !!unsupported.size || unconfirmed.length > 0)
           }
         } else if (result.data?.restored.includes(selected.actionId)) {
-          restore(selected.changes, removes(selected.kind), selected.kind === 'flag' || selected.kind === 'unflag')
+          // The server may keep a mark the browser did not know about; the reload below shows it.
+          if (selected.kind !== 'flag' && selected.kind !== 'unflag') restore(selected.changes, removes(selected.kind))
           if (!removes(selected.kind) && selected.previousRead !== undefined) client.setQueryData<MessageDetailOut>(['message', selected.messageId], data => data && { ...data, is_read: selected.previousRead! })
-          if (selected.previousFlag !== undefined) client.setQueryData<MessageDetailOut>(['message', selected.messageId], data => data && { ...data, is_flagged: selected.previousFlag! })
         } else if (!retry.length) {
           if (unconfirmed.length) notify(texts.inbox.providerRateUnconfirmed, 'danger', true)
           else if (result.data?.skipped.includes(selected.actionId)) notify(texts.inbox.undoSkipped)

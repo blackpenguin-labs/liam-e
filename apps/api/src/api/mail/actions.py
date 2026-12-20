@@ -233,7 +233,11 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     if kind in FLAG_ACTIONS:
         # The index may be older than the provider; Undo must restore what the provider had.
         try:
-            previous["is_flagged"] = await backend.is_flagged(message)
+            if isinstance(backend, action_backends.GraphBackend):
+                status = await backend.flag_status(message)
+                previous.update(is_flagged=status == "flagged", flag_status=status)
+            else:
+                previous["is_flagged"] = await backend.is_flagged(message)
         except ActionUnsupportedError:
             raise
         except Exception as error:
@@ -324,9 +328,13 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         previous.pop("imap_source_uidvalidity", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
+            status = previous.get("flag_status")
             previous = {"is_flagged": previous["is_flagged"]}
-            updates = await action_backends.backend_for(account).apply(
-                message, "flag" if previous["is_flagged"] else "unflag")
+            backend = action_backends.backend_for(account)
+            if status is not None and isinstance(backend, action_backends.GraphBackend):
+                updates = await backend.restore_flag(message, status)
+            else:
+                updates = await backend.apply(message, "flag" if previous["is_flagged"] else "unflag")
             updates.pop("connector_previous", None)
             updates.pop("provider_uid", None)
         elif action.kind == "move" and "moved_to" in previous:

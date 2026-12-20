@@ -241,6 +241,30 @@ test('the more menu marks mail as important and then offers to remove the mark',
   await settle()
 })
 
+test('undoing a flag shows the mark the server kept, not the one the browser had before', async () => {
+  const { action, get, client } = setup()
+  let flagged = false
+  get.mockImplementation((async () => ({ data: { ...mail, is_flagged: flagged } })) as never)
+  action.mockImplementation((async () => {
+    flagged = true
+    return { data: { action_id: 'flag', message: { ...mail, is_flagged: true } }, response: { status: 200 } }
+  }) as never)
+  // The provider had the star already, so Undo leaves it set.
+  const undo = spyOn(sdk, 'mailActionsUndo').mockResolvedValue({ data: { restored: ['flag'], expired: [], skipped: [], failed: [] }, response: { status: 200 } } as never)
+  const more = await screen.findByRole('button', { name: de.mail.more })
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
+  fireEvent.click(more)
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Als wichtig markieren' }))
+  fireEvent.click(await screen.findByText('Rückgängig'))
+  await waitFor(() => expect(undo).toHaveBeenCalled())
+  await settle()
+  expect(client.getQueryData<{ is_flagged: boolean }>(['message', 'm1'])?.is_flagged).toBe(true)
+  fireEvent.click(more)
+  expect(await screen.findByRole('menuitem', { name: 'Wichtig-Markierung entfernen' })).toBeTruthy()
+  await settle()
+})
+
 test.each(['succeeds', 'fails'])('a refused flag stops being offered when the capability reload %s', async reload => {
   const { action, client } = setup()
   let refused = false
