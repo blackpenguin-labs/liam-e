@@ -231,7 +231,8 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
     model = insight_model()
     limit: int | None = INSIGHT_MAX_TOKENS
     # Two generations may try for a valid answer; the one-time retry without a token limit after a
-    # 400 is not one of them (#278). So at most three sends, each after its own grant check.
+    # 400 is not one of them (#278). So at most three model calls, each after its own grant check; the
+    # JSON-format fallback may send a call's request twice, which makes at most six sends.
     generations = 0
     while generations < 2:
         try:
