@@ -19,6 +19,18 @@ and other IMAP providers are available through “Anderer Anbieter” (UI text).
 | Fastmail through IMAP/SMTP | Presets for Fastmail's published domains, including `fastmail.com`, `fastmail.fm` and regional domains. Uses the shared IMAP/SMTP path. | Settings and domain list verified against official documentation; no live authentication or provider connectivity tested. |
 | Other IMAP/SMTP providers | The same IMAP/SMTP path with own allowed hosts. Different ports and SMTP STARTTLS are configurable through the API. Folder actions depend on identifiable system folders and server capabilities. | Check host approval, public DNS resolution, TLS, login and folder behavior with the respective provider. |
 
+Saving a chat draft in the provider's drafts folder (#347,
+[mail.md](agents/mail.md#drafts-at-the-provider)) is implemented for Gmail through own Google
+OAuth2 (`users.drafts.create`, covered by the granted `gmail.modify` scope), Outlook through own
+Microsoft OAuth2 (Graph reply, forward or new-message draft, `Mail.ReadWrite`) and IMAP (`APPEND`
+with `\Draft`). Only isolated tests with fake providers cover it. Open at the provider: that the
+draft appears once in the drafts folder of each of the three, that a Gmail and Graph reply draft
+stays in its thread, the drafts folder name on IMAP servers without the `\Drafts` special-use
+flag, how long the folder list takes that decides whether an IMAP card offers saving, which
+statuses Gmail and Graph really answer when a creation times out behind their gateway, and
+Graph's size limit for attachments sent inline. Accounts through a Studio connector and IMAP
+accounts without a recognisable drafts folder do not offer it.
+
 Fastmail's provider-owned domains are listed explicitly in the
 [provider registry](../apps/api/src/api/mail/providers.py), following its official
 [domain list](https://www.fastmail.help/hc/en-us/articles/6239365719055-What-domains-can-I-use-with-Fastmail).

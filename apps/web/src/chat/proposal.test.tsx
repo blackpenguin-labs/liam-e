@@ -848,7 +848,7 @@ test('an uncertain Google deletion offers a read-back only', async () => {
 
 function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
   const base = message()
-  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported } }
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
   return base
 }
 
@@ -895,6 +895,133 @@ test('a card of an account without attachment support says so and offers no uplo
   setup(initial)
   expect(await screen.findByText('Anhänge sind für dieses Konto nicht verfügbar.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Datei anhängen' })).toBeNull()
+})
+
+test('the send card saves the edited draft with the selected attachments and never confirms the send', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const saved = { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } }
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => ({ data: saved })) as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  setup(initial)
+  const send = await screen.findByRole('button', { name: 'Senden' })
+  const button = screen.getByRole('button', { name: 'Als Entwurf speichern' })
+  // Sending stays the primary action; saving sits between it and "Abbrechen".
+  expect(send.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(button.compareDocumentPosition(screen.getByRole('button', { name: 'Abbrechen' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  fireEvent.change(screen.getByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getAllByRole('checkbox')[1]!)
+  fireEvent.click(button)
+  await waitFor(() => expect(save).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { body: 'Hallo Anna', attachment_ids: ['original-0'] }, throwOnError: true }))
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+  expect(screen.queryByText('Mail gesendet.')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+})
+
+test('the draft text and the attachment selection are locked while the save runs', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const saved = { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } }
+  let answer!: (value: unknown) => void
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((() => new Promise(resolve => { answer = resolve })) as never)
+  setup(initial)
+  const editor = await screen.findByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement
+  const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+  expect(editor.disabled).toBe(false)
+  expect(checkboxes.map(box => box.disabled)).toEqual([false, false])
+  fireEvent.change(editor, { target: { value: 'Hallo Anna' } })
+  fireEvent.click(checkboxes[1]!)
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+  // Nothing can change while the request is out, so the stored draft is what the card shows.
+  expect(editor.disabled).toBe(true)
+  expect(checkboxes.map(box => box.disabled)).toEqual([true, true])
+  expect(editor.value).toBe('Hallo Anna')
+  expect(checkboxes.map(box => box.checked)).toEqual([true, false])
+  answer({ data: saved })
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+})
+
+test('an upload leaves the draft text and the attachment selection editable', async () => {
+  const initial = sendMessage(forwardAttachments)
+  const upload = spyOn(sdk, 'chatProposalAttachmentUpload').mockImplementation((() => new Promise(() => {})) as never)
+  setup(initial)
+  const editor = await screen.findByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement
+  Object.defineProperty(input, 'files', { value: [new File(['hallo'], 'Notiz.txt', { type: 'text/plain' })], configurable: true })
+  fireEvent.change(input)
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1))
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(editor.disabled).toBe(false)
+  expect((screen.getAllByRole('checkbox') as HTMLInputElement[]).map(box => box.disabled)).toEqual([false, false])
+})
+
+test.each([
+  ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
+  ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
+  ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],
+])('a refused draft save (%s) leaves the card open with its edits and a clear message', async (code, text) => {
+  const initial = sendMessage([])
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code } } }) as never)
+  setup(initial)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(save).toHaveBeenCalledTimes(1)
+  expect((screen.getByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement).value).toBe('Hallo Anna')
+  // The card is still open: it can be saved again or sent.
+  expect((screen.getByRole('button', { name: 'Als Entwurf speichern' }) as HTMLButtonElement).disabled).toBe(false)
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('an unconfirmed draft save closes the card and points to the drafts folder', async () => {
+  const initial = sendMessage([])
+  const unknown = { ...initial, proposal_status: 'failed', proposal: { ...initial.proposal!, result: { done: 0, failed: [{ id: 'draft', code: 'draft_save_unconfirmed' }] } } }
+  spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => ({ data: unknown })) as never)
+  setup(initial)
+  fireEvent.click(await screen.findByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Der Anbieter hat das Speichern nicht bestätigt. Schau im Entwurfsordner nach, bevor du den Entwurf erneut speicherst.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+})
+
+test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {
+  const initial = sendMessage([])
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code: 'draft_save_unsupported' } } }) as never)
+  setup(initial)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Für dieses Konto lassen sich hier keine Entwürfe speichern.')).toBeTruthy()
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+  // The card is still open with its edits: it can be sent.
+  expect((screen.getByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement).value).toBe('Hallo Anna')
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test.each([
+  ['an account that cannot store drafts', false],
+  ['an older card without the capability', undefined],
+])('a card of %s offers only sending', async (_, supported) => {
+  const initial = sendMessage([])
+  if (supported === undefined) delete initial.proposal!.draft!.draft_save_supported
+  else initial.proposal!.draft!.draft_save_supported = supported
+  setup(initial)
+  expect(await screen.findByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+})
+
+test('only the send card offers saving a draft', async () => {
+  setup(message())
+  expect(await screen.findByRole('button', { name: '2 abbestellen und archivieren' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+})
+
+test('a history row of a saved draft shows the saved notice, not a sent mail', async () => {
+  const initial = sendMessage([])
+  setup({ ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, draft_saved: true } } })
+  expect(await screen.findByText('Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.')).toBeTruthy()
+  expect(screen.queryByText('Mail gesendet.')).toBeNull()
 })
 
 test.each(['before', 'after'])('a cancellation %s the upload response keeps the replaced card closed', async order => {

@@ -13,6 +13,7 @@ from api.calendar.chat_target import CalendarChoice, appointment_part, appointme
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_folders, providers
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
+from api.mail import drafts
 from api.mail.chat_events import StatusEvent
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
@@ -726,6 +727,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 content_type=entry['content_type'], source='original', selected=True, index=entry['index'])
                 for entry in attachments.draft_attachments_of_original(original)]
         draft = proposals.SendDraft(account_id=account.id, mode=mode, to=to, cc=cc, subject=arguments.get('subject') or (original.subject if original else ''), body=arguments.get('body', ''), quote=send.quote_original(original) if original else '', reply_to_message_id=original.id if original else None, attachments=draft_attachments, attachments_supported=supported)
+        draft.draft_save_supported = await drafts.account_supports_drafts(account)
         return await _proposal(ctx, proposals.Proposal(kind='send', reason=reason, items=[], draft=draft))
     if name == 'show_mails':
         ids = []

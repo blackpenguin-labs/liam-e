@@ -259,7 +259,9 @@ async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: d
         response.raise_for_status()
         page = response.json()
         value = page.get("value") or []
-        items.extend(item for item in value if isinstance(item, dict))
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise AttachmentUnavailableError()
+        items.extend(value)
         url = page.get("@odata.nextLink")
         if not url:
             return items

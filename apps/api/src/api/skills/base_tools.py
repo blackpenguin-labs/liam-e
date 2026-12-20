@@ -284,6 +284,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         description=(
             "Propose a mail to send. For new mail use the requested sender from list_accounts. "
             "Ask which account to use when several are available and the sender is unclear."
+            " On the card the owner sends the mail or saves it to the account's drafts folder; use it for both requests."
         ),
         parameters=_params(
             {
