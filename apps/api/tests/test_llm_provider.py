@@ -3396,3 +3396,40 @@ async def test_a_closed_empty_call_still_runs_as_an_empty_call(store, server, mo
         [{'index': 1, 'id': 'call_b', 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
     assert events[-1].event == 'done'
     assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
+# --- Issue #273: a thought signature inside the call id is never stored ----------------------------------------------------
+
+async def test_a_signature_in_the_call_id_serves_the_live_follow_up_only(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    provider_id = 'call_a__thought__synthetic-signature'
+    events, ran = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': provider_id, 'type': 'function',
+            'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done' and ran == [('list_accounts', {})]
+    # The live follow-up sends the provider id in the call and its result.
+    follow_up = server.bodies[1]['messages']
+    (sent,) = [c for m in follow_up if m['role'] == 'assistant' for c in m.get('tool_calls') or []]
+    (result,) = [m for m in follow_up if m['role'] == 'tool']
+    assert sent['id'] == provider_id and result['tool_call_id'] == provider_id
+    # Both stored rows carry one matching local id without the signature.
+    (assistant,) = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
+    (tool_row,) = [row for row in store.rows if row.role == 'tool']
+    stored_id = json.loads(assistant.tool_payload_json)[0]['id']
+    assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == stored_id
+    assert '__thought__' not in stored_id and 'synthetic-signature' not in stored_id
+    assert 'synthetic-signature' not in assistant.tool_payload_json + tool_row.tool_payload_json
+
+
+async def test_an_ordinary_call_id_is_stored_as_sent(store, server, monkeypatch):  # noqa: F811
+    forbid_mistral(monkeypatch)
+    events, _ = await dispatched(monkeypatch, server, [
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_plain', 'type': 'function',
+            'function': {'name': 'list_accounts', 'arguments': '{}'}}]}}]},
+        finish('tool_calls')])
+    assert events[-1].event == 'done'
+    (assistant,) = [row for row in store.rows if row.role == 'assistant' and row.tool_payload_json]
+    (tool_row,) = [row for row in store.rows if row.role == 'tool']
+    assert json.loads(assistant.tool_payload_json)[0]['id'] == 'call_plain'
+    assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == 'call_plain'

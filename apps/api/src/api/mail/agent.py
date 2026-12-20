@@ -486,9 +486,19 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             # Candidate values live only in the deletable candidate row, not in
             # historical tool arguments. Runtime calls retain their original input.
             persisted_payload = json.loads(json.dumps(payload))
+            # LiteLLM's Gemini adapter can embed the thought signature in the call id itself: the
+            # provider id serves this turn's follow-up only, and both stored rows get a local id (#273).
+            persisted_ids = {}
+            for call in payload:
+                if THOUGHT_SIGNATURE_SEPARATOR in call['id']:
+                    local = f'call_{uuid.uuid4().hex}'
+                    while local in used_ids: local = f'call_{uuid.uuid4().hex}'
+                    used_ids.add(local)
+                    persisted_ids[call['id']] = local
             for entry in persisted_payload:
                 # A thought signature only serves this turn's follow-ups to the same provider.
                 entry.pop('extra_content', None)
+                entry['id'] = persisted_ids.get(entry['id'], entry['id'])
                 if entry.get('function', {}).get('name') == 'propose_preference':
                     entry['function']['arguments'] = '{}'
             await message_access.add_message(conversation_id=conversation.id, role='assistant', content='', tool_payload_json=json.dumps(persisted_payload), context_id=snapshot.id)
@@ -542,7 +552,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     except Exception as error:
                         logger.warning('%s', type(error).__name__)
                         content = json.dumps({'error':'tool_failed'})
-                await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':call['id']}), content=content)
+                await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=content)
                 messages.append({'role':'tool', 'name':name, 'tool_call_id':call['id'], 'content':content})
             yield StatusEvent(code='thinking')
     except (asyncio.CancelledError, GeneratorExit):
@@ -591,6 +601,10 @@ def _brings_something(call) -> bool:
     return bool((isinstance(index, int) and (sent is None or 'index' in sent))
                 or (isinstance(call_id, str) and call_id not in ('', 'null'))
                 or (isinstance(name, str) and name) or (args is not None and args != ''))
+
+
+# LiteLLM's Gemini adapter appends ``__thought__<signature>`` to a tool call id (#273).
+THOUGHT_SIGNATURE_SEPARATOR = '__thought__'
 
 
 def _closable_empty(call: dict, calls_by_index: dict) -> bool:
