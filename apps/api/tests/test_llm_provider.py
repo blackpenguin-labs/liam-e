@@ -3069,12 +3069,15 @@ def mistral_usage_trailer(completion_id):
         prompt_tokens=10, completion_tokens=2, total_tokens=12)))
 
 
-async def test_a_mistral_usage_trailer_after_stop_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('trailer_id', ['cmpl-a', 'cmpl-other', None, 7])
+async def test_a_mistral_usage_trailer_after_stop_keeps_the_answer(store, studio, monkeypatch, trailer_id):  # noqa: F811
+    # Any trailer id, also another completion's, none or an unreadable one (#340): a chunk without
+    # choices is skipped before the completion-id check.
     from types import SimpleNamespace
     answer = SimpleNamespace(content='Fertig', tool_calls=None)
     end = SimpleNamespace(content='', tool_calls=None)
     fake = FakeMistral(streams=[[mistral_chunk('cmpl-a', answer), mistral_chunk('cmpl-a', end, 'stop'),
-                                 mistral_usage_trailer('cmpl-a')]])
+                                 mistral_usage_trailer(trailer_id)]])
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
@@ -3237,13 +3240,16 @@ async def test_deeply_nested_object_arguments_run_no_tool(store, server, monkeyp
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable' and tool.call_count == 0
 
 
-async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(store, studio, monkeypatch):  # noqa: F811
+# The trailer's id differs from the answer's (#340): a chunk without choices is skipped before the
+# completion-id check, so these tests fail if that order were reversed.
+@pytest.mark.parametrize('trailer_id', ['cmpl-a', 'cmpl-other'])
+async def test_a_usage_trailer_as_the_mistral_sdk_parses_it_keeps_the_answer(store, studio, monkeypatch, trailer_id):  # noqa: F811
     from mistralai.client.models import CompletionEvent
 
     def event(choices):
         return CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': choices}})
 
-    trailer = CompletionEvent.model_validate({'data': {'id': 'cmpl-a', 'model': 'mistral-small-latest', 'choices': [],
+    trailer = CompletionEvent.model_validate({'data': {'id': trailer_id, 'model': 'mistral-small-latest', 'choices': [],
                                                        'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12}}})
     fake = FakeMistral(streams=[[event([{'index': 0, 'delta': {'content': 'Fertig'}, 'finish_reason': None}]),
                                  event([{'index': 0, 'delta': {'content': ''}, 'finish_reason': 'stop'}]), trailer]])
