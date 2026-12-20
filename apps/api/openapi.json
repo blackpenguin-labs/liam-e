@@ -6379,6 +6379,13 @@
             "title": "Provider Changes",
             "type": "object"
           },
+          "provider_folders": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderFolder"
+            },
+            "title": "Provider Folders",
+            "type": "object"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
@@ -6595,6 +6602,17 @@
             "title": "Selected",
             "type": "boolean"
           },
+          "source_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Folder"
+          },
           "subtitle": {
             "title": "Subtitle",
             "type": "string"
@@ -6757,6 +6775,41 @@
           }
         },
         "title": "ProposalResult",
+        "type": "object"
+      },
+      "ProviderFolder": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "special": {
+            "anyOf": [
+              {
+                "enum": [
+                  "INBOX",
+                  "ARCHIVE",
+                  "TRASH",
+                  "SPAM"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Special"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "ProviderFolder",
         "type": "object"
       },
       "ProviderLabelChange": {

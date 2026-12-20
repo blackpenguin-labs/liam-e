@@ -52,6 +52,18 @@ on mixed cards and have no selectable items. App folders and labels use `propose
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. Gmail Studio takes the mark before the action from the live labels. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID.
 
+For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
+Use the exact path in `propose_action` as `destination`, or in `search_messages` as
+`provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
+path in the current turn's list stops the proposal before a provider request. Confirmation
+rechecks the source folder and the destination path and ID. The index reserves `PROVIDER:`
+for Graph folder IDs and IMAP mailbox names, keeping the existing keys for special folders.
+Moves and Undo publish the new message ID under the same sync fence as trash. Undo leaves
+read status alone. IMAP checks UIDVALIDITY and Message-ID, prefers UID MOVE, then UID COPY
+with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty deleted set
+before copying and only the selected UID flagged afterwards. Another client can still flag
+mail between the last check and EXPUNGE.
+
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored
 write evidence applies to that binding. Folder actions and their inverses check the live source
