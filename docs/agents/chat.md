@@ -128,7 +128,7 @@ conversation gets (`resolve_default_chat_model()`, the saved default or the app 
 
 The Mistral provider checks each streamed choice the same way: `length`, `model_length` or `error`
 passes on that choice's text without its tool calls and fails the turn as `model_unavailable`, and
-so does a stream whose last choice carries no finish reason; both providers refuse a chunk with more
+so does a stream whose last choice carries no finish reason; in both providers a chunk without choices (a usage-only trailer, as vLLM sends after the finish when usage reporting is on) is skipped before the choice and completion-id checks, keeps the finish reached before it and never finishes a round itself; both providers refuse a chunk with more
 than one choice or a choice other than index 0 (the request asks for one), and both refuse a stream whose chunks carry different non-empty completion ids or a present completion id that is not a string (null included), and both refuse deltas of a second message index (`delta.index`, when present); a completion that did not finish with
 `stop` or `tool_calls` raises instead of returning its content (no insight or extraction is stored).
 Tool call ids Mistral refuses (anything but nine ASCII letters or digits, such as a stored `call_...`
