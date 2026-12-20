@@ -337,14 +337,37 @@ at the start of the stream is dropped, as the event-stream format requires."""
         yield "\n".join(data)
 
 
+class _JsonFloat(float):
+    """A float decoded from the stream that keeps its JSON text, so tool arguments sent as an object
+    are passed on exactly as written (``5.0000000000000001`` must not become ``5.0``)."""
+
+    text: str
+
+    def __new__(cls, text: str):
+        value = super().__new__(cls, text)
+        value.text = text
+        return value
+
+
+def _exact_json(value: Any) -> str:
+    """``value`` as JSON text, every number decoded from the stream in its original spelling."""
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(key)}: {_exact_json(item)}" for key, item in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_exact_json(item) for item in value) + "]"
+    if isinstance(value, _JsonFloat):
+        return value.text
+    return json.dumps(value)
+
+
 def _stream_choice(data: str) -> tuple[str | None, dict[str, Any] | None]:
     """The completion id (None when empty) and the first choice of one ``data:`` line of the
     stream; the choice is None for a metadata-only chunk (no ``choices``, ``null`` or an empty list,
     as a usage chunk). Malformed choices fail the stream, so a partial answer is never taken as
     complete."""
     try:
-        chunk = json.loads(data)
-    except ValueError:
+        chunk = json.loads(data, parse_float=_JsonFloat)
+    except (ValueError, ArithmeticError):
         raise ChatProviderResponseError("Unreadable stream chunk") from None
     if not isinstance(chunk, dict):
         raise ChatProviderResponseError("Unreadable stream chunk")
@@ -429,7 +452,10 @@ def _delta(choice: dict[str, Any], *, finished: bool) -> SimpleNamespace | None:
             tool_calls.append(SimpleNamespace(
                 index=call.get("index"),
                 id=call.get("id"),
-                function=SimpleNamespace(name=function.get("name"), arguments=function.get("arguments")),
+                # An arguments object goes on as text with its numbers as written, so the agent's
+                # exact integer check sees what the server sent.
+                function=SimpleNamespace(name=function.get("name"), arguments=_exact_json(arguments)
+                                         if isinstance(arguments, dict) else arguments),
                 extra_content=extra if isinstance(extra, dict) else None,
             ))
     # OpenRouter streams reasoning blocks (Gemini 3's encrypted signature among them) that must go

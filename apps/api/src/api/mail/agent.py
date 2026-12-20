@@ -839,7 +839,8 @@ def _normalised(value, schema: dict):
     types = [declared] if isinstance(declared, str) else declared if isinstance(declared, list) else None
     if isinstance(value, Decimal):
         # A bounded exponent: ``1e999999`` must never turn into a huge int.
-        integral = value.is_finite() and value.adjusted() < 19 and value == value.to_integral_value()
+        integral = value.is_finite() and (value.is_zero() or value.adjusted() < 19) \
+            and value == value.to_integral_value()
         value = int(value) if integral and types is not None and 'integer' in types else float(value)
     if types is not None and not any(_JSON_TYPES.get(kind, lambda _: False)(value) for kind in types):
         raise _Mismatch()
@@ -901,7 +902,8 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
                 if any(key not in allowed for key in values):
                     raise _Mismatch()
                 normalised = {key: _normalised(value, allowed[key]) for key, value in values.items()}
-            except ValueError:
+            except (ValueError, ArithmeticError):
+                # ArithmeticError: ``decimal.InvalidOperation`` for an exponent beyond Decimal's range.
                 raise ChatProviderResponseError("Malformed tool call round") from None
             if json.dumps(normalised) != json.dumps(json.loads(arguments)):
                 # An integral decimal for an integer (``5.0``) runs as that integer.
