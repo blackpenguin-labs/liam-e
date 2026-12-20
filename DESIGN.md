@@ -449,6 +449,11 @@ Quoted German labels in this section are UI text.
   This applies generally to Button, IconButton, send, Chip, navigation item, conversation and
   menu entry components (`ds.css`); `ds-app.css` adds only targets that are not components,
   such as links, selection-field labels and the composer textarea.
+- **A larger touch target never moves what is drawn.** An inline target inside text (a link in a
+  notice or toast) gets its 44 px hit area around the drawn label, through a negative block margin
+  or a pseudo-element, so it still takes one text line and its label stays on the line of the text
+  beside it. Never grow it with `min-height` alone in a flow that aligns to the start.
+  `tests/pwa_matrix.cjs` (case 5b) measures this at 390 px with touch, in light and dark.
 - **Nothing hover-only.** A mail row action bar appears on desktop hover; on touch a visible
   „Weitere Aktionen“ button opens the same actions.
 - The focus ring remains with touch too (keyboard on tablet).

@@ -41,7 +41,9 @@ export function Menu({ trigger, items = [], groups, placement = 'down-start', la
   // Back to the trigger without scrolling to it: it may just have left the screen.
   const close = () => { setOpen(false); triggerRef.current?.focus({ preventScroll: true }) }
   // A trigger scrolled out of view closes its menu; focus inside the menu goes back to the trigger.
-  const spot = useFloating(open, anchorRef, menuRef, side, edge, () => { if (menuRef.current?.contains(document.activeElement)) close(); else setOpen(false) })
+  // The menu also keeps clear of the trigger's own box: a touch target may reach beyond its anchor
+  // (a notice link's 44 px hit area takes one text line in the layout), and must stay uncovered.
+  const spot = useFloating(open, anchorRef, menuRef, side, edge, () => { if (menuRef.current?.contains(document.activeElement)) close(); else setOpen(false) }, undefined, false, triggerRef)
   const placed = spot !== null
   const position = { left: spot?.left ?? 0, top: spot?.top ?? 0, visibility: placed ? 'visible' : 'hidden', '--le-menu-room': spot ? `${spot.maxHeight}px` : undefined } as CSSProperties
   // The focus moves in once the menu is placed: an element still hidden cannot take it.
