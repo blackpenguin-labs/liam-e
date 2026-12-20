@@ -576,6 +576,10 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                     or (item.method != "none" and not item.target)):
                 fail("item_changed")
                 return
+            if not newsletters.route_usable(sender.method, sender.link):
+                # A card saved before route checks existed: without a route, confirming would only archive (#342).
+                fail("item_changed")
+                return
             outcome = await newsletters.unsubscribe(sender, account)
             if outcome.status == "failed":
                 fail(outcome.error_code)
