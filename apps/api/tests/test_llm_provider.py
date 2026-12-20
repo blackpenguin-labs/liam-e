@@ -88,8 +88,8 @@ def text_chunks(*parts, finished=True):
 def tool_call_chunks():
     return [
         {'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [
-            {'index': 0, 'id': 'call_a', 'type': 'function', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": '}}]}}]},
-        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '["Mails lesen"]}'}}]}}]},
+            {'index': 0, 'id': 'call_a', 'type': 'function', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": '}}]}}]},
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '[{"text": "Mails lesen", "tool": "search_messages"}]}'}}]}}]},
     ]
 
 
@@ -481,9 +481,9 @@ async def test_a_tool_name_streamed_in_fragments_is_joined(store, server, monkey
     server.answers += [
         [{'choices': [{'index': 0, 'delta': {'tool_calls': [
             {'index': 0, 'id': 'call_a', 'type': 'function', 'function': {'name': 'suggest_', 'arguments': ''}}]}}]},
-         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'followups', 'arguments': '{"texts": '}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'followups', 'arguments': '{"steps": '}}]}}]},
          # A server that repeats the whole name with a later delta must not double it.
-         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '["Mails lesen"]}'}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '[{"text": "Mails lesen", "tool": "search_messages"}]}'}}]}}]},
          finish('tool_calls')],
         text_chunks('Antwort'),
     ]
@@ -657,7 +657,7 @@ async def test_missing_base_url_fails_the_turn_without_any_model_request(store, 
 
 async def test_studio_chat_turn_sends_the_unchanged_sdk_requests(store, studio, monkeypatch):  # noqa: F811
     monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
-    fake = FakeMistral(streams=[[sdk_tool_chunk('suggest_followups', {'texts': ['Mehr']})], ['Antwort']])
+    fake = FakeMistral(streams=[[sdk_tool_chunk('suggest_followups', {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]})], ['Antwort']])
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
     transport = Mock(side_effect=AssertionError('no OpenAI-compatible request'))
     monkeypatch.setattr(OpenAICompatibleProvider, 'transport', httpx.MockTransport(transport))
@@ -1339,16 +1339,16 @@ async def test_two_calls_with_new_indices_and_no_ids_stay_apart(store, server, m
     forbid_mistral(monkeypatch)
     server.answers += [
         [{'choices': [{'index': 0, 'delta': {'tool_calls': [
-            {'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}]}}]},
+            {'index': 0, 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}}]}}]},
          {'choices': [{'index': 0, 'delta': {'tool_calls': [
-            {'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}}]}}]},
+            {'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "B", "tool": "search_messages"}]}'}}]}}]},
          finish('tool_calls')],
         text_chunks('Antwort'),
     ]
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
     calls = server.bodies[1]['messages'][-3]['tool_calls']
-    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'steps': [{'text': 'A', 'tool': 'search_messages'}]}, {'steps': [{'text': 'B', 'tool': 'search_messages'}]}]
 
 
 @pytest.mark.parametrize('function', ['suggest_followups', ['x'], 3])
@@ -1441,10 +1441,10 @@ async def test_a_fragment_without_id_or_index_continues_the_last_call(store, ser
     forbid_mistral(monkeypatch)
     server.answers += [
         [{'choices': [{'index': 0, 'delta': {'tool_calls': [
-            {'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}]}}]},
+            {'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}}]}}]},
          {'choices': [{'index': 0, 'delta': {'tool_calls': [
-            {'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": '}}]}}]},
-         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'function': {'arguments': '["B"]}'}}]}}]},
+            {'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": '}}]}}]},
+         {'choices': [{'index': 0, 'delta': {'tool_calls': [{'function': {'arguments': '[{"text": "B", "tool": "search_messages"}]}'}}]}}]},
          finish('tool_calls')],
         text_chunks('Antwort'),
     ]
@@ -1452,7 +1452,7 @@ async def test_a_fragment_without_id_or_index_continues_the_last_call(store, ser
     assert events[-1].event == 'done'
     calls = server.bodies[1]['messages'][-3]['tool_calls']
     assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
-        ('call_a', {'texts': ['A']}), ('call_b', {'texts': ['B']})]
+        ('call_a', {'steps': [{'text': 'A', 'tool': 'search_messages'}]}), ('call_b', {'steps': [{'text': 'B', 'tool': 'search_messages'}]})]
 
 
 def test_the_secrets_reader_follows_no_redirect(monkeypatch):
@@ -1503,25 +1503,25 @@ def test_a_mistral_sdk_continuation_without_index_joins_the_last_call():
     from mistralai.client.models import ToolCall
     calls, by_index = [], {}
     deltas = [
-        [{'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}],
-        [{'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": '}}],
-        [{'function': {'name': '', 'arguments': '["B"]}'}}],
+        [{'index': 0, 'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}}],
+        [{'index': 1, 'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": '}}],
+        [{'function': {'name': '', 'arguments': '[{"text": "B", "tool": "search_messages"}]}'}}],
     ]
     for delta in deltas:
         fragments = [ToolCall.model_validate(fragment) for fragment in delta]
         agent.merge_tool_call_fragments(calls, by_index, fragments)
     assert [(call['id'], json.loads(call['function']['arguments'])) for call in calls] == [
-        ('call_a', {'texts': ['A']}), ('call_b', {'texts': ['B']})]
+        ('call_a', {'steps': [{'text': 'A', 'tool': 'search_messages'}]}), ('call_b', {'steps': [{'text': 'B', 'tool': 'search_messages'}]})]
 
 
 def test_mistral_sdk_calls_with_their_own_ids_stay_apart():
     from mistralai.client.models import ToolCall
     calls, by_index = [], {}
     agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': {'texts': ['A']}}}),
-        ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': {'texts': ['B']}}}),
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': {'steps': [{'text': 'A', 'tool': 'search_messages'}]}}}),
+        ToolCall.model_validate({'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': {'steps': [{'text': 'B', 'tool': 'search_messages'}]}}}),
     ])
-    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'steps': [{'text': 'A', 'tool': 'search_messages'}]}, {'steps': [{'text': 'B', 'tool': 'search_messages'}]}]
 
 
 
@@ -1555,7 +1555,7 @@ async def test_an_ambiguous_tool_fragment_fails_the_turn(store, server, monkeypa
         {'choices': [{'index': 0, 'delta': {'tool_calls': [
             {'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': ''}},
             {'id': 'call_b', 'function': {'name': 'suggest_followups', 'arguments': ''}}]}}]},
-        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '{"texts": ["A"]}'}}]}}]},
+        {'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}}]}}]},
         finish('tool_calls')])
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'error' and events[-1].code == 'model_unavailable'
@@ -1570,9 +1570,9 @@ def test_complete_calls_in_one_delta_stay_apart():
     from mistralai.client.models import ToolCall
     calls, by_index = [], {}
     agent.merge_tool_call_fragments(calls, by_index, [
-        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}}),
-        ToolCall.model_validate({'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}})])
-    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+        ToolCall.model_validate({'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}}),
+        ToolCall.model_validate({'index': 1, 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "B", "tool": "search_messages"}]}'}})])
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'steps': [{'text': 'A', 'tool': 'search_messages'}]}, {'steps': [{'text': 'B', 'tool': 'search_messages'}]}]
     assert calls[0]['id'] == 'call_a'
 
 
@@ -1618,15 +1618,15 @@ async def test_two_complete_entries_of_one_delta_both_run(store, server, monkeyp
     forbid_mistral(monkeypatch)
     server.answers += [
         [{'choices': [{'index': 0, 'delta': {'tool_calls': [
-            {'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["A"]}'}},
-            {'function': {'name': 'suggest_followups', 'arguments': '{"texts": ["B"]}'}}]}}]},
+            {'id': 'call_a', 'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "A", "tool": "search_messages"}]}'}},
+            {'function': {'name': 'suggest_followups', 'arguments': '{"steps": [{"text": "B", "tool": "search_messages"}]}'}}]}}]},
          finish('tool_calls')],
         text_chunks('Antwort'),
     ]
     events = [e async for e in agent.run_turn_events(conversation_id=None, text='Hallo')]
     assert events[-1].event == 'done'
     calls = server.bodies[1]['messages'][-3]['tool_calls']
-    assert [json.loads(call['function']['arguments']) for call in calls] == [{'texts': ['A']}, {'texts': ['B']}]
+    assert [json.loads(call['function']['arguments']) for call in calls] == [{'steps': [{'text': 'A', 'tool': 'search_messages'}]}, {'steps': [{'text': 'B', 'tool': 'search_messages'}]}]
 
 
 # --- Review round 17 -----------------------------------------------------------------------------

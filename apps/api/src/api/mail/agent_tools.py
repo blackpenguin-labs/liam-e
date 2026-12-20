@@ -42,6 +42,8 @@ class TurnContext:
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
     completed_calendar_requests: set[str] = field(default_factory=set, init=False)
     calendar_sequence_id: str | None = field(default=None, init=False)
+    # Tools offered to the model in this turn; a follow-up step must name one of them (#342).
+    step_tools: frozenset[str] | None = field(default=None, init=False)
 
     @property
     def requested_calendar(self) -> CalendarChoice | None:
@@ -55,11 +57,30 @@ def result(value, **kwargs):
 TOOLS = TOOL_REGISTRY.base_schemas()
 
 
+def _step_tools(schemas: list[dict]) -> list[str]:
+    """Tools a follow-up step may name: everything offered except the display tools."""
+    names = [schema['function']['name'] for schema in schemas]
+    return [name for name in names if (tool := TOOL_REGISTRY.get(name)) is None or tool.kind != 'ui']
+
+
+def _bind_steps(ctx: TurnContext, tools: list[dict]) -> list[dict]:
+    """Limit follow-up steps to this turn's tools, in the schema the model sees and in the handler."""
+    allowed = _step_tools(tools)
+    ctx.step_tools = frozenset(allowed)
+    bound = []
+    for schema in tools:
+        if schema['function']['name'] == 'suggest_followups':
+            schema = deepcopy(schema)
+            schema['function']['parameters']['properties']['steps']['items']['properties']['tool']['enum'] = allowed
+        bound.append(schema)
+    return bound
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
     if available_actions is None:
-        return schemas
+        return _bind_steps(ctx, schemas)
     tools = []
     for schema in schemas:
         name = schema['function']['name']
@@ -75,7 +96,7 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
             if 'label' not in available_actions:
                 del properties['add_labels'], properties['remove_labels']
         tools.append(schema)
-    return tools
+    return _bind_steps(ctx, tools)
 
 
 async def tool_status(name, arguments, ctx):
@@ -555,7 +576,16 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if len(ids) == 10: break
         return result({'ok':True}, mails=ids)
     if name == 'suggest_followups':
-        # A suggestion is sent back as the user's next message: a question or a repeat is no step (#342).
-        texts = list(dict.fromkeys(s.strip()[:120] for s in arguments.get('texts', []) if isinstance(s, str) and s.strip() and not s.strip().endswith(('?', '？'))))[:3]
+        # A suggestion is sent back as the user's next message (#342): keep a step only when it names a
+        # tool this turn offers, and never a question or a repeat. Free text without a tool is dropped.
+        tools = ctx.step_tools if ctx.step_tools is not None else frozenset(_step_tools(TOOLS))
+        texts = []
+        for step in arguments.get('steps', []) if isinstance(arguments.get('steps'), list) else []:
+            if not isinstance(step, dict) or step.get('tool') not in tools or not isinstance(step.get('text'), str):
+                continue
+            text = step['text'].strip()[:120]
+            if text and not text.rstrip('"\'»«„“”‚‘’)]').rstrip().endswith(('?', '？')) and text not in texts:
+                texts.append(text)
+        texts = texts[:3]
         return result({'ok':True}, suggestions=texts)
     return result({'error':'unknown_tool'})

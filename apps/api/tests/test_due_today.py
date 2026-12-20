@@ -166,7 +166,7 @@ async def test_due_today_turn_separates_mail_calendar_tasks_and_enforces_grants(
             chunk("search_tasks", {"from": "2026-11-21", "to": "2026-11-21"}, id="c4", index=3),
             chunk("show_mails", {"message_ids": [hidden_mail.id]}, id="c5a", index=4),
             chunk("show_mails", {"message_ids": [due_mail.id]}, id="c5b", index=5),
-            chunk("suggest_followups", {"texts": ["Antwort entwerfen"]}, id="c6", index=6),
+            chunk("suggest_followups", {"steps": [{"text": "Antwort entwerfen", "tool": "search_messages"}]}, id="c6", index=6),
         ],
         [
             "Mailfristen\n- Rechnung fällig (Frist heute). Arbeit ist gerade nicht erreichbar.\n\n"
