@@ -587,6 +587,30 @@ async def test_reply_draft_ignores_model_to_header(store, monkeypatch):
     assert draft['to'] == ['mira@example.org'] and draft['cc'] == ['cc@example.org']
 
 
+async def test_draft_card_offers_saving_only_where_the_account_can_store_drafts(store, monkeypatch):
+    from unittest.mock import AsyncMock
+    from api.mail import attachments, drafts
+    from api.mail.agent_tools import execute_tool, TurnContext
+    monkeypatch.setattr(attachments, 'connector_offers_attachments', AsyncMock(return_value=False))
+    # "google" is a provider that stores drafts: only the connector binding rules this account out.
+    connector = await store.mail.create_account(provider='google', auth_type=connectors.CONNECTOR, email_address='studio@example.test')
+    own = await store.mail.create_account(provider='google', auth_type='oauth2', email_address='own@example.test')
+    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id, connector.id, own.id])
+    fields = {'to': ['toni@example.org'], 'subject': 'Hallo', 'body': 'Text'}
+
+    async def offered(account):
+        outcome = await execute_tool('create_draft', fields | {'account_id': account.id}, ctx)
+        return json.loads(outcome.proposal_message.proposal_json)['draft']['draft_save_supported']
+    assert await offered(own) is True
+    assert await offered(connector) is False
+    # The IMAP account has no known drafts folder until the folder lookup finds one.
+    assert await offered(store.account) is False
+    monkeypatch.setattr(drafts, '_imap_access', AsyncMock(return_value=('imap.example.org', 993, 'test-only')))
+    monkeypatch.setattr(drafts.service, 'load_credentials', AsyncMock(return_value={}))
+    monkeypatch.setattr(drafts, '_has_drafts_folder', lambda *args: True)
+    assert await offered(store.account) is True
+
+
 async def test_last_round_ignores_tool_calls(store, monkeypatch):
     monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 1)
     events, fake = await run(store, monkeypatch, [[chunk('create_draft', {'to':['toni@example.org'], 'subject':'Hallo', 'body':'Text'}), 'Ende']])

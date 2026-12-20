@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, mailActionsUndo } from '../api/generated/sdk.gen'
+import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, chatProposalSaveDraft, mailActionsUndo } from '../api/generated/sdk.gen'
 import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
@@ -23,7 +23,7 @@ const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setT
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
-type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean }
+type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -80,6 +80,11 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
+    case 'draft_save_failed': return texts.proposalErrors.draft_save_failed
+    case 'draft_save_unconfirmed': return texts.proposalErrors.draft_save_unconfirmed
+    case 'draft_save_unsupported': return texts.proposalErrors.draft_save_unsupported
+    case 'draft_credentials_invalid': return texts.proposalErrors.draft_credentials_invalid
+    case 'draft_account_gone': return texts.proposalErrors.draft_account_gone
     case 'attachment_unavailable': return texts.proposalErrors.attachment_unavailable
     case 'attachment_unsupported': return texts.proposalErrors.attachment_unsupported
     case 'attachment_too_large': return texts.proposalErrors.attachment_too_large
@@ -135,6 +140,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   const text = entirelyFailed
     ? otherFailure && failureText(otherFailure.code, proposal.kind, texts)
     : proposal.kind === 'unsubscribe' ? texts.proposal.results.unsubscribe(result?.done ?? 0, ids.length)
+      : proposal.kind === 'send' && result?.draft_saved ? texts.proposal.draftSaved
       : proposal.kind === 'move' && Object.keys(proposal.provider_folders ?? {}).length
         ? texts.proposal.folderMoveDone(result?.done ?? 0)
         : texts.proposal.results[proposal.kind](result?.done ?? 0)
@@ -234,6 +240,11 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['summary'] })
       }
       if (proposal?.kind === 'preference') void client.invalidateQueries({ queryKey: ['preference-candidates'] })
+      // The account has no drafts folder: the card stops offering a choice that fails again.
+      if (code === 'draft_save_unsupported') {
+        cardState(client, current.id).noDraftSaving = true
+        void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      }
       if (proposal?.kind === 'google_task' && confirm && code === 'action_failed') {
         setUpdated({ ...current, proposal_status: 'unknown' })
       }
@@ -365,5 +376,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     void apply(() => unwrap(chatProposalAttachmentUpload({ path: { proposal_id: current.id }, body: { files }, throwOnError: true })))
       .finally(() => { saved.uploading = false; refresh(n => n + 1) })
   }
-  return <><ConfirmCard key={current.id} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+  // "Save as draft" stores the card's draft in the account's drafts folder and never sends; a refusal keeps the card open.
+  const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
+    ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true }))) }
+    : undefined
+  return <><ConfirmCard key={current.id} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
 }

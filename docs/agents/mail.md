@@ -18,6 +18,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
   placeholder alongside longer HTML; otherwise HTML without styles, scripts, comments and invisible padding characters, with paragraphs and
   bullets), `BODY_VERSION` and `reread_http` (rereading via REST, evaluated per mail).
 - `send.py` — sending via SMTP, Gmail, Graph or connector after confirmation.
+- `drafts.py` — storing a confirmed send card's draft in the provider's drafts folder; never sends ([Drafts at the provider](#drafts-at-the-provider)).
 - `attachments.py` — send-card attachments: originals of a forwarded mail are fetched from the original's provider only at send time, browser uploads live in `mail_draft_attachment` until the card is confirmed or cancelled, and per-transport assembly (SMTP/Gmail MIME, Graph and connector payloads) plus the per-account availability check. Limits come from `MAIL_ATTACHMENT_MAX_BYTES`/`_COUNT`/`_TOTAL_BYTES`; file names and contents never reach the logs.
 - `connectors.py` — access to Mistral Studio connectors and their tools.
 - `providers.py` — provider registry, OAuth endpoints and IMAP/SMTP presets.
@@ -97,6 +98,46 @@ records the exact departing inbox ID, including an undo that moves a restored me
 to trash. IMAP binds that ID to the source UIDVALIDITY. Its sync cursor stores `UIDVALIDITY:last_uid`.
 The worker rechecks `\Deleted` deliveries in `IMAP_DELETED` rows until the flag clears, the UID
 disappears, or the mailbox generation changes.
+
+## Drafts at the provider
+
+The send card offers „Als Entwurf speichern“ next to „Senden“ (#347).
+`POST /api/v1/chat/proposals/{proposal_id}/save-draft` (`chat_proposal_save_draft`, in
+`MUTATING_OPERATIONS`) claims the pending card exactly like a confirmation (live turn context,
+granted sender account and original mail) and stores one draft through `api/mail/drafts.py`:
+Gmail `users.drafts.create` with the thread ID, Graph `createReply`/`createReplyAll`/`createForward`
+(a new mail with `POST /me/messages`, which is a draft until sent), IMAP `APPEND` with `\Draft` to
+the special-use `\Drafts` folder or one named `Drafts`, `Entwürfe`, `Draft` or `INBOX.Drafts`. The
+MIME message, Graph payload and attachments come from the same helpers as a send, so replies carry
+`In-Reply-To` and `References` and the selected files. No path in `drafts.py` reaches a send
+endpoint or SMTP. The agent cannot save: `create_draft` only creates the card.
+
+- A stored draft settles the card as `done` with `result.draft_saved`; the card cannot be sent
+  afterwards, and liam-e does not edit the provider draft.
+- A certain failure (a definite refusal, expired sign-in, no drafts folder, missing attachment)
+  reopens the card unchanged with its uploads and answers the code: `502 draft_save_failed`,
+  otherwise 409 with `draft_save_unsupported`, `draft_credentials_invalid`, `draft_account_gone`,
+  `item_gone`, `attachment_unavailable`, `attachment_unsupported` or `host_not_allowed`. A provider
+  answer of 401 and a token refresh rejected with `invalid_grant` are `draft_credentials_invalid`
+  (`drafts.authentication_failed`), never a retry hint; a 403 stays `draft_save_failed`. After
+  `draft_save_unsupported` the reopened card has `draft_save_supported` false and stops offering
+  the choice. If a newer card took the conversation's open slot meanwhile, the card is cancelled
+  instead (`409 proposal_not_pending`).
+- When the provider may hold the draft, the card settles as `failed` with
+  `draft_save_unconfirmed`, so a retry cannot store a second copy unseen. That covers a write
+  without an answer, a Gmail or Graph creation answered with 408 or any 5xx (a gateway timeout
+  says nothing about the write), and a Graph reply draft that could be neither completed nor
+  removed or whose 2xx answer names no ID. A Gmail or Graph new-mail creation answered 2xx counts
+  as saved even when the body is empty or unreadable. A Graph reply or forward draft whose
+  content could not be written is deleted again before the save counts as failed. That includes
+  an attachment listing with an entry that has no ID (`attachment_unavailable`): such a file could
+  not be removed, so the draft might keep a deselected original.
+- `SendDraft.draft_save_supported` defaults to false, so cards stored before the field existed
+  offer only sending. `create_draft` sets it from `drafts.account_supports_drafts`: true for own
+  Gmail and Graph accounts, false for Studio connector accounts (their draft tool is not
+  verified), and for an IMAP account only when a read-only folder list (`LIST`, at most
+  `FOLDER_LOOKUP_SECONDS`) finds a drafts folder; a refused, failed or slow lookup counts as none.
+  Seed accounts never reach a provider.
 
 ## Stored mail HTML
 

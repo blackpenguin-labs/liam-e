@@ -54,6 +54,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "chat_proposal_cancel",
         "chat_proposal_confirm",
         "chat_proposal_attachment_upload",
+        "chat_proposal_save_draft",  # Stores a confirmed draft at the provider; never sends (#347).
         "chat_proposal_check",
         "chat_stream",
         "chat_turn",

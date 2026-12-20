@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from api.mail import action_capabilities
 from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
 from api.mail import attachments as attachments_module
+from api.mail import drafts
 from api.mail.rule_schemas import RuleIn
 from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
@@ -89,6 +90,9 @@ class SendDraft(BaseModel):
     attachments: list[DraftAttachment] = Field(default_factory=list)
     # False when the account's transport cannot send attachments; the card says so.
     attachments_supported: bool = True
+    # True only when the account can store drafts at the provider; without it the card offers no
+    # saving. Cards from before this field never offer it.
+    draft_save_supported: bool = False
 
 
 class NewFilingDestination(BaseModel):
@@ -148,6 +152,8 @@ class ProposalResult(BaseModel):
     calendar_status: str | None = None
     rule_id: str | None = None
     skill_id: str | None = None
+    # A send card settled by "save as draft": the draft is in the provider's drafts folder, unsent.
+    draft_saved: bool = False
 
 
 class Proposal(BaseModel):
@@ -420,6 +426,130 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
     except Exception as error:
         logger.warning("%s", type(error).__name__)
         fail("send_failed")
+
+
+class DraftSaveError(Exception):
+    """Saving the draft certainly stored nothing; the card stays open and the route answers ``code``."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+async def _store_draft(draft: SendDraft) -> None:
+    """Store the card's draft at the provider, with the same content and attachments as a send.
+
+    A certain failure raises :class:`DraftSaveError`; ``drafts.DraftUnconfirmedError`` passes through.
+    """
+    try:
+        account = await account_access.get_account(draft.account_id)
+        if account is None:
+            raise DraftSaveError("draft_account_gone")
+        # Sample accounts never reach a provider: fail before any attachment fetch or write.
+        if send.is_seed_account(account.id):
+            raise DraftSaveError("draft_save_failed")
+        if not drafts.provider_stores_drafts(account):
+            raise DraftSaveError("draft_save_unsupported")
+        original = None
+        if draft.mode != "new":
+            original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
+            if original is None:
+                raise DraftSaveError("item_gone")
+        resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
+        await drafts.save_draft(
+            account, to=draft.to, cc=draft.cc, subject=draft.subject,
+            body=draft.body + ("\n\n" + draft.quote if draft.quote else ""),
+            reply_to=original if draft.mode in {"reply", "reply_all"} else None,
+            forward_of=original if draft.mode == "forward" else None,
+            reply_all=draft.mode == "reply_all",
+            attachments=resolved,
+        )
+    except (DraftSaveError, drafts.DraftUnconfirmedError):
+        raise
+    except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
+        raise DraftSaveError("host_not_allowed") from None
+    except service.CredentialError:
+        raise DraftSaveError("draft_credentials_invalid") from None
+    except attachments_module.AttachmentsUnsupportedError:
+        raise DraftSaveError("attachment_unsupported") from None
+    except attachments_module.AttachmentUnavailableError:
+        raise DraftSaveError("attachment_unavailable") from None
+    except drafts.DraftsUnsupportedError:
+        raise DraftSaveError("draft_save_unsupported") from None
+    except Exception as error:
+        logger.warning("%s", type(error).__name__)
+        # A refused token or a rejected refresh fails again until the owner signs in anew.
+        raise DraftSaveError("draft_credentials_invalid" if drafts.authentication_failed(error) else "draft_save_failed") from None
+
+
+async def save_draft(proposal_id: str, *, body: str | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
+    """Store a pending send card's draft in the provider's drafts folder. It never sends.
+
+    The card is claimed like a confirmation, so one click stores one draft, and only while the
+    turn context is live and the account granted. A stored draft settles the card. A certain
+    failure reopens the card unchanged, with its uploads, and raises :class:`DraftSaveError`;
+    an account that turned out to have no drafts folder stops offering the choice on that card.
+    When the provider may hold the draft, the card settles as failed instead of inviting a
+    second copy.
+    """
+    message = await _get_proposal(proposal_id)
+    proposal = proposal_view(message)
+    if proposal is None or proposal.kind != "send" or proposal.draft is None:
+        raise ProposalSelectionError("selection_invalid")
+    selection = set(attachment_ids)
+    if not selection.issubset({attachment.id for attachment in proposal.draft.attachments}):
+        raise ProposalSelectionError("selection_invalid")
+    mail_ids = {proposal.draft.reply_to_message_id} if proposal.draft.reply_to_message_id else set()
+    try:
+        claimed = await message_access.claim_proposal(proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids)
+    except chat_settings.AccountNotGranted:
+        raise ProposalContextRevokedError from None
+    if claimed is None:
+        current = await message_access.get_message(proposal_id)
+        if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+            raise ProposalContextRevokedError
+        raise ProposalStateError
+    stored_json = claimed.proposal_json
+    proposal = proposal_view(claimed)
+    assert proposal is not None and proposal.draft is not None
+    if body is not None:
+        proposal.draft.body = body
+    for attachment in proposal.draft.attachments:
+        attachment.selected = attachment.id in selection
+    failure: DraftSaveError | None = None
+    updated = None
+    # Until the provider answers, the outcome counts as unknown (also for an interrupted call).
+    proposal.result = ProposalResult(failed=[ItemProblem(id="draft", code="draft_save_unconfirmed")])
+    status = "failed"
+    try:
+        await _store_draft(proposal.draft)
+        proposal.result = ProposalResult(done=1, draft_saved=True)
+        status = "done"
+    except DraftSaveError as error:
+        failure = error
+    except drafts.DraftUnconfirmedError:
+        logger.warning("draft_save_unconfirmed")
+    finally:
+        if failure is None:
+            updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+            # The card left the pending state: its browser uploads are released.
+            await draft_attachment_access.delete_for_proposal(proposal_id)
+    if failure is not None:
+        if failure.code == "draft_save_unsupported":
+            # No drafts folder was found: the reopened card no longer offers a choice that fails.
+            stored = json.loads(stored_json)
+            stored["draft"]["draft_save_supported"] = False
+            stored_json = json.dumps(stored, ensure_ascii=False)
+        try:
+            await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
+        except IntegrityError:
+            # A newer card took the conversation's one open slot while this save ran.
+            await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="cancelled", expected_statuses=("running",))
+            await draft_attachment_access.delete_for_proposal(proposal_id)
+            raise ProposalStateError from None
+        raise failure
+    assert updated is not None
+    return updated
 
 
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],

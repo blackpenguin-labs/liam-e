@@ -3710,6 +3710,10 @@ export type ProposalResult = {
      */
     done?: number;
     /**
+     * Draft Saved
+     */
+    draft_saved?: boolean;
+    /**
      * Failed
      */
     failed?: Array<ItemProblem>;
@@ -3742,6 +3746,20 @@ export type ProposalResult = {
      * Undo Action Ids
      */
     undo_action_ids?: Array<string>;
+};
+
+/**
+ * ProposalSaveDraftIn
+ */
+export type ProposalSaveDraftIn = {
+    /**
+     * Attachment Ids
+     */
+    attachment_ids?: Array<string>;
+    /**
+     * Body
+     */
+    body?: string | null;
 };
 
 /**
@@ -4396,6 +4414,10 @@ export type SendDraft = {
      * Cc
      */
     cc: Array<string>;
+    /**
+     * Draft Save Supported
+     */
+    draft_save_supported?: boolean;
     /**
      * Mode
      */
@@ -7473,6 +7495,36 @@ export type ChatProposalConfirmResponses = {
 };
 
 export type ChatProposalConfirmResponse = ChatProposalConfirmResponses[keyof ChatProposalConfirmResponses];
+
+export type ChatProposalSaveDraftData = {
+    body: ProposalSaveDraftIn;
+    path: {
+        /**
+         * Proposal Id
+         */
+        proposal_id: string;
+    };
+    query?: never;
+    url: '/api/v1/chat/proposals/{proposal_id}/save-draft';
+};
+
+export type ChatProposalSaveDraftErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatProposalSaveDraftError = ChatProposalSaveDraftErrors[keyof ChatProposalSaveDraftErrors];
+
+export type ChatProposalSaveDraftResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatMessageOut;
+};
+
+export type ChatProposalSaveDraftResponse = ChatProposalSaveDraftResponses[keyof ChatProposalSaveDraftResponses];
 
 export type ChatMailReferenceGetData = {
     body?: never;

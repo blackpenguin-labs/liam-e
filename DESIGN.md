@@ -684,6 +684,14 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   cancelled. A file over the size limit is refused at upload, before the card can be confirmed. When
   the account cannot send attachments, the card says „Anhänge sind für dieses Konto nicht
   verfügbar.“ instead of the button, and a forward lists no original files there.
+  „Als Entwurf speichern“ (secondary, between „Senden“ and „Abbrechen“) stores the draft with the
+  edited text and the selected files in the account's drafts folder and sends nothing. The notice
+  „Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.“ then replaces the
+  card, without „Rückgängig“. While a save or a send runs, the text and the file selection are
+  locked, so no edit is lost. If the provider refuses, the card stays open with its edits and a
+  message that names the next step. If the provider gives no answer, the card closes and the
+  message points to the drafts folder. Accounts that cannot store drafts show no such button, and
+  it disappears from an open card once the account turns out to have no drafts folder.
 - **Calendar card:** „Termin anlegen“, „Termin ändern“ or „Termin löschen“ with the calendar,
   the reason, „Bisher“ and „Vorschlag“ side by side (one column on `mobile`) and the time zone.
   The card states that a concurrent change in Google can be overwritten. There is no „Rückgängig“;
