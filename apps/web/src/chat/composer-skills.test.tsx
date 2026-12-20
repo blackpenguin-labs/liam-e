@@ -597,6 +597,24 @@ test.each(['suggestion', 'mail reference'])('a %s sends the conversation’s exa
   expect(await screen.findByText(de.skills.activeSkill(digestSkill.name))).toBeTruthy()
 })
 
+test('a live chip after a one-turn skill keeps that skill and its tools', async () => {
+  setup()
+  const field = await screen.findByPlaceholderText(de.chat.placeholder)
+  fireEvent.change(field, { target: { value: '/daily', selectionStart: 6 } })
+  fireEvent.click(await screen.findByRole('option', { name: new RegExp(dailySkill.name) }))
+  fireEvent.change(field, { target: { value: 'Briefing' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  const suggestion = 'Morgen Fälliges zeigen'
+  await act(async () => {
+    emitFrame({ event: 'start', conversation_id: 'c1', user_message_id: 'u1', model: 'm1' })
+    emitFrame({ event: 'suggestions', items: [suggestion] })
+    emitFrame({ event: 'done', conversation_id: 'c1', message_id: 'a1' })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: suggestion }))
+  expect(sentBodies).toHaveLength(2)
+  expect(sentBodies[1]).toMatchObject({ skill_id: dailySkill.id, skill_revision_id: dailySkill.revision_id })
+})
+
 test.each(['home', 'conversation'])('context_revoked clears only the sticky skill used in the turn from %s', async origin => {
   const { router } = setup({ path: '/?about=mail1' })
   const home = { to: '/' } as const

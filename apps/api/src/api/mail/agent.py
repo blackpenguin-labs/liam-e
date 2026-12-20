@@ -905,6 +905,8 @@ def keep_valid_followup_steps(calls: list[dict]) -> None:
         except (ValueError, RecursionError):
             continue
         if not isinstance(values, dict):
+            # Valid JSON of the wrong shape carries no step; it must not cost the other calls of the round.
+            call['function']['arguments'] = json.dumps({'steps': []})
             continue
         steps = values.get('steps')
         kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
@@ -954,8 +956,11 @@ def check_tool_round(calls: list[dict], known=None, declared=None) -> None:
 
 
 def _incomplete(arguments: str) -> bool:
-    """Whether streamed arguments still lack the end of their JSON object."""
+    """Whether streamed arguments still lack the end of their JSON object.
+
+    A complete JSON array also counts as ended: it is the wrong shape, which the round check refuses
+    (or ``keep_valid_followup_steps`` empties for suggestions), not a fragment still streaming."""
     try:
-        return not isinstance(json.loads(arguments), dict)
+        return not isinstance(json.loads(arguments), (dict, list))
     except (ValueError, RecursionError):
         return True

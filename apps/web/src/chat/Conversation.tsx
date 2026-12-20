@@ -348,8 +348,11 @@ function HistoryReference({ id, accounts, draft, version, contextId }: { id: str
 // A chip is sent as the next user message, so a question is no step; the server drops them since
 // #342, and this also hides those saved with older answers.
 const isQuestion = (text: string) => /[?？]\s*["'»«„“”‚‘’)\]]*\s*$/.test(text) // i18n-exempt
+// Mirrors the server backstop for steps no tool can carry out (payments, calls, websites, opening links),
+// so chips saved before it are hidden too.
+const OFF_APP_STEP = /(?<!\p{L})(bezahlen|bezahle|zahlen|überweisen|überweise|anrufen|telefonieren|webseite|website|pay|call|phone|visit)(?!\p{L})|(?<!\p{L})(open|öffne|öffnen)(?!\p{L}).*(?<!\p{L})link(?!\p{L})|(?<!\p{L})link(?!\p{L}).*(?<!\p{L})(öffnen|aufrufen|anklicken)(?!\p{L})|(?<!\p{L})click(?!\p{L})|(?<!\p{L})klicke?n?(?!\p{L})/iu // i18n-exempt
 export function Suggestions({ items, onSend }: { items: string[]; onSend: (text: string) => void }) {
-  const steps = items.filter(text => !isQuestion(text)).slice(0, 3)
+  const steps = items.filter(text => !isQuestion(text) && !OFF_APP_STEP.test(text)).slice(0, 3)
   if (!steps.length) return null
   return <div className="le-chat-suggestions">{steps.map(text => <Chip key={text} onClick={() => onSend(text)}>{text}</Chip>)}</div>
 }
@@ -380,7 +383,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   // a new conversation gets the app default instead.
   const canPickModel = models.some(item => (item.availability ?? 'available') === 'available')
   const skills = useQuery(skillsQuery())
-  const { state, send, retry, retryWithoutPreferences, audioDraftLocked, selectedSkills } = useChatSession()
+  const { state, send, retry, retryWithoutPreferences, audioDraftLocked, selectedSkills, turnSkills } = useChatSession()
   const tts = useAudioCapabilities()?.tts
   const { scope, ready } = useConversationScope(conversationId)
   const sources = useQuery(chatCalendarSourcesQuery())
@@ -442,6 +445,20 @@ export function Conversation({ conversationId }: { conversationId: string }) {
       ...(skill ? { skill_id: skill.id, skill_revision_id: skill.revision_id } : {}),
     })
   }
+  // A chip runs with the owner's selected skill; without one, with the one-turn skill its turn ran
+  // with, or (for a reloaded conversation the owner has not touched) the skill saved with the answer.
+  // Ending a skill means none. While the skill is unknown, disabled or deleted, the chips stay hidden
+  // rather than start a turn the API refuses.
+  const selection = selectedSkills[conversationId]
+  const chipSkill = (saved?: { id: string } | null): { id: string; revision_id: string } | null | undefined | 'unavailable' => {
+    const ref = selection ? selection.skill : turnSkills[conversationId] ?? (selection === null ? null : saved ?? null)
+    if (!ref) return null
+    if (selection?.skill === ref) return undefined  // the selected skill is sent as usual
+    const current = skills.data?.find(item => item.id === ref.id && item.status === 'active')
+    return current ? { id: current.id, revision_id: current.revision_id } : 'unavailable'
+  }
+  const savedChipSkill = chipSkill(lastAssistant?.extras.skill)
+  const liveChipSkill = chipSkill(null)
   const draft: Draft = { onDraft: id => sendFollowUp(texts.mail.draftPrompt, id), disabled: oldGrant || !ready || busy || audioDraftLocked }
   const modelLabel = (id?: string) => id ? models.find(model => model.id === id)?.label ?? id : undefined
   const skillLabel = (skill?: { id: string; slug: string; version: number } | null) => {
@@ -487,11 +504,11 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   return <div className="le-chat-view"><ChatHeader conversationId={conversationId} modelMenu={<ModelMenu disabled={audioDraftLocked} key={`${conversationId}:model`} conversationId={conversationId} />} /><div className="le-chat-messages le-chat-thread" ref={scrollRef}>
     {history.isPending && <p className="le-hint">{texts.chat.loadingHistory}</p>}
     {history.isError && <Notice tone="danger" action={historyGone ? newConversation : { label: texts.chat.retry, onClick: () => { void history.refetch() } }}>{historyGone ? texts.errors.conversation_not_found : texts.chat.historyError}</Notice>}
-    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && !oldGrant && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, lastAssistant?.extras.skill ?? null)} />}</div>)}
+    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && !oldGrant && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
     {live && <div className="le-chat-entry">{!savedPartial && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
       {state.phase === 'stopped' && <div className="le-chat-retry"><Button variant="ghost" onClick={() => { void retry() }}>{texts.chat.askAgain}</Button></div>}
       {state.phase === 'error' && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : skillFailure || !retryHelps(state.errorCode) ? undefined : state.errorCode && (NEEDS_NEW_CONVERSATION.has(state.errorCode) || (state.errorCode === 'model_unknown' && !canPickModel)) ? newConversation : { label: texts.chat.retry, onClick: () => { void retry() } }}>{state.errorCode === 'conversation_scope_change_requires_new' ? texts.taskChat.scopeConflict : texts.errors[state.errorCode ?? 'internal']}</Notice>}
-      {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{!oldGrant && <Suggestions items={state.suggestions} onSend={sendFollowUp} />}</>}
+      {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{!oldGrant && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
     </div>}
     <div className="le-sr" aria-live="polite">{state.conversationId === conversationId && state.phase === 'done' ? state.text : ''}</div>
   </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
