@@ -4,17 +4,19 @@ import asyncio
 import imaplib
 import json
 import re
+from contextlib import contextmanager, suppress
 from typing import Protocol
 from urllib.parse import quote
 
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
-from db.models.mail_message import IMAP_RETIRED, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, write_connector_labels
 from api.mail.seed_ids import is_seed_account
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_mailboxes
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -199,11 +201,25 @@ class LabelBackend:
         return {"labels_json": json.dumps(sorted(desired))}
 
 
+def folder_backend(account: MailAccount) -> "GraphBackend | ImapBackend":
+    backend = backend_for(account)
+    if not isinstance(backend, (GraphBackend, ImapBackend)):
+        raise ActionUnsupportedError()
+    return backend
+
+
 class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
 
-    async def _change(self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None) -> dict:
+    async def list_folders(self) -> list[ProviderFolder]:
+        return await graph_folders(await _headers(self.account))
+
+    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
+        return await self._change(message, folder=folder, target_id=target_id)
+
+    async def _change(self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None,
+                      target_id: str | None = None) -> dict:
         headers = await _headers(self.account)
         uid = message.provider_uid
         updates = {}
@@ -212,12 +228,17 @@ class GraphBackend:
                 response = await client.patch(f"/me/messages/{quote(uid, safe='')}", json={"isRead": is_read})
                 response.raise_for_status()
             if folder is not None and folder != message.folder:
-                destination = {"INBOX": "inbox", "ARCHIVE": "archive", "TRASH": "deleteditems", "SPAM": "junkemail"}.get(folder)
-                if destination is None:
+                destination = target_id or GRAPH_FOLDERS.get(folder)
+                if folder.startswith(PROVIDER_FOLDER):
+                    destination = folder.removeprefix(PROVIDER_FOLDER)
+                if not destination:
                     raise ActionUnsupportedError()
                 response = await client.post(f"/me/messages/{quote(uid, safe='')}/move", json={"destinationId": destination})
                 response.raise_for_status()
-                uid = response.json()["id"]
+                moved = response.json()
+                if target_id and moved.get("parentFolderId", target_id) != target_id:
+                    raise RuntimeError("Unexpected Graph destination")
+                uid = moved["id"]
                 if not isinstance(uid, str) or not uid:
                     raise RuntimeError("Missing Graph message id")
                 updates["provider_uid"] = uid
@@ -250,21 +271,15 @@ def _ok(result):
 def _folder(folder: str, listing: list) -> str:
     if folder == "INBOX":
         return "INBOX"
+    parsed = imap_mailboxes(listing)
+    if folder.startswith(PROVIDER_FOLDER):
+        wire = folder.removeprefix(PROVIDER_FOLDER)
+        if any(name == wire for _, name in parsed):
+            return wire
+        raise ActionUnsupportedError()
     special = {"ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
     if special is None:
         raise ActionUnsupportedError()
-    parsed = []
-    for line in listing:
-        if not isinstance(line, bytes):
-            continue
-        match = re.match(r'\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)$', line.decode())
-        if not match:
-            continue
-        flags, name = match.groups()
-        if name.startswith('"') and name.endswith('"'):
-            name = re.sub(r'\\(.)', r'\1', name[1:-1])
-        if "\\noselect" not in flags.lower().split():
-            parsed.append((flags.lower().split(), name))
     for flags, name in parsed:
         if special in flags:
             return name
@@ -301,10 +316,10 @@ def _message_uid(connection, message: MailMessage, *, expected: str | None = Non
         if generation and _uidvalidity(connection) != generation:
             raise RuntimeError("Indexed IMAP UIDVALIDITY changed")
         return message.provider_uid
-    if message.folder == "TRASH" and ":" in message.provider_uid:
+    if ":" in message.provider_uid:
         validity, uid = message.provider_uid.split(":", 1)
         if not uid.isdigit() or _uidvalidity(connection) != validity:
-            raise RuntimeError("Indexed IMAP trash UIDVALIDITY changed")
+            raise RuntimeError("Indexed IMAP folder UIDVALIDITY changed")
         return _search(connection, message, uid)
     return _search(connection, message)
 
@@ -320,6 +335,42 @@ class ImapBackend:
     def __init__(self, account: MailAccount):
         self.account = account
 
+    async def _credentials(self) -> tuple[str, int, str]:
+        credentials = await service.load_credentials(self.account)
+        host = credentials["imap_host"]
+        await transport.check_mail_host(host)
+        return host, int(credentials.get("imap_port", 993)), await service.imap_password(credentials)
+
+    @contextmanager
+    def _connection(self, host: str, port: int, password: str):
+        connection = transport.open_imap(host, port)
+        try:
+            _ok(connection.login(self.account.email_address, password))
+            yield connection
+        finally:
+            with suppress(imaplib.IMAP4.error, OSError):
+                connection.logout()
+
+    async def list_folders(self) -> list[ProviderFolder]:
+        return await asyncio.to_thread(self._list_folders, *await self._credentials())
+
+    def _list_folders(self, host: str, port: int, password: str) -> list[ProviderFolder]:
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+        special = {}
+        for key in ("ARCHIVE", "TRASH", "SPAM"):
+            with suppress(ActionUnsupportedError):
+                special[_folder(key, listing)] = key
+        return [ProviderFolder(id=name, name=imap_display_name(name),
+                               special="INBOX" if name.upper() == "INBOX" else special.get(name))
+                for _, name in imap_mailboxes(listing)]
+
+    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
+        # Pin the LIST name even if the server reassigns a special-use flag.
+        if target_id is not None and folder != "INBOX":
+            folder = PROVIDER_FOLDER + target_id
+        return await self._run(message, folder, None, named=True)
+
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         folder = {"archive": "ARCHIVE", "trash": "TRASH", "spam": "SPAM", "restore": "INBOX"}.get(kind, message.folder)
         is_read = kind == "mark_read" if kind in ("mark_read", "mark_unread") else None
@@ -328,39 +379,41 @@ class ImapBackend:
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return await self._run(message, previous["folder"], previous["is_read"])
 
-    async def _run(self, message: MailMessage, folder: str, is_read: bool | None) -> dict:
+    async def _run(self, message: MailMessage, folder: str, is_read: bool | None, *, named: bool = False) -> dict:
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         expected = message.imap_uidvalidity
-        if message.folder == "INBOX" and folder == "TRASH" and expected is None:
+        if message.folder == "INBOX" and (folder == "TRASH" or named) and expected is None:
             expected = await message_access.legacy_imap_uidvalidity(message)
-        credentials = await service.load_credentials(self.account)
-        host = credentials["imap_host"]
-        await transport.check_mail_host(host)
-        password = await service.imap_password(credentials)
-        return await asyncio.to_thread(self._change, host, int(credentials.get("imap_port", 993)), password, message, folder, is_read, expected)
+        return await asyncio.to_thread(self._change, *await self._credentials(), message, folder, is_read, expected, named)
 
-    def _change(self, host: str, port: int, password: str, message: MailMessage, folder: str, is_read: bool | None, expected: str | None) -> dict:
-        connection = transport.open_imap(host, port)
-        try:
-            _ok(connection.login(self.account.email_address, password))
+    def _change(self, host: str, port: int, password: str, message: MailMessage, folder: str, is_read: bool | None,
+                expected: str | None, named: bool = False) -> dict:
+        with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" or folder != "INBOX" else []
             source = _folder(message.folder, listing)
             target = _folder(folder, listing)
             capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
             moving = source != target
-            if moving and "MOVE" not in capabilities and "UIDPLUS" not in capabilities:
-                # Never expunge unrelated deleted messages on servers without UID EXPUNGE.
+            if named and not moving:
+                raise ActionUnsupportedError()
+            plain_expunge = moving and not capabilities.intersection({"MOVE", "UIDPLUS"})
+            if plain_expunge and not named:
                 raise ActionUnsupportedError()
             if moving and not message.rfc_message_id:
                 # Undo must be able to locate the message after its folder UID changes.
                 raise ActionUnsupportedError()
+            if named and "UIDPLUS" not in capabilities:
+                # Without COPYUID the destination lookup must be unambiguous after the move.
+                _ok(connection.select(_quoted(target)))
+                if _ok(connection.uid("SEARCH", None, "HEADER", "Message-ID", _quoted(message.rfc_message_id))) != [b""]:
+                    raise ActionUnsupportedError()
             _ok(connection.select(_quoted(source)))
             uid = _message_uid(connection, message, expected=expected)
             if not uid.isdigit():
                 raise ActionUnsupportedError()
             updates = {}
-            if moving and folder == "TRASH" and message.folder == "INBOX":
+            if moving and (folder == "TRASH" or named) and message.folder == "INBOX":
                 # An IMAP UID command can return OK even if it matched no message.
                 if not expected:
                     raise RuntimeError("Missing indexed IMAP UIDVALIDITY")
@@ -371,6 +424,9 @@ class ImapBackend:
                 _ok(connection.uid("STORE", uid, "+FLAGS" if is_read else "-FLAGS", "(\\Seen)"))
             stored_uid = message.provider_uid
             if moving:
+                if plain_expunge and _ok(connection.uid("SEARCH", None, "DELETED")) != [b""]:
+                    # A mailbox-wide EXPUNGE would also remove another client's deletions.
+                    raise ActionUnsupportedError()
                 _ok(connection.uid("MOVE" if "MOVE" in capabilities else "COPY", uid, _quoted(target)))
                 _, copy_data = connection.response("COPYUID")
                 copied_uid = None
@@ -378,20 +434,26 @@ class ImapBackend:
                     match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
                     if match and match[2].decode() == uid:
                         validity, copied_uid = match[1].decode(), match[3].decode()
-                if folder == "TRASH":
+                if folder == "TRASH" or named:
                     if copied_uid is None:
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
                         validity = _uidvalidity(connection)
                         if "MOVE" not in capabilities:
                             _ok(connection.select(_quoted(source)))
-                            if message.folder == "INBOX" and _uidvalidity(connection) != expected:
-                                raise RuntimeError("Indexed IMAP UIDVALIDITY changed")
-                            _search(connection, message, uid)
+                            if _message_uid(connection, message, expected=expected) != uid:
+                                raise RuntimeError("Indexed IMAP UID changed")
+                            if message.folder == "INBOX":
+                                _search(connection, message, uid)
                     stored_uid = f"{validity}:{copied_uid}"
                 if "MOVE" not in capabilities:
                     _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
-                    _ok(connection.uid("EXPUNGE", uid))
+                    if plain_expunge:
+                        if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
+                            raise RuntimeError("IMAP deleted set changed")
+                        _ok(connection.expunge())
+                    else:
+                        _ok(connection.uid("EXPUNGE", uid))
                 if folder == "INBOX":
                     if copied_uid is not None:
                         stored_uid = copied_uid
@@ -401,8 +463,3 @@ class ImapBackend:
                         validity = _uidvalidity(connection)
                     updates["imap_uidvalidity"] = validity
             return {"provider_uid": stored_uid, **updates}
-        finally:
-            try:
-                connection.logout()
-            except (imaplib.IMAP4.error, OSError):
-                pass

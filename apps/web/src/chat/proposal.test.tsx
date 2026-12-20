@@ -1009,3 +1009,34 @@ test.each([
   expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
   expect(confirm.mock.calls[0]?.[0]?.body).toMatchObject({ selected_ids: ['m'] })
 })
+
+test('provider move names the folder, waits for confirmation and offers undo', async () => {
+  const initial = message()
+  initial.proposal = {
+    kind: 'move', reason: '', provider_folders: { work: { id: 'opaque', name: 'Projekte/Planung' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
+    data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
+  } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: '1 Mail neu einsortieren?' })).toBeTruthy()
+  expect(screen.getByText('Beim Mailanbieter in den Ordner „Projekte/Planung“ legen')).toBeTruthy()
+  expect(screen.queryByText(/Gmail/)).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '1 Mail neu einsortieren' }))
+  expect(await screen.findByText('1 Mail neu einsortiert.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+})
+
+test('a stale provider move suggests requesting another proposal', async () => {
+  const initial = message('failed')
+  initial.proposal = {
+    kind: 'move', reason: '', provider_folders: { work: { id: 'opaque', name: 'Projekte' } },
+    items: [{ id: 'm', kind: 'mail', title: 'Projektstart', subtitle: 'Kim · work@example.org' }],
+    result: { done: 0, failed: [{ id: 'm', code: 'provider_folder_changed' }] },
+  }
+  setup(initial)
+  expect(await screen.findByText(/Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})

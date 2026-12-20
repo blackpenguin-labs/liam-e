@@ -74,6 +74,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'item_changed': return texts.proposalErrors.item_changed
     case 'action_unsupported': return texts.proposalErrors.action_unsupported
     case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
+    case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
@@ -140,6 +141,8 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
     ? otherFailure && failureText(otherFailure.code, proposal.kind, texts)
     : proposal.kind === 'unsubscribe' ? texts.proposal.results.unsubscribe(result?.done ?? 0, ids.length)
       : proposal.kind === 'send' && result?.draft_saved ? texts.proposal.draftSaved
+      : proposal.kind === 'move' && Object.keys(proposal.provider_folders ?? {}).length
+        ? texts.proposal.folderMoveDone(result?.done ?? 0)
         : texts.proposal.results[proposal.kind](result?.done ?? 0)
   const gone = failed.filter(item => item.code === 'item_gone').length
   const changed = failed.filter(item => item.code === 'item_changed').length
@@ -158,6 +161,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
     const item = proposal.items.find(candidate => candidate.id === entry.id)
     return <p key={entry.id} className="le-proposal-manual">{item?.title}{item && ': '}{href ? <a href={href} target="_blank" rel="noopener noreferrer">{texts.proposal.manualLink}</a> : texts.proposal.manualNoLink}</p>
   })}{failed.some(item => item.code === 'provider_permission_missing') && <Notice tone="info">{texts.errors.provider_permission_missing}</Notice>}
+    {!entirelyFailed && failed.some(item => item.code === 'provider_folder_changed') && <Notice tone="info">{texts.proposalErrors.provider_folder_changed}</Notice>}
     {failed.some(item => item.code === 'provider_label_changed') && <Notice tone="info">{texts.proposalErrors.provider_label_changed}</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}</>
 }
@@ -346,6 +350,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     ...Object.values(change.add ?? {}).map(proposal.kind === 'move' ? list.moveTo : list.addProviderLabel),
     ...Object.values(change.remove ?? {}).map(list.removeProviderLabel),
   ] : []
+  const folders = new Set(Object.values(proposal.provider_folders ?? {}).map(folder => folder.name))
+  for (const name of folders) changes.push(list.moveToFolder(name))
+  const title = folders.size ? list.folderMoveTitle : list.titles[proposal.kind]
+  const confirmLabel = folders.size ? list.folderMoveConfirm : list.confirm[proposal.kind]
   const excluded = proposal.excluded_accounts ?? []
   const reason = [proposal.reason, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
   const irreversibleNote = proposal.irreversible ? proposal.kind === 'unsubscribe' ? texts.proposal.irreversibleUnsubscribe : proposal.kind === 'send' ? texts.proposal.irreversibleSend : undefined : undefined
@@ -360,5 +368,5 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
     ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true }))) }
     : undefined
-  return <><ConfirmCard key={current.id} onSaveDraft={saveDraft} title={texts.proposal.titles[proposal.kind](items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={texts.proposal.confirm[proposal.kind]} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+  return <><ConfirmCard key={current.id} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
 }

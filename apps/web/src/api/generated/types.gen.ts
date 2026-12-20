@@ -3570,6 +3570,12 @@ export type Proposal = {
         [key: string]: ProviderLabelChange;
     };
     /**
+     * Provider Folders
+     */
+    provider_folders?: {
+        [key: string]: ProviderFolder;
+    };
+    /**
      * Reason
      */
     reason: string;
@@ -3650,6 +3656,10 @@ export type ProposalItem = {
      * Selected
      */
     selected?: boolean;
+    /**
+     * Source Folder
+     */
+    source_folder?: string | null;
     /**
      * Subtitle
      */
@@ -3735,6 +3745,24 @@ export type ProposalSaveDraftIn = {
      * Body
      */
     body?: string | null;
+};
+
+/**
+ * ProviderFolder
+ */
+export type ProviderFolder = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Special
+     */
+    special?: 'INBOX' | 'ARCHIVE' | 'TRASH' | 'SPAM' | null;
 };
 
 /**
