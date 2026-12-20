@@ -235,7 +235,8 @@ async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
-             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
+             {'text': 'Newsletter abbestellen', 'tool': 'propose_action'}, {'text': 'Rechnung bezahlen', 'tool': 'search_messages'},
+             {'text': 'Call the sender', 'tool': 'create_draft'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
     events, _ = await run(store, monkeypatch, [[chunk('suggest_followups', {'steps': steps})], ['Antwort']])
     assert next(e for e in events if e.event == 'suggestions').items == ['Antwort entwerfen', 'Newsletter abbestellen', 'Mehr zeigen']
 

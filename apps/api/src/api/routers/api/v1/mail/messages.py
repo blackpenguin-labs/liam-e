@@ -217,9 +217,13 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
     if sender is None or sender.method == "none":
         return False
-    if sender.method in ("one_click", "link") and not urlsplit(sender.link or "").hostname:
-        # A route without a host would leave the confirmation without a working link.
-        return False
+    if sender.method in ("one_click", "link"):
+        # A route without a host, or one that does not parse, would leave the confirmation without a working link.
+        try:
+            if not urlsplit(sender.link or "").hostname:
+                return False
+        except ValueError:
+            return False
     # A mailto route the app cannot parse would only fail at confirmation.
     return sender.method != "mailto" or newsletters.parse_mailto(sender.link) is not None
 

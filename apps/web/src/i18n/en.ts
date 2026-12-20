@@ -1066,6 +1066,7 @@ export const en = {
     draftPrompt: 'Draft a reply to this email.', forward: 'Forward', forwardPrompt: 'Forward this email.', unsubscribe: 'Unsubscribe', unsubscribePrompt: 'Unsubscribe from this newsletter.', unsubscribeUnavailable: 'This email offers no way to unsubscribe.', spam: 'Mark as spam',
     followups: { create_task: 'Create a task', add_to_calendar: 'Add to calendar', unsubscribe: 'Unsubscribe', sender_mails: 'Mail from this sender' },
     calendarPrompt: 'Add the appointment from this email to my calendar.', senderMailsPrompt: 'Show me more email from this sender.',
+    chatUnverified: 'liam-e can use this email in chat only after the connection is verified.',
     original: 'View original', originalUnavailable: 'This account can’t fetch the original email.',
     gmailActionsPaused: 'Mail actions are paused for this account.',
     gmailActionsPending: 'Available once the connection is verified.',

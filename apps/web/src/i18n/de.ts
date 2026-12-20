@@ -1046,6 +1046,7 @@ export const de = {
     draftPrompt: 'Entwirf eine Antwort auf diese Mail.', forward: 'Weiterleiten', forwardPrompt: 'Leite diese Mail weiter.', unsubscribe: 'Newsletter abbestellen', unsubscribePrompt: 'Bestelle diesen Newsletter ab.', unsubscribeUnavailable: 'In dieser Mail steht kein Weg zum Abbestellen.', spam: 'Als Spam markieren',
     followups: { create_task: 'Aufgabe anlegen', add_to_calendar: 'Termin eintragen', unsubscribe: 'Newsletter abbestellen', sender_mails: 'Mails vom Absender' },
     calendarPrompt: 'Trag den Termin aus dieser Mail in meinen Kalender ein.', senderMailsPrompt: 'Zeig mir weitere Mails von diesem Absender.',
+    chatUnverified: 'Diese Mail kann liam-e im Chat erst nach Prüfung der Verbindung verwenden.',
     original: 'Original anzeigen', originalUnavailable: 'Bei diesem Konto lässt sich das Original nicht abrufen.',
     gmailActionsPaused: 'Mail-Aktionen für dieses Konto sind pausiert.',
     gmailActionsPending: 'Verfügbar, sobald die Verbindung geprüft ist.',
