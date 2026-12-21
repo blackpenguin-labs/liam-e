@@ -11,7 +11,7 @@ import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import connectors, send, service, transport
+from api.mail import connectors, proposals, send, service, transport
 
 
 def original():
@@ -111,6 +111,75 @@ async def test_send_reply_sets_threading_headers(monkeypatch):
     assert message["References"] == "<older@example.org> <original@example.org>"
     assert message["Subject"] == "Re: Nebenkostenabrechnung 2025"
     assert message["Cc"] == "lea@example.org"
+
+
+@pytest.mark.anyio
+async def test_smtp_login_with_non_ascii_password_raises_a_sanitized_credential_error(monkeypatch, caplog):
+    password = "test-only-pässwörd"
+    server = Mock()
+
+    def login(user, secret):
+        # smtplib encodes commands as ASCII.
+        f"AUTH PLAIN {user} {secret}".encode("ascii")
+
+    server.login.side_effect = login
+    monkeypatch.setattr(transport, "open_smtp", Mock(return_value=server))
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(service.CredentialError) as caught:
+            await send.send_message(
+                MailAccount(provider="imap", email_address="mira@example.org"),
+                to=["info@hv-kurz.example"], subject="Hallo", body="Antwort",
+                credentials={"smtp_host": "smtp.example.org", "password": password},
+            )
+
+    assert str(caught.value) == "SMTP login rejected"
+    assert caught.value.__cause__ is None
+    server.quit.assert_called_once()
+    for fragment in (password, "test-only", "pässwörd", "ä", "ö", "\\xe4", "\\xf6"):
+        assert fragment not in str(caught.value)
+        assert fragment not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_smtp_quit_failure_keeps_the_credential_error_and_the_confirmed_send_code(monkeypatch, caplog):
+    password = "test-only-pässwörd"
+    server = Mock()
+
+    def login(user, secret):
+        # smtplib encodes commands as ASCII.
+        f"AUTH PLAIN {user} {secret}".encode("ascii")
+
+    server.login.side_effect = login
+    server.quit.side_effect = OSError("test-only quit failure")
+    monkeypatch.setattr(transport, "open_smtp", Mock(return_value=server))
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(service.CredentialError) as caught:
+            await send.send_message(
+                MailAccount(provider="imap", email_address="mira@example.org"),
+                to=["info@hv-kurz.example"], subject="Hallo", body="Antwort",
+                credentials={"smtp_host": "smtp.example.org", "password": password},
+            )
+
+        # The confirmed send maps the kept credential error to its own code, not send_failed.
+        account = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+        monkeypatch.setattr(proposals.account_access, "get_account", AsyncMock(return_value=account))
+        monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"smtp_host": "smtp.example.org"}))
+        monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=password))
+        result = proposals.ProposalResult()
+        draft = proposals.SendDraft(account_id=account.id, mode="new", to=["info@hv-kurz.example"], cc=[], subject="Hallo", body="Antwort", quote="", reply_to_message_id=None)
+        await proposals._send(draft, result)
+
+    assert str(caught.value) == "SMTP login rejected"
+    assert caught.value.__cause__ is None
+    assert result.done == 0
+    assert [problem.code for problem in result.failed] == ["credentials_invalid"]
+    for fragment in (password, "test-only", "pässwörd", "ä", "ö", "\\xe4", "\\xf6"):
+        assert fragment not in str(caught.value)
+        assert fragment not in caplog.text
 
 
 @pytest.mark.anyio

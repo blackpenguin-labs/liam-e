@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -92,10 +93,22 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
     message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     server = transport.open_smtp(credentials["smtp_host"], int(credentials.get("smtp_port", 465)), starttls=bool(credentials.get("smtp_starttls")))
     try:
-        server.login(account.email_address, credentials["password"])
+        try:
+            server.login(account.email_address, credentials["password"])
+        except UnicodeError:
+            # smtplib encodes commands as ASCII; the codec error quotes the offending
+            # character of the password, so answer like a rejected login without chaining it.
+            raise service.CredentialError("SMTP login rejected") from None
         server.send_message(message, to_addrs=[*to, *cc])
     finally:
-        server.quit()
+        # A failing QUIT must not replace an error the send already raised (the sanitized
+        # credential error); it surfaces only when the send itself succeeded.
+        failed = sys.exc_info()[0] is not None
+        try:
+            server.quit()
+        except Exception:
+            if not failed:
+                raise
     return {"status": "sent", "via": "smtp"}
 
 

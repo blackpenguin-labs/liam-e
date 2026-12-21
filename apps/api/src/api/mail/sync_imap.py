@@ -24,6 +24,10 @@ def _open_inbox(connection, email_address: str, password: str) -> None:
         connection.login(email_address, password)
     except imaplib.IMAP4.abort:
         raise
+    except UnicodeError:
+        # imaplib encodes the LOGIN command as ASCII; the codec error quotes the offending
+        # character of the password, so answer like a rejected login without chaining it.
+        raise service.CredentialError("IMAP login rejected") from None
     except imaplib.IMAP4.error as error:
         raise service.CredentialError("IMAP login rejected") from error
     status, _ = connection.select('"INBOX"', readonly=True)

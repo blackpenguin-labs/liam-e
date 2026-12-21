@@ -236,6 +236,13 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
             host=imap_host,
             port=imap_port,
         )
+    except UnicodeError:
+        # imaplib encodes the LOGIN command as ASCII; the codec error quotes the offending
+        # character of the password, so it must never reach a log or an answer.
+        raise refuse(
+            502, "login_failed",
+            "Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort.",
+        ) from None
     except (imaplib.IMAP4.error, OSError, BlockedAddressError, transport.MailHostNotAllowedError) as error:
         raise refuse(
             502, "login_failed",

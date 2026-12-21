@@ -82,6 +82,25 @@ _FASTMAIL_DOMAINS = (
 )
 
 
+# Yahoo's documented mail domains, including the regional ones; they all use the same hosts.
+# Source: Yahoo Help, "IMAP server settings for Yahoo Mail" (SLN4075) and Yahoo's country sites.
+# The regional list was not re-verified live on 2026-12-21 (network restricted to dependencies
+# and tests); it covers the country domains Yahoo has operated mail for.
+_YAHOO: tuple[str, int, str, int, bool] = (
+    "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, False,
+)
+_YAHOO_DOMAINS = (
+    "yahoo.com", "ymail.com", "rocketmail.com",
+    "yahoo.ca", "yahoo.co.uk", "yahoo.de", "yahoo.es", "yahoo.fr", "yahoo.it",
+    "yahoo.com.au", "yahoo.co.nz",
+    "yahoo.co.in", "yahoo.co.id", "yahoo.com.my", "yahoo.com.ph", "yahoo.com.sg",
+    "yahoo.com.tw", "yahoo.com.hk", "yahoo.co.jp", "yahoo.co.kr", "yahoo.com.vn", "yahoo.com.cn",
+    "yahoo.com.br", "yahoo.com.mx", "yahoo.com.ar", "yahoo.cl", "yahoo.com.co",
+    "yahoo.com.ve", "yahoo.com.pe", "yahoo.com.ec", "yahoo.com.uy", "yahoo.com.py",
+    "yahoo.com.bo", "yahoo.com.gt", "yahoo.com.pa", "yahoo.com.do", "yahoo.com.pr",
+    "yahoo.com.sv", "yahoo.com.ni", "yahoo.com.hn", "yahoo.com.cr",
+)
+
 # mail domain -> (imap host, imap port, smtp host, smtp port, smtp starttls instead of implicit TLS)
 IMAP_PRESETS: dict[str, tuple[str, int, str, int, bool]] = {
     "gmail.com": ("imap.gmail.com", 993, "smtp.gmail.com", 465, False),
@@ -89,9 +108,7 @@ IMAP_PRESETS: dict[str, tuple[str, int, str, int, bool]] = {
     "icloud.com": ("imap.mail.me.com", 993, "smtp.mail.me.com", 465, False),
     "me.com": ("imap.mail.me.com", 993, "smtp.mail.me.com", 465, False),
     "mac.com": ("imap.mail.me.com", 993, "smtp.mail.me.com", 465, False),
-    "yahoo.com": ("imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, False),
-    "ymail.com": ("imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, False),
-    "rocketmail.com": ("imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, False),
+    **dict.fromkeys(_YAHOO_DOMAINS, _YAHOO),
     "outlook.com": ("outlook.office365.com", 993, "smtp.office365.com", 587, True),
     "hotmail.com": ("outlook.office365.com", 993, "smtp.office365.com", 587, True),
     "live.com": ("outlook.office365.com", 993, "smtp.office365.com", 587, True),

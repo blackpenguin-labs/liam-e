@@ -302,7 +302,7 @@ async function openImap() {
 }
 function fillImap() {
   fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@yahoo.com' } })
-  fireEvent.change(screen.getByLabelText('Secret mit dem App-Passwort'), { target: { value: 'yahoo-app-password' } })
+  fireEvent.change(screen.getByLabelText('App-Passwort'), { target: { value: 'test-only-app-password' } })
 }
 test('gmail connector suppresses own Google login', async () => {
   setup('empty', '/accounts', account, [], { ...options, gmail_connector: true, google_oauth: true })
@@ -342,16 +342,26 @@ test('IMAP presets populate both servers without overwriting typed server fields
   expect((screen.getByLabelText('IMAP-Server') as HTMLInputElement).value).toBe('imap.mail.yahoo.com')
   expect((screen.getByLabelText('SMTP-Server') as HTMLInputElement).value).toBe('smtp.mail.yahoo.com')
 })
-test('IMAP secret name field disables autofill', async () => {
-  setup('empty'); await openImap()
-  expect(screen.getByLabelText('Secret mit dem App-Passwort').getAttribute('autocomplete')).toBe('off')
+test('IMAP password field is a password input, disables autofill and shows the provider hint', async () => {
+  setup('empty', '/accounts', account, [], { ...options, imap_presets: [...options.imap_presets, { domain: 'icloud.com', imap_host: 'imap.mail.me.com', smtp_host: 'smtp.mail.me.com' }] })
+  await openImap()
+  const field = screen.getByLabelText('App-Passwort')
+  expect(field.getAttribute('type')).toBe('password')
+  expect(field.getAttribute('autocomplete')).toBe('off')
+  // The hint names the provider whose preset matches the address, and stays generic otherwise.
+  fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@yahoo.com' } })
+  expect(screen.getByText('Erstelle es in deinem Yahoo-Konto unter Kontosicherheit → App-Passwort generieren.')).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@icloud.com' } })
+  expect(screen.getByText('Erstelle es in deinem Apple-Konto unter Anmeldung und Sicherheit → App-spezifische Passwörter.')).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@example.org' } })
+  expect(screen.getByText('Erstelle es in den Sicherheitseinstellungen deines Mail-Anbieters.')).toBeTruthy()
 })
-test('IMAP submits secret reference, syncs new account and shows success', async () => {
+test('IMAP submits the app password, syncs new account and shows success', async () => {
   const connect = spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ data: account })) as never)
   const sync = spyOn(sdk, 'mailAccountSync').mockImplementation((async () => ({ response: { ok: true } })) as never)
   setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   await waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
-  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', password_secret: 'yahoo-app-password' })
+  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', password: 'test-only-app-password' })
   expect(sync.mock.calls[0]?.[0]?.path).toEqual({ account_id: 'a1' }); expect(await screen.findByText('Konto verbunden.')).toBeTruthy()
 })
 test('IMAP submits only a server changed from its preset', async () => {
@@ -362,7 +372,7 @@ test('IMAP submits only a server changed from its preset', async () => {
   fireEvent.change(screen.getByLabelText('SMTP-Server'), { target: { value: ' SMTP.MAIL.YAHOO.COM ' } })
   fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
-  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', imap_host: 'imap.example.net', password_secret: 'yahoo-app-password' })
+  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', imap_host: 'imap.example.net', password: 'test-only-app-password' })
 })
 test('IMAP submits both servers for a domain without a preset', async () => {
   const connect = spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ data: account })) as never)
@@ -371,25 +381,53 @@ test('IMAP submits both servers for a domain without a preset', async () => {
   fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@example.org' } })
   fireEvent.change(screen.getByLabelText('IMAP-Server'), { target: { value: 'imap.example.org' } })
   fireEvent.change(screen.getByLabelText('SMTP-Server'), { target: { value: 'smtp.example.org' } })
-  fireEvent.change(screen.getByLabelText('Secret mit dem App-Passwort'), { target: { value: 'yahoo-app-password' } })
+  fireEvent.change(screen.getByLabelText('App-Passwort'), { target: { value: 'test-only-app-password' } })
   fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
-  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@example.org', imap_host: 'imap.example.org', smtp_host: 'smtp.example.org', password_secret: 'yahoo-app-password' })
+  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@example.org', imap_host: 'imap.example.org', smtp_host: 'smtp.example.org', password: 'test-only-app-password' })
 })
-for (const [code, text, field] of [
-  ['host_not_allowed', 'liam-e darf diesen Server nicht ansprechen. Prüfe die Serveradresse oder trag den Server in Mistral Studio unter MAIL_IMAP_ALLOWED_HOSTS ein.', ''],
-  ['secret_not_found', 'Das Secret wurde nicht gefunden oder ist nicht lesbar. Prüfe den Namen und die Freigabe in Mistral Studio.', 'Secret mit dem App-Passwort'],
-  ['login_failed', 'Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort.', ''],
-  ['mistral_not_configured', 'liam-e hat keinen Zugang zu Mistral Studio. Hinterleg für die App einen MISTRAL_API_KEY aus diesem Workspace, starte sie neu und versuch es dann noch mal.', ''],
-  ['secret_access_denied', 'Mistral Studio lässt liam-e die Secrets nicht lesen. Prüfe, ob der MISTRAL_API_KEY der App zu diesem Workspace gehört und noch gültig ist.', ''],
-  ['secret_unavailable', 'Mistral Studio antwortet gerade nicht, das Secret ließ sich nicht lesen. Versuch es gleich noch mal.', ''],
-  ['encryption_not_configured', 'liam-e kann das Konto nicht verschlüsselt speichern, weil der Schlüssel fehlt. Leg in Mistral Studio das Secret „mail_token_encryption_key“ an, falls es fehlt, starte die App neu und verbinde das Konto dann noch einmal.', ''],
-] as const) test(`IMAP displays ${code} refusal`, async () => {
+test('a regional Yahoo preset fills both Yahoo servers', async () => {
+  setup('empty', '/accounts', account, [], { ...options, imap_presets: [...options.imap_presets, { domain: 'yahoo.de', imap_host: 'imap.mail.yahoo.com', smtp_host: 'smtp.mail.yahoo.com' }] })
+  await openImap()
+  fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@yahoo.de' } })
+  expect((screen.getByLabelText('IMAP-Server') as HTMLInputElement).value).toBe('imap.mail.yahoo.com')
+  expect((screen.getByLabelText('SMTP-Server') as HTMLInputElement).value).toBe('smtp.mail.yahoo.com')
+})
+test('the IMAP form names no Studio, workspace or secret wording', async () => {
+  setup('empty'); await openImap()
+  const form = document.querySelector('form.le-imap-form') as HTMLElement
+  expect(within(form).queryByText(/Mistral Studio|Workspace|Secret/u)).toBeNull()
+  // The field errors stay free of it too.
+  fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  expect(await within(form).findByText('Gib das App-Passwort ein.')).toBeTruthy()
+  expect(within(form).queryByText(/Mistral Studio|Workspace|Secret/u)).toBeNull()
+})
+for (const [code, text] of [
+  ['host_not_allowed', 'liam-e darf diesen Server nicht ansprechen. Prüfe die Serveradresse.'],
+  ['encryption_not_configured', 'liam-e kann das Passwort gerade nicht verschlüsselt speichern. Versuch es später noch mal.'],
+] as const) test(`IMAP displays ${code} refusal without Studio wording`, async () => {
   spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ error: { detail: { code } } })) as never)
   setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   expect(await screen.findByText(text)).toBeTruthy()
-  if (field) expect(screen.getByLabelText(field).getAttribute('aria-invalid')).toBe('true')
-  else expect(screen.getByRole('alert').textContent).toContain(text)
+  expect(screen.getByRole('alert').textContent).toContain(text)
+})
+test('IMAP displays account_request_invalid refusal without secret-name wording', async () => {
+  spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ error: { detail: { code: 'account_request_invalid' } } })) as never)
+  setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  const text = 'Prüfe die Angaben zum Konto: Adresse, beide Server und das App-Passwort.'
+  expect(await screen.findByText(text)).toBeTruthy()
+  const refusal = screen.getByRole('alert').textContent ?? ''
+  expect(refusal).toContain(text)
+  expect(refusal).not.toMatch(/secret|geheimnis|studio|workspace/i)
+})
+test('IMAP login_failed keeps address and servers and clears the password', async () => {
+  spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ error: { detail: { code: 'login_failed' } } })) as never)
+  setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  expect(await screen.findByText('Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort.')).toBeTruthy()
+  expect((screen.getByLabelText('E-Mail-Adresse') as HTMLInputElement).value).toBe('x@yahoo.com')
+  expect((screen.getByLabelText('IMAP-Server') as HTMLInputElement).value).toBe('imap.mail.yahoo.com')
+  expect((screen.getByLabelText('SMTP-Server') as HTMLInputElement).value).toBe('smtp.mail.yahoo.com')
+  expect((screen.getByLabelText('App-Passwort') as HTMLInputElement).value).toBe('')
 })
 test('Gmail connector uses listed google_mail name', async () => {
   const connect = spyOn(sdk, 'mailAccountConnectConnector').mockImplementation((async () => ({ data: account })) as never)
@@ -489,7 +527,7 @@ test('a failed options refresh keeps the cached IMAP presets', async () => {
   expect((screen.getByLabelText('SMTP-Server') as HTMLInputElement).value).toBe('smtp.mail.yahoo.com')
   fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   await waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
-  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', password_secret: 'yahoo-app-password' })
+  expect(connect.mock.calls[0]?.[0]?.body).toEqual({ email_address: 'x@yahoo.com', password: 'test-only-app-password' })
 })
 test('provider loading and failure offer retry and IMAP fallback', async () => {
   const loading = setup('empty', '/accounts', account, [], options, [], 'loading')
@@ -504,9 +542,14 @@ test('provider loading and failure offer retry and IMAP fallback', async () => {
 test('IMAP validates required fields before connecting', async () => {
   const connect = spyOn(sdk, 'mailAccountConnectImap')
   setup('empty'); await openImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
-  expect(screen.getByText('Gib eine E-Mail-Adresse ein.')).toBeTruthy(); expect(screen.getAllByText('Gib den Server ein.')).toHaveLength(2); expect(screen.getByText('Gib den Namen des Secrets ein.')).toBeTruthy()
+  expect(screen.getByText('Gib eine E-Mail-Adresse ein.')).toBeTruthy(); expect(screen.getAllByText('Gib den Server ein.')).toHaveLength(2); expect(screen.getByText('Gib das App-Passwort ein.')).toBeTruthy()
+  expect(connect).not.toHaveBeenCalled()
   fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@@y' } }); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
   expect(screen.getByText('Gib eine E-Mail-Adresse ein.')).toBeTruthy(); expect(connect).not.toHaveBeenCalled()
+  // A valid address with an empty password still sends no request.
+  fireEvent.change(screen.getByLabelText('E-Mail-Adresse'), { target: { value: 'x@yahoo.com' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  expect(screen.getByText('Gib das App-Passwort ein.')).toBeTruthy(); expect(connect).not.toHaveBeenCalled()
 })
 test('cancel returns focus to provider option', async () => {
   setup('empty'); await openImap()
@@ -525,12 +568,12 @@ test('connector refusal remains in panel and pending requests cannot be repeated
   fireEvent.click(button); expect(button.disabled).toBe(true); expect(button.getAttribute('aria-busy')).toBe('true'); fireEvent.click(button); expect(connect).toHaveBeenCalledTimes(1)
   finish({ error: { detail: { code: 'connector_auth_required' } } }); expect(await screen.findByText('Der Connector ist in Mistral Studio nicht angemeldet. Melde ihn dort unter Connector → Auth an und versuch es dann noch mal.')).toBeTruthy()
 })
-test('IMAP reconnect selects provider and focuses the secret field', async () => {
+test('IMAP reconnect selects provider and focuses the password field', async () => {
   setup('row', '/accounts', { ...account, state: 'auth_expired' })
   fireEvent.click(await screen.findByRole('button', { name: 'Erneut anmelden' }))
   expect((await screen.findByLabelText('E-Mail-Adresse') as HTMLInputElement).value).toBe('x@yahoo.com')
   await waitFor(() => expect((screen.getByLabelText('IMAP-Server') as HTMLInputElement).value).toBe('imap.mail.yahoo.com'))
-  expect(document.activeElement).toBe(screen.getByLabelText('Secret mit dem App-Passwort'))
+  expect(document.activeElement).toBe(screen.getByLabelText('App-Passwort'))
 })
 
 test('loading, retry and empty states', async () => {
