@@ -179,7 +179,7 @@ test('without a saved task default Due today leaves tasks out', async () => {
   expect(requests[0]).toMatchObject({ text: de.quickActions.dueToday.prompt, task_source: 'none', google_tasks_enabled: false })
 })
 
-test('start page keeps danger notices visible and collects info-level source states in one closed disclosure in de and en', async () => {
+test('start page shows danger notices and folds no source states away in de and en',async () => {
   for (const locale of ['de', 'en'] as const) {
     const t = locale === 'de' ? de : en
     setup({

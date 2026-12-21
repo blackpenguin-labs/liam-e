@@ -75,6 +75,7 @@ const responses: Record<string, unknown> = {
   },
   '/audio/voices': { verified: true, voices: [], defaults: { de: '', en: '' } },
   '/settings/chat': { account_ids: [], version: 1 },
+  '/settings/chat/tasks': { version: 1, task_source: 'all', task_source_account_id: null, google_tasks_enabled: false },
   '/settings/chat/model': { app_default_model: 'test-only', default_model: null, effective_default_model: 'test-only', status: 'app_default', version: 1 },
   '/settings/mcp': { account_ids: [], version: 1 },
   '/settings/agent-access': { enabled: false, owner_bound: true, verifier_configured: true, revision: 1, changed_at: null },
@@ -88,6 +89,7 @@ const responses: Record<string, unknown> = {
   '/mail/folders': [{ id: 'label', name: 'test-only', kind: 'label' }],
   '/mail/rules': [{ id: 'rule', name: 'test-only', is_active: true, label_ids: [], version: 1 }],
   '/prompts': [{ id: 'p', name: 'test-only', text: 'test-only', version: 1 }],
+  '/prompts/p': { id: 'p', name: 'test-only', text: 'test-only', version: 1, content_hash: 'test-only', revision_id: 'r', revisions: [], created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' },
   '/preferences': [{ id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', source: 'manual', version: 1 }],
 }
 

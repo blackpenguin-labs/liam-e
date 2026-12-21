@@ -207,6 +207,26 @@ describe('Tooltip without content', () => {
     expect(screen.queryByRole('tooltip')).toBeNull()
     expect(button.getAttribute('aria-describedby')).toBeNull()
   })
+
+  test('focus without text does not open the tip once text arrives', () => {
+    layout(box(400, 400, 40, 40))
+    const view = render(<Tooltip content=""><button>Trigger</button></Tooltip>)
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    act(() => screen.getByRole('button').focus())
+    view.rerender(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  test('text that goes away during the hover delay cancels the pending tip', async () => {
+    layout(box(400, 400, 40, 40))
+    const view = render(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    fireEvent.mouseEnter(screen.getByRole('button'))
+    view.rerender(<Tooltip content=""><button>Trigger</button></Tooltip>)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    view.rerender(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
 })
 
 test('the bubble is fixed, ignores the pointer and sits above the scrim of dialogs', () => {
