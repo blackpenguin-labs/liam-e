@@ -203,7 +203,7 @@ test.each(['de', 'en'] as const)('model choices stay brief and pricing details o
   const link = within(dialog).getByRole('link', { name: /Mistral/ })
   expect(link.getAttribute('href')).toBe(source)
   expect(link.textContent).toContain('2026')
-  expect(dialog.textContent?.toLowerCase()).toContain('workspace')
+  expect(dialog.textContent).toContain(locale === 'de' ? 'anderer Tarif' : 'rate may differ')
   fireEvent.keyDown(dialog, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(document.activeElement).toBe(chip)

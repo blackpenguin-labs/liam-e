@@ -401,7 +401,7 @@ test.each([
   ['action_unsupported', 'Das geht bei dieser Mail nicht.'],
   ['credentials_invalid', 'Die Mail wurde nicht gesendet, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['send_failed', 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.'],
-  ['provider_permission_missing', 'Für diese Aktion fehlt dem Connector die Berechtigung. Melde das Konto in Mistral Studio erneut an. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],
+  ['provider_permission_missing', 'Für diese Aktion fehlt liam-e die Berechtigung. Melde das Konto erneut an; wie das geht, steht in der Betriebsanleitung. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],
   ['send_unconfirmed', 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.'],
   ['account_gone', 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.'],
   ...['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_invalid', 'unsubscribe_send_failed'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
@@ -758,7 +758,7 @@ test('mail proposal results distinguish an index correction from a partial write
   setup(card)
   expect(await screen.findByText(/1 Mail wurde nicht verschoben/)).toBeTruthy()
   expect(screen.getByText(/Der Anbieter hat 1 Mail teilweise geändert/)).toBeTruthy()
-  expect(screen.getByText(/Für diese Aktion fehlt dem Connector die Berechtigung/)).toBeTruthy()
+  expect(screen.getByText(/Für diese Aktion fehlt liam-e die Berechtigung/)).toBeTruthy()
 })
 
 test.each([
@@ -779,7 +779,7 @@ test.each([
   fireEvent.click(await screen.findByRole('button', { name: '1 archivieren' }))
   expect(await screen.findByText(text)).toBeTruthy()
   expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a'], body: undefined }, throwOnError: true })
-  expect(Boolean(screen.queryByText(/Für diese Aktion fehlt dem Connector die Berechtigung/))).toBe(code === 'provider_permission_missing')
+  expect(Boolean(screen.queryByText(/Für diese Aktion fehlt liam-e die Berechtigung/))).toBe(code === 'provider_permission_missing')
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
@@ -799,7 +799,7 @@ test('a failed archive confirmation shows reconnection guidance when the second 
   } } as never)
   setup(card)
   fireEvent.click(await screen.findByRole('button', { name: '2 archivieren' }))
-  expect(await screen.findByText(/Melde das Konto in Mistral Studio erneut an.*unter Konten wieder erlauben/)).toBeTruthy()
+  expect(await screen.findByText(/Melde das Konto erneut an.*unter Konten wieder erlauben/)).toBeTruthy()
   expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined }, throwOnError: true })
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })

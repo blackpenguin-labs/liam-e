@@ -115,7 +115,7 @@ afterEach(() => {
   api.setConfig(config)
 })
 
-test('settings navigation lists Audio under Assistent, after Modelle und Stimme, in both languages', () => {
+test('settings navigation lists Audio under Assistent, after Modell, in both languages', () => {
   for (const texts of [de, en]) {
     const assistant = settingsGroups(texts).find(group => group.id === 'assistant')
     const ids = assistant?.items.map(item => item.id) ?? []
@@ -175,9 +175,9 @@ test('turning a switch off needs no revision and no confirmation', async () => {
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
   setup({ initial: checked() })
   const dictation = await toggle('dictation')
-  expect(description(dictation)).toContain(de.audioSettings.sttPassed(STT, stamp(CHECKED)))
+  expect(description(dictation)).toContain(de.audioSettings.sttPassed(stamp(CHECKED)))
   expect(description(dictation)).toContain(de.audioSettings.uploadPassed(stamp(CHECKED)))
-  expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.ttsPassed(TTS, stamp(CHECKED)))
+  expect(description(await toggle('read_aloud'))).toContain(de.audioSettings.ttsPassed(stamp(CHECKED)))
   fireEvent.click(dictation)
   await waitFor(() => expect(isOn(dictation)).toBe(true))
   expect(posts()[0]?.body).toEqual({ feature: 'dictation', expected_revision: 1 })
@@ -192,9 +192,9 @@ test('a changed model names both models, blocks turning on and marks a switch th
   }) })
   const readAloud = await toggle('read_aloud')
   const dictation = await toggle('dictation')
-  expect(description(readAloud)).toContain(de.audioSettings.modelChanged(TTS, 'voxtral-mini-tts-4'))
+  expect(description(readAloud)).toContain(de.audioSettings.modelChanged)
   expect(description(readAloud)).toContain(de.audioSettings.blocked)
-  expect(description(dictation)).toContain(de.audioSettings.modelChanged(STT, 'voxtral-mini-transcribe-4'))
+  expect(description(dictation)).toContain(de.audioSettings.modelChanged)
   expect(description(dictation)).not.toContain(de.audioSettings.blocked)
   expect(isDisabled(dictation)).toBe(true)
   // A switch that is on stays offered so it can be turned off.
@@ -254,7 +254,7 @@ test.each(['de', 'en'] as const)('without a live speech server voice mode says w
   const voice = await toggle('voice_mode', texts)
   expect(isDisabled(voice)).toBe(true)
   expect(description(voice)).toContain(texts.audioSettings.voiceModeUnsupported)
-  expect(description(voice)).toContain('AUDIO_REALTIME_BASE_URL')
+  expect(description(voice)).not.toContain('AUDIO_REALTIME')
   expect(description(voice)).not.toContain(texts.audioSettings.blocked)
   expect(isDisabled(await toggle('dictation', texts))).toBe(false)
 })
@@ -334,7 +334,7 @@ test('a check that went stale under the page is refused and the page reloads whe
   fireEvent.click(dictation)
   expect(await screen.findByText(de.audioSettings.errorCheckRequired)).toBeTruthy()
   await waitFor(() => expect(requests.filter(request => request.method === 'GET').length).toBeGreaterThan(reads))
-  expect(description(await toggle('dictation'))).toContain(de.audioSettings.modelChanged(STT, 'voxtral-mini-transcribe-4'))
+  expect(description(await toggle('dictation'))).toContain(de.audioSettings.modelChanged)
   expect(isOn(await toggle('dictation'))).toBe(false)
 })
 
@@ -350,7 +350,7 @@ test('while the state cannot load, „Audio ausschalten“ still turns every swi
 test('the section reads in English', async () => {
   setup({ locale: 'en', initial: checked() })
   expect(await screen.findByRole('heading', { name: en.audioSettings.title })).toBeTruthy()
-  expect(description(await toggle('dictation', en))).toContain(en.audioSettings.sttPassed(STT, stamp(CHECKED, 'en')))
+  expect(description(await toggle('dictation', en))).toContain(en.audioSettings.sttPassed(stamp(CHECKED, 'en')))
   expect(await toggle('read_aloud', en)).toBeTruthy()
   expect(screen.getByRole('link', { name: en.audioSettings.openDeviceTest })).toBeTruthy()
 })

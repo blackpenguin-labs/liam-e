@@ -2,7 +2,9 @@
 import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useEffect } from 'react'
 
-type MovedTarget = '/settings/calendar' | '/settings/models'
+type MovedTarget = '/settings/calendar' | '/settings/models' | '/settings/audio'
+
+const VOICE_ANCHORS = ['le-voice-model-title', 'le-voice-model-choice', 'le-voices-title', 'le-pace-title', 'le-pace-choice']
 
 // Sections that moved to another page keep their old anchors (#215, #218): a bookmark such as
 // /accounts#calendar-sources opens the section's new page at the same anchor. Whole pages that
@@ -10,7 +12,8 @@ type MovedTarget = '/settings/calendar' | '/settings/models'
 const MOVED = new Map<string, { to: MovedTarget; anchors: readonly string[] }>([
   ['/accounts', { to: '/settings/calendar', anchors: ['calendar-sources', 'calendar-sources-title'] }],
   ['/settings/chat', { to: '/settings/models', anchors: ['le-chat-model-title'] }],
-  ['/settings/language', { to: '/settings/models', anchors: ['le-voice-model-title', 'le-voice-model-choice', 'le-voices-title', 'le-pace-title', 'le-pace-choice'] }],
+  ['/settings/language', { to: '/settings/audio', anchors: VOICE_ANCHORS }],
+  ['/settings/models', { to: '/settings/audio', anchors: VOICE_ANCHORS }],
 ])
 
 /** The new page for an old anchor, or `undefined` when the anchor still lives on this page. */

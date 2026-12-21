@@ -81,7 +81,7 @@ function setup(respond?: (request: Request) => Promise<Response | undefined>) {
 
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
-test('selecting, saving and resetting default chat model refreshes models cache and marks Modelle und Stimme as current', async () => {
+test('selecting, saving and resetting default chat model refreshes models cache and marks Modell as current', async () => {
   let state: ChatModelSettingsOut = {
     version: 1,
     default_model: null,
@@ -236,7 +236,7 @@ test('retired default explains fallback and can still be reset when workspace ca
     return undefined
   })
 
-  expect(await screen.findByText(de.chatModel.unlistedNotice('retired-model', 'mistral-medium-latest'))).toBeTruthy()
+  expect(await screen.findByText(de.chatModel.unlistedNotice('mistral-medium-latest'))).toBeTruthy()
   offline = true
   fireEvent.click(screen.getByRole('button', { name: de.chatModel.reset }))
   await screen.findByText(de.settingsUi.saved)
@@ -308,10 +308,10 @@ test('refreshing after catalog recovery updates same-version status and clears s
     return undefined
   })
 
-  expect(await screen.findByText(de.chatModel.unlistedNotice('mistral-small-latest', 'Mistral Medium'))).toBeTruthy()
+  expect(await screen.findByText(de.chatModel.unlistedNotice('Mistral Medium'))).toBeTruthy()
   recovered = true
   fireEvent.click(screen.getByRole('button', { name: de.chat.modelRefresh }))
-  await waitFor(() => expect(screen.queryByText(de.chatModel.unlistedNotice('mistral-small-latest', 'Mistral Medium'))).toBeNull())
+  await waitFor(() => expect(screen.queryByText(de.chatModel.unlistedNotice('Mistral Medium'))).toBeNull())
   expect((screen.getByRole('button', { name: de.chatModel.choiceLabel })).textContent).toContain('Mistral Small')
 })
 

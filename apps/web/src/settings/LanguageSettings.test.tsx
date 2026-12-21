@@ -5,6 +5,7 @@ import * as sdk from '../api/generated/sdk.gen'
 import type { UiSettingsOut } from '../api/generated/types.gen'
 import { AppLocale } from '../i18n/AppLocale'
 import { de } from '../i18n/de'
+import { en } from '../i18n/en'
 import { useI18n } from '../i18n/I18n'
 import { LOCALE_COOKIE } from '../i18n/locales'
 import { LanguageSettings, type LanguageSettingsPart } from './LanguageSettings'
@@ -18,7 +19,7 @@ beforeEach(() => {
   spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_123', name: 'Example', languages: ['en'] }, { id: 'voice_481', name: 'Heidi', languages: ['de'] }, { id: 'voice_478', name: 'Sheila', languages: ['en'] }], defaults: { de: 'voice_481', en: 'voice_478' } } } as never)
 })
 
-// Sprache and „Modelle und Stimme“ are separate views of one form (#215); by default both render, as
+// Sprache and the voice part under „Audio“ are separate views of one form (#215); by default both render, as
 // two forms with their own save scopes, so a conflict in one shows how the other reloads.
 function open(client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } }), parts: LanguageSettingsPart[] = ['language', 'voice']) {
   const view = render(<QueryClientProvider client={client}>
@@ -88,7 +89,7 @@ test('speech speed saves via the global bar and persists when returning from voi
     return { data: stored }
   }) as never)
   const { client, view } = open()
-  expect(await screen.findByText(/Experimental: Choose the speed/)).toBeTruthy()
+  expect(await screen.findByText(en.speechPace.description)).toBeTruthy()
   fireEvent.click(await screen.findByRole('button', { name: /Speech speed Normal/ }))
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Fast' }))
   expect(screen.getByRole('region', { name: 'Unsaved changes' })).toBeTruthy()
@@ -267,7 +268,7 @@ test('the preview stays off for a language without a selected voice or a server 
   spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'af_example', name: 'Example', languages: ['en'] }], defaults: { de: '', en: 'af_example' } } } as never)
   open(undefined, ['voice'])
   await screen.findByRole('heading', { name: 'Stimmen' })
-  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Probe anhören' }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
+  await waitFor(() => expect(screen.getAllByRole('button', { name: de.voiceSelection.preview }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
 })
 
 test('a saved voice that left the catalogue previews the default, or nothing without one', async () => {
@@ -277,7 +278,7 @@ test('a saved voice that left the catalogue previews the default, or nothing wit
   open(undefined, ['voice'])
   await screen.findByRole('heading', { name: 'Stimmen' })
   const buttons = await waitFor(() => {
-    const found = screen.getAllByRole('button', { name: 'Probe anhören' }) as HTMLButtonElement[]
+    const found = screen.getAllByRole('button', { name: de.voiceSelection.preview }) as HTMLButtonElement[]
     expect(found.map(button => button.disabled)).toEqual([false, true])
     return found
   })
@@ -291,5 +292,5 @@ test('a default voice missing from the catalogue previews nothing (#309)', async
   spyOn(sdk, 'audioVoicesList').mockResolvedValue({ data: { verified: true, voices: [{ id: 'voice_478', name: 'Sheila', languages: ['en'] }], defaults: { de: 'voice_unlisted', en: 'voice_478' } } } as never)
   open(undefined, ['voice'])
   await screen.findByRole('heading', { name: 'Stimmen' })
-  await waitFor(() => expect(screen.getAllByRole('button', { name: 'Probe anhören' }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
+  await waitFor(() => expect(screen.getAllByRole('button', { name: de.voiceSelection.preview }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
 })
