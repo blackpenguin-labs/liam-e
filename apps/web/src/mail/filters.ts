@@ -1,6 +1,12 @@
 import { z } from 'zod'
 import type { MailMessagesListData } from '../api/generated/types.gen'
 
+// A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+export const PROVIDER_FOLDER_PREFIX = 'PROVIDER:'
+// Mail in a named provider folder: the backend refuses archive, trash and spam there, so the
+// list and the reader do not offer them; read status, star and undo stay available.
+export const inNamedProviderFolder = (folder: string | undefined): boolean => folder?.startsWith(PROVIDER_FOLDER_PREFIX) ?? false
+
 export const inboxSearchSchema = z.object({
   account: z.array(z.string()).optional().catch(undefined),
   unread: z.boolean().optional().catch(undefined),

@@ -5325,6 +5325,11 @@
             ],
             "title": "Deadline"
           },
+          "folder": {
+            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).",
+            "title": "Folder",
+            "type": "string"
+          },
           "has_attachments": {
             "title": "Has Attachments",
             "type": "boolean"
@@ -5393,6 +5398,7 @@
         "required": [
           "id",
           "account_id",
+          "folder",
           "color_index",
           "subject",
           "sender_name",
@@ -5559,6 +5565,11 @@
             ],
             "title": "Deadline"
           },
+          "folder": {
+            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).",
+            "title": "Folder",
+            "type": "string"
+          },
           "has_attachments": {
             "title": "Has Attachments",
             "type": "boolean"
@@ -5611,6 +5622,7 @@
         "required": [
           "id",
           "account_id",
+          "folder",
           "color_index",
           "subject",
           "sender_name",
@@ -15083,7 +15095,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\n``account_id`` because folder keys are only unique per account.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Named folder\nkeys are private per-account names, so that filter stays browser-only: agent callers keep\nthe built-in folders.",
         "operationId": "mail_messages_list",
         "parameters": [
           {

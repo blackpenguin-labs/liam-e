@@ -6,11 +6,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import * as sdk from '../api/generated/sdk.gen'
 import { Route } from '../routes/_app/mail'
 import { inboxSearchSchema } from './filters'
+import { shortcutHint } from './inboxShortcuts'
 
 const originalMatchMedia = window.matchMedia
-const row = { id: 'm1', account_id: 'a', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
+const row = { id: 'm1', account_id: 'a', folder: 'INBOX', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
 // `width` is the viewport in px for min-width queries (640, 1024, 1440); a phone (`mobile`) matches none.
-function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280, folders: Record<string, { key: string; name: string }[]> = {}) {
+function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280, folders: Record<string, { key: string; name: string }[]> = {}, mailFolder?: string) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailFoldersList').mockImplementation((async () => ({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Projects', kind: 'label' }] })) as never)
   // Named provider folders per account; an account without folder support answers 409.
@@ -23,10 +24,11 @@ function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = '
     return { matches: min ? !mobile && width >= Number(min[1]) : coarse && query.includes('pointer: coarse'), addEventListener() {}, removeEventListener() {} }
   }) as unknown as typeof window.matchMedia
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' }, ...(limited ? [{ id: 'limited', display_name: 'Studio', email_address: 'studio@example.test', provider: 'gmail', connection: 'connector', color_index: 1, state: 'ok', provider_actions_blocked: paused, action_capabilities: mailCapabilities(false) }] : [])], unread_total: 1, last_sync_at: synced ? '2026-12-21T08:00:00Z' : null } })) as never)
+  const listed = mailFolder ? { ...row, folder: mailFolder } : row
   const list = spyOn(sdk, 'mailMessagesList').mockImplementation((async () => {
     if (mode === 'loading') return await new Promise(() => {})
     if (mode === 'error') throw new Error('unavailable')
-    return { data: { items: mode === 'row' ? [row] : mode === 'rows' ? [row, { ...row, id: 'm2', account_id: limited ? 'limited' : row.account_id, subject: 'Zweite' }, { ...row, id: 'm3', subject: 'Dritte' }] : mode === 'many' ? Array.from({ length: 101 }, (_, i) => ({ ...row, id: `m${i}`, subject: `Mail ${i}` })) : [], next_cursor: null } }
+    return { data: { items: mode === 'row' ? [listed] : mode === 'rows' ? [listed, { ...listed, id: 'm2', account_id: limited ? 'limited' : listed.account_id, subject: 'Zweite' }, { ...listed, id: 'm3', subject: 'Dritte' }] : mode === 'many' ? Array.from({ length: 101 }, (_, i) => ({ ...listed, id: `m${i}`, subject: `Mail ${i}` })) : [], next_cursor: null } }
   }) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={client}><Outlet /></QueryClientProvider> })
@@ -628,7 +630,7 @@ test('named provider folders filter the list per account, unsupported accounts s
   fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
   const menu = await screen.findByRole('menu', { name: 'Anbieter-Ordner' })
   expect(within(menu).getByRole('group', { name: 'ich@example.com' })).toBeTruthy()
-  expect(within(menu).queryByRole('group', { name: 'studio@example.test' })).toBeNull()
+  expect(within(menu).queryByRole('group', { name: 'Studio' })).toBeNull()
   fireEvent.click(within(menu).getByRole('menuitemradio', { name: 'April' }))
   await waitFor(() => expect(router.state.location.searchStr).toContain('provider_folder='))
   expect(await screen.findByRole('heading', { name: 'April' })).toBeTruthy()
@@ -645,4 +647,49 @@ test('no provider folder menu while no account has a named folder', async () => 
   await screen.findByText('Termin')
   await settleFetches(client)
   expect(screen.queryByRole('button', { name: 'Anbieter-Ordner' })).toBeNull()
+})
+
+test('two accounts with the same mailbox name keep heading and checked state per account', async () => {
+  // Both accounts have a folder with the same key and name; only the account disambiguates.
+  const folders = { a: [{ key: 'PROVIDER:Projects', name: 'Projects' }], limited: [{ key: 'PROVIDER:Projects', name: 'Projects' }] }
+  const { router, list } = setup('rows', '/mail', false, false, true, false, false, 1280, folders)
+  fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
+  const menu = await screen.findByRole('menu', { name: 'Anbieter-Ordner' })
+  fireEvent.click(within(within(menu).getByRole('group', { name: 'Studio' })).getByRole('menuitemradio', { name: 'Projects' }))
+  await waitFor(() => expect(router.state.location.searchStr).toContain('provider_folder='))
+  expect(router.state.location.search).toMatchObject({ provider_folder: 'PROVIDER:Projects', account: ['limited'] })
+  expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy()
+  await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.folder === 'PROVIDER:Projects' && options?.query?.account_id?.[0] === 'limited')).toBe(true))
+  // The checked item belongs to the chosen account, not to every account with that key.
+  fireEvent.click(await screen.findByRole('button', { name: 'Projects' }))
+  const reopened = await screen.findByRole('menu', { name: 'Anbieter-Ordner' })
+  const mine = within(within(reopened).getByRole('group', { name: 'Studio' })).getByRole('menuitemradio', { name: 'Projects' })
+  const other = within(within(reopened).getByRole('group', { name: 'ich@example.com' })).getByRole('menuitemradio', { name: 'Projects' })
+  expect(mine.getAttribute('aria-checked')).toBe('true')
+  expect(other.getAttribute('aria-checked')).toBe('false')
+})
+
+test('mail in a named provider folder offers no archive, trash or spam in the list', async () => {
+  // The list answers mail whose indexed folder is a named provider folder.
+  setup('row', '/mail', false, false, false, false, false, 1280, {}, 'PROVIDER:child')
+  const element = (await screen.findByText('Termin')).closest<HTMLElement>('.le-mailrow')!
+  // The inline row actions keep the read toggle but drop archive and trash.
+  expect(within(element).getByRole('button', { name: 'Als gelesen markieren' })).toBeTruthy()
+  expect(within(element).queryByRole('button', { name: 'Archivieren' })).toBeNull()
+  expect(within(element).queryByRole('button', { name: 'In den Papierkorb' })).toBeNull()
+  // The row menu offers the same reduced set (menu names carry their shortcut hints).
+  fireEvent.click(within(element).getByRole('button', { name: 'Weitere Aktionen zu Termin' }))
+  const menu = await screen.findByRole('menu')
+  expect(within(menu).queryByRole('menuitem', { name: `Archivieren (${shortcutHint('archive', 'de')})` })).toBeNull()
+  expect(within(menu).queryByRole('menuitem', { name: `In den Papierkorb (${shortcutHint('trash', 'de')})` })).toBeNull()
+  expect(within(menu).getByRole('menuitem', { name: `Als gelesen markieren (${shortcutHint('read', 'de')})` })).toBeTruthy()
+  fireEvent.keyDown(menu, { key: 'Escape' })
+  // The selection bar drops archive, trash and spam for such a selection.
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswählen' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswählen: Termin' }))
+  expect(await screen.findByRole('button', { name: 'Auswahl beenden' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Archivieren' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'In den Papierkorb' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Als Spam markieren' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Als gelesen markieren' })).toBeTruthy()
 })

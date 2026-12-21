@@ -17,6 +17,9 @@ part of the read-only inventory documented in AGENTS.md.
   emergency stop never depends on the Users API. The other operations in
   :data:`ALWAYS_ALLOWED_OPERATIONS` pass the same way: they only switch an audio feature off or
   withdraw a standing approval.
+- An admitted agent caller is recorded on ``request.state`` (:data:`AGENT_CALLER_ATTR`), so an
+  endpoint that keeps part of its parameter space browser-only (the named provider folder
+  filter of ``mail_messages_list``) can read the verdict here instead of repeating the lookup.
 - The gateway sends a new token on (almost) every request, so the gate also accepts the web app's
   per-tab caller pass (:data:`api.caller_identity.CALLER_PASS_HEADER`, #229): it stands for the
   user verdict that a lookup gave for a request bearing it, is checked again once a minute, and is
@@ -78,6 +81,19 @@ _AGENT_KINDS: dict[CallerKind, str] = {
     CallerKind.REJECTED: "v1-rejected",
 }
 _NO_STORE = {"Cache-Control": "no-store"}
+# On request.state: set by :func:`agent_caller_policy` when the caller counted as an agent and
+# passed the gate. Endpoints that keep part of their parameter space browser-only read it here.
+AGENT_CALLER_ATTR = "agent_caller"
+
+
+def agent_caller(request: HTTPConnection) -> bool:
+    """Whether the gate counted this request's caller as an agent; see the module docstring."""
+    return bool(getattr(request.state, AGENT_CALLER_ATTR, False))
+
+
+def agent_operation_refused() -> HTTPException:
+    """The gate's refusal, reused by endpoints that keep parameter values browser-only."""
+    return HTTPException(status_code=403, detail="agent_operation_refused", headers=_NO_STORE)
 
 # Private preference/settings reads also stay browser-only: read-only does not mean safe
 # to expose personal values to an agent. GETs that change state: OAuth belongs to the browser; its callback
@@ -194,7 +210,7 @@ async def _apply_agent_policy(request: HTTPConnection, route: object | None, ind
     if _is_read(request) and _operation_id(route) in index.read_only_get_operations:
         return
     _LOG.info("agent_access=refused path_group=%s", path_group)
-    raise HTTPException(status_code=403, detail="agent_operation_refused", headers=_NO_STORE)
+    raise agent_operation_refused()
 
 
 def selfhost_caller_policy(request: HTTPConnection) -> None:
@@ -251,6 +267,7 @@ async def agent_caller_policy(request: HTTPConnection) -> None:
         return
     if "x-api-key" in request.headers:
         await _apply_agent_policy(request, route, index, "v1-key")
+        setattr(request.state, AGENT_CALLER_ATTR, True)
         return
 
     kind = (await caller_identity(request, allow_stale=True, allow_pass=True)).kind
@@ -264,3 +281,4 @@ async def agent_caller_policy(request: HTTPConnection) -> None:
             headers={**_NO_STORE, "Retry-After": str(retry_after_seconds(request))},
         )
     await _apply_agent_policy(request, route, index, _AGENT_KINDS[kind])
+    setattr(request.state, AGENT_CALLER_ATTR, True)

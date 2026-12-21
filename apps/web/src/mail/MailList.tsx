@@ -17,7 +17,7 @@ import { shortcutHint } from './inboxShortcuts'
 import { ShortcutOverview } from './ShortcutOverview'
 import { QuickActions } from './QuickActions'
 import { MailRowWithQuickActions } from '../ds/MailRow'
-import { hasActiveFilters, toMessageFilters, type InboxSearch } from './filters'
+import { hasActiveFilters, inNamedProviderFolder, toMessageFilters, type InboxSearch } from './filters'
 import { groupByDay } from './groups'
 import { useInboxKeys } from './useInboxKeys'
 import { gmailActionHint } from './gmailActionHint'
@@ -85,10 +85,17 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   // with an error status and contributes no group, so it shows no folder list.
   const providerFolders = useQueries({ queries: accounts.map(account => providerFoldersQuery(account.id)) })
   const folderGroups = accounts.map((account, index) => ({ account, folders: providerFolders[index]?.data ?? [] })).filter(group => group.folders.length > 0)
-  const selectedProviderFolder = folderGroups.flatMap(group => group.folders).find(folder => folder.key === search.provider_folder)
+  // Folder keys are only unique per account: heading and checked state compare account and key
+  // together, so two accounts with the same mailbox name are not confused.
+  const selectedProviderGroup = folderGroups.find(group => group.account.id === search.account?.[0] && group.folders.some(folder => folder.key === search.provider_folder))
+  const selectedProviderFolder = selectedProviderGroup?.folders.find(folder => folder.key === search.provider_folder)
   type ListAction = 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread'
   const supports = (mail: MessageListItemOut, kind: keyof MailActionCapabilities) => listedAccounts.get(mail.account_id)?.action_capabilities?.[kind] !== false
+  // The backend refuses archive, trash and spam for mail in a named provider folder, so the list
+  // does not offer them there; read status, star and undo of the move stay available.
+  const folderRefuses = (mail: MessageListItemOut, kind: ListAction) => inNamedProviderFolder(mail.folder) && (kind === 'archive' || kind === 'trash' || kind === 'spam')
   const allow = (mail: MessageListItemOut, kind: ListAction) => {
+    if (folderRefuses(mail, kind)) { notify(texts.proposalErrors.action_unsupported); return false }
     if (supports(mail, kind)) return true
     const hint = gmailActionHint(listedAccounts.get(mail.account_id), texts)
     notify(hint ?? texts.errors.provider_action_unsupported, 'danger', Boolean(hint))
@@ -101,6 +108,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   const bulkRead = !selectedMails.length || selectedMails.some(item => !item.is_read) ? 'mark_read' : 'mark_unread'
   const bulk = (kind: ListAction) => {
     // Both selection hints are long guidance and wrap like the inline notice (DESIGN.md §6, Notice).
+    if (selectedMails.some(mail => folderRefuses(mail, kind))) { notify(texts.proposalErrors.action_unsupported); return }
     if (bulkBlocked(kind)) { notify(selectionHint, 'danger', true); return }
     if (!selectedMails.length || !checkCapacity()) return
     void runBulk(selectedMails.map(item => item.id), kind)
@@ -203,6 +211,9 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   // Offered only where a keyboard is likely and the list shortcuts work (DESIGN.md §8).
   const shortcutsButton = (className?: string) => (breakpoint === 'desktop' || breakpoint === 'wide') && !coarse && <IconButton className={className} icon="keyboard" label={texts.mailShortcuts.title} shortcut={shortcutHint('overview', locale)} size={controlSize} onClick={() => setShowShortcuts(true)} />
   const selectionBlocked = bulkBlocked('archive') || bulkBlocked('trash') || bulkBlocked('spam') || bulkBlocked(bulkRead)
+  // Archive, trash and spam are not offered for mail in a named provider folder (the backend
+  // refuses them there), so the selection bar drops them for such a selection.
+  const selectionNamedFolder = selectedMails.some(mail => inNamedProviderFolder(mail.folder))
   const selectionBar = <div className="le-inbox-selection">
     <IconButton icon="x" label={texts.inbox.endSelection} tip={texts.inbox.endSelectionTip} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('escape', locale) : undefined} size={controlSize} onClick={endSelection} />
     <span className="le-inbox-selection-count" role="status">{texts.inbox.selectionCount(selection.size)}</span>
@@ -210,10 +221,10 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     <div className="le-inbox-selection-actions">
       <FilingMenu ids={[...selection]} messages={selectedMails} onDone={endSelection} request={selectionMode ? filingRequest : undefined} showShortcuts={breakpoint === 'desktop' || breakpoint === 'wide'} />
       <QuickActions messages={selectedMails} onSuccess={() => { notify(texts.mailFiling.done, 'success'); endSelection() }} />
-      <IconButton icon="archive" label={texts.controls.archive} tip={texts.inbox.bulkTips.archive} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('archive', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked('archive')} onClick={() => bulk('archive')} />
+      {!selectionNamedFolder && <IconButton icon="archive" label={texts.controls.archive} tip={texts.inbox.bulkTips.archive} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('archive', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked('archive')} onClick={() => bulk('archive')} />}
       <IconButton icon="mail-open" label={bulkRead === 'mark_read' ? texts.controls.markRead : texts.controls.markUnread} tip={texts.inbox.bulkTips[bulkRead]} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('read', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked(bulkRead)} onClick={() => bulk(bulkRead)} />
-      <IconButton icon="trash-2" label={texts.controls.trash} tip={texts.inbox.bulkTips.trash} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('trash', locale) : undefined} tone="danger" size={controlSize} disabled={!selection.size || bulkBlocked('trash')} onClick={() => bulk('trash')} />
-      <IconButton icon="ban" label={texts.mail.spam} tip={texts.inbox.bulkTips.spam} size={controlSize} disabled={!selection.size || bulkBlocked('spam')} onClick={() => bulk('spam')} />
+      {!selectionNamedFolder && <IconButton icon="trash-2" label={texts.controls.trash} tip={texts.inbox.bulkTips.trash} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('trash', locale) : undefined} tone="danger" size={controlSize} disabled={!selection.size || bulkBlocked('trash')} onClick={() => bulk('trash')} />}
+      {!selectionNamedFolder && <IconButton icon="ban" label={texts.mail.spam} tip={texts.inbox.bulkTips.spam} size={controlSize} disabled={!selection.size || bulkBlocked('spam')} onClick={() => bulk('spam')} />}
       {shortcutsButton()}
     </div>
   </div>
@@ -241,7 +252,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
         { label: texts.mailFiling.inbox, onSelect: () => changeSearch({ app_folder: undefined, app_label: undefined, provider_folder: undefined }) },
         ...sortDestinations(destinations.data ?? [], locale).filter(row => row.id).map(row => ({ label: destinationName(row), icon: row.kind === 'folder' ? 'folder' as const : 'tag' as const, onSelect: () => changeSearch(row.kind === 'folder' ? { app_folder: row.id, app_label: undefined, provider_folder: undefined } : { app_folder: undefined, app_label: row.id, provider_folder: undefined }) })),
       ]} />
-      {folderGroups.length > 0 && <Menu trigger={props => <Chip {...props} quiet>{selectedProviderFolder?.name ?? texts.inbox.providerFolders}<Icon name="chevron-down" size="sm" /></Chip>} label={texts.inbox.providerFolders} groups={folderGroups.map(group => ({ label: group.account.display_name || group.account.email_address, items: group.folders.map(folder => ({ label: folder.name, icon: 'folder' as const, checked: search.provider_folder === folder.key, onSelect: () => changeSearch({ provider_folder: folder.key, account: [group.account.id], app_folder: undefined, app_label: undefined }) })) }))} items={search.provider_folder ? [{ label: texts.mailFiling.inbox, onSelect: () => changeSearch({ provider_folder: undefined }) }] : []} />}
+      {folderGroups.length > 0 && <Menu trigger={props => <Chip {...props} quiet>{selectedProviderFolder?.name ?? texts.inbox.providerFolders}<Icon name="chevron-down" size="sm" /></Chip>} label={texts.inbox.providerFolders} groups={folderGroups.map(group => ({ label: group.account.display_name || group.account.email_address, items: group.folders.map(folder => ({ label: folder.name, icon: 'folder' as const, checked: search.provider_folder === folder.key && search.account?.[0] === group.account.id, onSelect: () => changeSearch({ provider_folder: folder.key, account: [group.account.id], app_folder: undefined, app_label: undefined }) })) }))} items={search.provider_folder ? [{ label: texts.mailFiling.inbox, onSelect: () => changeSearch({ provider_folder: undefined }) }] : []} />}
       {(['unread', 'important', 'attachments'] as const).map(key => <Chip key={key} pressed={Boolean(search[key])} quiet={!search[key]} onClick={() => changeSearch({ [key]: search[key] ? undefined : true })}>{texts.inbox[key]}</Chip>)}
     </div>
     {breakpoint === 'mobile' && (selectionMode ? selectionBar : <div className="le-inbox-mobile-status"><small className="le-muted le-num">{texts.inbox.unreadStand(summary.data?.unread_total ?? 0, time)}</small><span className="le-grow" />{buttons}</div>)}

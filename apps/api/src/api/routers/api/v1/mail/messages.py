@@ -15,8 +15,8 @@ from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
-from db.models.mail_message import PROVIDER_FOLDER, MailMessage
-from fastapi import APIRouter, HTTPException, Query, Response
+from db.models.mail_message import MAX_FOLDER_KEY, PROVIDER_FOLDER, MailMessage
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from api.errors import refuse
 from api.llm import provider_name
@@ -24,19 +24,20 @@ from api.locales import Locale
 from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, newsletters, original
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
+from api.mcp.exposure import agent_caller, agent_operation_refused
 from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
-# A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
-MAX_FOLDER_KEY = 255
 
 
 def valid_folder(folder: str) -> bool:
     if folder in BUILTIN_FOLDERS:
         return True
+    # A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361),
+    # bounded by the one limit discovery and confirmed moves share (MAX_FOLDER_KEY).
     return folder.startswith(PROVIDER_FOLDER) and len(PROVIDER_FOLDER) < len(folder) <= MAX_FOLDER_KEY
 
 
@@ -59,7 +60,7 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
 
 def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None, filing: filing_access.Filing | None = None) -> MessageListItemOut:
     return MessageListItemOut(
-        id=message.id, account_id=message.account_id,
+        id=message.id, account_id=message.account_id, folder=message.folder,
         color_index=colors.get(message.account_id, 0), subject=message.subject,
         sender_name=sender_name(message.sender), sender_address=message.sender_address,
         snippet=message.snippet, internal_date=message.internal_date,
@@ -74,6 +75,7 @@ def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight
 
 @router.get("", operation_id="mail_messages_list", summary="List the synced inbox")
 async def list_messages(
+    request: Request,
     cursor: str = "",
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     account_id: Annotated[list[str], Query()] = [],
@@ -89,10 +91,17 @@ async def list_messages(
 
     ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
-    ``account_id`` because folder keys are only unique per account.
+    exactly one ``account_id`` because folder keys are only unique per account. Named folder
+    keys are private per-account names, so that filter stays browser-only: agent callers keep
+    the built-in folders.
     """
     if not valid_folder(folder):
         raise refuse(422, "folder_invalid", "Dieser Ordner ist ungültig.")
+    if folder.startswith(PROVIDER_FOLDER):
+        if agent_caller(request):
+            raise agent_operation_refused()
+        if len(account_id) != 1:
+            raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
         folder=folder, account_ids=account_id or None, unread_only=unread,

@@ -10,7 +10,7 @@ import { providerLabel } from '../ds/providerLabel'
 import { useI18n } from '../i18n/I18n'
 import { formatBytes, formatMailTime } from '../i18n/format'
 import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
-import { toMessageFilters, type InboxSearch } from './filters'
+import { toMessageFilters, inNamedProviderFolder, type InboxSearch } from './filters'
 import { InsightBox, type FollowupHandlers } from './InsightBox'
 import { OriginalDialog } from './OriginalDialog'
 import { gmailActionHint } from './gmailActionHint'
@@ -49,6 +49,9 @@ export function MailView({ id }: { id: string }) {
   const data = message.data
   const account = summary.data?.accounts.find(item => item.id === data?.account_id)
   const capabilities = account?.action_capabilities
+  // The backend refuses archive, trash and spam for mail in a named provider folder, so the
+  // reader does not offer them there; read status, star and undo of the move stay available.
+  const namedFolder = inNamedProviderFolder(data?.folder)
   const readKind = data?.is_read ? 'mark_unread' : 'mark_read'
   const flagKind = data?.is_flagged ? 'unflag' : 'flag'
   const actionHint = gmailActionHint(account, texts)
@@ -73,6 +76,7 @@ export function MailView({ id }: { id: string }) {
     void send({ text, context_message_id: id, account_id: data.account_id, task_source: 'none' })
   }
   const remove = (kind: 'archive' | 'trash' | 'spam') => {
+    if (namedFolder) { notify(texts.proposalErrors.action_unsupported); return }
     if (capabilities?.[kind] === false) { notify(kind === 'spam' ? unsupported : hint); return }
     if (!checkCapacity()) return
     const list = client.getQueryData<InfiniteData<MessagePageOut>>(messagesInfiniteQuery(toMessageFilters(search)).queryKey)
@@ -109,10 +113,10 @@ export function MailView({ id }: { id: string }) {
   }
   const actions = data && !data.local_reference_only && <>
     <FilingMenu ids={[id]} messages={[data]} compact iconSize={iconSize} showShortcuts={split} create={[{ label: texts.mailFiling.createFolderForMail, icon: 'folder', onSelect: () => setCreateFiling({ messageId: id, kind: 'folder' }) }, { label: texts.mailFiling.createLabelForMail, icon: 'tag', onSelect: () => setCreateFiling({ messageId: id, kind: 'label' }) }, { label: texts.mailFiling.createRuleForMail, icon: 'list-checks', onSelect: () => { void navigate({ to: '/settings/rules/new', search: { source_mail: id } }) } }]} />
-    <IconButton label={texts.controls.archive} icon="archive" size={iconSize} shortcut={split ? shortcutHint('archive', locale) : undefined} disabled={capabilities?.archive === false} tip={capabilities?.archive === false ? hint : undefined} onClick={() => remove('archive')} />
+    {!namedFolder && <IconButton label={texts.controls.archive} icon="archive" size={iconSize} shortcut={split ? shortcutHint('archive', locale) : undefined} disabled={capabilities?.archive === false} tip={capabilities?.archive === false ? hint : undefined} onClick={() => remove('archive')} />}
     <IconButton label={data.is_read ? texts.controls.markUnread : texts.controls.markRead} icon="mail-open" size={iconSize} shortcut={split ? shortcutHint('read', locale) : undefined} disabled={capabilities?.[readKind] === false} tip={capabilities?.[readKind] === false ? hint : undefined} onClick={() => { void run(id, readKind) }} />
-    <IconButton label={texts.controls.trash} icon="trash-2" size={iconSize} tone="danger" shortcut={split ? shortcutHint('trash', locale) : undefined} disabled={capabilities?.trash === false} tip={capabilities?.trash === false ? hint : undefined} onClick={() => remove('trash')} />
-    <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: proposeTask }, { label: texts.mail[flagKind], icon: 'flag', disabled: capabilities?.[flagKind] !== true, hint: capabilities?.[flagKind] === false ? hint : undefined, onSelect: () => { void run(id, flagKind) } }, { label: texts.mail.forward, icon: 'forward', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper', disabled: outsideChat || !data.can_unsubscribe, hint: outsideChat ? outsideReason : data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }, { label: texts.mail.spam, icon: 'ban', disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }, { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
+    {!namedFolder && <IconButton label={texts.controls.trash} icon="trash-2" size={iconSize} tone="danger" shortcut={split ? shortcutHint('trash', locale) : undefined} disabled={capabilities?.trash === false} tip={capabilities?.trash === false ? hint : undefined} onClick={() => remove('trash')} />}
+    <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: proposeTask }, { label: texts.mail[flagKind], icon: 'flag', disabled: capabilities?.[flagKind] !== true, hint: capabilities?.[flagKind] === false ? hint : undefined, onSelect: () => { void run(id, flagKind) } }, { label: texts.mail.forward, icon: 'forward', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper', disabled: outsideChat || !data.can_unsubscribe, hint: outsideChat ? outsideReason : data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }, ...(!namedFolder ? [{ label: texts.mail.spam, icon: 'ban' as const, disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }] : []), { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
   </>
   const chatButtons = data && !data.local_reference_only && <>
     <Tooltip content={outsideChat ? outsideReason : texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>

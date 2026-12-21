@@ -18,6 +18,7 @@ class AttachmentOut(BaseModel):
 class MessageListItemOut(BaseModel):
     id: str
     account_id: str
+    folder: str = Field(description="The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).")
     color_index: int
     subject: str
     sender_name: str

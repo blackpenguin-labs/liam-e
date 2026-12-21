@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from db.models.mail_message import MailMessage
+from db.accessors import agent_access
+from db.models.mail_message import MAX_FOLDER_KEY, MailMessage
 
 from api.routers.api.v1.mail import messages
 
@@ -55,7 +56,39 @@ def test_messages_list_accepts_named_provider_folder(client, access):
     access.page.assert_awaited_once_with(folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
-@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX ", "PROVIDER:" + "x" * 300])
+def test_messages_list_accepts_long_named_folder_key(client, access):
+    # IMAP wire names grow beyond 255 characters; the filter shares one limit with discovery.
+    folder = "PROVIDER:" + "x" * 300
+    assert len(folder) <= MAX_FOLDER_KEY
+    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["folder"] == folder
+
+
+@pytest.mark.parametrize("account_ids", [[], ["a1", "a2"]])
+def test_messages_list_named_folder_needs_exactly_one_account(client, access, account_ids):
+    params = [("folder", "PROVIDER:child"), *(("account_id", account) for account in account_ids)]
+    response = client.get("/api/v1/mail/messages", params=params)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_account_required"
+    access.page.assert_not_awaited()
+
+
+def test_messages_list_named_folder_stays_browser_only(client, access, monkeypatch):
+    # An agent caller (workspace key, outside access on) keeps the built-in folders but is
+    # refused the named folder keys, which hold private per-account names.
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    headers = {"x-api-key": "workspace-key-test-only"}
+    response = client.get("/api/v1/mail/messages", params={"folder": "INBOX"}, headers=headers)
+    assert response.status_code == 200
+    response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")], headers=headers)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "agent_operation_refused"}
+    assert response.headers["cache-control"] == "no-store"
+    access.page.assert_awaited_once()
+
+
+@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX ", "PROVIDER:" + "x" * (MAX_FOLDER_KEY - len("PROVIDER:") + 1)])
 def test_messages_list_rejects_unknown_folder(client, access, folder):
     response = client.get("/api/v1/mail/messages", params={"folder": folder})
     assert response.status_code == 422

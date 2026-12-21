@@ -493,7 +493,9 @@ Quoted German labels in this section are UI text.
   folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
   choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
   to the inbox. An account without folder support adds no group, and while no account has a named
-  folder the menu does not appear. On `mobile` the header
+  folder the menu does not appear. In a named provider folder the list and the reader offer no
+  archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
+  stay. On `mobile` the header
   carries the title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
   Search opens a field „In allen Konten suchen …“. The list groups by day: „Heute“, „Gestern“,

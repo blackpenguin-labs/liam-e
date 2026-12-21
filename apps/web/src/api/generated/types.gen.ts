@@ -2946,6 +2946,12 @@ export type MessageDetailOut = {
      */
     deadline: string | null;
     /**
+     * Folder
+     *
+     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+     */
+    folder: string;
+    /**
      * Has Attachments
      */
     has_attachments: boolean;
@@ -3093,6 +3099,12 @@ export type MessageListItemOut = {
      * Deadline
      */
     deadline: string | null;
+    /**
+     * Folder
+     *
+     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+     */
+    folder: string;
     /**
      * Has Attachments
      */

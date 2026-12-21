@@ -801,7 +801,9 @@ export const mailFolderUpdate = <ThrowOnError extends boolean = false>(options: 
  *
  * ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
  * folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
- * ``account_id`` because folder keys are only unique per account.
+ * exactly one ``account_id`` because folder keys are only unique per account. Named folder
+ * keys are private per-account names, so that filter stays browser-only: agent callers keep
+ * the built-in folders.
  */
 export const mailMessagesList = <ThrowOnError extends boolean = false>(options?: Options<MailMessagesListData, ThrowOnError>): RequestResult<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError> => (options?.client ?? client).get<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError>({ url: '/api/v1/mail/messages', ...options });
 

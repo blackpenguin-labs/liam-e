@@ -59,7 +59,16 @@ The browser reads the same live list per account through `mail_account_provider_
 (browser-only, named folders only) and filters the message list by the folder key
 (`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
 a named folder stays reachable without the chat. An account without folder support answers
-409 `provider_action_unsupported` and shows no folder list.
+409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
+per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
+`folder_account_required`), and the named-folder filter stays browser-only: agent callers of
+`mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
+the built-in folders keep working for them. One shared limit, `MAX_FOLDER_KEY` next to
+`PROVIDER_FOLDER` in the mail message model, bounds folder discovery, confirmed moves and the
+list filter together, so an IMAP wire name longer than 255 characters stays storable and
+filterable. The web compares account and folder key together for the folder menu's checked
+state and the list heading, and offers no archive, trash or spam for mail in a named folder
+(the backend refuses them there); read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation
