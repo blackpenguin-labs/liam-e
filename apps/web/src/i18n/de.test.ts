@@ -61,7 +61,7 @@ const settingsExceptions = new Set<string>([])
 // The namespaces settings pages take their text from. A new settings namespace belongs in this list.
 const settingsNamespaces = [
   'settingsNav', 'settingsUi', 'language', 'chatModel', 'voiceModel', 'voiceSelection', 'speechPace', 'audioSettings',
-  'agentAccess', 'mcpAccounts', 'chatAccounts', 'calendarSettings', 'calendar', 'googleCalendarAccount', 'googleTasks',
+  'agentAccess', 'mcpAccounts', 'chatAccounts', 'calendarSettings', 'calendar', 'googleCalendarAccount', 'googleTasks', 'chatTasks',
   'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls',
 ] as const
 // Settings pages take only some keys from these shared namespaces.

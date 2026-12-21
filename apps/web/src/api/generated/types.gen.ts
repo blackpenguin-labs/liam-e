@@ -1102,6 +1102,50 @@ export type ChatStreamRequest = {
 };
 
 /**
+ * ChatTaskSettingsOut
+ */
+export type ChatTaskSettingsOut = {
+    /**
+     * Google Tasks Enabled
+     */
+    google_tasks_enabled: boolean;
+    /**
+     * Task Source
+     */
+    task_source: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id: string | null;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * ChatTaskSettingsUpdate
+ */
+export type ChatTaskSettingsUpdate = {
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Google Tasks Enabled
+     */
+    google_tasks_enabled: boolean;
+    /**
+     * Task Source
+     */
+    task_source: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+};
+
+/**
  * ChatTurnRequest
  */
 export type ChatTurnRequest = {
@@ -9694,6 +9738,47 @@ export type ChatModelSettingsUpdateResponses = {
 };
 
 export type ChatModelSettingsUpdateResponse = ChatModelSettingsUpdateResponses[keyof ChatModelSettingsUpdateResponses];
+
+export type ChatTaskSettingsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/chat/tasks';
+};
+
+export type ChatTaskSettingsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatTaskSettingsOut;
+};
+
+export type ChatTaskSettingsGetResponse = ChatTaskSettingsGetResponses[keyof ChatTaskSettingsGetResponses];
+
+export type ChatTaskSettingsUpdateData = {
+    body: ChatTaskSettingsUpdate;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/chat/tasks';
+};
+
+export type ChatTaskSettingsUpdateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTaskSettingsUpdateError = ChatTaskSettingsUpdateErrors[keyof ChatTaskSettingsUpdateErrors];
+
+export type ChatTaskSettingsUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatTaskSettingsOut;
+};
+
+export type ChatTaskSettingsUpdateResponse = ChatTaskSettingsUpdateResponses[keyof ChatTaskSettingsUpdateResponses];
 
 export type McpSettingsGetData = {
     body?: never;
