@@ -865,6 +865,33 @@ async def test_imap_login_error_classification(fake_store, monkeypatch, exceptio
 
 
 @pytest.mark.anyio
+async def test_imap_login_with_non_ascii_password_is_an_expired_login_without_leaking(fake_store, monkeypatch, caplog):
+    password = "test-only-pässwörd"
+
+    class Server:
+        def login(self, user, secret):
+            # imaplib encodes the LOGIN command as ASCII.
+            f"LOGIN {user} {secret}".encode("ascii")
+        def logout(self): pass
+    async def get_account(_): return account()
+    async def credentials(_): return {"imap_host": "example.org"}
+    async def imap_password(_): return password
+    async def check(_): pass
+    monkeypatch.setattr(sync.account_access, "get_account", get_account)
+    monkeypatch.setattr(sync_imap.service, "load_credentials", credentials)
+    monkeypatch.setattr(sync_imap.service, "imap_password", imap_password)
+    monkeypatch.setattr(sync_imap.transport, "check_mail_host", check)
+    monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: Server())
+    with caplog.at_level("DEBUG"):
+        result = await sync.sync_account("a")
+    assert result.status == "error"
+    assert result.error_code == "auth_expired"
+    assert fake_store.states["a"].last_error == "auth_expired"
+    for fragment in (password, "test-only", "pässwörd", "ä", "ö", "\\xe4", "\\xf6"):
+        assert fragment not in caplog.text
+
+
+@pytest.mark.anyio
 async def test_connector_skips_messages_without_inbox_label(monkeypatch):
     async def known(*_): return {}
     async def call(provider, tool, args):

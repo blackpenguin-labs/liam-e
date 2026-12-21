@@ -1,5 +1,8 @@
 """Connect and reuse checks with isolated accessors and transports."""
 
+import logging
+import re
+import traceback
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -7,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.mail import connectors, crypto, secrets, sync, transport
+from api.mail import connectors, crypto, secrets, service, sync, transport
 from api.routers.api.v1.mail import accounts
 from utils.mistral import MistralNotConfiguredError
 
@@ -192,3 +195,51 @@ def test_options_list_the_regional_yahoo_presets(setup, monkeypatch):
     assert presets["yahoo.de"] == {
         "domain": "yahoo.de", "imap_host": "imap.mail.yahoo.com", "smtp_host": "smtp.mail.yahoo.com",
     }
+
+
+def _password_fragments(password: str) -> set[str]:
+    """The password and every part of it that a leaking answer or log record could contain."""
+    fragments = {password}
+    for run in re.split(r"[^\x00-\x7f]+", password):
+        if len(run) >= 4:
+            fragments.add(run)
+    for char in password:
+        if not char.isascii():
+            fragments.add(char)
+            fragments.add(char.encode("unicode_escape").decode("ascii"))
+    return fragments
+
+
+def _rendered_log(record: logging.LogRecord) -> str:
+    text = record.getMessage()
+    if record.exc_info:
+        text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+    return text
+
+
+def test_connect_with_non_ascii_password_answers_login_failed_without_leaking(setup, fake_store, caplog, monkeypatch):
+    client, _, _ = setup
+    password = "test-only-pässwörd-xqzv"
+    # The real login check: imaplib encodes the LOGIN command as ASCII, so a non-ASCII
+    # password fails inside the client with a UnicodeEncodeError that quotes the character.
+    monkeypatch.setattr(accounts, "check_imap_login", service.check_imap_login)
+
+    class AsciiOnlyConnection:
+        def login(self, user, secret):
+            f"LOGIN {user} {secret}".encode("ascii")
+
+        def logout(self):
+            return "BYE", [b"LOGOUT"]
+
+    monkeypatch.setattr(transport, "open_imap", lambda *_: AsciiOnlyConnection())
+
+    with caplog.at_level("DEBUG"):
+        response = client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": password})
+
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "login_failed"
+    assert not fake_store.accounts
+    for fragment in _password_fragments(password):
+        assert fragment not in response.text
+        for record in caplog.records:
+            assert fragment not in _rendered_log(record)

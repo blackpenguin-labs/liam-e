@@ -49,6 +49,7 @@ async def test_connector_refusals(status, code, text):
     (secrets.SecretNameNotAllowedError("bad"), "secret_not_allowed", "Der Name muss auf „-app-password“ enden, etwa „yahoo-app-password“, und darf nur Kleinbuchstaben, Ziffern und Bindestriche enthalten. Leg das Secret in Mistral Studio unter so einem Namen an."),
     (secrets.WorkspaceSecretNotFoundError("missing"), "secret_not_found", "Das Secret wurde nicht gefunden oder ist nicht lesbar. Prüfe den Namen und die Freigabe in Mistral Studio."),
     (OSError("bad login"), "login_failed", "Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort."),
+    (UnicodeEncodeError("ascii", "päss", 1, 2, "ordinal not in range(128)"), "login_failed", "Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort."),
 ])
 async def test_imap_refusals(monkeypatch, failure, code, text):
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())

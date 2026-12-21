@@ -114,6 +114,35 @@ async def test_send_reply_sets_threading_headers(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_smtp_login_with_non_ascii_password_raises_a_sanitized_credential_error(monkeypatch, caplog):
+    password = "test-only-pässwörd"
+    server = Mock()
+
+    def login(user, secret):
+        # smtplib encodes commands as ASCII.
+        f"AUTH PLAIN {user} {secret}".encode("ascii")
+
+    server.login.side_effect = login
+    monkeypatch.setattr(transport, "open_smtp", Mock(return_value=server))
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(service.CredentialError) as caught:
+            await send.send_message(
+                MailAccount(provider="imap", email_address="mira@example.org"),
+                to=["info@hv-kurz.example"], subject="Hallo", body="Antwort",
+                credentials={"smtp_host": "smtp.example.org", "password": password},
+            )
+
+    assert str(caught.value) == "SMTP login rejected"
+    assert caught.value.__cause__ is None
+    server.quit.assert_called_once()
+    for fragment in (password, "test-only", "pässwörd", "ä", "ö", "\\xe4", "\\xf6"):
+        assert fragment not in str(caught.value)
+        assert fragment not in caplog.text
+
+
+@pytest.mark.anyio
 async def test_connector_reply_passes_reply_to_message_id(monkeypatch):
     call = AsyncMock(return_value="sent")
     monkeypatch.setattr(connectors, "call_write_tool", call)
