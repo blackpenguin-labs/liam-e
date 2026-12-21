@@ -1,13 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { createRootRouteWithContext } from "@tanstack/react-router";
 import type { ReactNode } from "react";
-import serviceWorkerUrl from "../pwa/service-worker.ts?worker&url";
 
 import { DEFAULT_APP_NAME } from "../app-name";
-import { contributedRootScreens } from "../root-screens-source";
+import { plainRootScreens, type RootScreens } from "../root-screens";
 import { RootDocument } from "../shell/RootDocument";
-
-import appCss from "../index.css?url";
 
 export interface RouterContext {
   queryClient: QueryClient;
@@ -15,23 +12,42 @@ export interface RouterContext {
   landingPath: () => string | undefined;
   /** The app's display name; see `app-name.ts`. Absent only in a test's hand-built router. */
   appName?: string;
+  /**
+   * The contributed root screens; see `root-screens-source.ts`. `router.tsx` provides them; absent
+   * only in a test's hand-built router, which falls back to the plain English screens.
+   */
+  rootScreens?: RootScreens;
 }
 
 /**
- * The root route's document shell. The document itself lives in `shell/RootDocument.tsx` because
- * this module imports Vite-only modules (`?worker&url`, `?url`, `import.meta.glob`), which bun's
- * test runner cannot load; tests render the document from its own module.
+ * The root route's document shell. The document itself lives in `shell/RootDocument.tsx`.
+ *
+ * This module deliberately loads without Vite (bun's test runner imports it to render the shell):
+ * the Vite-only URLs — the service worker's (`?worker&url`) and the stylesheet's (`?url`) — are
+ * imported lazily where they are used, never at module load, and the contributed root screens
+ * arrive through the router context instead of `root-screens-source.ts` (`import.meta.glob`).
  */
 const shellComponent = ({ children }: { children: ReactNode }) => (
-  <RootDocument serviceWorkerUrl={serviceWorkerUrl}>{children}</RootDocument>
+  <RootDocument>{children}</RootDocument>
 );
 
 export const Route = createRootRouteWithContext<RouterContext>()({
   // The initial language can vary between requests to the same URL.
   headers: () => ({ Vary: "Accept-Language, Cookie", "Cache-Control": "private, no-cache" }),
-  beforeLoad: () => ({ locale: contributedRootScreens.resolveLocale() }),
-  head: ({ match }) => {
+  beforeLoad: ({ context }) => ({
+    locale: (context.rootScreens ?? plainRootScreens).resolveLocale(),
+  }),
+  head: async ({ match }) => {
     const appName = match.context.appName ?? DEFAULT_APP_NAME;
+    // The bundled stylesheet's URL, imported lazily so this module also loads where Vite's `?url`
+    // imports do not exist (bun's test runner); `head` only runs inside the router, never at import
+    // time. Without the URL the page keeps its default look rather than losing the whole head.
+    let appCss: string | undefined;
+    try {
+      appCss = (await import("../index.css?url")).default;
+    } catch {
+      appCss = undefined;
+    }
     return {
       meta: [
         { charSet: "utf-8" },
@@ -43,7 +59,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
         { title: appName },
       ],
       links: [
-        { rel: "stylesheet", href: appCss },
+        ...(appCss === undefined ? [] : [{ rel: "stylesheet", href: appCss }]),
         { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
         { rel: "manifest", href: "/manifest.webmanifest", crossOrigin: "use-credentials" },
         { rel: "apple-touch-icon", sizes: "180x180", href: "/app-180.png" },

@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test'
-import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
+import { QueryClient } from '@tanstack/react-query'
+import { createMemoryHistory, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { render, waitFor } from '@testing-library/react'
-import { readFileSync } from 'node:fs'
-import { RootDocument } from '../shell/RootDocument'
+import { Route } from '../routes/__root'
 import { initAudioSession, setAudioSessionType, type AudioSessionType } from './session'
 
 // Bun runs every test file in one process, so the fake must not leak into the next file. The whole
@@ -15,6 +15,19 @@ function install(type: AudioSessionType): { type: AudioSessionType } {
   return session
 }
 
+// The production Route is a module singleton and bun runs every test file in one process, so the
+// test page is attached to it once for the whole file, not per test.
+let pageAttached = false
+const productionRouteTree = (): typeof Route => {
+  if (!pageAttached) {
+    pageAttached = true
+    Route.addChildren([
+      createRoute({ getParentRoute: () => Route, path: '/', component: () => <p>app</p> }),
+    ])
+  }
+  return Route
+}
+
 test('app start sets the audio session to ambient, so a Home Screen web app does not interrupt other audio', () => {
   const session = install('playback')
   initAudioSession()
@@ -23,18 +36,19 @@ test('app start sets the audio session to ambient, so a Home Screen web app does
 
 test('the root route sets ambient at app start, before any audio code runs', async () => {
   const session = install('playback')
-  // routes/__root.tsx itself cannot be imported here: it pulls in Vite-only modules (?worker&url,
-  // ?url, import.meta.glob) that bun's test runner cannot load. It renders src/shell/RootDocument.tsx
-  // as its shellComponent, and the router renders a root route's shellComponent around the matched
-  // content, so render the document exactly that way. Removing the initAudioSession() call from the
-  // document fails this test; so does unwiring it in routes/__root.tsx (guarded below).
-  const root = createRootRoute({ shellComponent: RootDocument })
-  const index = createRoute({ getParentRoute: () => root, path: '/', component: () => <p>app</p> })
-  const router = createRouter({ routeTree: root.addChildren([index]), history: createMemoryHistory() })
+  // The production route itself, not a synthetic one: the document shell the router renders around
+  // the matched page is `Route.options.shellComponent` from routes/__root.tsx, so removing it there
+  // (or the initAudioSession() call in the document it renders) fails this test. The router's
+  // RouteOptions type does not declare shellComponent (it is a root-route extension), hence the cast.
+  const shell = (Route.options as typeof Route.options & { shellComponent?: unknown }).shellComponent
+  expect(shell).toBeDefined()
+  const router = createRouter({
+    routeTree: productionRouteTree(),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+    context: { queryClient: new QueryClient(), landingPath: () => undefined },
+  })
   render(<RouterProvider router={router} />)
   await waitFor(() => expect(session.type).toBe('ambient'))
-  const source = readFileSync(new URL('../routes/__root.tsx', import.meta.url), 'utf8')
-  expect(source).toMatch(/shellComponent[^]*?<RootDocument/u)
 })
 
 test('each audio action sets its type on the session', () => {

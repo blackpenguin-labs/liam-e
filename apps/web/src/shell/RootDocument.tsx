@@ -13,12 +13,12 @@ import { themeScript, useThemeSync } from './theme'
  * document already says which language it is in. `suppressHydrationWarning` covers attributes a
  * script sets on `<html>` before React hydrates, such as the theme class.
  *
- * This lives in `shell/` rather than in `routes/__root.tsx` because the root route imports
- * Vite-only modules (`?worker&url`, `?url`, `import.meta.glob`), which bun's test runner cannot
- * load; the document and its startup effects are exercised by tests here. `routes/__root.tsx`
- * renders this component as its `shellComponent` and passes the service worker URL in.
+ * This lives in `shell/` rather than in `routes/__root.tsx` so the document and its startup
+ * effects are exercised by tests directly; `routes/__root.tsx` renders this component as its
+ * `shellComponent`. Like that route, this module loads without Vite (bun's test runner): the service
+ * worker's bundled URL (`?worker&url`) is imported lazily inside the production-only effect below.
  */
-export function RootDocument({ children, serviceWorkerUrl }: { children: ReactNode; serviceWorkerUrl?: string }) {
+export function RootDocument({ children }: { children: ReactNode }) {
   const { lang, dir } = useRootTexts()
   useThemeSync()
   useEffect(() => {
@@ -27,9 +27,25 @@ export function RootDocument({ children, serviceWorkerUrl }: { children: ReactNo
     initAudioSession()
   }, [])
   useEffect(() => {
-    if (!import.meta.env.PROD || !serviceWorkerUrl) return
-    return registerServiceWorker(serviceWorkerUrl)
-  }, [serviceWorkerUrl])
+    if (!import.meta.env.PROD) return
+    let dispose: (() => void) | undefined
+    let cancelled = false
+    const register = async () => {
+      try {
+        // Lazy: Vite's `?worker&url` import does not exist where this module loads without Vite
+        // (bun's test runner), and this effect only runs in the production build anyway.
+        const worker = await import('../pwa/service-worker.ts?worker&url')
+        if (!cancelled) dispose = registerServiceWorker(worker.default)
+      } catch {
+        // The URL chunk failed to load; the online app keeps working without the offline worker.
+      }
+    }
+    void register()
+    return () => {
+      cancelled = true
+      dispose?.()
+    }
+  }, [])
 
   return (
     <html lang={lang} dir={dir} suppressHydrationWarning>

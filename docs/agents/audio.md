@@ -226,4 +226,9 @@ code runs. Dictation (`chat/AudioRecorder.tsx`) and voice mode (`chat/LiveVoice.
 in the settings (`settings/LanguageSettings.tsx`) set `playback` before `play()`. Every stop, end,
 error, abort and `visibilitychange` cleanup path sets `ambient` again, so other apps' audio can
 play once the action is over. The behavior on a real iPhone is not covered by CI; the unit tests
-use a fake `navigator.audioSession`.
+use a fake `navigator.audioSession`. The startup test (`audio/session.test.tsx`) imports the
+production `Route` from `routes/__root.tsx` and renders its `shellComponent`, so unwiring the shell
+or the `initAudioSession()` call fails it. That is why `routes/__root.tsx` and `shell/RootDocument.tsx`
+load without Vite: the service worker's and the stylesheet's bundled URLs are imported lazily where
+they are used, and the contributed root screens reach the root route through `RouterContext.rootScreens`
+(`router.tsx` fills it from `root-screens-source.ts`, whose `import.meta.glob` is Vite-only).
