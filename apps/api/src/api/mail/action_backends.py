@@ -15,7 +15,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import (
-    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, write_connector_labels,
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUncertainError, ActionUnsupportedError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
 from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_mailboxes
@@ -230,6 +230,20 @@ def folder_backend(account: MailAccount) -> "GraphBackend | ImapBackend":
     return backend
 
 
+class MovePartialError(RuntimeError):
+    """The provider write of an IMAP move started but failed; carries what is known about the copy.
+
+    `rolled_back` tells whether the pre-move state was restored at the provider; otherwise the copy
+    is kept and the pending move record carries its identity for the next sync.
+    """
+
+    def __init__(self, copy_uid: str | None, copy_validity: str | None, rolled_back: bool):
+        super().__init__("Partial IMAP move")
+        self.copy_uid = copy_uid
+        self.copy_validity = copy_validity
+        self.rolled_back = rolled_back
+
+
 class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
@@ -249,11 +263,11 @@ class GraphBackend:
     async def list_folders(self) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account))
 
-    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
-        return await self._change(message, folder=folder, target_id=target_id)
+    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None, evidence: dict | None = None) -> dict:
+        return await self._change(message, folder=folder, target_id=target_id, evidence=evidence)
 
     async def _change(self, message: MailMessage, *, folder: str | None = None, is_read: bool | None = None,
-                      flag_status: str | None = None, target_id: str | None = None) -> dict:
+                      flag_status: str | None = None, target_id: str | None = None, evidence: dict | None = None) -> dict:
         headers = await _headers(self.account)
         uid = message.provider_uid
         updates = {}
@@ -271,8 +285,27 @@ class GraphBackend:
                     destination = folder.removeprefix(PROVIDER_FOLDER)
                 if not destination:
                     raise ActionUnsupportedError()
-                response = await client.post(f"/me/messages/{quote(uid, safe='')}/move", json={"destinationId": destination})
-                response.raise_for_status()
+                if evidence and evidence.get("moved_to") == folder and evidence.get("moved_uid"):
+                    # A recorded earlier attempt already moved it: verify at the provider, do not move again.
+                    try:
+                        response = await client.get(f"/me/messages/{quote(str(evidence['moved_uid']), safe='')}",
+                                                    params={"$select": "id,parentFolderId"})
+                    except httpx.TransportError as error:
+                        # The recorded copy cannot be verified: the state is not proven.
+                        raise ActionUncertainError() from error
+                    if response.status_code == 200 and response.json().get("parentFolderId") == destination:
+                        return {"provider_uid": str(evidence["moved_uid"])}
+                try:
+                    response = await client.post(f"/me/messages/{quote(uid, safe='')}/move", json={"destinationId": destination})
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as error:
+                    if 400 <= error.response.status_code < 500:
+                        raise
+                    # A server error after the write may still have applied it.
+                    raise ActionUncertainError() from error
+                except httpx.TransportError as error:
+                    # The reply was lost; the move may have been applied.
+                    raise ActionUncertainError() from error
                 moved = response.json()
                 if target_id and moved.get("parentFolderId", target_id) != target_id:
                     raise RuntimeError("Unexpected Graph destination")
@@ -349,38 +382,118 @@ def _search(connection, message: MailMessage, uid: str | None = None) -> str:
     return uids[0].decode()
 
 
-def _target_copy(connection, source: str, target: str, message: MailMessage) -> tuple[str, str] | None:
-    """The copy an earlier, failed attempt may have left in the target, if it is unambiguous."""
+def _deleted_uids(connection) -> set[str]:
+    data = _ok(connection.uid("SEARCH", None, "DELETED"))
+    return {uid.decode() for uid in (data[0].split() if data and data[0] else [])}
+
+
+def _select_checked(connection, mailbox: str, message: MailMessage, uid: str, validity: str | None) -> None:
+    """Select a mailbox again and recheck UIDVALIDITY and the Message-ID of the UID about to change."""
+    _ok(connection.select(_quoted(mailbox)))
+    if validity is not None and _uidvalidity(connection) != validity:
+        raise RuntimeError("IMAP UIDVALIDITY changed")
+    if _search(connection, message, uid) != uid:
+        raise RuntimeError("IMAP message changed under its UID")
+
+
+def _target_precheck(connection, target: str, message: MailMessage, evidence: dict | None, folder: str) -> tuple[str, str, str | None]:
+    """Scan the target by Message-ID before copying.
+
+    Returns ("empty" | "reuse" | "remove", target UIDVALIDITY, matched UID). A Message-ID match in the
+    target alone never counts as an earlier copy: only a copy this attempt recorded as evidence may be
+    reused, and only while it is not flagged \\Deleted. Any other match refuses the move.
+    """
     _ok(connection.select(_quoted(target)))
+    validity = _uidvalidity(connection)
+    # "ALL" marks this scan as a target lookup, next to the source search by Message-ID alone.
+    data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
+    matches = [uid.decode() for uid in (data[0].split() if data and data[0] else [])]
+    if not matches:
+        return "empty", validity, None
+    if len(matches) > 1:
+        raise ActionUnsupportedError()
+    only = matches[0]
+    if (evidence and evidence.get("moved_to") == folder and evidence.get("moved_copy_uid") == only
+            and (evidence.get("moved_uidvalidity") or validity) == validity):
+        return ("reuse" if only not in _deleted_uids(connection) else "remove"), validity, only
+    raise ActionUnsupportedError()
+
+
+def _evidence_copy(connection, target: str, message: MailMessage, evidence: dict | None, folder: str) -> tuple[str | None, str | None]:
+    """The copy a recorded earlier attempt left in the target, for when the source is already gone."""
+    _ok(connection.select(_quoted(target)))
+    validity = _uidvalidity(connection)
+    data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
+    matches = [uid.decode() for uid in (data[0].split() if data and data[0] else [])]
+    copy_uid = evidence.get("moved_copy_uid") if evidence and evidence.get("moved_to") == folder else None
+    if not matches:
+        return None, None
+    # A Message-ID match in the target alone never counts as an earlier copy.
+    if copy_uid is None or len(matches) != 1 or matches[0] != copy_uid:
+        raise ActionUnsupportedError()
+    if (evidence.get("moved_uidvalidity") or validity) != validity:
+        raise ActionUnsupportedError()
+    if _search(connection, message, copy_uid) != copy_uid or copy_uid in _deleted_uids(connection):
+        # The recorded copy is gone, renamed or flagged \\Deleted: it is not proven to be this mail.
+        raise ActionUnsupportedError()
+    return copy_uid, validity
+
+
+def _remove_recorded_copy(connection, target: str, message: MailMessage, copy_uid: str, validity: str, capabilities: set[str]) -> None:
+    """Remove a copy proven to be this attempt's (recorded evidence, target UIDVALIDITY and Message-ID)."""
+    _ok(connection.select(_quoted(target)))
+    if _uidvalidity(connection) != validity:
+        raise RuntimeError("IMAP UIDVALIDITY changed")
+    if _search(connection, message, copy_uid) != copy_uid:
+        raise RuntimeError("IMAP message changed under its UID")
+    if "UIDPLUS" in capabilities:
+        _ok(connection.uid("EXPUNGE", copy_uid))
+    elif _deleted_uids(connection) == {copy_uid}:
+        # A mailbox-wide EXPUNGE must not remove another client's deletions.
+        _ok(connection.expunge())
+    else:
+        raise RuntimeError("IMAP deleted set changed")
+
+
+def _rollback_partial_move(connection, source: str, target: str, message: MailMessage, uid: str,
+                           source_validity: str | None, copied_uid: str | None, copy_validity: str | None,
+                           capabilities: set[str]) -> bool:
+    """Best-effort rollback of a partial COPY move; returns whether the pre-move state was restored.
+
+    The target copy is deleted only when it is proven to come from this attempt (its COPYUID, or
+    without UIDPLUS because the target held no match directly before the COPY and holds exactly one
+    afterwards), after rechecking the target's UIDVALIDITY. Before that deletion the source must be
+    proven to still exist — same UIDVALIDITY, UID and Message-ID, with \\Deleted cleared and read
+    back, because UID STORE answers OK for a missing UID. If the source is gone, the copy is kept.
+    """
     try:
-        # "ALL" marks this scan as a target lookup, next to the source search by Message-ID alone.
-        data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
-        uids = data[0].split() if data and data[0] else []
-        if len(uids) > 1:
-            raise ActionUnsupportedError()
-        if not uids:
-            return None
-        return _uidvalidity(connection), uids[0].decode()
-    finally:
-        _ok(connection.select(_quoted(source)))
-
-
-def _undo_partial_move(connection, source: str, target: str, uid: str, copied_uid: str | None,
-                       capabilities: set[str]) -> None:
-    """Best-effort rollback of a partial COPY move, so a retry starts from the pre-move state."""
-    with suppress(Exception):
-        _ok(connection.select(_quoted(source)))
+        _select_checked(connection, source, message, uid, source_validity)
+    except Exception:
+        return False  # the source is gone or changed: keep the copy
+    try:
         _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
+        if uid in _deleted_uids(connection):
+            return False  # \\Deleted not proven cleared
+    except Exception:
+        return False
     if copied_uid is None:
-        return
-    with suppress(Exception):
+        return True
+    try:
         _ok(connection.select(_quoted(target)))
+        if copy_validity is not None and _uidvalidity(connection) != copy_validity:
+            return False  # the target generation changed; do not delete by UID
+        if _search(connection, message, copied_uid) != copied_uid:
+            return False
         _ok(connection.uid("STORE", copied_uid, "+FLAGS", "(\\Deleted)"))
         if "UIDPLUS" in capabilities:
             _ok(connection.uid("EXPUNGE", copied_uid))
-        elif _ok(connection.uid("SEARCH", None, "DELETED")) == [copied_uid.encode()]:
-            # A mailbox-wide EXPUNGE in the target must not remove another client's deletions.
+        elif _deleted_uids(connection) == {copied_uid}:
             _ok(connection.expunge())
+        else:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def imap_locatable(message: MailMessage) -> bool:
@@ -481,11 +594,11 @@ class ImapBackend:
                                special="INBOX" if name.upper() == "INBOX" else special.get(name))
                 for _, name in imap_mailboxes(listing)]
 
-    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
+    async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None, evidence: dict | None = None) -> dict:
         # Pin the LIST name even if the server reassigns a special-use flag.
         if target_id is not None and folder != "INBOX":
             folder = PROVIDER_FOLDER + target_id
-        return await self._run(message, folder, None, named=True)
+        return await self._run(message, folder, None, named=True, evidence=evidence)
 
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         folder = {"archive": "ARCHIVE", "trash": "TRASH", "spam": "SPAM", "restore": "INBOX"}.get(kind, message.folder)
@@ -497,16 +610,16 @@ class ImapBackend:
         return await self._run(message, previous["folder"], previous["is_read"])
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,
-                   *, named: bool = False) -> dict:
+                   *, named: bool = False, evidence: dict | None = None) -> dict:
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         expected = message.imap_uidvalidity
         if message.folder == "INBOX" and (folder == "TRASH" or named or is_flagged is not None) and expected is None:
             expected = await message_access.legacy_imap_uidvalidity(message)
-        return await asyncio.to_thread(self._change, *await self._credentials(), message, folder, is_read, expected, is_flagged, named=named)
+        return await asyncio.to_thread(self._change, *await self._credentials(), message, folder, is_read, expected, is_flagged, named=named, evidence=evidence)
 
     def _change(self, host: str, port: int, password: str, message: MailMessage, folder: str, is_read: bool | None,
-                expected: str | None, is_flagged: bool | None = None, named: bool = False) -> dict:
+                expected: str | None, is_flagged: bool | None = None, named: bool = False, evidence: dict | None = None) -> dict:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" or folder != "INBOX" else []
             source = _folder(message.folder, listing)
@@ -521,6 +634,11 @@ class ImapBackend:
             if moving and not message.rfc_message_id:
                 # Undo must be able to locate the message after its folder UID changes.
                 raise ActionUnsupportedError()
+            source_validity = expected
+            if source_validity is None and message.folder != "INBOX" and ":" in message.provider_uid:
+                prefix = message.provider_uid.split(":", 1)[0]
+                if prefix.isdigit():
+                    source_validity = prefix
             if named and "MOVE" in capabilities and "UIDPLUS" not in capabilities:
                 # Without COPYUID the destination lookup must be unambiguous after the atomic move.
                 _ok(connection.select(_quoted(target)))
@@ -558,49 +676,94 @@ class ImapBackend:
                 _confirm_flagged(connection, uid, is_flagged)
             stored_uid = message.provider_uid
             if moving:
-                # A failed earlier attempt may have left its copy in the target; reuse it instead of copying again.
-                leftover = _target_copy(connection, source, target, message) if source_gone or "MOVE" not in capabilities else None
+                can_move = "MOVE" in capabilities
                 copied_uid = None
                 validity = None
                 if not source_gone:
-                    if plain_expunge and _ok(connection.uid("SEARCH", None, "DELETED")) != [b""]:
-                        # A mailbox-wide EXPUNGE would also remove another client's deletions.
-                        raise ActionUnsupportedError()
-                    if leftover is None:
-                        _ok(connection.uid("MOVE" if "MOVE" in capabilities else "COPY", uid, _quoted(target)))
+                    if not can_move:
+                        # Any Message-ID match in the target refuses the move unless it is the
+                        # recorded copy of this attempt; a match alone never proves an earlier copy.
+                        status, target_validity, recorded = _target_precheck(connection, target, message, evidence, folder)
+                        _select_checked(connection, source, message, uid, source_validity)
+                        if plain_expunge and _deleted_uids(connection):
+                            # A mailbox-wide EXPUNGE would also remove another client's deletions.
+                            raise ActionUnsupportedError()
+                        if status == "remove":
+                            # The recorded copy is flagged \\Deleted and cannot be reused: remove the
+                            # proven copy, then copy again, so exactly one copy remains.
+                            _remove_recorded_copy(connection, target, message, recorded, target_validity, capabilities)
+                            _select_checked(connection, source, message, uid, source_validity)
+                            status = "empty"
+                        if status == "reuse":
+                            validity, copied_uid = target_validity, recorded
+                        else:
+                            try:
+                                _ok(connection.uid("COPY", uid, _quoted(target)))
+                            except (imaplib.IMAP4.abort, OSError, TimeoutError) as error:
+                                # The reply was lost; the COPY may have been applied.
+                                raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity) from error
+                            _, copy_data = connection.response("COPYUID")
+                            if copy_data and isinstance(copy_data[0], bytes):
+                                match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
+                                if match and match[2].decode() == uid:
+                                    validity, copied_uid = match[1].decode(), match[3].decode()
+                            if copied_uid is None:
+                                # Without UIDPLUS there is no COPYUID: the target held no match
+                                # directly before the COPY and must hold exactly one afterwards.
+                                _ok(connection.select(_quoted(target)))
+                                if _uidvalidity(connection) != target_validity:
+                                    raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity)
+                                data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
+                                found = [found_uid.decode() for found_uid in (data[0].split() if data and data[0] else [])]
+                                if len(found) != 1:
+                                    raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity)
+                                validity, copied_uid = target_validity, found[0]
+                    else:
+                        if named and "UIDPLUS" not in capabilities:
+                            _ok(connection.select(_quoted(target)))
+                            if _ok(connection.uid("SEARCH", None, "HEADER", "Message-ID", _quoted(message.rfc_message_id))) != [b""]:
+                                raise ActionUnsupportedError()
+                        _select_checked(connection, source, message, uid, source_validity)
+                        try:
+                            _ok(connection.uid("MOVE", uid, _quoted(target)))
+                        except (imaplib.IMAP4.abort, OSError, TimeoutError) as error:
+                            # The reply was lost; the MOVE may have been applied.
+                            raise ActionUncertainError() from error
                         _, copy_data = connection.response("COPYUID")
                         if copy_data and isinstance(copy_data[0], bytes):
                             match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
                             if match and match[2].decode() == uid:
                                 validity, copied_uid = match[1].decode(), match[3].decode()
-                if leftover is not None and copied_uid is None:
-                    validity, copied_uid = leftover
-                if source_gone and leftover is None:
-                    raise _MessageGone("IMAP message not uniquely found")
+                else:
+                    # The source is gone: index the target copy only through recorded evidence of it.
+                    copied_uid, validity = _evidence_copy(connection, target, message, evidence, folder)
+                    if copied_uid is None:
+                        raise _MessageGone("IMAP message not uniquely found")
                 if folder == "TRASH" or named:
                     if copied_uid is None:
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
                         validity = _uidvalidity(connection)
-                        if not source_gone and "MOVE" not in capabilities:
-                            _ok(connection.select(_quoted(source)))
-                            if _message_uid(connection, message, expected=expected) != uid:
-                                raise RuntimeError("Indexed IMAP UID changed")
-                            if message.folder == "INBOX":
-                                _search(connection, message, uid)
+                        if not source_gone and not can_move:
+                            _select_checked(connection, source, message, uid, source_validity)
                     stored_uid = f"{validity}:{copied_uid}"
-                if not source_gone and "MOVE" not in capabilities:
+                if not source_gone and not can_move:
                     try:
+                        _select_checked(connection, source, message, uid, source_validity)
                         _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
                         if plain_expunge:
-                            if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
+                            if _deleted_uids(connection) != {uid}:
                                 raise RuntimeError("IMAP deleted set changed")
                             _ok(connection.expunge())
                         else:
                             _ok(connection.uid("EXPUNGE", uid))
+                    except (imaplib.IMAP4.abort, OSError, TimeoutError) as error:
+                        # The reply was lost after the COPY: change nothing more at the provider.
+                        raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity) from error
                     except Exception:
-                        _undo_partial_move(connection, source, target, uid, copied_uid, capabilities)
-                        raise
+                        rolled_back = _rollback_partial_move(connection, source, target, message, uid, source_validity,
+                                                             copied_uid, validity, capabilities)
+                        raise MovePartialError(copied_uid, validity, rolled_back) from None
                 if folder == "INBOX":
                     if copied_uid is not None:
                         stored_uid = copied_uid
@@ -609,4 +772,7 @@ class ImapBackend:
                         stored_uid = _search(connection, message)
                         validity = _uidvalidity(connection)
                     updates["imap_uidvalidity"] = validity
+                if copied_uid is not None:
+                    updates["move_copy_uid"] = copied_uid
+                    updates["move_copy_uidvalidity"] = validity
             return {"provider_uid": stored_uid, **updates}

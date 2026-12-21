@@ -88,7 +88,8 @@ class FakeStore:
         async def no_filings(message_ids):
             return {}
         monkeypatch.setattr(mail_filing, "for_messages", no_filings)
-        for name in ("record", "get_many", "mark_undone", "release", "latest_open", "delete_for_account"):
+        for name in ("record", "get_many", "mark_undone", "release", "latest_open", "delete_for_account",
+                     "record_pending_move", "pending_move_for_message", "record_move_evidence", "settle_move"):
             monkeypatch.setattr(mail_action, name, getattr(self, "action_" + name))
         monkeypatch.setattr(mail_message, "get_message", self.get_message)
         monkeypatch.setattr(mail_message, "known_uids", self.known_uids)
@@ -170,22 +171,30 @@ class FakeStore:
     async def pending_move_origins(self, session, account_id, uids, *, imap_validity=None):
         found = {}
         for action in list(self.actions.values()):
-            if action.account_id != account_id or action.kind != "move" or not action.inbox_source_uid:
+            if action.account_id != account_id or action.kind != "move" or not action.pending_move or not action.move_source_uid:
                 continue
-            if action.inbox_source_uid not in set(uids):
+            if action.move_source_uid not in set(uids):
                 continue
             row = self.messages.get(action.message_id)
-            if row is None or row.account_id != account_id or row.folder != "INBOX" or row.provider_uid != action.inbox_source_uid:
+            if row is None or row.account_id != account_id:
+                continue
+            previous = json.loads(action.previous_json)
+            if row.folder != previous.get("folder") or row.provider_uid != action.move_source_uid:
                 continue
             if imap_validity is not None and action.imap_source_uidvalidity not in (None, imap_validity):
                 continue
-            found[action.inbox_source_uid] = (row.id, json.loads(action.previous_json))
+            found[action.move_source_uid] = (action.id, row.id, previous)
         return found
 
-    async def apply_pending_move(self, session, local_id, previous):
-        row = self.messages.get(local_id)
+    async def apply_pending_move(self, session, action_id, local_id, previous, *, source_uid):
+        action = self.actions.get(action_id)
+        if action is not None:
+            action.pending_move = False
         folder, uid = previous.get("moved_to"), previous.get("moved_uid")
-        if row is None or not folder or not uid or row.folder != "INBOX":
+        if not folder or not uid:
+            return False
+        row = self.messages.get(local_id)
+        if row is None or row.folder != previous.get("folder") or row.provider_uid != source_uid:
             return False
         if any(other.id != row.id and (other.account_id, other.folder, other.provider_uid) == (row.account_id, folder, uid)
                for other in self.messages.values()):
@@ -202,10 +211,15 @@ class FakeStore:
     async def commit_trash_move(self, message, updates, *, action=None, undo_id=None):
         updates = updates.copy()
         validity = updates.pop("imap_source_uidvalidity", None)
-        if message.folder == "INBOX" and updates["folder"] != "INBOX" and self.accounts[message.account_id].provider in ("imap", "microsoft"):
-            record = action or self.actions[undo_id]
-            record.inbox_source_uid = message.provider_uid
-            record.imap_source_uidvalidity = validity
+        updates.pop("move_copy_uid", None)
+        updates.pop("move_copy_uidvalidity", None)
+        record = action or (self.actions.get(undo_id) if undo_id else None)
+        if record is not None:
+            if message.folder == "INBOX" and updates["folder"] != "INBOX" and self.accounts[message.account_id].provider in ("imap", "microsoft"):
+                record.inbox_source_uid = message.provider_uid
+                record.imap_source_uidvalidity = validity
+            # The index commit settles a pending move.
+            record.pending_move = False
         await self.set_message_state(message.id, **updates)
         if "imap_uidvalidity" in updates:
             self.messages[message.id].imap_uidvalidity = updates["imap_uidvalidity"]
@@ -232,7 +246,7 @@ class FakeStore:
             if any(other.id != row.id and (other.account_id, other.folder, other.provider_uid) == (row.account_id, folder, uid) for other in self.messages.values()):
                 raise IntegrityError("unique", {}, Exception())
             for key, value in kwargs.items():
-                if value is not None:
+                if value is not None and key != "session":
                     setattr(row, key, value)
             return row.model_copy()
         return None
@@ -267,6 +281,49 @@ class FakeStore:
         row = MailAction(**kwargs)
         self.actions[row.id] = row
         return row
+
+    async def action_record_pending_move(self, *, message_id, account_id, previous_json, move_source_uid,
+                                         inbox_source_uid=None, imap_source_uidvalidity=None, reuse_id=None):
+        if reuse_id is not None:
+            row = self.actions.get(reuse_id)
+            if row is not None and row.pending_move and row.message_id == message_id:
+                previous = json.loads(row.previous_json)
+                fresh = json.loads(previous_json)
+                if previous.get("moved_to") == fresh.get("moved_to"):
+                    for key in ("moved_uid", "moved_copy_uid", "moved_uidvalidity"):
+                        if previous.get(key) is not None:
+                            fresh[key] = previous[key]
+                row.previous_json = json.dumps(fresh)
+                row.move_source_uid = move_source_uid
+                if inbox_source_uid is not None:
+                    row.inbox_source_uid = inbox_source_uid
+                if imap_source_uidvalidity is not None:
+                    row.imap_source_uidvalidity = imap_source_uidvalidity
+                return row
+        row = MailAction(message_id=message_id, account_id=account_id, kind="move", previous_json=previous_json,
+                         inbox_source_uid=inbox_source_uid, imap_source_uidvalidity=imap_source_uidvalidity,
+                         pending_move=True, move_source_uid=move_source_uid)
+        self.actions[row.id] = row
+        return row
+
+    async def action_pending_move_for_message(self, message_id):
+        row = max((row for row in self.actions.values()
+                   if row.message_id == message_id and row.kind == "move" and row.pending_move),
+                  key=lambda row: (row.created_at, row.id), default=None)
+        return {"id": row.id, **json.loads(row.previous_json)} if row is not None else None
+
+    async def action_record_move_evidence(self, action_id, **evidence):
+        row = self.actions.get(action_id)
+        if row is None or not row.pending_move:
+            return
+        previous = json.loads(row.previous_json)
+        previous.update({key: value for key, value in evidence.items() if value is not None})
+        row.previous_json = json.dumps(previous)
+
+    async def action_settle_move(self, action_id):
+        row = self.actions.get(action_id)
+        if row is not None:
+            row.pending_move = False
 
     async def action_get_many(self, ids):
         return [row for key, row in self.actions.items() if key in ids]

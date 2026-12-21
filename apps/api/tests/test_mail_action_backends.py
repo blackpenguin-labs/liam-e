@@ -25,11 +25,31 @@ def imap(monkeypatch):
     connection = Mock()
     connection.capabilities = (b"IMAP4rev1", b"MOVE", b"UIDPLUS")
     connection.login.return_value = ("OK", [])
-    connection.select.return_value = ("OK", [])
+    state = {"box": "INBOX", "copied": set()}
+
+    def select(name, readonly=False):
+        state["box"] = name.strip('"')
+        return "OK", []
+
+    connection.select.side_effect = select
     connection.list.return_value = ("OK", [b'(\\HasNoChildren \\Archive) "/" "Archiv"', b'(\\Trash) "/" "Bin"'])
-    connection.uid.side_effect = lambda command, *args: (
-        "OK", [b""] if command.upper() == "SEARCH" and "ALL" in args
-        else ([b"91"] if command.upper() == "SEARCH" else []))
+
+    def uid(command, *args):
+        command = command.upper()
+        if command == "SEARCH":
+            if "DELETED" in args:
+                return "OK", [b""]
+            if "ALL" in args:
+                # A target scan: the copy exists only after a COPY/MOVE into the selected mailbox.
+                return "OK", [b"91"] if state["box"] in state["copied"] else [b""]
+            if "UID" in args:
+                return "OK", [args[args.index("UID") + 1].encode()]
+            return "OK", [b"91"]
+        if command in ("COPY", "MOVE"):
+            state["copied"].add(args[1].strip('"'))
+        return "OK", []
+
+    connection.uid.side_effect = uid
     connection.response.side_effect = lambda name: (name, [b"1 12 91"] if name == "COPYUID" else [b"7"])
     monkeypatch.setattr(transport, "open_imap", Mock(return_value=connection))
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
@@ -72,7 +92,8 @@ async def test_imap_revert_retry_uses_source_message_id(imap, failed_command):
         await backend.revert(row, previous)
     calls.clear()
     assert (await backend.revert(row, previous))["provider_uid"] == "91"
-    assert calls == ["SEARCH", "STORE", "MOVE"]
+    # The source is re-searched and revalidated after every reselect before the write.
+    assert calls == ["SEARCH", "STORE", "SEARCH", "MOVE"]
 
 
 @pytest.mark.anyio
@@ -125,8 +146,10 @@ async def test_imap_backend_falls_back_to_copy_and_delete_without_move(imap):
     imap.capabilities = (b"IMAP4rev1", b"UIDPLUS")
     await backends.backend_for(account()).apply(message(), "archive")
     assert [call.args for call in imap.uid.call_args_list] == [
-        ("SEARCH", None, "ALL", "HEADER", "Message-ID", '"<invented@example.test>"'),
-        ("COPY", "12", '"Archiv"'), ("STORE", "12", "+FLAGS", "(\\Deleted)"), ("EXPUNGE", "12")]
+        ("SEARCH", None, "ALL", "HEADER", "Message-ID", '"<invented@example.test>"'),  # target pre-check
+        ("SEARCH", None, "UID", "12", "HEADER", "Message-ID", '"<invented@example.test>"'),  # source revalidation
+        ("COPY", "12", '"Archiv"'), ("SEARCH", None, "UID", "12", "HEADER", "Message-ID", '"<invented@example.test>"'),
+        ("STORE", "12", "+FLAGS", "(\\Deleted)"), ("EXPUNGE", "12")]
 
 
 @pytest.mark.anyio

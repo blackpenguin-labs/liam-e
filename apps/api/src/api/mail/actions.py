@@ -2,7 +2,7 @@
 
 import json
 import logging
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -34,6 +34,20 @@ logger = logging.getLogger(__name__)
 
 class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
+
+
+class ActionUncertainError(ActionFailedError):
+    """The provider may have applied the write, but its reply was lost.
+
+    Losing a mail is worse than a duplicate, so an uncertain result changes nothing more at the
+    provider, is never retried automatically and is reconciled by the next sync instead.
+    """
+
+    def __init__(self, message: str = "The provider answer was lost", *, copy_uid: str | None = None,
+                 copy_validity: str | None = None):
+        super().__init__(message)
+        self.copy_uid = copy_uid
+        self.copy_validity = copy_validity
 
 
 class ActionPartialError(ActionFailedError):
@@ -79,6 +93,7 @@ async def write_connector_labels(account, message: MailMessage, *, added: list[s
 
 async def _write_provider_state(message: MailMessage, updates: dict, *, folder: str) -> None:
     """Merge a concurrent sync copy once; provider success must never be rolled back."""
+    updates = {key: value for key, value in updates.items() if key not in ("move_copy_uid", "move_copy_uidvalidity")}
     try:
         try:
             await message_access.set_state(message.id, **updates)
@@ -147,32 +162,79 @@ def move_source(folder: str) -> bool:
 
 
 async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
-    """Keep the original row and bind Undo to the confirmed destination."""
+    """Keep the original row and bind Undo to the confirmed destination.
+
+    The move is recorded as pending before the provider write and settled by the index commit, so a
+    sync that observes the removal first can reconcile the row, also for moves outside the Inbox.
+    """
+    from api.mail import action_backends
     from api.mail.action_backends import folder_backend
 
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
             or message.folder == folder.key):
         raise ActionUnsupportedError()
-    updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    # Recorded evidence of an earlier attempt's copy, if the provider write already named it.
+    existing = await action_access.pending_move_for_message(message.id)
+    evidence = existing if existing is not None and existing.get("moved_to") == folder.key else None
+    source_validity = message.imap_uidvalidity
+    if message.folder == "INBOX" and source_validity is None:
+        source_validity = await message_access.legacy_imap_uidvalidity(message)
+    pending = await action_access.record_pending_move(
+        message_id=message.id, account_id=message.account_id,
+        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}),
+        move_source_uid=message.provider_uid,
+        inbox_source_uid=message.provider_uid if message.folder == "INBOX" else None,
+        imap_source_uidvalidity=source_validity if message.folder == "INBOX" else None,
+        reuse_id=existing["id"] if existing is not None else None,
+    )
+
+    def _moved_evidence(copy_uid: str | None, copy_validity: str | None) -> dict:
+        moved_uid = updates.get("provider_uid", message.provider_uid)
+        if not updates and copy_uid is not None and copy_validity is not None and folder.key != "INBOX":
+            # The provider write named the copy before its reply was lost.
+            moved_uid = f"{copy_validity}:{copy_uid}"
+        evidence_fields = {"moved_to": folder.key, "moved_uid": moved_uid, "moved_copy_uid": copy_uid}
+        if copy_validity is not None:
+            evidence_fields["moved_uidvalidity"] = copy_validity
+        return evidence_fields
+
+    updates: dict = {}
+    try:
+        updates = await folder_backend(account).move(message, folder.key, target_id=folder.id, evidence=evidence)
+    except ActionUncertainError as error:
+        # The provider may have applied the write: keep the pending record, record what is known
+        # about the copy and never retry the write here.
+        if error.copy_uid and error.copy_validity:
+            await action_access.record_move_evidence(pending.id, **_moved_evidence(error.copy_uid, error.copy_validity))
+        raise
+    except action_backends.MovePartialError as error:
+        # The provider write started. A completed rollback restored the pre-move state; anything
+        # else keeps the pending record with the copy evidence for the next sync.
+        if error.copy_uid and error.copy_validity and not error.rolled_back:
+            await action_access.record_move_evidence(pending.id, **_moved_evidence(error.copy_uid, error.copy_validity))
+        else:
+            await action_access.settle_move(pending.id)
+        raise ActionFailedError() from None
+    except ActionUnsupportedError:
+        # Refused before any provider write: settle the pending record.
+        await action_access.settle_move(pending.id)
+        raise
+    except Exception:
+        # A refused first write left nothing applied at the provider.
+        await action_access.settle_move(pending.id)
+        raise
+    copy_uid = updates.pop("move_copy_uid", None)
+    copy_validity = updates.pop("move_copy_uidvalidity", None)
+    await action_access.record_move_evidence(pending.id, **_moved_evidence(copy_uid, copy_validity))
     previous = {"folder": message.folder, "moved_to": folder.key,
                 "moved_uid": updates.get("provider_uid", message.provider_uid)}
     if "imap_uidvalidity" in updates:
         previous["imap_uidvalidity"] = updates["imap_uidvalidity"]
-    action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
-                        previous_json=json.dumps(previous))
-    try:
-        await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
-    except Exception:
-        # The provider move stands; keep its evidence so the next sync can reconcile the index.
-        with suppress(Exception):
-            await action_access.record(
-                message_id=message.id, account_id=message.account_id, kind="move", previous_json=action.previous_json,
-                inbox_source_uid=message.provider_uid if message.folder == "INBOX" else None,
-                imap_source_uidvalidity=updates.get("imap_source_uidvalidity"),
-            )
-        raise
-    return action
+    # The provider move stands; the pending record stays unsettled if this commit fails, so the
+    # next sync can reconcile the row to the confirmed destination.
+    await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, undo_id=pending.id)
+    return pending
 
 
 async def apply_provider_labels(
@@ -344,6 +406,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
         previous.pop("moved_uid", None)
+        previous.pop("moved_copy_uid", None)
+        previous.pop("moved_uidvalidity", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
             status = previous.get("flag_status")

@@ -127,6 +127,8 @@ async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut
                 code = error.detail.get("code") if isinstance(error.detail, dict) else None
                 return BulkMessageActionResult(message_id=message_id, status="failed",
                                                error_code=code if code == write_result.PERMISSION_MISSING else None)
+            except actions.ActionUncertainError:
+                return BulkMessageActionResult(message_id=message_id, status="failed", error_code="provider_uncertain")
             except Exception as error:
                 logger.warning("Bulk action failed: %s", type(error).__name__)
                 return BulkMessageActionResult(message_id=message_id, status="failed")
@@ -178,6 +180,8 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
             "message": "Der Mailanbieter begrenzt gerade die Anfragen.",
             "retryable": error.retryable,
         }) from None
+    except actions.ActionUncertainError:
+        raise refuse(409, "provider_uncertain", "Der Anbieter hat die Änderung möglicherweise schon ausgeführt. Prüfe die Mail nach dem nächsten Abruf.") from None
     except actions.ActionFailedError:
         raise refuse(502, "provider_failed", "Der Anbieter hat die Änderung nicht bestätigt. Prüfe die Mail nach dem nächsten Abruf.") from None
     message = await message_access.get_message(message_id)

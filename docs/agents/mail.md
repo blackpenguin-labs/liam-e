@@ -64,12 +64,20 @@ Moves and Undo publish the new message ID under the same sync fence as trash. Un
 read status alone. IMAP checks UIDVALIDITY and Message-ID, prefers UID MOVE, then UID COPY
 with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty deleted set
 before copying and only the selected UID flagged afterwards. Another client can still flag
-mail between the last check and EXPUNGE. A COPY move that fails after the copy rolls back
-best effort (clears `\Deleted` on the source and removes the identified copy), and a retry
-reuses a copy an earlier attempt left in the target instead of copying again; when the
-source is already gone, the retry indexes the target copy. A provider move whose index
-commit fails keeps its action record, and the next sync reconciles the row to the
-confirmed destination.
+mail between the last check and EXPUNGE. Every write after a mailbox is selected again
+rechecks the UIDVALIDITY and the Message-ID of the UID it is about to change. A provider
+move is recorded as a pending move before the provider write and settled by the index
+commit; sync reconciles only pending records — never finished ones, also when the Inbox
+removal arrives first and also for moves that start outside the Inbox. A Message-ID match
+in the target never counts as an earlier copy on its own: a retry reuses a copy only
+through recorded evidence of that copy (its COPYUID, or without UIDPLUS because the target
+held no match directly before the COPY and exactly one afterwards), and only while that
+copy is not flagged `\\Deleted`. A COPY move that fails after the copy rolls back only a
+copy proven to come from this attempt, and only after the source is proven to still exist
+(same UIDVALIDITY, UID and Message-ID, `\\Deleted` cleared and read back); if the source is
+gone, the copy is kept. A lost reply after COPY, MOVE or a Graph move is reported as
+uncertain, not as a failure, and is never retried automatically — the pending record lets
+the next sync reconcile the row to the confirmed destination.
 
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored

@@ -638,36 +638,51 @@ async def imap_inbox_moves_in_generation(session: AsyncSession, account_id: str,
     return dict(rows.all())
 
 
-async def pending_move_origins(session: AsyncSession, account_id: str, uids: Collection[str], *, imap_validity: str | None = None) -> dict[str, tuple[str, dict]]:
-    """Move actions whose provider write landed but whose index commit did not: the row still sits at the source."""
+async def pending_move_origins(session: AsyncSession, account_id: str, uids: Collection[str], *, imap_validity: str | None = None) -> dict[str, tuple[str, str, dict]]:
+    """Unsettled move records (written before the provider write) whose source UID is among the removals.
+
+    Only pending records qualify, never the records of finished moves, and the row must still sit at
+    the recorded source — a move that starts outside the Inbox is reconciled the same way.
+    """
     if not uids:
         return {}
-    stmt = select(MailAction.inbox_source_uid, MailMessage.id, MailAction.previous_json).join_from(
+    stmt = select(MailAction.id, MailAction.move_source_uid, MailAction.previous_json,
+                  MailMessage.id, MailMessage.folder, MailMessage.provider_uid).join_from(
         MailAction, MailMessage, MailAction.message_id == MailMessage.id).where(
-        MailAction.account_id == account_id, MailAction.kind == "move",
-        MailAction.inbox_source_uid.is_not(None), MailAction.inbox_source_uid.in_(list(uids)),
-        MailMessage.folder == "INBOX", MailMessage.provider_uid == MailAction.inbox_source_uid)
+        MailAction.account_id == account_id, MailAction.kind == "move", MailAction.pending_move.is_(True),
+        MailAction.move_source_uid.is_not(None), MailAction.move_source_uid.in_(list(uids)),
+        MailMessage.account_id == account_id)
     if imap_validity is not None:
         stmt = stmt.where(or_(MailAction.imap_source_uidvalidity.is_(None), MailAction.imap_source_uidvalidity == imap_validity))
     found = {}
-    for uid, message_id, previous_json in await session.execute(stmt):
-        if uid:
-            found[uid] = (message_id, json.loads(previous_json))
+    for action_id, source_uid, previous_json, message_id, folder, provider_uid in await session.execute(stmt):
+        if not source_uid:
+            continue
+        previous = json.loads(previous_json)
+        if folder == previous.get("folder") and provider_uid == source_uid:
+            found[source_uid] = (action_id, message_id, previous)
     return found
 
 
-async def apply_pending_move(session: AsyncSession, local_id: str, previous: dict) -> bool:
-    """Publish a provider move whose index commit failed, unless another row already holds the destination."""
+async def apply_pending_move(session: AsyncSession, action_id: str, local_id: str, previous: dict, *, source_uid: str) -> bool:
+    """Publish a provider move whose index commit did not settle, unless another row already holds the
+    destination. The pending record is settled here, so a later removal is never reconciled again."""
     folder, uid = previous.get("moved_to"), previous.get("moved_uid")
+    action = await session.get(MailAction, action_id)
+    if action is not None:
+        action.pending_move = False
     if not folder or not uid:
+        await session.flush()
         return False
     row = await session.get(MailMessage, local_id, with_for_update=True)
-    if row is None or row.folder != "INBOX":
+    if row is None or row.folder != previous.get("folder") or row.provider_uid != source_uid:
+        await session.flush()
         return False
     conflict = await session.scalar(select(MailMessage.id).where(
         MailMessage.account_id == row.account_id, MailMessage.folder == folder,
         MailMessage.provider_uid == uid, MailMessage.id != local_id))
     if conflict:
+        await session.flush()
         return False
     row.folder, row.provider_uid = folder, uid
     if "imap_uidvalidity" in previous:
@@ -745,13 +760,19 @@ async def commit_trash_move(
         stable_uid = account.auth_type == "mistral_connector" or account.provider == "google"
         updates = updates.copy()
         validity = updates.pop("imap_source_uidvalidity", None)
+        # Backend-internal evidence about the created copy; the action record keeps it, not the row.
+        updates.pop("move_copy_uid", None)
+        updates.pop("move_copy_uidvalidity", None)
         left_inbox = message.folder == "INBOX" and updates["folder"] != "INBOX"
-        if left_inbox and not stable_uid and account.provider in ("microsoft", "imap"):
-            record = await session.get(MailAction, undo_id) if undo_id else action
-            if record is None:
-                raise LookupError("Folder move has no action record")
-            record.inbox_source_uid = message.provider_uid
-            record.imap_source_uidvalidity = validity
+        record = await session.get(MailAction, undo_id) if undo_id else action
+        if undo_id and record is None:
+            raise LookupError("Folder move has no action record")
+        if record is not None:
+            if left_inbox and not stable_uid and account.provider in ("microsoft", "imap"):
+                record.inbox_source_uid = message.provider_uid
+                record.imap_source_uidvalidity = validity
+            # The index commit settles a pending move in the same transaction.
+            record.pending_move = False
         keep = await get_message(message.id, session)
         if keep is None:
             if account.auth_type == "mistral_connector":
@@ -794,6 +815,8 @@ async def commit_trash_move(
         if action is not None:
             action.message_id = keep.id
             session.add(action)
+        elif record is not None:
+            record.message_id = keep.id
 
 
 async def archived_connector_members(account_id: str, listed: Collection[str], threads: Collection[str], since: datetime):

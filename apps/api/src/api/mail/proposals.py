@@ -674,6 +674,9 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail(error.code)
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
+    except actions.ActionUncertainError:
+        # The provider may have applied the write; it is not retried automatically.
+        fail("action_uncertain")
     except HTTPException as error:
         if error.status_code != 404:
             logger.warning("%s", type(error).__name__)
