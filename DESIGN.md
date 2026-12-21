@@ -340,7 +340,7 @@ Quoted German labels and the German icon names in this section are UI text.
   selected row in a menu.
 - **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
   `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
-  `sliders-horizontal` Modelle und Stimme · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
+  `sliders-horizontal` Modell · `audio-lines` Audio · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
   Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
   stroke whose hyphen runs into the crossbar of a lowercase e. `BrandMark` (class `le-mark`)
@@ -879,7 +879,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   toggles are switches (§6) and it keeps its own buttons, „Regel anlegen“ or „Speichern“,
   „Vorschau“ and the ghost „Abbrechen“. Saving and „Abbrechen“ return to the list without asking;
   every other way out of a changed draft asks first, and opening a saved rule without changing it is
-  no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels using clearly labelled checkboxes;
+  no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels (the hint does not state the number) using clearly labelled checkboxes;
   label-group hint is linked as its accessible description; long names wrap without horizontal
   overflow, focus rings have space and label prefixes stay with names. Empty action summaries are
   omitted, and the required-target hint distinguishes creating from editing. Rule summaries and
@@ -898,7 +898,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   and folder assignments overridden by a higher-priority rule.
   Filing menus show shared assignments and identify partially assigned labels.
   Show unsupported provider actions as skipped and uncertain provider outcomes as unknown. Explain
-  that a sleeping Studio instance delays rule execution until the next fetch. After an IMAP mailbox
+  that rules wait for the next fetch while the app is idle. After an IMAP mailbox
   rebuild, the run notice explains that rules were not applied automatically, can be applied manually,
   and unread mail remains eligible for normal summaries. The same notice is shown for an account's
   initial import and its deferred historical messages, with the account identified. Mixed connector
@@ -937,11 +937,18 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
-  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Audio, Vorlagen,
+  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modell, Audio, Vorlagen,
   Skills, Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
   „Darstellung“ menu in the shell; there is no separate settings area for them.
+- **Approval:** a new settings area, section, menu label or control needs the owner's explicit
+  approval named in its issue. Agents must not add settings entries for evaluations, probes or
+  tests. The tables „Settings menu“ and „Settings sections“ below are binding; one area per topic.
+- Settings texts use the owner's words (§2): no environment variable names, model IDs or vendor
+  model names, tool identifiers, „Studio“ or „Workspace“, „Experimentell“, version numbers or limits
+  from the code. Where a technical hint is needed, say what the owner can do and point to the setup
+  guide. `i18n/de.test.ts` checks both catalogues, `settings/settingsSource.test.ts` the sources.
 - Below 1024 px `/settings` is a grouped list: a caption per group, one `surface-soft` block per group
   and rows of at least 56 px with icon, name, a one-line description that ends with an ellipsis and
   `chevron-right`. An area opens on its own: on phones the header carries „Zurück“ and the area's name
@@ -953,7 +960,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   only fill and no entry looks like a primary button. `/settings` opens Sprache.
 - Direct settings sections (`/settings/chat`, `/settings/calendar`, `/settings/controls`,
   `/settings/preferences` personalization toggles, `/settings/language`, `/settings/models` with the
-  default model, voice model, voices and speech speed) do not render per-setting save buttons.
+  default model, and the voice model, voices and speech speed under `/settings/audio`) do not render
+  per-setting save buttons.
   Instead, unsaved changes are detected across the active settings view and surfaced in a global bar
   („Ungespeicherte Änderungen“ / “Unsaved changes”) with „Auswahl speichern“ (“Save choices”) and
   „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
@@ -968,33 +976,37 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   with „Kalender abonnieren“ and „Google Kalender verbinden“; „Aktivieren“/„Pausieren“, „Abrufen“,
   „Adresse ersetzen“ and „Entfernen“ (with its dialog) act at once. A source's stand reads
   „Stand 22:36“ on the same day and „Stand Gestern, 22:36“ before.
-- „Zugriff von außen“ (`/settings/access`) starts with the switch „Assistenten von außen dürfen lesen“
-  on a `surface-soft` card, its state line („Aus“, „An seit 27.11.“) as description. Turning it on
+- „Zugriff von außen“ (`/settings/access`) has that one heading, the page's own; the switch part adds
+  none. It starts with the switch „Assistenten von außen dürfen lesen“ on a `surface-soft` card, its state line („Aus“, „An seit 27.11.“) as description. Turning it on
   opens the confirmation dialog bound to the current revision, and the switch reads „an“ only once
   the API answers; turning it off acts at once. Without a bound owner the switch stays disabled and
   its hint says why. While the state cannot load, the card gives way to the error with „Zugriff
   ausschalten“ as a button. „Mailkonten für MCP“ follows on the same page: the accounts as `.le-check`
-  boxes for the save bar, one notice on what a client reads, and a closed disclosure „Werkzeuge und
-  Zugriff beenden“. `/settings/mcp` redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
+  boxes for the save bar, one notice on what a client reads, the steps under „Zugriff beenden“ in the
+  open, and a closed disclosure „Was ein Client lesen kann“ in plain sentences. `/settings/mcp`
+  redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
   holds only the chat accounts, also as `.le-check` boxes.
-- „Audio“ (`/settings/audio`, #228) holds three switches on `surface-soft` cards: „Sprachmodus“,
-  „Diktieren“ and „Antworten vorlesen“, each with what it does as its description. Below it the hint
-  says where the device check stands for the configured model („Modellprobe der Spracherkennung
-  bestanden (Modell) · Stand 08:57“, „noch nicht gelaufen“, „nicht bestanden“, „Das Modell wurde
-  geändert …“, the upload limit for dictation). A switch reads „an“ only once the API answers;
-  turning on needs no dialog and is disabled until the checks have passed or without a bound owner,
-  with the reason as hint; turning off always acts at once. A switch that is on although its check
-  no longer counts stays on and says „Ist an, wirkt aber erst, wenn …“. On own servers „Sprachmodus“
-  also shows where the checks of live recognition and speech stand and in which languages, or which
-  setting is missing. While the state cannot load,
-  the cards give way to the error with „Audio ausschalten“ as a button. „Geräteprobe öffnen“ leads
-  to `/audio-device-test`, which links back with „Zu den Audio-Einstellungen“.
-- The library shows name, short preview, version and, if known, modification date. Create and edit
+- „Audio“ (`/settings/audio`, #228) holds every speech setting. Under „Sprechen und Vorlesen“ are
+  three switches on `surface-soft` cards: „Sprachmodus“, „Diktieren“ and „Antworten vorlesen“, each
+  with what it does as its description. Below it the hint says where the check stands, without model
+  names („Die Spracherkennung funktioniert · Stand 08:57“, „noch nicht geprüft“, „hat bei der
+  Prüfung nicht funktioniert“, „Der Sprachdienst wurde … umgestellt“, long recordings for
+  dictation). A switch reads „an“ only once the API answers; turning on needs no dialog and is
+  disabled until the checks have passed or without a bound owner, with the reason as hint; turning
+  off always acts at once. A switch that is on although its check no longer counts stays on and says
+  „Ist an, wirkt aber erst, wenn …“. On own servers „Sprachmodus“ also shows where the checks of
+  listening and reading aloud stand and in which languages, or that the server is not set up for it,
+  pointing to the setup guide. While the state cannot load, the cards give way to the error with
+  „Audio ausschalten“ as a button. „Prüfung öffnen“ under „Mikrofon und Wiedergabe prüfen“ leads to
+  `/audio-device-test`, which links back with „Zu den Audio-Einstellungen“. Below follow „Modell für
+  Sprachmodus“, „Stimmen“ and „Sprechtempo“ for the save bar; their old anchors on `/settings/models`
+  and `/settings/language` forward here.
+- The library shows name, short preview and, if known, modification date. Create and edit
   open separate views (`/settings/prompts/new`, `/settings/prompts/$promptId`), including on desktop.
   These dedicated create/edit views (and `/settings/preferences/new`,
   `/settings/preferences/$preferenceId`) retain their own form save, pause and delete actions.
 - `/settings/skills` („Skills“) lists built-in skills first, then custom ones by name. Each row shows
-  name, command (`/slug`, in the body font), description and „Version 2 · Integriert/Eigener Skill · Aktiv/Deaktiviert“;
+  name, command (`/slug`, in the body font), description and „Von liam-e/Von dir erstellt · Aktiv/Deaktiviert“;
   text wraps rather than truncates and the actions move below it on narrow screens. A switch
   „Verwenden“ (name „„Name“ verwenden“) turns a skill on or off at once; built-in skills offer only
   this switch, custom skills also „Löschen“. Deleting asks in a dialog that names the consequences:
@@ -1014,6 +1026,67 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - On a rejected account switch, „Neue Unterhaltung“ leads to the home page without prior history.
   Account selection and not-yet-accepted composer text remain.
 
+#### Settings menu
+
+Binding. `settingsGroups` matches this table in every entry, order, label and description
+(`settings/sections.test.tsx`).
+
+| Group id | Group (German) | Group (English) | Area | Route | Label (German) | Label (English) | Description (German) | Description (English) |
+|---|---|---|---|---|---|---|---|---|
+| general | Allgemein | General | language | `/settings/language` | Sprache | Language | Sprache der App auf allen Geräten | App language on all your devices |
+| general | Allgemein | General | controls | `/settings/controls` | Wischgesten | Swipe gestures | Was ein Wisch im Posteingang bewirkt | What a swipe does in the inbox |
+| data | Konten und Daten | Accounts and data | accounts | `/accounts` | Konten | Accounts | Mailkonten verbinden und abrufen | Connect and fetch mail accounts |
+| data | Konten und Daten | Accounts and data | folders | `/settings/folders` | Ordner und Labels | Folders and labels | Mails in liam-e ordnen | Organize mail in liam-e |
+| data | Konten und Daten | Accounts and data | rules | `/settings/rules` | Mailregeln | Mail rules | Neue Mails automatisch einordnen | File new mail automatically |
+| data | Konten und Daten | Accounts and data | calendar | `/settings/calendar` | Kalender | Calendar | Standardkalender, Google Kalender und Abos | Default calendar, Google Calendar and subscriptions |
+| data | Konten und Daten | Accounts and data | tasks | `/settings/tasks` | Google Aufgaben | Google Tasks | Listen auswählen und Aufgaben übertragen | Choose lists and send tasks |
+| assistant | Assistent | Assistant | models | `/settings/models` | Modell | Model | Standardmodell für neue Chats | Default model for new chats |
+| assistant | Assistent | Assistant | audio | `/settings/audio` | Audio | Audio | Sprachmodus, Diktieren, Vorlesen und Stimmen | Voice mode, dictation, read-aloud and voices |
+| assistant | Assistent | Assistant | prompts | `/settings/prompts` | Vorlagen | Templates | Gespeicherte Anweisungen für den Chat | Saved instructions for the chat |
+| assistant | Assistent | Assistant | skills | `/settings/skills` | Skills | Skills | Befehle mit / im Chat | Commands with / in the chat |
+| assistant | Assistent | Assistant | preferences | `/settings/preferences` | Präferenzen | Preferences | Was liam-e beim Antworten beachtet | What liam-e keeps in mind when answering |
+| privacy | Zugriff und Datenschutz | Access and privacy | chat | `/settings/chat` | Mailkonten für den Chat | Mail accounts for the chat | Welche Konten der Chat lesen darf | Which accounts the chat may read |
+| privacy | Zugriff und Datenschutz | Access and privacy | access | `/settings/access` | Zugriff von außen | Outside access | Assistenten von außen und MCP-Clients | Outside assistants and MCP clients |
+
+#### Settings sections
+
+Binding. The visible section headings of each settings page, in order: headings, fieldset legends
+and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not listed.
+
+| Area | Route | German | English |
+|---|---|---|---|
+| language | `/settings/language` | Sprache der App | App language |
+| controls | `/settings/controls` | Wischgesten | Swipe gestures |
+| folders | `/settings/folders` | Ordner und Labels | Folders and labels |
+| rules | `/settings/rules` | Mailregeln | Mail rules |
+| rules | `/settings/rules/new` | Neue Regel | New rule |
+| rules | `/settings/rules/new` | Labels | Labels |
+| rules | `/settings/rules/$ruleId` | Regel bearbeiten | Edit rule |
+| rules | `/settings/rules/$ruleId` | Labels | Labels |
+| calendar | `/settings/calendar` | Standardkalender | Default calendar |
+| calendar | `/settings/calendar` | Google-Konto für Kalender | Google account for calendars |
+| calendar | `/settings/calendar` | Verbundene Kalender | Connected calendars |
+| tasks | `/settings/tasks` | Google Aufgaben | Google Tasks |
+| tasks | `/settings/tasks` | Diese Google-Listen siehst du in liam-e | Google lists you see in liam-e |
+| models | `/settings/models` | Standardmodell für neue Chats | Default model for new chats |
+| audio | `/settings/audio` | Sprechen und Vorlesen | Speaking and reading aloud |
+| audio | `/settings/audio` | Mikrofon und Wiedergabe prüfen | Check microphone and playback |
+| audio | `/settings/audio` | Modell für Sprachmodus | Voice mode model |
+| audio | `/settings/audio` | Stimmen | Voices |
+| audio | `/settings/audio` | Sprechtempo | Speech speed |
+| prompts | `/settings/prompts` | Vorlagen | Templates |
+| prompts | `/settings/prompts/new` | Vorlage anlegen | Create template |
+| prompts | `/settings/prompts/$promptId` | Vorlage bearbeiten | Edit template |
+| skills | `/settings/skills` | Skills | Skills |
+| preferences | `/settings/preferences` | Präferenzen | Preferences |
+| preferences | `/settings/preferences` | Vorschläge | Suggestions |
+| preferences | `/settings/preferences/new` | Präferenz hinzufügen | Add a preference |
+| preferences | `/settings/preferences/$preferenceId` | Bearbeiten | Edit |
+| chat | `/settings/chat` | Mailkonten für den Chat freigeben | Allow mail accounts in chat |
+| access | `/settings/access` | Mailkonten für MCP | Mail accounts for MCP |
+| access | `/settings/access` | Zugriff beenden | Ending access |
+| access | `/settings/access` | Was ein Client lesen kann | What a client can read |
+
 ### 9.8 Preferences
 
 - `/settings/preferences` extends section navigation. Create and edit open separate views at all
@@ -1024,11 +1097,11 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „den Modellserver <origin>“ when an OpenAI-compatible server runs. When the recipient changed after
   an opt-in, both switches show off with „Der Modellanbieter hat sich geändert. Präferenzen und
   Vorschläge bleiben aus, bis du sie für … wieder einschaltest.“ An invalid model server address turns
-  nothing on and says so in its own notice, naming the setting to correct (`LLM_BASE_URL` or
-  `MISTRAL_BASE_URL`). The recipient-change notice offers „Frühere Einwilligung widerrufen“.
+  nothing on and says so in its own notice, which points to the setup guide and names no setting.
+  The recipient-change notice offers „Frühere Einwilligung widerrufen“.
 - The explicitly agreed action is called „Präferenz hinzufügen“; this is not an exception for
   connecting accounts. Empty lists do not name percentages. Source of manual values: „Von dir
-  eingetragen“. Field and scope are chips with visible labels above. Confirmed chat values carry
+  eingetragen“. „Worum geht es“ and „Gilt für“ are chips with visible labels above. Confirmed chat values carry
   „Von dir im Chat bestätigt“. Under „Vorschläge“ are open remember candidates and enabled
   suggestions from new own messages, not yet active preferences. „Vorschlag prüfen“ opens a card
   only when the conversation slot is free; otherwise a notice explains the open card. An already

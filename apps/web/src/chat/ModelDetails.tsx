@@ -33,7 +33,7 @@ export function ModelDetails({ models, unavailable, onRefresh, onClose }: {
           {price && rate ? <>
             <p>{copy.modelPrices(rate.format(price.input_per_million), rate.format(price.output_per_million))}</p>
             <a className="le-link" href={price.source} target="_blank" rel="noreferrer">{price.source.includes('/models/')
-              ? copy.modelCardSource(model.resolved_id ?? model.id, date.format(new Date(price.checked_on)))
+              ? copy.modelCardSource(date.format(new Date(price.checked_on)))
               : copy.modelPriceSource(date.format(new Date(price.checked_on)))}</a>
           </> : <p>{!model.resolved_id && model.id.endsWith('-latest') ? copy.modelAliasUnresolved : copy.modelPriceUnknown}</p>}
         </section>

@@ -17,7 +17,7 @@ type Pace = 'slow' | 'normal' | 'fast'
 const paces: Pace[] = ['slow', 'normal', 'fast']
 
 // One `ui_settings` form in two views (#215): `language` holds the app language under Sprache,
-// `voice` the voice model, voices and pace under „Modelle und Stimme“. Each view saves only its fields.
+// `voice` the voice model, voices and pace under „Audio“. Each view saves only its fields.
 export type LanguageSettingsPart = 'language' | 'voice'
 
 export function LanguageSettings({ part = 'language' }: { part?: LanguageSettingsPart } = {}) {

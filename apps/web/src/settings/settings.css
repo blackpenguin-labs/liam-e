@@ -80,12 +80,13 @@
 .le-audio-device-title { margin: 0; font-size: var(--font-size-body); font-weight: 600; }
 @media (pointer: coarse) { .le-audio-device .le-btn { min-height: var(--control-height-lg); } }
 
-/* „Mailkonten für MCP“ (#219): one notice with two paragraphs and a closed disclosure for the tools and the steps to end access. */
+/* „Mailkonten für MCP“ (#219): one notice with two paragraphs, the steps to end access in the open and a closed disclosure for what a client can read. */
 .le-mcp-notice { display: grid; gap: var(--space-2); }
+.le-mcp-revoke { min-width: 0; }
+.le-mcp-revoke h3 { margin: 0 0 var(--space-2); font-size: var(--font-size-body); font-weight: 600; }
+.le-mcp-revoke p { margin: 0; color: var(--ink-muted); }
 .le-mcp-details { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); min-width: 0; }
 .le-mcp-details summary { width: fit-content; min-height: var(--control-height); align-content: center; font-weight: 600; cursor: pointer; }
 @media (pointer: coarse) { .le-mcp-details summary { min-height: var(--control-height-lg); } }
-.le-mcp-details h3 { margin: var(--space-3) 0 var(--space-2); font-size: var(--font-size-body); font-weight: 600; }
-.le-mcp-details p { margin: 0; color: var(--ink-muted); }
-.le-mcp-tools { display: grid; gap: var(--space-2); margin: 0; padding-left: var(--space-5); color: var(--ink-muted); }
+.le-mcp-tools { display: grid; gap: var(--space-2); margin: var(--space-3) 0 0; padding-left: var(--space-5); color: var(--ink-muted); }
 .le-mcp-tools li { overflow-wrap: anywhere; }

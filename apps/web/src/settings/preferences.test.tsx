@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
+import { de } from '../i18n/de'
 import { Preferences, PreferenceEditor } from './Preferences'
 import { PreferenceContext } from '../chat/PreferenceContext'
 import type { ContextOut } from '../api/generated/types.gen'
@@ -112,36 +113,16 @@ test('enabling sends the shown recipient and explains a recipient change instead
   expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ personalization: { expected_version: 1, suggest_preferences: true, recipient: SERVER.id } })
 })
 
-test('an invalid model server address gets its own notice naming LLM_BASE_URL', async () => {
+test('an invalid model server address gets its own notice without naming a setting', async () => {
   setup('/settings/preferences', async req => {
-    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', message: 'x' } }, { status: 409 })
+    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'LLM_BASE_URL', message: 'x' } }, { status: 409 })
     return undefined
   }, { recipient: SERVER })
   fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
   fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
+  expect(await screen.findByText(de.preferences.recipientUnknown)).toBeTruthy()
+  expect(document.body.textContent).not.toContain('LLM_BASE_URL')
   expect(screen.queryByText(/Der Modellanbieter hat sich geändert, deshalb/)).toBeNull()
-})
-
-test('the notice names the setting the server reports, not the cached provider', async () => {
-  // Cached as Mistral, but the deployment now runs an OpenAI-compatible server with an invalid URL.
-  setup('/settings/preferences', async req => {
-    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'LLM_BASE_URL', message: 'x' } }, { status: 409 })
-    return undefined
-  }, MISTRAL)
-  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  expect(await screen.findByText(/Die Adresse des Modellservers in LLM_BASE_URL ist ungültig/)).toBeTruthy()
-})
-
-test('an invalid Mistral endpoint names MISTRAL_BASE_URL', async () => {
-  setup('/settings/preferences', async req => {
-    if (req.method === 'PATCH') return Response.json({ detail: { code: 'preference_recipient_unknown', setting: 'MISTRAL_BASE_URL', message: 'x' } }, { status: 409 })
-    return undefined
-  }, { recipient: { id: 'mistral:', provider: 'mistral', origin: null } })
-  fireEvent.click(await screen.findByRole('switch', { name: 'Aus meinen Nachrichten Vorschläge machen' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Auswahl speichern' }))
-  expect(await screen.findByText(/Die Adresse des Modellservers in MISTRAL_BASE_URL ist ungültig/)).toBeTruthy()
 })
 
 test('a grant for a former recipient can be withdrawn without consenting to the new one', async () => {
@@ -220,7 +201,7 @@ test('list names scope, source and status, with explicit opt-in confirmation and
 
 test('manual save does not opt in, guards double-clicks and preserves focus', async () => {
   setup('/settings/preferences/new')
-  const value = await screen.findByLabelText('Wert')
+  const value = await screen.findByLabelText(de.preferences.value)
   expect(document.activeElement).toBe(value)
   fireEvent.change(value, { target: { value: 'test-only new' } })
   const save = screen.getByRole('button', { name: 'Präferenz speichern' })
@@ -232,7 +213,7 @@ test('manual save does not opt in, guards double-clicks and preserves focus', as
 
 test('edit and pause use versions; delete dialog explains surviving history', async () => {
   setup('/settings/preferences/p')
-  fireEvent.change(await screen.findByLabelText('Wert'), { target: { value: 'test-only changed' } })
+  fireEvent.change(await screen.findByLabelText(de.preferences.value), { target: { value: 'test-only changed' } })
   fireEvent.click(screen.getByRole('button', { name: 'Präferenz speichern' }))
   await screen.findByText('Gespeichert. Verwendung ist ausgeschaltet.')
   expect(requests.find(r => r.method === 'PATCH')?.body).toEqual({ expected_version: 1, value: 'test-only changed', scope: '*' })
@@ -254,10 +235,10 @@ test('edit and pause use versions; delete dialog explains surviving history', as
 
 test('conflicts preserve values until explicit reload', async () => {
   setup('/settings/preferences/p', async req => req.method === 'PATCH' ? Response.json({ detail: { code: 'preference_conflict' } }, { status: 409 }) : undefined)
-  fireEvent.change(await screen.findByLabelText('Wert'), { target: { value: 'test-only unsaved' } })
+  fireEvent.change(await screen.findByLabelText(de.preferences.value), { target: { value: 'test-only unsaved' } })
   fireEvent.click(screen.getByRole('button', { name: 'Präferenz speichern' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Aktuelle Fassung laden' }))
-  await waitFor(() => expect((screen.getByLabelText('Wert') as HTMLTextAreaElement).value).toBe('test-only'))
+  await waitFor(() => expect((screen.getByLabelText(de.preferences.value) as HTMLTextAreaElement).value).toBe('test-only'))
 })
 
 test('empty and loading states are explicit', async () => {
@@ -376,8 +357,8 @@ test('candidate loading errors offer retry without writing', async () => {
 
 test('the form names what each choice sets', async () => {
   setup('/settings/preferences/new')
-  expect(await screen.findByRole('button', { name: 'Feld: Antwortlänge' })).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Geltungsbereich: Alle Konten' })).toBeTruthy()
-  expect(screen.getByText('Feld', { selector: '.le-label' })).toBeTruthy()
-  expect(screen.getByText('Geltungsbereich', { selector: '.le-label' })).toBeTruthy()
+  expect(await screen.findByRole('button', { name: `${de.preferences.field}: Antwortlänge` })).toBeTruthy()
+  expect(screen.getByRole('button', { name: `${de.preferences.scope}: Alle Konten` })).toBeTruthy()
+  expect(screen.getByText(de.preferences.field, { selector: '.le-label' })).toBeTruthy()
+  expect(screen.getByText(de.preferences.scope, { selector: '.le-label' })).toBeTruthy()
 })

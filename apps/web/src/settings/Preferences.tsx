@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { preferenceCreate, preferenceUpdate, preferenceDelete, settingsUpdate } from '../api/generated/sdk.gen'
 import type { ModelRecipientOut, PreferenceOut, PreferenceCreate } from '../api/generated/types.gen'
 import { summaryQuery } from '../api/queries'
-import { errorCode, errorSetting, unwrap } from '../api/unwrap'
+import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Chip, Menu, Notice, Switch, TextField } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
@@ -15,7 +15,6 @@ import { PreferenceCandidates } from './PreferenceCandidates'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 
 const codeOf = (cause: unknown) => errorCode(cause instanceof Error ? cause.cause : cause)
-const settingOf = (cause: unknown) => errorSetting(cause instanceof Error ? cause.cause : cause)
 function useRefresh() {
   const client = useQueryClient()
   return () => { for (const key of ['preferences', 'personalization', 'preference-context', 'preference-candidates', 'history']) void client.invalidateQueries({ queryKey: [key] }) }
@@ -29,12 +28,8 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
   const [confirm, setConfirm] = useState<string | false>(false), [busy, setBusy] = useState(false), [error, setError] = useState(false)
   // Why the last change failed: the recipient moved, the server names no valid recipient, or a conflict.
   const [reason, setReason] = useState<'moved' | 'unknown' | 'missing' | 'conflict'>('conflict')
-  // The setting the server named for an unknown recipient: it knows the active provider, the cached
-  // configuration may not.
-  const [unknownSetting, setUnknownSetting] = useState('LLM_BASE_URL') // i18n-exempt
   const failed = (cause: unknown) => {
     const code = codeOf(cause)
-    setUnknownSetting(settingOf(cause) ?? 'LLM_BASE_URL') // i18n-exempt
     setReason(code === 'preference_recipient_changed' ? 'moved' : code === 'preference_recipient_unknown' ? 'unknown' : 'conflict')
     setError(true)
   }
@@ -201,7 +196,7 @@ export function Personalization({ saved = false }: { saved?: boolean }) {
       else if (saved) void changeImmediate(next, 'suggest_preferences')
       else stageChange(shownUse, next)
     }} />
-    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown(unknownSetting) : reason === 'missing' ? t.recipientMissing : t.conflict}</Notice>}
+    {error && <Notice tone="danger" action={{ label: t.reload, onClick: () => { discardDraft(); void query.refetch() } }}>{reason === 'moved' ? t.recipientMoved : reason === 'unknown' ? t.recipientUnknown : reason === 'missing' ? t.recipientMissing : t.conflict}</Notice>}
     {confirm && <PreferenceDialog title={t.enable} close={() => { if (!busy) setConfirm(false) }}><p>{t.transfer(to)}</p><div className="le-dialog-actions"><Button variant="secondary" disabled={busy} onClick={() => setConfirm(false)}>{texts.controls.cancel}</Button><Button variant="primary" disabled={busy} onClick={() => {
       if (saved) void changeImmediate(true, 'use_preferences', confirm)
       else { stageChange(true, shownSuggest, confirm); setConfirm(false) }

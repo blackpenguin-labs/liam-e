@@ -75,7 +75,7 @@ export function SkillSettings() {
             <strong>{name}</strong>
             <span className="le-skill-command"><span className="le-sr">{t.command}: </span>/{skill.slug}</span>
             <span className="le-skill-description">{skillDescription(skill, texts)}</span>
-            <small>{t.version(skill.version)} · {t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
+            <small>{t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
           </div>
           <div className="le-skill-row-actions">
             <Switch checked={active} label={t.use} name={t.useName(name)} disabled={busy} busy={busy} onChange={() => { void toggle(skill) }} />
