@@ -43,6 +43,8 @@ function mount(message: ChatMessageOut, { state = approvals(), props = {} }: { s
   return { client, get, rerender }
 }
 
+/** Matches text that contains `text` literally: every regex metacharacter is escaped, the backslash included. */
+const containing = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'u')
 const option = () => screen.findByRole('checkbox', { name: t.cardOption })
 const noOption = async (get: { mock: { calls: unknown[] } }, expectedCalls = 1) => {
   await waitFor(() => expect(get.mock.calls.length).toBe(expectedCalls))
@@ -119,8 +121,8 @@ test('an approval changed elsewhere is not stored: the card stays carried out an
   mount(card())
   fireEvent.click(await option())
   fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
-  expect(await screen.findByText(new RegExp(t.cardEnableFailed.replace(/[.]/gu, '\\.')))).toBeTruthy()
-  expect(screen.getByText(new RegExp(t.errorConflict.replace(/[.]/gu, '\\.')))).toBeTruthy()
+  expect(await screen.findByText(containing(t.cardEnableFailed))).toBeTruthy()
+  expect(screen.getByText(containing(t.errorConflict))).toBeTruthy()
   expect(enable).toHaveBeenCalledTimes(1)
   expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
   expect(screen.queryByText(t.cardEnabled(t.kinds.archive))).toBeNull()
