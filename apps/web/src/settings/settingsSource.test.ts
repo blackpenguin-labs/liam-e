@@ -53,14 +53,16 @@ test('the scan follows re-exports through index.ts barrels', () => {
     for (const [file, code] of Object.entries({
       'settings/Page.tsx': "import { View, Other } from '../parts'",
       'parts/index.ts': "export * from './nested'\nimport Other from './Other'\nexport { Other }",
-      'parts/nested/index.ts': "export { View } from '../View'",
+      'parts/nested/index.ts': "export { View } from '../View'\nexport { Suffixed } from './Suffixed.js'\nexport { Aliased } from '@/parts/Aliased.js'",
+      'parts/nested/Suffixed.tsx': 'export const Suffixed = () => null',
+      'parts/Aliased.tsx': 'export const Aliased = () => null',
       'parts/View.tsx': 'export const View = () => null',
       'parts/Other.tsx': 'export default () => null',
     })) {
       mkdirSync(dirname(join(root, file)), { recursive: true })
       writeFileSync(join(root, file), code)
     }
-    expect(reachableViews(root, ['settings/Page.tsx']).sort()).toEqual(['parts/Other.tsx', 'parts/View.tsx', 'settings/Page.tsx'])
+    expect(reachableViews(root, ['settings/Page.tsx']).sort()).toEqual(['parts/Aliased.tsx', 'parts/Other.tsx', 'parts/View.tsx', 'parts/nested/Suffixed.tsx', 'settings/Page.tsx'])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

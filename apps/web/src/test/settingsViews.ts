@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
@@ -20,6 +20,13 @@ function reExports(code: string): boolean {
 export function reachableViews(root: string, own: string[]): string[] {
   const views = new Set<string>()
   const seen = new Set<string>()
+  // TypeScript's own resolution, set up as in tsconfig.json, so a `.js` specifier finds its `.ts` or `.tsx` source.
+  const options: ts.CompilerOptions = {
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowImportingTsExtensions: true,
+    jsx: ts.JsxEmit.ReactJSX,
+    paths: { '@/*': [join(root, '*')] },
+  }
   function visit(file: string): void {
     if (seen.has(file)) return
     seen.add(file)
@@ -29,12 +36,10 @@ export function reachableViews(root: string, own: string[]): string[] {
     else if (!reExports(code)) return
     for (const { fileName } of ts.preProcessFile(code).importedFiles) {
       // Relative imports and the `@/` alias of tsconfig.json; anything else is a package.
-      const alias = fileName.startsWith('@/')
-      if (!alias && !fileName.startsWith('.')) continue
-      const target = alias ? join(root, fileName.slice(2)) : join(root, dirname(file), fileName)
-      const candidates = /\.tsx?$/.test(fileName) ? [target] : ['.ts', '.tsx', '/index.ts', '/index.tsx'].map((end) => target + end)
-      const found = candidates.find((candidate) => existsSync(candidate) && statSync(candidate).isFile())
-      if (!found) continue
+      if (!fileName.startsWith('@/') && !fileName.startsWith('.')) continue
+      const found = ts.resolveModuleName(fileName, join(root, file), options, ts.sys).resolvedModule?.resolvedFileName
+      // Styles, assets and declaration files hold no view.
+      if (!found || !/(?<!\.d)\.tsx?$/.test(found)) continue
       const next = relative(root, found)
       if (!next.startsWith('ds/')) visit(next)
     }
