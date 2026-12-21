@@ -167,6 +167,17 @@ def test_find_newsletters_without_any_usable_route_gives_none(monkeypatch):
     assert _methods(monkeypatch, row) == [('none', None)]
 
 
+def test_find_newsletters_with_only_an_unparseable_mailto_gives_none(monkeypatch):
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 1, 1, None, '<mailto:no-at-sign>', '', '[]')
+    assert _methods(monkeypatch, row) == [('none', None)]
+
+
+def test_find_newsletters_takes_link_after_unparseable_mailto_of_newest_mail(monkeypatch):
+    older = (('<mailto:leave@list.example.test>', ''),)
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 2, 1, None, '<mailto:no-at-sign>, <https://example.test/new>', '', '[]', older)
+    assert _methods(monkeypatch, row) == [('link', 'https://example.test/new')]
+
+
 def test_find_newsletters_ignores_category_updates_on_connector_accounts(monkeypatch):
     rows = [NewsletterRow('b', 'orders@example.test', '', 2, 1, None, '', '', labels) for labels in ('["CATEGORY_UPDATES"]', '["CATEGORY_UPDATES", "INBOX"]', '["INBOX"]', 'not json', '{"CATEGORY_PROMOTIONS": 1}')]
     monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))

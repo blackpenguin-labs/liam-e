@@ -379,6 +379,20 @@ def test_newsletter_senders_lists_older_headers_newest_first(pg_db):
     asyncio.run(run())
 
 
+def test_newsletter_senders_fallback_cap_counts_only_mail_with_header(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+
+        start = datetime(2025, 1, 1, tzinfo=UTC)
+        cap = m.NEWSLETTER_FALLBACK_MAILS
+        await m.upsert_message(account_id="a", folder="INBOX", provider_uid="old", sender_address="news@example.com", sender="S", internal_date=start, list_unsubscribe="h")
+        for i in range(1, cap + 1):
+            await m.upsert_message(account_id="a", folder="INBOX", provider_uid=str(i), sender_address="news@example.com", sender="S", internal_date=start + timedelta(days=i))
+        rows = await m.newsletter_senders()
+        assert rows[0].older_headers == (("h", ""),)
+    asyncio.run(run())
+
+
 def test_newsletter_senders_aggregates_counts(pg_db):
     async def run():
         from db.accessors import mail_message as m
