@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { audioSpeech } from '../api/generated/sdk.gen'
 import { errorCode, messageForCode, unwrap } from '../api/unwrap'
 import { setAudioSessionType } from '../audio/session'
@@ -42,6 +42,11 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
   useLayoutEffect(() => {
     if (recording && active.current) stop()
   }, [recording, stop])
+  useEffect(() => {
+    const onHidden = () => { if (document.hidden) stop() }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [stop])
 
   const finish = (job: Job, phase: 'finished' | 'error', error?: string) => {
     if (active.current !== job) return
@@ -79,6 +84,8 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
         signal, parseAs: 'blob', throwOnError: true,
       }))
       if (active.current !== job) return
+      // A download that finishes while the page is hidden must not take the audio session.
+      if (document.hidden) { stop(); return }
       if (!blob.size || blob.type !== 'audio/mpeg') {
         finish(job, 'error', texts.audio.speechPlaybackError)
         return

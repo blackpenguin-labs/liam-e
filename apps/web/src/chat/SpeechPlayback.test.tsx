@@ -94,3 +94,39 @@ test('leaving the conversation gives the audio session back', async () => {
   view.unmount()
   expect(session.type).toBe('ambient')
 })
+
+test('hiding the page stops read-aloud and gives the audio session back', async () => {
+  const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden')
+  try {
+    render(<Harness load={load} />)
+    fireEvent.click(screen.getByRole('button', { name: 'read' }))
+    await waitFor(() => expect(session.type).toBe('playback'))
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(session.type).toBe('ambient')
+    expect(screen.getByLabelText('phase').textContent).toBe('idle')
+  } finally {
+    if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
+})
+
+test('a download that finishes while the page is hidden never takes the audio session', async () => {
+  const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden')
+  let resolveLoad!: (blob: Blob) => void
+  const slowLoad = () => new Promise<Blob>(resolve => { resolveLoad = resolve })
+  try {
+    render(<Harness load={slowLoad} />)
+    fireEvent.click(screen.getByRole('button', { name: 'read' }))
+    await waitFor(() => expect(resolveLoad).toBeDefined())
+    // The page becomes hidden before the download completes; no visibilitychange has run yet.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    await act(async () => { resolveLoad(new Blob(['mp3'], { type: 'audio/mpeg' })) })
+    expect(FakeAudio.playTypes).toEqual([])
+    expect(session.type).toBe('ambient')
+    expect(screen.getByLabelText('phase').textContent).toBe('idle')
+  } finally {
+    if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
+})

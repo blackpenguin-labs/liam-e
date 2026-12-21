@@ -656,3 +656,52 @@ test('voice mode holds the audio session only while it runs', async () => {
     delete (navigator as { audioSession?: unknown }).audioSession
   }
 })
+
+test('a stale voice attempt whose microphone resolves late does not reset a newer attempt\'s audio session', async () => {
+  const session = { type: 'ambient' as string }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  const permissionResolvers: ((stream: unknown) => void)[] = []
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onerror?: () => void; onclose?: () => void; onmessage?: (e: { data: string }) => void
+    constructor() { queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+  }
+  class FakeContext {
+    sampleRate = 24000; destination = {}
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+  }
+  Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: () =>
+    new Promise(resolve => { permissionResolvers.push(resolve) })
+  } })
+  try {
+    render(<LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={() => new Promise(() => {})} />)
+    // First attempt: the microphone request stays pending.
+    fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+    await waitFor(() => expect(permissionResolvers).toHaveLength(1))
+    expect(session.type).toBe('play-and-record')
+    // End the first attempt while its microphone request is still pending.
+    fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
+    expect(session.type).toBe('ambient')
+    // Second attempt: starts and takes the session again.
+    fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+    await waitFor(() => expect(permissionResolvers).toHaveLength(2))
+    expect(session.type).toBe('play-and-record')
+    // The second attempt's microphone resolves; it is now the active session.
+    await act(async () => { permissionResolvers[1]!({ getTracks: () => [{ stop() {} }] }) })
+    await screen.findByText('Zuhören')
+    expect(session.type).toBe('play-and-record')
+    // The first (stale) attempt's microphone now resolves late. It must stop its own track but
+    // must not reset the second attempt's session to ambient.
+    await act(async () => { permissionResolvers[0]!({ getTracks: () => [{ stop() {} }] }) })
+    expect(session.type).toBe('play-and-record')
+    fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+  }
+})

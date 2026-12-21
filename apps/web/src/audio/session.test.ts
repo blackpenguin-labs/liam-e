@@ -20,8 +20,9 @@ test('app start sets the audio session to ambient, so a Home Screen web app does
 
 test('the root route sets ambient at app start, before any audio code runs', () => {
   const source = readFileSync(new URL('../routes/__root.tsx', import.meta.url), 'utf8')
-  expect(source).toContain('initAudioSession')
   expect(source).toMatch(/import \{ initAudioSession \} from "\.\.\/audio\/session"/)
+  // The import alone is not enough: the root route must actually call initAudioSession().
+  expect(source).toContain('initAudioSession()')
 })
 
 test('each audio action sets its type on the session', () => {

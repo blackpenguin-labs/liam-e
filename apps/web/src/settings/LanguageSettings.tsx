@@ -60,6 +60,16 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
   const audioUrl = useRef<string | null>(null)
   const previewRequest = useRef<AbortController | null>(null)
   useEffect(() => () => { previewRequest.current?.abort(); playing.current?.pause(); setAudioSessionType('ambient'); if (audioUrl.current) URL.revokeObjectURL(audioUrl.current) }, [])
+  useEffect(() => {
+    const onHidden = () => {
+      if (!document.hidden) return
+      previewRequest.current?.abort()
+      playing.current?.pause()
+      setAudioSessionType('ambient')
+    }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [])
   const [base, setBase] = useState<UiSettingsOut>(settings)
   const baseLocale: LocalePreference = base.locale ?? 'browser'
   const basePace: Pace = base.speech_pace ?? 'normal'
@@ -171,10 +181,12 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
       setAudioSessionType('ambient')
       if (audioUrl.current) URL.revokeObjectURL(audioUrl.current)
       const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
-      if (controller.signal.aborted) return
+      // A download that finishes while the page is hidden must not take the audio session.
+      if (controller.signal.aborted || document.hidden) return
       audioUrl.current = URL.createObjectURL(audio)
       playing.current = new Audio(audioUrl.current)
       playing.current.addEventListener('ended', () => setAudioSessionType('ambient'), { once: true })
+      playing.current.addEventListener('error', () => setAudioSessionType('ambient'), { once: true })
       setAudioSessionType('playback')
       await playing.current.play()
     } catch { setAudioSessionType('ambient'); if (!controller.signal.aborted) setPreviewError(true) } finally { if (!controller.signal.aborted) setPreviewBusy(false) }

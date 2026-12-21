@@ -266,7 +266,13 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       context = new AudioContext(); await context.resume()
       if (active.current !== session) return
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-      if (active.current !== session || document.hidden) { stream.getTracks().forEach(track => track.stop()); setAudioSessionType('ambient'); return }
+      if (active.current !== session || document.hidden) {
+        stream.getTracks().forEach(track => track.stop())
+        // Only the still-active session gives the audio session back; a stale attempt whose
+        // microphone request resolves late must not reset a newer attempt's session.
+        if (active.current === session) setAudioSessionType('ambient')
+        return
+      }
       await openSocket()
       if (active.current !== session) return
       const source = context.createMediaStreamSource(stream); processor = context.createScriptProcessor(4096, 1, 1)
