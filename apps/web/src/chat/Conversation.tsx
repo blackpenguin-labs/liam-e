@@ -376,8 +376,14 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     && (grantVersion == null || context.mail_scope_version === grantVersion)
     && (!sources.isSuccess || calendarScopeAvailable(context.calendar_scope_json, readable)),
   )
-  // Every card of the turn that just ended shares the turn's context with the card the stream delivered.
-  const endedTurnContext = state.phase === 'done' && state.conversationId === conversationId ? state.proposal?.context?.id : undefined
+  // The cards of the turn this session ran last share that turn's context, however the turn ended.
+  // A finished answer delivers its card with the context. A stopped or failed answer delivers no
+  // card, though a standing approval may already have carried one out: the history then shows it,
+  // and the turn's own message there names the context.
+  const ownTurn = state.conversationId === conversationId
+  const deliveredTurnContext = ownTurn && state.phase === 'done' ? state.proposal?.context?.id : undefined
+  const savedTurnContext = ownTurn && state.userMessageId ? messages.find(message => message.id === state.userMessageId)?.context?.id : undefined
+  const freshTurn = (contextId?: string) => Boolean(contextId && (contextId === deliveredTurnContext || contextId === savedTurnContext))
   const renderProposal = (message: ChatMessageOut) => {
     const context = message.context
     const revoked = !context || context.revoked || context.calendar_sources_replaced ||
@@ -394,7 +400,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
         ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice>
         : <p role="status">{texts.calendar.loading}</p>
     }
-    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} fresh={Boolean(endedTurnContext && context?.id === endedTurnContext)} />
+    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} fresh={freshTurn(context?.id)} />
   }
   const speechEnabled = grantVersion != null && !oldGrant && tts?.status === 'available' && tts.formats.includes('audio/mpeg') && coversLocale(tts, locale) &&
     typeof Audio !== 'undefined' && typeof URL.createObjectURL === 'function'

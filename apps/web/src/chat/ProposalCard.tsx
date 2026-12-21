@@ -24,7 +24,8 @@ const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setT
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
-type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
+// `reloaded`: the status under which a card carried out without a click last reloaded what it changed.
+type CardState = { deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -180,7 +181,7 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
 
 /**
  * `composer`: the conversation still shows its message field (not a restart notice in its place).
- * `fresh`: the card belongs to the turn that just ended, so one a standing approval carried out still offers „Rückgängig“.
+ * `fresh`: the card belongs to the turn this session ran last, however that turn ended, so one a standing approval carried out still offers „Rückgängig“.
  */
 export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
   const { texts, locale } = useI18n()
@@ -201,6 +202,17 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   // Carried out by a standing approval, without a click on this card.
   const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
   if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
+  // Nobody clicked, so nothing on screen has reloaded what the card changed: the same data a
+  // confirmation click refreshes. It runs when the card's turn shows it, also after an answer that
+  // was stopped or failed, and again when a card still running then settles.
+  const ranUnasked = unasked && fresh ? current.proposal_status : undefined
+  useEffect(() => {
+    const saved = cardState(client, current.id)
+    if (!ranUnasked || saved.reloaded === ranUnasked) return
+    saved.reloaded = ranUnasked
+    for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
+    void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
+  }, [client, current.id, ranUnasked])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' })
@@ -219,6 +231,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false) => {
     if (pending.current) return
     pending.current = true; setBusy(true); setError(undefined)
+    // „Ab jetzt immer erlauben“ counts as ticked on screen at this click, not as read once the answer is back.
+    if (confirm) approval.beforeConfirm()
     try {
       const result = await operation()
       if (confirm) { cardState(client, result.id).deadline = clock.now() + 10_000; approval.afterConfirm(result) }
@@ -289,7 +303,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   </>
   if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
   const unaskedNote = unasked && <StandingApprovalNote />
-  if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
+  if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
   const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
   if (proposal.kind === 'google_task') {
     const path = { proposal_id: current.id }

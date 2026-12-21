@@ -22,7 +22,10 @@ export const STANDING_UNDO_MS = 30_000
 
 // A live card can be replaced by its history row while the approval is still being stored; the
 // choice and its outcome therefore live beside the query client, and every mounted card hears a change.
-type Choice = { always?: boolean; storing?: boolean; outcome?: 'enabled' | ApprovalFailure }
+// `always` is the revision of the approvals the box was ticked under; a tick holds only for that
+// state. `confirmed` is the revision the owner's click on the card bound the ticked box to. Nothing
+// read later, such as a refetch after a change in another tab, replaces either.
+type Choice = { always?: number; confirmed?: number; storing?: boolean; outcome?: 'enabled' | ApprovalFailure }
 const choices = new WeakMap<QueryClient, Map<string, Choice>>()
 const listeners = new Set<() => void>()
 let version = 0
@@ -43,10 +46,12 @@ const CARRIED_OUT: ReadonlySet<string> = new Set(['done', 'partial', 'running'])
 /**
  * „Ab jetzt immer erlauben“ on an open card of an approvable kind. Ticking it changes nothing by
  * itself: the card is confirmed with its own click first, and only an accepted confirmation stores
- * the approval, bound to the revision this card read. `offered` is false for cards that can only be
- * discarded.
+ * the approval. `beforeConfirm` runs with that click and binds the choice to the revision the card
+ * shows then; `afterConfirm` sends exactly that revision, so the server refuses the approval when
+ * anything changed since the click, for example a withdrawal in another tab. `offered` is false
+ * for cards that can only be discarded.
  */
-export function useStandingApproval(message: ChatMessageOut, offered: boolean): { option: ReactNode; outcome: ReactNode; afterConfirm: (result: ChatMessageOut) => void } {
+export function useStandingApproval(message: ChatMessageOut, offered: boolean): { option: ReactNode; outcome: ReactNode; beforeConfirm: () => void; afterConfirm: (result: ChatMessageOut) => void } {
   const { texts } = useI18n()
   const t = texts.chatApprovals
   const client = useQueryClient()
@@ -57,21 +62,37 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   const approvals = useQuery({ ...chatApprovalsQuery(), enabled: open })
   const saved = choice(client, message.id)
   const available = open && kind !== undefined && approvals.data?.owner_bound === true && !approvals.data.kinds.includes(kind)
+  // The state the box is offered under. Once the approvals change, here or in another tab, an
+  // earlier tick no longer counts and the box reads unticked again.
+  const shown = available ? approvals.data?.revision : undefined
+  const ticked = shown !== undefined && saved.always === shown
 
   const option = available && kind ? <div className="le-approval-option">
-    <label><input className="le-check" type="checkbox" checked={saved.always ?? false} aria-describedby={saved.always ? hintId : undefined}
-      onChange={event => { saved.always = event.target.checked; changed() }} /> <span>{t.cardOption}</span></label>
-    {saved.always && <p id={hintId} className="le-hint">{t.cardOptionHint(t.kinds[kind])}</p>}
+    <label><input className="le-check" type="checkbox" checked={ticked} aria-describedby={ticked ? hintId : undefined}
+      onChange={event => { saved.always = event.target.checked ? shown : undefined; changed() }} /> <span>{t.cardOption}</span></label>
+    {ticked && <p id={hintId} className="le-hint">{t.cardOptionHint(t.kinds[kind])}</p>}
   </div> : null
 
+  // With the click that confirms the card: the box as it is ticked on screen, bound to the revision
+  // it is offered under. A box that is not on screen (state unknown, kind approved meanwhile) binds nothing.
+  const beforeConfirm = () => {
+    if (saved.storing || saved.outcome) return
+    saved.confirmed = ticked ? shown : undefined
+  }
+
   const afterConfirm = (result: ChatMessageOut) => {
-    if (!kind || !saved.always || saved.storing || saved.outcome || !CARRIED_OUT.has(result.proposal_status)) return
+    const revision = saved.confirmed
+    saved.confirmed = undefined
+    // Unticked while the confirmation was under way: the owner took the choice back.
+    if (!kind || revision === undefined || saved.always !== revision || saved.storing || saved.outcome || !CARRIED_OUT.has(result.proposal_status)) return
     const { queryKey } = chatApprovalsQuery()
     const known = client.getQueryData<ChatApprovalsOut>(queryKey)
     // Approved elsewhere in the meantime: nothing is left to store.
     if (known?.kinds.includes(kind)) return
-    const revision = known?.revision
-    if (revision === undefined) { saved.outcome = 'unavailable'; changed(); return }
+    // The approvals changed after the click, for example a withdrawal in another tab followed by a
+    // refetch: the choice made before that change is not sent, and the newer revision is never used
+    // in its place. Without a refetch the server refuses the same stale revision.
+    if (known && known.revision !== revision) { saved.outcome = 'conflict'; changed(); return }
     saved.storing = true
     void (async () => {
       try {
@@ -92,7 +113,7 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   const outcome = !kind || !saved.outcome ? null
     : saved.outcome === 'enabled' ? <Notice tone="info"><span>{t.cardEnabled(t.kinds[kind])} {settings}</span></Notice>
     : <Notice tone="danger"><span>{t.cardEnableFailed} {approvalFailureText(saved.outcome, texts)} {settings}</span></Notice>
-  return { option, outcome, afterConfirm }
+  return { option, outcome, beforeConfirm, afterConfirm }
 }
 
 /** Under a card a standing approval carried out: why nobody was asked, and where to change that. */

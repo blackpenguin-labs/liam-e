@@ -1,7 +1,7 @@
 // i18n-exempt: API query keys, error codes and proposal kinds.
 import { queryOptions } from '@tanstack/react-query'
 import { chatApprovalDisable, chatApprovalEnable, chatApprovalsGet } from '../api/generated/sdk.gen'
-import type { ChatApprovalEnable, ChatApprovalsOut, Proposal } from '../api/generated/types.gen'
+import type { ChatApprovalEnable, ChatApprovalsOut, ChatApprovalWithdrawn, Proposal } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
 import type { Catalogue } from '../i18n/catalogue'
 
@@ -48,8 +48,17 @@ export const chatApprovalsQuery = () => queryOptions({
   queryFn: ({ signal }) => call(chatApprovalsGet({ signal })),
 })
 
-export const disableChatApproval = (kind: ApprovableKind): Promise<ChatApprovalsOut> =>
+/**
+ * Turns one kind off. The answer is a bare acknowledgement that names only this kind, because
+ * every caller may turn a kind off; the state and its new revision are read again afterwards.
+ */
+export const disableChatApproval = (kind: ApprovableKind): Promise<ChatApprovalWithdrawn> =>
   call(chatApprovalDisable({ body: { kind } }))
+
+/** The cached state after a turn-off: the kind is off now, whatever else changed meanwhile. */
+export function withoutApproval(cached: ChatApprovalsOut | undefined, kind: ApprovableKind): ChatApprovalsOut | undefined {
+  return cached && { ...cached, kinds: cached.kinds.filter(item => item !== kind) }
+}
 
 export const enableChatApproval = (kind: ApprovableKind, expectedRevision: number): Promise<ChatApprovalsOut> =>
   call(chatApprovalEnable({ body: { kind, expected_revision: expectedRevision } }))

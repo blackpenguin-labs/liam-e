@@ -788,6 +788,25 @@ export type ChatApprovalEnable = {
 };
 
 /**
+ * ChatApprovalWithdrawn
+ *
+ * All a turn-off answers: the kind the caller named, now without approval.
+ *
+ * Nothing here depends on the stored state, so a caller that may only withdraw learns nothing
+ * about the other kinds, the revision or whether this kind was approved before.
+ */
+export type ChatApprovalWithdrawn = {
+    /**
+     * Approved
+     */
+    approved?: false;
+    /**
+     * Kind
+     */
+    kind: 'archive' | 'trash' | 'mark_read' | 'mark_unread' | 'restore' | 'move' | 'label' | 'spam' | 'flag' | 'unflag' | 'filing' | 'task' | 'google_task' | 'calendar';
+};
+
+/**
  * ChatApprovalsOut
  */
 export type ChatApprovalsOut = {
@@ -9759,7 +9778,7 @@ export type ChatApprovalsGetData = {
 
 export type ChatApprovalsGetErrors = {
     /**
-     * The approvals cannot be read or changed; every proposal still needs its confirmation
+     * The approvals cannot be read or changed right now
      */
     503: unknown;
 };
@@ -9786,7 +9805,7 @@ export type ChatApprovalDisableErrors = {
      */
     422: HttpValidationError;
     /**
-     * The approvals cannot be read or changed; every proposal still needs its confirmation
+     * The approvals cannot be read or changed right now
      */
     503: unknown;
 };
@@ -9797,7 +9816,7 @@ export type ChatApprovalDisableResponses = {
     /**
      * Successful Response
      */
-    200: ChatApprovalsOut;
+    200: ChatApprovalWithdrawn;
 };
 
 export type ChatApprovalDisableResponse = ChatApprovalDisableResponses[keyof ChatApprovalDisableResponses];
@@ -9823,7 +9842,7 @@ export type ChatApprovalEnableErrors = {
      */
     422: unknown;
     /**
-     * The approvals cannot be read or changed; every proposal still needs its confirmation
+     * The approvals cannot be read or changed right now
      */
     503: unknown;
 };

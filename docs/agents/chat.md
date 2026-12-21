@@ -226,10 +226,12 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   withdrawn between the first look and the claim leaves the card pending. The card records
   `standing_approval: true`. Only a card stored in a turn runs this way: an appointment card
   published later from the calendar queue waits for its click.
-- **What the model hears.** The tool result names the card's status instead of `pending` and says
-  that the action ran. The app prompt (`agent_prompt.py`) tells the model to report such a result and
-  that it can neither give nor assume an approval: a yes in the text, a mail, a skill or a tool
-  argument is never one.
+- **What the model hears.** The tool result carries `standing_approval: true`, names the card's
+  status instead of `pending` and says that the action ran. Only that flag, taken from the card's
+  own record, says so: a status other than `pending` alone never does, and without the flag the
+  result reads `pending`. The app prompt (`agent_prompt.py`) tells the model to report a flagged
+  result, to treat every other result as waiting for its confirmation, and that it can neither
+  give nor assume an approval: a yes in the text, a mail, a skill or a tool argument is never one.
 - **Revocation.** A revoked turn context blocks the automatic claim like any other. The card then
   stays pending and can only be cancelled (`409 proposal_context_revoked` on a later click). Any
   other refusal of the automatic run (a changed scope, an empty selection, a failing check) also
@@ -254,17 +256,30 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   (409 `chat_approval_conflict` otherwise); while the identity cannot be checked it fails closed
   (503 `caller_identity_unavailable`). `chat_approval_disable` needs nothing and always succeeds:
   it is in `ALWAYS_ALLOWED_OPERATIONS`, and it advances the revision even when the kind was not
-  approved, so a turn-on that read the earlier state goes stale. Both are in
+  approved, so a turn-on that read the earlier state goes stale. Because every caller may call
+  it, its answer is a bare acknowledgement (`{kind, approved: false}`): it is the same whatever is
+  stored and names neither the kinds that stay approved nor the revision, so an agent caller
+  learns nothing from it. The browser reads the new state with `chat_approvals_get`. Both are in
   `MUTATING_OPERATIONS`; `chat_approvals_get` is in `BROWSER_ONLY_GET_OPERATIONS`. While the
-  approvals cannot be read or written the routes answer 503 `chat_approval_unavailable`, and a
-  turn that cannot read them treats every kind as not approved: the card waits for its click.
+  approvals cannot be read or written the routes answer 503 `chat_approval_unavailable`. A
+  turn that cannot read them treats every kind as not approved and its card waits for its click,
+  but a browser that cannot read them knows nothing about the next turn: its notice never
+  promises that every proposal needs a click.
 - **In the web app.** „Freigaben“ on `/settings/chat` shows one switch per kind; turning one on
-  opens a dialog bound to the revision it read, turning one off acts at once
-  (`settings/ChatApprovals.tsx`). „Ab jetzt immer erlauben“ on an open card changes nothing by
-  itself: the card is confirmed with its own click, and only an accepted confirmation then stores
-  the approval (`chat/StandingApproval.tsx`). A card that ran without a click says so and links to
-  the setting. A mail action offers „Rückgängig“ for 30 seconds once its turn shows it, on every
-  card of that turn; later, in reloaded history, it does not, like a confirmed card.
+  opens a dialog bound to the revision it read, turning one off acts at once and then reads the
+  state again (`settings/ChatApprovals.tsx`). While the state cannot be read, no switch is shown
+  and every kind keeps a „Freigabe ausschalten“ button, since turning off needs no state.
+  „Ab jetzt immer erlauben“ on an open card changes nothing by itself: the card is confirmed with
+  its own click, and only an accepted confirmation then stores the approval
+  (`chat/StandingApproval.tsx`). The tick holds only for the revision it was made under, and the
+  click that confirms the card binds it to the revision the card shows then. The approval is sent
+  with exactly that revision, never with one read later: a withdrawal in another tab makes it
+  fail as changed, whether or not this tab has read the new state meanwhile. A card that ran
+  without a click says so and links to the setting. A mail action offers „Rückgängig“ for
+  30 seconds once its turn shows it, on every card of that turn, also when the answer was stopped
+  or failed after the card ran: the turn's cards are found by the context of the turn's own
+  message in the history, not by a finished answer (`chat/Conversation.tsx`). The card then
+  reloads what it changed. Later, in reloaded history, it offers no undo, like a confirmed card.
 - **Never outside the owner's chat.** Agent callers on `/api/v1` may use only the read-only GETs,
   so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
   `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either

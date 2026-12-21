@@ -1160,6 +1160,8 @@ export const chatApprovalsGet = <ThrowOnError extends boolean = false>(options?:
  * Disable Chat Approval
  *
  * Withdraw one kind's approval at once. No revision or identity check; always advances the revision.
+ *
+ * The answer is a bare acknowledgement; the current approvals are read with ``chat_approvals_get``.
  */
 export const chatApprovalDisable = <ThrowOnError extends boolean = false>(options: Options<ChatApprovalDisableData, ThrowOnError>): RequestResult<ChatApprovalDisableResponses, ChatApprovalDisableErrors, ThrowOnError> => (options.client ?? client).post<ChatApprovalDisableResponses, ChatApprovalDisableErrors, ThrowOnError>({
     url: '/api/v1/settings/chat/approvals/disable',

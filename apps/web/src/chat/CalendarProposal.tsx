@@ -36,8 +36,8 @@ function defaultCalendarHint(defaultId: string | null, target: string, sources: 
   return source.chat_access === 'writable' ? undefined : texts.calendarSettings.defaultUnavailable(source.name, texts.calendarSettings.reason[source.chat_access ?? 'unreadable'])
 }
 
-/** `option` is a choice that belongs to the confirmation („Ab jetzt immer erlauben“); `onConfirmed` hears an accepted confirmation. */
-export function CalendarProposal({ message, option, onConfirmed }: { message: ChatMessageOut; option?: ReactNode; onConfirmed?: (result: ChatMessageOut) => void }) {
+/** `option` is a choice that belongs to the confirmation („Ab jetzt immer erlauben“); `onConfirming` hears the click that confirms, `onConfirmed` an accepted confirmation. */
+export function CalendarProposal({ message, option, onConfirming, onConfirmed }: { message: ChatMessageOut; option?: ReactNode; onConfirming?: () => void; onConfirmed?: (result: ChatMessageOut) => void }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), sources = useQuery(chatCalendarSourcesQuery())
   const [updated, setUpdated] = useState<ChatMessageOut>()
@@ -52,6 +52,7 @@ export function CalendarProposal({ message, option, onConfirmed }: { message: Ch
   const apply = async (action: 'confirm' | 'cancel' | 'check') => {
     if (pending.current) return
     pending.current = true; setBusy(true); setError(undefined)
+    if (action === 'confirm') onConfirming?.()
     try {
       const path = { proposal_id: current.id }
       const result = action === 'confirm' ? await chatProposalConfirm({ path, body: { selected_ids: [] } }) : action === 'cancel' ? await chatProposalCancel({ path }) : await chatProposalCheck({ path })

@@ -80,6 +80,11 @@
 .le-approval-group { display: grid; gap: var(--space-2); min-width: 0; }
 .le-approval-group-title { margin: 0; font-size: var(--font-size-body); font-weight: 600; }
 .le-approval-list { display: grid; gap: var(--space-3); }
+/* While the state can't be loaded: the kind and its turn-off, in the place of the switch. */
+.le-approval-off-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; overflow-wrap: anywhere; }
+.le-approval-off-row > span { min-width: 0; font-weight: 600; }
+.le-approval-off-row .le-btn { flex: none; }
+@media (pointer: coarse) { .le-approval-off-row .le-btn { min-height: var(--control-height-lg); } }
 
 /* „Audio“ (#228): one card per switch with its check lines, then the way to the device check. */
 .le-audio-switches { display: grid; gap: var(--space-3); }

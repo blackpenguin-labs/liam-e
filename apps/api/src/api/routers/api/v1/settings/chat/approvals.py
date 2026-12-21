@@ -7,7 +7,10 @@ passes the ``/api/v1`` caller gate like any browser read (:mod:`api.mcp.exposure
 Withdrawing an approval needs nothing beyond the gateway, like ``agent_access_disable``: it passes
 the caller gate for every caller, takes no revision, makes no identity lookup and always succeeds.
 It always advances the revision, also when the kind is not approved, so a turn-on confirmed
-earlier, for example in another tab, fails as stale instead of approving the kind again.
+earlier, for example in another tab, fails as stale instead of approving the kind again. Because
+every caller may withdraw, the answer only repeats the request (:class:`ChatApprovalWithdrawn`):
+it names neither the kinds that stay approved nor the revision, and it is the same whether or not
+the kind was approved. The owner's browser reads the new state with ``chat_approvals_get``.
 
 Approving a kind needs the bound owner's own browser session (:mod:`api.owner_access`: no
 workspace key, the bound origin, the matching identity) and the current revision. While the Users
@@ -19,7 +22,7 @@ execution even while its kind is approved. Every answer is ``Cache-Control: no-s
 
 from datetime import datetime
 import logging
-from typing import Annotated, get_args
+from typing import Annotated, Literal, get_args
 
 from db.accessors import chat_approval
 from db.models.chat_approval import ChatApproval
@@ -57,7 +60,7 @@ class ChatApprovalRoute(APIRoute):
                 raise _refuse(422, "chat_approval_invalid", "Send an approvable kind and, to approve it, the current expected_revision.") from None
             except (SQLAlchemyError, OSError):
                 _LOG.warning("chat_approval=unavailable")
-                raise _refuse(503, "chat_approval_unavailable", "The approvals are unavailable; every proposal still needs its confirmation.") from None
+                raise _refuse(503, "chat_approval_unavailable", "The approvals cannot be read or changed right now.") from None
             response.headers.update(_NO_STORE)
             return response
 
@@ -65,7 +68,7 @@ class ChatApprovalRoute(APIRoute):
 
 
 router = APIRouter(route_class=ChatApprovalRoute, responses={
-    503: {"description": "The approvals cannot be read or changed; every proposal still needs its confirmation"},
+    503: {"description": "The approvals cannot be read or changed right now"},
 })
 
 
@@ -93,6 +96,17 @@ class ChatApprovalDisable(BaseModel):
     kind: ApprovableKind
 
 
+class ChatApprovalWithdrawn(BaseModel):
+    """All a turn-off answers: the kind the caller named, now without approval.
+
+    Nothing here depends on the stored state, so a caller that may only withdraw learns nothing
+    about the other kinds, the revision or whether this kind was approved before.
+    """
+
+    kind: ApprovableKind
+    approved: Literal[False] = False
+
+
 def get_chat_approval_owner_verifier() -> OwnerCheck:
     return studio_owner_verdict
 
@@ -114,11 +128,14 @@ async def get_chat_approvals() -> ChatApprovalsOut:
 
 
 @router.post("/disable", operation_id="chat_approval_disable")
-async def disable_chat_approval(body: ChatApprovalDisable) -> ChatApprovalsOut:
-    """Withdraw one kind's approval at once. No revision or identity check; always advances the revision."""
-    row = await chat_approval.disable(body.kind)
+async def disable_chat_approval(body: ChatApprovalDisable) -> ChatApprovalWithdrawn:
+    """Withdraw one kind's approval at once. No revision or identity check; always advances the revision.
+
+    The answer is a bare acknowledgement; the current approvals are read with ``chat_approvals_get``.
+    """
+    await chat_approval.disable(body.kind)
     _LOG.info("chat_approval=disabled kind=%s", body.kind)
-    return _out(row)
+    return ChatApprovalWithdrawn(kind=body.kind)
 
 
 @router.post("/enable", operation_id="chat_approval_enable", responses={

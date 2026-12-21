@@ -12,6 +12,7 @@ import {
   disableChatApproval,
   enableChatApproval,
   keepNewestApprovals,
+  withoutApproval,
   type ApprovableKind,
   type ChatApprovalsOut,
 } from './chatApprovalsApi'
@@ -29,7 +30,8 @@ function approvalNoUndo(kind: ApprovableKind, texts: Catalogue): string | undefi
 /**
  * „Freigaben“: one switch per action kind the chat may carry out without a click. A switch applies
  * at once, outside the settings save bar, and reads „an“ only once the API confirms. Turning one on
- * asks first and sends the revision the dialog opened with; turning one off needs no confirmation.
+ * asks first and sends the revision the dialog opened with; turning one off needs no confirmation
+ * and stays offered for every kind while the state can't be loaded.
  */
 export function ChatApprovals() {
   const { texts } = useI18n()
@@ -45,10 +47,18 @@ export function ChatApprovals() {
     if (lock.current) return
     lock.current = true; setBusyKind(kind); setOutcome(undefined)
     try {
-      const next = revision === null ? await disableChatApproval(kind) : await enableChatApproval(kind, revision)
       const { queryKey } = chatApprovalsQuery()
-      await client.cancelQueries({ queryKey, exact: true })
-      client.setQueryData<ChatApprovalsOut>(queryKey, cached => keepNewestApprovals(cached, next))
+      if (revision === null) {
+        // The answer names only this kind: it is off now, and the state with its new revision is read again.
+        await disableChatApproval(kind)
+        await client.cancelQueries({ queryKey, exact: true })
+        client.setQueryData<ChatApprovalsOut>(queryKey, cached => withoutApproval(cached, kind))
+        await client.invalidateQueries({ queryKey, exact: true })
+      } else {
+        const next = await enableChatApproval(kind, revision)
+        await client.cancelQueries({ queryKey, exact: true })
+        client.setQueryData<ChatApprovalsOut>(queryKey, cached => keepNewestApprovals(cached, next))
+      }
       setOutcome({ tone: 'success', text: (revision === null ? t.turnedOff : t.turnedOn)(t.kinds[kind]) })
     } catch (cause) {
       const failure = approvalFailure(cause)
@@ -62,18 +72,34 @@ export function ChatApprovals() {
     <h2 id="le-chat-approvals-title" className="heading">{t.title}</h2>
     <p className="le-access-description">{t.description}</p>
   </>
+  const busy = busyKind !== undefined
+  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
   if (!query.data) {
+    // Turning off needs neither the state nor a confirmed identity, so every kind keeps its turn-off
+    // while the state can't be loaded. Nothing reads as on or off: the state is unknown.
     return <section className="le-access" aria-labelledby="le-chat-approvals-title">
       {heading}
       {query.isPending
         ? <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
-        : <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{approvalFailureText(approvalFailure(query.error) === 'identity' ? 'identity' : 'unavailable', texts)}</Notice>}
+        : <>
+            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setOutcome(undefined); void query.refetch() } }}>{approvalFailureText(approvalFailure(query.error) === 'identity' ? 'identity' : 'unavailable', texts)}</Notice>
+            <p className="le-access-description">{t.unknownState}</p>
+            {APPROVAL_GROUPS.map(group => <div key={group.id} className="le-approval-group" role="group" aria-labelledby={`le-chat-approvals-${group.id}`}>
+              <h3 id={`le-chat-approvals-${group.id}`} className="le-approval-group-title">{t.groups[group.id]}</h3>
+              <div className="le-access-card le-approval-list">
+                {group.kinds.map(kind => <div key={kind} className="le-approval-off-row">
+                  <span>{t.kinds[kind]}</span>
+                  <Button variant="secondary" disabled={busy} aria-busy={busyKind === kind || undefined} aria-label={t.turnOffKind(t.kinds[kind])} onClick={() => { void change(kind, null) }}>{t.turnOff}</Button>
+                </div>)}
+              </div>
+            </div>)}
+            {outcomeNotice}
+          </>}
     </section>
   }
 
   const state = query.data
   const approved = new Set<string>(state.kinds)
-  const busy = busyKind !== undefined
   const undoNote = confirm && approvalNoUndo(confirm.kind, texts)
   return <section className="le-access" aria-labelledby="le-chat-approvals-title">
     {heading}
@@ -89,7 +115,7 @@ export function ChatApprovals() {
         })}
       </div>
     </div>)}
-    {outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>}
+    {outcomeNotice}
     <p className="le-access-limits">{t.limits}</p>
     {confirm && <PreferenceDialog title={t.confirmTitle(t.kinds[confirm.kind])} close={() => { if (!busy) setConfirm(undefined) }}>
       <p>{t.confirmBody}</p>

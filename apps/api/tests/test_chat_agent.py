@@ -576,11 +576,34 @@ async def test_turn_with_a_standing_approval_executes_the_card_and_tells_the_mod
     if approved:
         archive.assert_awaited_once_with(mail.id, 'archive')
         assert card.proposal_status == told['status'] == 'done'
+        assert told['standing_approval'] is True
         assert card.proposal.standing_approval is True and card.proposal.result.undo_action_ids == ['undo-test']
     else:
         archive.assert_not_awaited()
         assert card.proposal_status == told['status'] == 'pending'
+        assert 'standing_approval' not in told
         assert card.proposal.standing_approval is False and card.proposal.result is None
+
+
+async def test_a_settled_card_without_a_standing_approval_is_not_reported_as_run_by_one(store, monkeypatch):
+    """Only the card's own record counts: a status other than pending alone tells the model nothing ran by itself."""
+    from api.mail import proposals
+
+    async def settled_elsewhere(row):
+        # The owner's click or a cancellation reached the card first; no standing approval ran it.
+        row.proposal_status = 'done'
+        return row
+
+    monkeypatch.setattr(proposals, 'confirm_by_standing_approval', settled_elsewhere)
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Aufräumen'})
+    events, fake = await run(store, monkeypatch, [[call], ['Antwort']])
+
+    assert events[-1].event == 'done'
+    told = json.loads(next(m for m in fake.requests[-1]['messages'] if m['role'] == 'tool')['content'])
+    assert told['status'] == 'pending' and 'standing_approval' not in told
+    assert 'ran without a confirmation' not in told['note']
 
 
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])

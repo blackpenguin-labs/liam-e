@@ -128,6 +128,85 @@ test('an approval changed elsewhere is not stored: the card stays carried out an
   expect(screen.queryByText(t.cardEnabled(t.kinds.archive))).toBeNull()
 })
 
+test('a withdrawal in another tab that is read while the card is confirmed is not undone with the newer revision', async () => {
+  // Regression: the approval was stored with whatever revision the cache held once the confirmation
+  // was back, so a withdrawal elsewhere plus a focus refetch silently approved the kind again.
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  let finish = () => {}
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((() => new Promise(resolve => { finish = () => resolve({ data: done }) })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => answer(approvals({ kinds: ['archive'], revision: 6 }))) as never)
+  const { client } = mount(card())
+  fireEvent.click(await option())
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  // The other tab approved and withdrew the kind; the refetch lands before the confirmation answers.
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ revision: 5 })) })
+  await act(async () => { finish() })
+  expect(await screen.findByText(containing(t.cardEnableFailed))).toBeTruthy()
+  expect(screen.getByText(containing(t.errorConflict))).toBeTruthy()
+  expect(enable).not.toHaveBeenCalled()
+  expect(client.getQueryData<ChatApprovalsOut>(['chat-approvals'])).toEqual(approvals({ revision: 5 }))
+  // The card itself was confirmed and keeps its result.
+  expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
+})
+
+test('the approval is sent with the revision of the click, also when nothing was read in between', async () => {
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  let finish = () => {}
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((() => new Promise(resolve => { finish = () => resolve({ data: done }) })) as never)
+  // The server saw the withdrawal; this tab did not. The stale revision is refused there.
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => refusal(409, 'chat_approval_conflict')) as never)
+  mount(card())
+  fireEvent.click(await option())
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  await act(async () => { finish() })
+  expect(await screen.findByText(containing(t.errorConflict))).toBeTruthy()
+  expect(enable.mock.calls.map(call => call[0]?.body)).toEqual([{ kind: 'archive', expected_revision: 3 }])
+  expect(screen.queryByText(t.cardEnabled(t.kinds.archive))).toBeNull()
+})
+
+test('only a box ticked at the click counts: ticking it while the card is being confirmed stores nothing', async () => {
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  let finish = () => {}
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((() => new Promise(resolve => { finish = () => resolve({ data: done }) })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable')
+  mount(card())
+  const box = await option()
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  fireEvent.click(box)
+  await act(async () => { finish() })
+  expect(await screen.findByText('2 Mails archiviert.')).toBeTruthy()
+  expect(enable).not.toHaveBeenCalled()
+})
+
+test('a tick does not outlive a change of the approvals: the box reads unticked and the confirmation stores nothing', async () => {
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable')
+  const { client } = mount(card())
+  fireEvent.click(await option())
+  expect((await option() as HTMLInputElement).checked).toBe(true)
+  // The kind was withdrawn in another tab before the owner confirmed this card.
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ revision: 4 })) })
+  await waitFor(() => expect((screen.getByRole('checkbox', { name: t.cardOption }) as HTMLInputElement).checked).toBe(false))
+  expect(screen.queryByText(t.cardOptionHint(t.kinds.archive))).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  expect(await screen.findByText('2 Mails archiviert.')).toBeTruthy()
+  expect(enable).not.toHaveBeenCalled()
+  expect(screen.queryByText(containing(t.cardEnableFailed))).toBeNull()
+})
+
+test('a calendar card binds the choice at its own confirmation click too', async () => {
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', is_active: true, chat_access: 'writable', capabilities: ['read', 'write'] }] } as never)
+  const change: Partial<Proposal> = { items: [], calendar: { action: 'update', source_id: 's', timezone: 'Europe/Berlin', before: { source_id: 's', title: 'Bisher', start_date: '2026-12-01', end_date: '2026-12-02' }, after: { title: 'Neu', start_date: '2026-12-02', end_date: '2026-12-03' } } as Proposal['calendar'] }
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: card('calendar', 'done', change), response: { status: 200 } })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => answer(approvals({ kinds: ['calendar'], revision: 4 }))) as never)
+  mount(card('calendar', 'pending', change))
+  fireEvent.click(await option())
+  fireEvent.click(await screen.findByRole('button', { name: 'Bestätigen' }))
+  expect(await screen.findByText(t.cardEnabled(t.kinds.calendar))).toBeTruthy()
+  expect(enable.mock.calls.map(call => call[0]?.body)).toEqual([{ kind: 'calendar', expected_revision: 3 }])
+})
+
 for (const kind of ['send', 'unsubscribe'] as const) test(`a ${kind} card never offers the choice and never asks for the approvals`, async () => {
   const message = card(kind, 'pending', kind === 'send'
     ? { irreversible: true, items: [], draft: { account_id: 'a', to: ['reader@example.org'], cc: [], subject: 'Synthetic', body: 'Synthetic', mode: 'new', quote: '', reply_to_message_id: null } }

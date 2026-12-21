@@ -38,9 +38,10 @@ function setup({ initial = stateOf(), respond, locale = 'de' }: {
     if (custom) return custom
     const body = request.body as { kind: ApprovableKind; expected_revision?: number } | undefined
     if (req.method === 'POST' && url.pathname.endsWith('/disable')) {
-      // Like the server: every turn-off advances the revision, so a pending turn-on goes stale.
+      // Like the server: every turn-off advances the revision, so a pending turn-on goes stale,
+      // and the answer names only the kind, never the state.
       current = { ...current, kinds: current.kinds.filter(kind => kind !== body!.kind), revision: current.revision + 1 }
-      return Response.json(current)
+      return Response.json({ kind: body!.kind, approved: false })
     }
     if (req.method === 'POST' && url.pathname.endsWith('/enable')) {
       if (body!.expected_revision !== current.revision) return refused(409, 'chat_approval_conflict')
@@ -152,6 +153,28 @@ test('turning a kind off acts at once without a dialog or a revision', async () 
   expect(screen.getByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
 })
 
+test('a turn-off is answered without the state, so the section reads it again and the next turn-on sends the new revision', async () => {
+  const { client } = setup({ initial: stateOf({ kinds: ['archive', 'calendar'], revision: 7 }) })
+  fireEvent.click(await kindSwitch('calendar'))
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  // The acknowledgement carried no revision: it comes from the read that follows the turn-off.
+  expect(requests.map(request => request.method)).toEqual(['GET', 'POST', 'GET'])
+  expect(client.getQueryData(chatApprovalsQuery().queryKey)).toEqual(stateOf({ kinds: ['archive'], revision: 8 }))
+  fireEvent.click(await kindSwitch('task'))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.task }))).toBe(true))
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/enable', body: { kind: 'task', expected_revision: 8 } })
+})
+
+test('a turn-off whose state cannot be read again still shows the kind as off', async () => {
+  let reads = 0
+  setup({ initial: stateOf({ kinds: ['archive', 'calendar'], revision: 7 }), respond: request => request.method === 'GET' && ++reads > 1 ? refused(503, 'chat_approval_unavailable') : undefined })
+  fireEvent.click(await kindSwitch('calendar'))
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.calendar }))).toBe(false)
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true)
+})
+
 test('a state changed elsewhere refuses the turn-on, keeps the switch off and offers a reload', async () => {
   const { setState } = setup({ initial: stateOf({ revision: 2 }) })
   fireEvent.click(await kindSwitch('task'))
@@ -206,6 +229,39 @@ test('an unreadable state shows no switch as on and offers a retry', async () =>
   fail = false
   fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
   expect(isOn(await kindSwitch('archive'))).toBe(true)
+})
+
+test('while the state is unknown nothing promises a click for every proposal, and every kind can still be turned off', async () => {
+  // An approval given earlier may still apply while the browser cannot read the state.
+  for (const texts of [de, en]) {
+    expect(texts.chatApprovals.errorUnavailable).not.toMatch(/jeder Vorschlag|every proposal/u)
+    expect(texts.chatApprovals.errorUnavailable).toMatch(/können weiter gelten|may still apply/u)
+  }
+  const turnOff = (kind: ApprovableKind) => screen.getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds[kind]) })
+  setup({ initial: stateOf({ kinds: ['archive', 'calendar'], revision: 5 }), respond: request => request.method === 'GET' ? refused(503, 'chat_approval_unavailable') : undefined })
+  expect(await screen.findByText(de.chatApprovals.errorUnavailable)).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.unknownState)).toBeTruthy()
+  // One turn-off per kind in its group; none reads as on or off, and nothing can be turned on.
+  for (const group of APPROVAL_GROUPS) {
+    const region = screen.getByRole('group', { name: de.chatApprovals.groups[group.id] })
+    for (const kind of group.kinds) expect(within(region).getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds[kind]) }).textContent).toBe(de.chatApprovals.turnOff)
+  }
+  expect(screen.queryByRole('switch')).toBeNull()
+  fireEvent.click(turnOff('archive'))
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'archive' } }])
+  expect(screen.queryByRole('dialog')).toBeNull()
+  // The state stays unknown, so the other kinds keep their turn-off.
+  expect((turnOff('calendar') as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('a turn-off that fails while the state is unknown says so and stays offered', async () => {
+  setup({ respond: () => refused(503, 'chat_approval_unavailable') })
+  const button = await screen.findByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.trash) })
+  fireEvent.click(button)
+  await waitFor(() => expect(screen.getAllByText(de.chatApprovals.errorUnavailable)).toHaveLength(2))
+  expect((screen.getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.trash) }) as HTMLButtonElement).disabled).toBe(false)
+  expect(screen.queryByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.trash))).toBeNull()
 })
 
 test('the section reads in English and the query never trusts a remembered state', async () => {

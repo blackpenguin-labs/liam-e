@@ -1418,6 +1418,42 @@
         "title": "ChatApprovalEnable",
         "type": "object"
       },
+      "ChatApprovalWithdrawn": {
+        "description": "All a turn-off answers: the kind the caller named, now without approval.\n\nNothing here depends on the stored state, so a caller that may only withdraw learns nothing\nabout the other kinds, the revision or whether this kind was approved before.",
+        "properties": {
+          "approved": {
+            "const": false,
+            "default": false,
+            "title": "Approved",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "archive",
+              "trash",
+              "mark_read",
+              "mark_unread",
+              "restore",
+              "move",
+              "label",
+              "spam",
+              "flag",
+              "unflag",
+              "filing",
+              "task",
+              "google_task",
+              "calendar"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ChatApprovalWithdrawn",
+        "type": "object"
+      },
       "ChatApprovalsOut": {
         "properties": {
           "changed_at": {
@@ -16653,7 +16689,7 @@
             "description": "Successful Response"
           },
           "503": {
-            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+            "description": "The approvals cannot be read or changed right now"
           }
         },
         "summary": "Get Chat Approvals"
@@ -16661,7 +16697,7 @@
     },
     "/api/v1/settings/chat/approvals/disable": {
       "post": {
-        "description": "Withdraw one kind's approval at once. No revision or identity check; always advances the revision.",
+        "description": "Withdraw one kind's approval at once. No revision or identity check; always advances the revision.\n\nThe answer is a bare acknowledgement; the current approvals are read with ``chat_approvals_get``.",
         "operationId": "chat_approval_disable",
         "requestBody": {
           "content": {
@@ -16678,7 +16714,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChatApprovalsOut"
+                  "$ref": "#/components/schemas/ChatApprovalWithdrawn"
                 }
               }
             },
@@ -16695,7 +16731,7 @@
             "description": "Validation Error"
           },
           "503": {
-            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+            "description": "The approvals cannot be read or changed right now"
           }
         },
         "summary": "Disable Chat Approval"
@@ -16736,7 +16772,7 @@
             "description": "Invalid body or a kind that may never be approved; the rejected payload is not echoed"
           },
           "503": {
-            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+            "description": "The approvals cannot be read or changed right now"
           }
         },
         "summary": "Enable Chat Approval"

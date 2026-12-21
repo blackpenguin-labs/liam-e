@@ -30,6 +30,8 @@ from test_agent_access_switch import BINDING, HEADERS, IDENTITY, ORGANIZATION, O
 PATH = "/api/v1/settings/chat/approvals"
 CHANGED = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
 NEVER_APPROVABLE = ["send", "unsubscribe", "rule", "preference", "skill"]
+# All a turn-off answers, whatever is stored.
+WITHDRAWN_ARCHIVE = {"kind": "archive", "approved": False}
 
 
 class Store:
@@ -261,15 +263,31 @@ def test_withdrawing_needs_no_identity_revision_or_binding_and_always_advances(c
     second = client.post(PATH + "/disable", headers=HEADERS, json={"kind": "archive"})
     assert not users_api.calls
     assert first.status_code == second.status_code == 200
-    assert (first.json()["kinds"], first.json()["revision"]) == (["task"], 5)
-    assert (second.json()["kinds"], second.json()["revision"]) == (["task"], 6)
+    assert first.json() == second.json() == WITHDRAWN_ARCHIVE
+    assert (store.row.kinds, store.row.revision) == (["task"], 6)
     assert first.headers["cache-control"] == "no-store"
 
 
 def test_withdrawing_without_a_row_advances_past_the_default(client, store):
     response = client.post(PATH + "/disable", headers=HEADERS, json={"kind": "calendar"})
-    assert response.status_code == 200
-    assert (response.json()["kinds"], response.json()["revision"]) == ([], 2)
+    assert (response.status_code, response.json()) == (200, {"kind": "calendar", "approved": False})
+    assert (store.row.kinds, store.row.revision) == ([], 2)
+
+
+@pytest.mark.parametrize("agent_access_on", [False, True])
+@pytest.mark.parametrize("stored", [["archive", "calendar", "task"], ["calendar", "task"], None])
+def test_withdrawing_tells_the_caller_nothing_about_the_stored_approvals(client, store, users_api, monkeypatch, agent_access_on, stored):
+    """Every caller may withdraw, so the answer never shows what stays approved (regression: it returned the full state)."""
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=agent_access_on))
+    if stored is not None:
+        store.row = ChatApproval(kinds=stored, revision=7, changed_at=CHANGED)
+    for headers in (HEADERS, {**OWNER_POST, "x-api-key": "workspace-key-test-only"}):
+        response = client.post(PATH + "/disable", headers=headers, json={"kind": "archive"})
+        # The same bytes whatever is stored: no other kind, no revision, no time of the last change.
+        assert (response.status_code, response.json()) == (200, WITHDRAWN_ARCHIVE)
+        assert "calendar" not in response.text and "task" not in response.text
+    assert not users_api.calls
+    assert store.row.kinds == [kind for kind in stored or [] if kind != "archive"]
 
 
 @pytest.mark.parametrize("agent_access_on", [False, True])
@@ -287,7 +305,8 @@ def test_an_agent_caller_can_withdraw_but_neither_read_nor_approve(client, store
     assert store.row.kinds == ["archive"] and store.row.revision == 2
 
     withdraw = client.post(PATH + "/disable", headers=key, json={"kind": "archive"})
-    assert withdraw.status_code == 200 and withdraw.json()["kinds"] == []
+    assert (withdraw.status_code, withdraw.json()) == (200, WITHDRAWN_ARCHIVE)
+    assert store.row.kinds == []
     assert not users_api.calls
 
 
