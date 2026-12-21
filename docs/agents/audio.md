@@ -219,7 +219,8 @@ apply to the next request.
 A Home Screen web app (standalone PWA) must not interrupt other apps' audio at launch, and only an
 explicit audio action may take the audio session. `apps/web/src/audio/session.ts` wraps the W3C
 Audio Session API (`navigator.audioSession.type`) and does nothing where the API is missing or
-refuses a type. The root route (`routes/__root.tsx`) sets `ambient` at app start, before any audio
+refuses a type. The root route's document (`shell/RootDocument.tsx`, rendered by `routes/__root.tsx`
+as its `shellComponent`) sets `ambient` at app start, before any audio
 code runs. Dictation (`chat/AudioRecorder.tsx`) and voice mode (`chat/LiveVoice.tsx`) set
 `play-and-record` before `getUserMedia`; read-aloud (`chat/SpeechPlayback.tsx`) and the voice sample
 in the settings (`settings/LanguageSettings.tsx`) set `playback` before `play()`. Every stop, end,

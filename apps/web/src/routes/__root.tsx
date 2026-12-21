@@ -1,18 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
-import {
-  HeadContent,
-  Scripts,
-  createRootRouteWithContext,
-} from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { createRootRouteWithContext } from "@tanstack/react-router";
+import type { ReactNode } from "react";
 import serviceWorkerUrl from "../pwa/service-worker.ts?worker&url";
-import { registerServiceWorker } from "../pwa/register";
 
 import { DEFAULT_APP_NAME } from "../app-name";
-import { initAudioSession } from "../audio/session";
-import { useRootTexts } from "../root-screens";
 import { contributedRootScreens } from "../root-screens-source";
-import { themeScript, useThemeSync } from "../shell/theme";
+import { RootDocument } from "../shell/RootDocument";
 
 import appCss from "../index.css?url";
 
@@ -25,40 +18,13 @@ export interface RouterContext {
 }
 
 /**
- * The HTML document. Layout belongs in a layout route, not here: wrap pages in a pathless
- * `routes/_<name>.tsx` so a page can opt out of it by living outside that directory.
- *
- * It renders in the root screens' language and direction (`root-screens.tsx`), so the server's
- * document already says which language it is in. `suppressHydrationWarning` covers attributes a
- * script sets on `<html>` before React hydrates, such as the theme class.
+ * The root route's document shell. The document itself lives in `shell/RootDocument.tsx` because
+ * this module imports Vite-only modules (`?worker&url`, `?url`, `import.meta.glob`), which bun's
+ * test runner cannot load; tests render the document from its own module.
  */
-const RootDocument = ({ children }: { children: ReactNode }) => {
-  const { lang, dir } = useRootTexts();
-  useThemeSync();
-  useEffect(() => {
-    // Before any audio code runs: a Home Screen web app must not interrupt other apps' audio at
-    // launch; only an explicit audio action takes the session (audio/session.ts).
-    initAudioSession();
-  }, []);
-  useEffect(() => {
-    if (!import.meta.env.PROD) return;
-    return registerServiceWorker(serviceWorkerUrl);
-  }, []);
-
-  return (
-    <html lang={lang} dir={dir} suppressHydrationWarning>
-      <head>
-        {/* Sets a stored theme on <html> before the first paint (see shell/theme.ts). */}
-        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
-        <HeadContent />
-      </head>
-      <body>
-        {children}
-        <Scripts />
-      </body>
-    </html>
-  );
-};
+const shellComponent = ({ children }: { children: ReactNode }) => (
+  <RootDocument serviceWorkerUrl={serviceWorkerUrl}>{children}</RootDocument>
+);
 
 export const Route = createRootRouteWithContext<RouterContext>()({
   // The initial language can vary between requests to the same URL.
@@ -84,5 +50,5 @@ export const Route = createRootRouteWithContext<RouterContext>()({
       ],
     };
   },
-  shellComponent: RootDocument,
+  shellComponent,
 });

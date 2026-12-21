@@ -189,7 +189,15 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
       playing.current.addEventListener('error', () => setAudioSessionType('ambient'), { once: true })
       setAudioSessionType('playback')
       await playing.current.play()
-    } catch { setAudioSessionType('ambient'); if (!controller.signal.aborted) setPreviewError(true) } finally { if (!controller.signal.aborted) setPreviewBusy(false) }
+    } catch { setAudioSessionType('ambient'); if (!controller.signal.aborted) setPreviewError(true) } finally {
+      // Only the request that is still current clears the busy state: an abort (the page was hidden,
+      // the view unmounted) must not leave both preview buttons disabled, and a superseded request
+      // must not clear a newer sample's busy state.
+      if (previewRequest.current === controller) {
+        previewRequest.current = null
+        setPreviewBusy(false)
+      }
+    }
   }
 
   useSettingsSlice(`ui-${part}`, { dirty, canSave, busy, save, discard })

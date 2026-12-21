@@ -437,6 +437,42 @@ test('hiding the page during the voice sample stops it and gives the audio sessi
   }
 })
 
+test('a voice sample aborted because the page was hidden re-enables the preview buttons', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  // The download hangs until the page is hidden and the request is aborted, as a real fetch does.
+  spyOn(sdk, 'audioVoicePreview').mockImplementation(((options: { signal: AbortSignal }) => new Promise((_, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+  })) as never)
+  const original = { hidden: Object.getOwnPropertyDescriptor(document, 'hidden') }
+  const session = { type: 'ambient' as string }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  try {
+    open(undefined, ['voice'])
+    const buttons = await waitFor(() => {
+      const found = screen.getAllByRole('button', { name: de.voiceSelection.preview }) as HTMLButtonElement[]
+      expect(found.map(button => button.disabled)).toEqual([false, false])
+      return found
+    })
+    fireEvent.click(buttons[0]!)
+    await waitFor(() => expect(screen.getAllByRole('button', { name: de.voiceSelection.preview }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, true]))
+    // The page is hidden mid-download: the visibilitychange handler aborts the request.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      // Let the aborted request's rejection and its finally block run inside act().
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    // Back in the foreground: the abort must not leave both preview buttons disabled.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    await waitFor(() => expect(screen.getAllByRole('button', { name: de.voiceSelection.preview }).map(button => (button as HTMLButtonElement).disabled)).toEqual([false, false]))
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (original.hidden) Object.defineProperty(document, 'hidden', original.hidden)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
+})
+
 test('a voice sample download that finishes while the page is hidden never takes the audio session', async () => {
   spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
   let resolveDownload!: (value: unknown) => void
