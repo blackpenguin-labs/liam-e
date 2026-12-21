@@ -15,7 +15,9 @@ test('a tile with and without a tip has the same wrapper structure and classes',
   expect(shape()[0]).toBe('SPAN.le-tooltip-anchor')
 })
 
-test('the tile fills its anchor, so every tile takes the whole grid column', async () => {
-  const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
-  expect(css).toMatch(/^\.le-chat-quick-actions > \.le-tooltip-anchor > \.le-qa \{ flex: 1; min-width: 0; \}$/mu)
+test('the tile fills its anchor in every container, so a tip does not shrink it in a grid', async () => {
+  const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
+  expect(css).toMatch(/^\.le-tooltip-anchor > \.le-qa \{ flex: 1; min-width: 0; \}$/mu)
+  const appCss = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
+  expect(appCss).not.toContain('.le-chat-quick-actions > .le-tooltip-anchor > .le-qa')
 })

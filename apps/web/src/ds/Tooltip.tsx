@@ -114,13 +114,13 @@ export function Tooltip({ content = '', children, pos = 'top', clearOf, describe
     onMouseEnter: (event) => {
       children.props.onMouseEnter?.(event)
       clear()
-      if (isTouchActive()) return
+      if (content === '' || isTouchActive()) return
       timer.current = setTimeout(() => {
         if (!isTouchActive()) setVisible(true)
       }, HOVER_DELAY_MS)
     },
     onMouseLeave: (event) => { children.props.onMouseLeave?.(event); hide() },
-    onFocus: (event) => { children.props.onFocus?.(event); clear(); if (keyboardFocus(event.currentTarget)) setVisible(true) },
+    onFocus: (event) => { children.props.onFocus?.(event); clear(); if (content !== '' && keyboardFocus(event.currentTarget)) setVisible(true) },
     onBlur: (event) => { children.props.onBlur?.(event); hide() },
   })}{visible && createPortal(
     <span ref={bubble} role="tooltip" id={id} className="le-tooltip" style={{ left: coords?.left ?? 0, top: coords?.top ?? 0, visibility: coords ? 'visible' : 'hidden' }}>{content}</span>,
