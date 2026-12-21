@@ -9,6 +9,7 @@ import serviceWorkerUrl from "../pwa/service-worker.ts?worker&url";
 import { registerServiceWorker } from "../pwa/register";
 
 import { DEFAULT_APP_NAME } from "../app-name";
+import { initAudioSession } from "../audio/session";
 import { useRootTexts } from "../root-screens";
 import { contributedRootScreens } from "../root-screens-source";
 import { themeScript, useThemeSync } from "../shell/theme";
@@ -34,6 +35,11 @@ export interface RouterContext {
 const RootDocument = ({ children }: { children: ReactNode }) => {
   const { lang, dir } = useRootTexts();
   useThemeSync();
+  useEffect(() => {
+    // Before any audio code runs: a Home Screen web app must not interrupt other apps' audio at
+    // launch; only an explicit audio action takes the session (audio/session.ts).
+    initAudioSession();
+  }, []);
   useEffect(() => {
     if (!import.meta.env.PROD) return;
     return registerServiceWorker(serviceWorkerUrl);

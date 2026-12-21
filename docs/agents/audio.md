@@ -213,3 +213,16 @@ apply to the next request.
   `AUDIO_LIVE_TEST_ORIGIN`, `AUDIO_LIVE_TEST_UNTIL`, `AUDIO_STT_VERIFICATION` and
   `AUDIO_TTS_VERIFICATION` are ignored if still set in Studio and can be deleted there.
   `AUDIO_STUDIO_OWNER`, `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` stay.
+
+## Audio session in the web app
+
+A Home Screen web app (standalone PWA) must not interrupt other apps' audio at launch, and only an
+explicit audio action may take the audio session. `apps/web/src/audio/session.ts` wraps the W3C
+Audio Session API (`navigator.audioSession.type`) and does nothing where the API is missing or
+refuses a type. The root route (`routes/__root.tsx`) sets `ambient` at app start, before any audio
+code runs. Dictation (`chat/AudioRecorder.tsx`) and voice mode (`chat/LiveVoice.tsx`) set
+`play-and-record` before `getUserMedia`; read-aloud (`chat/SpeechPlayback.tsx`) and the voice sample
+in the settings (`settings/LanguageSettings.tsx`) set `playback` before `play()`. Every stop, end,
+error, abort and `visibilitychange` cleanup path sets `ambient` again, so other apps' audio can
+play once the action is over. The behavior on a real iPhone is not covered by CI; the unit tests
+use a fake `navigator.audioSession`.

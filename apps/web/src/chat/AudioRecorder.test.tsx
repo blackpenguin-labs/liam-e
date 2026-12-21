@@ -57,3 +57,87 @@ test('a capture under way survives the language losing its check and uploads its
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
   }
 })
+
+test('dictation takes the audio session only while the microphone runs and gives it back on every end path', async () => {
+  const original = { recorder: globalThis.MediaRecorder, media: navigator.mediaDevices, hidden: Object.getOwnPropertyDescriptor(document, 'hidden') }
+  const session = { type: 'ambient' as string }
+  const atMicrophone: string[] = []
+  let deny = false
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  class FakeRecorder {
+    state = 'inactive'; mimeType = 'audio/webm'
+    listeners = new Map<string, ((event: { data?: Blob }) => void)[]>()
+    addEventListener(name: string, listener: (event: { data?: Blob }) => void) {
+      this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener])
+    }
+    emit(name: string, event: { data?: Blob } = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event) }
+    start() {
+      this.state = 'recording'
+      queueMicrotask(() => this.emit('dataavailable', { data: new Blob(['synthetic-capture'], { type: 'audio/webm' }) }))
+    }
+    stop() { this.state = 'inactive'; queueMicrotask(() => this.emit('stop')) }
+    static isTypeSupported() { return true }
+  }
+  Object.assign(globalThis, { MediaRecorder: FakeRecorder })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => {
+    atMicrophone.push(session.type)
+    if (deny) throw new Error('denied')
+    return { getTracks: () => [{ stop() {} }] }
+  } } })
+  try {
+    const uploads: string[] = []
+    const submit = async (body: { file: Blob; request_id: string }) => {
+      uploads.push(await body.file.text())
+      return { request_id: body.request_id, text: 'Synthetischer Satz.' }
+    }
+    const onLock = () => {}
+    const transcripts: string[] = []
+    const onTranscript = (text: string) => { transcripts.push(text) }
+    const client = new QueryClient()
+    client.setQueryData(['audio', 'capabilities'], null)
+    render(<QueryClientProvider client={client}><I18nProvider locale="de">
+      <AudioRecorder format="audio/webm" limits={limits} disabled={false}
+        onLock={onLock} onTranscript={onTranscript} submit={submit as never} /></I18nProvider></QueryClientProvider>)
+
+    // Start: the session is taken before the microphone opens.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    expect(atMicrophone).toEqual(['play-and-record'])
+    expect(session.type).toBe('play-and-record')
+
+    // Stop and upload: the session is given back when the microphone stops.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.stopAndUpload }))
+    await waitFor(() => expect(uploads).toEqual(['synthetic-capture']))
+    expect(transcripts).toEqual(['Synthetischer Satz.'])
+    expect(session.type).toBe('ambient')
+
+    // Discard gives it back too.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    expect(session.type).toBe('play-and-record')
+    fireEvent.click(screen.getByRole('button', { name: de.audio.discard }))
+    expect(session.type).toBe('ambient')
+
+    // Hiding the page mid-recording stops the microphone and gives the session back.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    expect(session.type).toBe('play-and-record')
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(session.type).toBe('ambient')
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    fireEvent.click(screen.getByRole('button', { name: de.audio.discard }))
+
+    // A refused microphone ends the attempt and gives the session back.
+    deny = true
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    expect(await screen.findByText(de.audio.microphoneError)).toBeTruthy()
+    expect(session.type).toBe('ambient')
+  } finally {
+    Object.assign(globalThis, { MediaRecorder: original.recorder })
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (original.hidden) Object.defineProperty(document, 'hidden', original.hidden)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
+})

@@ -600,3 +600,59 @@ test('a valid transcription event resets the post-open failure count', async () 
   expect(screen.queryByText('Sprachmodus nicht verfügbar')).toBeNull()
   fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
 }, 7000)
+
+test('voice mode takes the audio session before the microphone opens and gives it back when the start fails', async () => {
+  const session = { type: 'ambient' as string }
+  const atMicrophone: string[] = []
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  class FakeContext { async resume() {} async close() {} }
+  Object.assign(globalThis, { AudioContext: FakeContext, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => {
+    atMicrophone.push(session.type)
+    throw new Error('denied')
+  } } })
+  try {
+    render(<LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={async () => undefined} />)
+    fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+    expect(await screen.findByText('Sprachmodus nicht verfügbar')).toBeTruthy()
+    expect(atMicrophone).toEqual(['play-and-record'])
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+  }
+})
+
+test('voice mode holds the audio session only while it runs', async () => {
+  const session = { type: 'ambient' as string }
+  const atMicrophone: string[] = []
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onerror?: () => void; onclose?: () => void; onmessage?: (e: { data: string }) => void
+    constructor() { queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+  }
+  class FakeContext {
+    sampleRate = 24000; destination = {}
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+  }
+  Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => {
+    atMicrophone.push(session.type)
+    return { getTracks: () => [{ stop() {} }] }
+  } } })
+  try {
+    render(<LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={() => new Promise(() => {})} />)
+    fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+    await screen.findByText('Zuhören')
+    expect(atMicrophone).toEqual(['play-and-record'])
+    expect(session.type).toBe('play-and-record')
+    fireEvent.click(screen.getByLabelText('Sprachmodus beenden'))
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+  }
+})

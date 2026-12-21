@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { apiBaseUrl } from '../api/client-config'
 import { audioLiveSpeech, audioLiveStatus } from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
+import { setAudioSessionType } from '../audio/session'
 import { IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
@@ -190,6 +191,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     const session = active.current
     active.current = null
     session?.stop()
+    // The voice session is over; other apps' audio may play again.
+    setAudioSessionType('ambient')
     setModelAccess(false)
     setWords('')
     setState('idle')
@@ -257,11 +260,13 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     active.current = session
     try {
       // One context and one microphone track serve the whole session; between turns only the
-      // transcription socket closes and reopens.
+      // transcription socket closes and reopens. Voice mode takes the audio session only now and
+      // gives it back in stop() on every end, error, abort and visibilitychange path.
+      setAudioSessionType('play-and-record')
       context = new AudioContext(); await context.resume()
       if (active.current !== session) return
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-      if (active.current !== session || document.hidden) { stream.getTracks().forEach(track => track.stop()); return }
+      if (active.current !== session || document.hidden) { stream.getTracks().forEach(track => track.stop()); setAudioSessionType('ambient'); return }
       await openSocket()
       if (active.current !== session) return
       const source = context.createMediaStreamSource(stream); processor = context.createScriptProcessor(4096, 1, 1)

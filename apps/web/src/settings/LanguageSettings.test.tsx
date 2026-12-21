@@ -294,3 +294,43 @@ test('a default voice missing from the catalogue previews nothing (#309)', async
   await screen.findByRole('heading', { name: 'Stimmen' })
   await waitFor(() => expect(screen.getAllByRole('button', { name: de.voiceSelection.preview }).map(button => (button as HTMLButtonElement).disabled)).toEqual([true, false]))
 })
+
+test('the voice sample takes the audio session only for its playback and gives it back when it ends', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  spyOn(sdk, 'audioVoicePreview').mockResolvedValue({ data: new Blob(['mp3'], { type: 'audio/mpeg' }) } as never)
+  const original = {
+    Audio: Object.getOwnPropertyDescriptor(globalThis, 'Audio'),
+    create: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+    revoke: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+  }
+  const session = { type: 'ambient' as string }
+  const playTypes: string[] = []
+  const listeners = new Map<string, () => void>()
+  class FakeAudio {
+    constructor(readonly url: string) {}
+    addEventListener(name: string, listener: () => void) { listeners.set(name, listener) }
+    play() { playTypes.push(session.type); return Promise.resolve() }
+    pause() {}
+  }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  Object.assign(globalThis, { Audio: FakeAudio })
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: () => 'blob:fake' })
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: () => {} })
+  try {
+    open(undefined, ['voice'])
+    const buttons = await screen.findAllByRole('button', { name: de.voiceSelection.preview })
+    fireEvent.click(buttons[0]!)
+    await waitFor(() => expect(playTypes).toEqual(['playback']))
+    expect(session.type).toBe('playback')
+    act(() => { listeners.get('ended')?.() })
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (original.Audio) Object.defineProperty(globalThis, 'Audio', original.Audio)
+    else delete (globalThis as Record<string, unknown>).Audio
+    if (original.create) Object.defineProperty(URL, 'createObjectURL', original.create)
+    else delete (URL as unknown as Record<string, unknown>).createObjectURL
+    if (original.revoke) Object.defineProperty(URL, 'revokeObjectURL', original.revoke)
+    else delete (URL as unknown as Record<string, unknown>).revokeObjectURL
+  }
+})
