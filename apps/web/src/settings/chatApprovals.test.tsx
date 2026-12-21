@@ -2,6 +2,8 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { hydrateRoot, type Root } from 'react-dom/client'
+import { renderToString } from 'react-dom/server'
 import { client as api } from '../api/generated/client.gen'
 import type { ChatApprovalsOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
@@ -397,6 +399,59 @@ test('after a reload a stalled first read still offers the turn-off of every una
   fireEvent.click(turnOffButton('calendar')!)
   expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
   expect(posts()).toEqual(['archive', 'calendar'].map(kind => ({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind } })))
+})
+
+test('a full reload with an unanswered turn-on hydrates the server render, then offers the turn-off while the first read stalls', async () => {
+  // An enable whose answer was lost stays in the tab's session storage across a reload.
+  setup({ respond: loseEnable() })
+  await allow('archive')
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  cleanup()
+
+  const tree = (client: QueryClient) => <I18nProvider locale="de">
+    <QueryClientProvider client={client}><ChatApprovals /></QueryClientProvider>
+  </I18nProvider>
+  // The server cannot see the tab's session storage: hide it for the server render, like a real
+  // server, which has no window at all. Left visible, even the mismatched first render would match.
+  const stored: [string, string][] = []
+  for (let index = 0; index < window.sessionStorage.length; index += 1) {
+    const key = window.sessionStorage.key(index)!
+    stored.push([key, window.sessionStorage.getItem(key)!])
+  }
+  window.sessionStorage.clear()
+  const html = renderToString(tree(new QueryClient()))
+  for (const [key, value] of stored) window.sessionStorage.setItem(key, value)
+  expect(html).toContain(de.chatApprovals.loading)
+  expect(html).not.toContain(de.chatApprovals.turnOff)
+
+  // The browser hydrates with the unanswered turn-on back in session storage and a first read that never answers.
+  globalThis.fetch = (() => new Promise<Response>(() => {})) as typeof fetch
+  const container = document.createElement('div')
+  container.innerHTML = html
+  document.body.append(container)
+  const mismatches: unknown[] = []
+  let mounted: { root: Root; container: HTMLElement } | undefined
+  await act(async () => {
+    mounted = { container, root: hydrateRoot(container, tree(new QueryClient({ defaultOptions: { queries: { retry: false } } })), {
+      onRecoverableError: error => { mismatches.push(error) },
+    }) }
+  })
+  try {
+    // The first client render matched the server's HTML, even with the turn-on in session storage.
+    expect(mismatches).toEqual([])
+    expect(container.textContent).toContain(de.chatApprovals.loading)
+    // After mount the stored turn-on shows its turn-off, while the first read is still pending.
+    await waitFor(() => expect(container.textContent).toContain(de.chatApprovals.turnOff))
+    expect(container.querySelector('[role="switch"]')).toBeNull()
+    expect(within(container).getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.archive) })).toBeTruthy()
+    expect(within(container).queryByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.trash) })).toBeNull()
+  } finally {
+    if (mounted) {
+      const { root, container: mountedContainer } = mounted
+      act(() => { root.unmount() })
+      mountedContainer.remove()
+    }
+  }
 })
 
 test('an older turn-on that fails last never replaces the newer unanswered one', async () => {

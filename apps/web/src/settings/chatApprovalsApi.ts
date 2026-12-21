@@ -1,6 +1,6 @@
 // i18n-exempt: API query keys, error codes and proposal kinds.
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
-import { useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { chatApprovalDisable, chatApprovalEnable, chatApprovalsGet } from '../api/generated/sdk.gen'
 import type { ChatApprovalEnable, ChatApprovalsOut, ChatApprovalWithdrawn, Proposal } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
@@ -140,12 +140,17 @@ function openEnables(client: QueryClient): Map<ApprovableKind, number> {
   return kinds
 }
 
+/** Tells every reader that the open kinds changed. */
+function notifyOpenEnables() {
+  version += 1
+  for (const listener of listeners) listener()
+}
+
 function noteUnansweredEnable(client: QueryClient, kind: ApprovableKind, revision: number) {
   // An older turn-on that fails late never replaces a newer one, which can still arrive.
   const kinds = openEnables(client)
   kinds.set(kind, Math.max(revision, kinds.get(kind) ?? revision))
-  version += 1
-  for (const listener of listeners) listener()
+  notifyOpenEnables()
 }
 
 /**
@@ -157,10 +162,21 @@ export function enableSettlement(state: ChatApprovalsOut | undefined, kind: Appr
   return state && state.revision > sent ? 'off' : 'open'
 }
 
-/** The kinds whose unanswered turn-on `state` doesn't settle yet. */
+/**
+ * The kinds whose unanswered turn-on `state` doesn't settle yet. Session storage is read only
+ * after mount, in an effect: the server cannot see it, so reading it during the first render
+ * would render turn-off rows the server never rendered — a hydration mismatch on a full reload
+ * with an open turn-on. Until the effect ran, the render reads only what this page already knows.
+ */
 export function useOpenEnables(client: QueryClient, state: ChatApprovalsOut | undefined): ApprovableKind[] {
   useSyncExternalStore(subscribe, snapshot, snapshot)
-  return [...openEnables(client)].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
+  useEffect(() => {
+    // What an earlier page left in session storage, read once the server's HTML is hydrated.
+    const known = unanswered.get(client)?.size ?? 0
+    if (openEnables(client).size !== known) notifyOpenEnables()
+  }, [client])
+  const kinds = unanswered.get(client) ?? new Map<ApprovableKind, number>()
+  return [...kinds].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
 }
 
 export type ApprovalFailure = 'unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable' | 'unsaved'
