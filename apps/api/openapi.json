@@ -2002,6 +2002,91 @@
         "title": "ChatStreamRequest",
         "type": "object"
       },
+      "ChatTaskSettingsOut": {
+        "properties": {
+          "google_tasks_enabled": {
+            "title": "Google Tasks Enabled",
+            "type": "boolean"
+          },
+          "task_source": {
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "task_source",
+          "task_source_account_id",
+          "google_tasks_enabled"
+        ],
+        "title": "ChatTaskSettingsOut",
+        "type": "object"
+      },
+      "ChatTaskSettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "google_tasks_enabled": {
+            "title": "Google Tasks Enabled",
+            "type": "boolean"
+          },
+          "task_source": {
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          }
+        },
+        "required": [
+          "expected_version",
+          "task_source",
+          "google_tasks_enabled"
+        ],
+        "title": "ChatTaskSettingsUpdate",
+        "type": "object"
+      },
       "ChatTurnRequest": {
         "properties": {
           "account_id": {
@@ -16477,6 +16562,60 @@
           }
         },
         "summary": "Update Chat Model Settings"
+      }
+    },
+    "/api/v1/settings/chat/tasks": {
+      "get": {
+        "operationId": "chat_task_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTaskSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Chat Task Settings"
+      },
+      "patch": {
+        "operationId": "chat_task_settings_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatTaskSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTaskSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Chat Task Settings"
       }
     },
     "/api/v1/settings/mcp": {

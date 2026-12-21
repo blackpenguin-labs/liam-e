@@ -246,25 +246,6 @@
   color: var(--ink-muted);
 }
 
-.le-menu-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-1);
-  padding-top: var(--space-2);
-  margin-top: var(--space-1);
-  border-top: 1px solid var(--line);
-}
-
-.le-fav-toggle[aria-pressed='true'] {
-  color: var(--accent);
-}
-
-.le-fav-toggle[aria-pressed='true'] svg {
-  fill: currentColor;
-}
-
 @media (pointer: coarse) {
   .le-menu-row-main {
     min-height: var(--control-height-lg);

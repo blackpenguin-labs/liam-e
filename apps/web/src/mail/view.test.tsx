@@ -4,23 +4,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider, useParams } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import type { InsightOut } from '../api/generated/types.gen'
-import { ChatSessionProvider, useChatSession, type TaskScope } from '../chat/session'
+import type { ChatTaskSettingsOut, InsightOut } from '../api/generated/types.gen'
+import { ChatSessionProvider } from '../chat/session'
 import { Route as MailRoute } from '../routes/_app/mail'
 import { inboxSearchSchema } from './filters'
 import { MailView } from './MailView'
-import { useEffect } from 'react'
 import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
-// Stands for a task choice left on the start page before the mail was opened.
-function StartPageTasks({ scope }: { scope?: TaskScope }) {
-  const { setTaskScope } = useChatSession()
-  useEffect(() => { if (scope) setTaskScope('new', scope) }, [])
-  return null
-}
-function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, startTasks, preferencesFail = false, limited = false, paused = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; startTasks?: TaskScope; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
+function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -34,6 +27,8 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const rows = [{ ...mail, is_read: !unread }, { ...mail, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
+  // The saved task default of new conversations; a mail reader turn names its own task access instead.
+  spyOn(sdk, 'chatTaskSettingsGet').mockResolvedValue({ data: taskDefault ?? { version: 1, task_source: 'none', task_source_account_id: null, google_tasks_enabled: false } } as never)
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 's', name: 'Planung', is_active: true, chat_access: 'writable', capabilities: ['read', 'write'] }] } as never)
   spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: calendarDefault } } as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', connection: limited ? 'connector' : 'oauth', provider_actions_blocked: paused, action_capabilities: mailCapabilities(!limited), color_index: 0, state: 'ok' }], unread_total: unread ? 1 : 0, last_sync_at: null } })) as never)
@@ -41,7 +36,7 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
   const get = spyOn(sdk, 'mailMessageGet').mockImplementation((async (options: { path: { message_id: string } }) => { if (missing) return { error: { detail: 'Mail nicht gefunden.' }, response: new Response(null, { status: 404 }) }; if (failed) return { error: { detail: 'down' }, response: new Response(null, { status: 500 }) }; if (loading) return await new Promise(() => {}); if (referenceOnly) return { data: { ...mail, id: options.path.message_id, is_read: false, local_reference_only: true, can_unsubscribe: false, can_show_original: false } }; return { data: rows.find(row => row.id === options.path.message_id) ?? mail } }) as never)
   const action = spyOn(sdk, 'mailMessageAction').mockImplementation((async (options: { path: { message_id: string } }) => ({ data: { action_id: 'act', message: rows.find(row => row.id === options.path.message_id) }, response: { status: 200 } })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
-  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><ChatSessionProvider><StartPageTasks scope={startTasks} /><Outlet /></ChatSessionProvider></QueryClientProvider> })
+  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><ChatSessionProvider><Outlet /></ChatSessionProvider></QueryClientProvider> })
   const inbox = createRoute({ getParentRoute: () => root, path: '/mail', validateSearch: inboxSearchSchema, component: MailRoute.options.component })
   const index = createRoute({ getParentRoute: () => inbox, path: '/', component: () => <div>Inbox index</div> })
   const detail = createRoute({ getParentRoute: () => inbox, path: '$messageId', component: () => { const { messageId } = useParams({ strict: false }) as { messageId: string }; return <MailView id={messageId} /> } })
@@ -356,12 +351,13 @@ test('draft reply starts a turn with context and opens conversation', async () =
   await waitFor(() => expect(router.state.location.pathname).toBe('/chat/c1'))
 })
 
-test('mail reader turns never inherit the task choice left on the start page', async () => {
-  const { request } = setup({ stream: true, startTasks: { source: 'account_and_unlinked', account_id: 'a' } }); await screen.findByRole('heading', { name: 'Termin' })
+test('mail reader turns never take the saved task default of new conversations', async () => {
+  const { request } = setup({ stream: true, taskDefault: { version: 2, task_source: 'all', task_source_account_id: null, google_tasks_enabled: true } }); await screen.findByRole('heading', { name: 'Termin' })
   fireEvent.click(screen.getByRole('button', { name: 'Antwort entwerfen' }))
   await waitFor(() => expect(request()?.context_message_id).toBe('m1'))
   expect(request()?.task_source).toBe('none')
   expect(request()?.task_source_account_id).toBeUndefined()
+  expect(request()?.google_tasks_enabled).toBe(false)
 })
 
 test('a preference failure in the mail reader offers an explicit continuation without preferences', async () => {

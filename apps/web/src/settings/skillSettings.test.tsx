@@ -8,6 +8,8 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import { readFileSync } from 'node:fs'
+import { SKILL_FAVORITES_STORAGE_KEY } from '../chat/skill-favorites'
+import { buildSlashOptions } from '../chat/skill-selection'
 import { SkillSettings } from './SkillSettings'
 
 const original = globalThis.fetch, config = api.getConfig()
@@ -38,7 +40,8 @@ function setup({ skills = [custom, builtin], respond, locale = 'de' }: { skills?
 }
 const lists = () => requests.filter(request => request.method === 'GET' && request.path.endsWith('/skills')).length
 const refused = (status: number, code: string) => Response.json({ detail: { code, message: 'test-only' } }, { status })
-afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config) })
+afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config); window.localStorage.clear() })
+const storedFavorites = () => JSON.parse(window.localStorage.getItem(SKILL_FAVORITES_STORAGE_KEY) ?? '[]') as string[]
 
 test('lists built-in skills first, then custom ones, with command, description, origin and status', async () => {
   setup()
@@ -51,11 +54,67 @@ test('lists built-in skills first, then custom ones, with command, description, 
   expect(rows[1]!.textContent).toContain('/offene-rechnungen')
   expect(rows[1]!.querySelector('small')?.textContent).toBe(`${de.skillSettings.origins.custom} · ${de.skillSettings.statuses.active}`)
   expect(within(rows[1]!).getByRole('button', { name: de.skillSettings.removeName('Offene Rechnungen') })).toBeTruthy()
-  // Negative case: a built-in skill offers only the switch, never a delete action.
-  expect([...rows[0]!.querySelectorAll('button')].map(button => button.getAttribute('role'))).toEqual(['switch'])
+  // Negative case: a built-in skill offers the favorite star and the switch, never a delete action.
+  expect([...rows[0]!.querySelectorAll('button')].map(button => button.getAttribute('role') ?? button.getAttribute('aria-label'))).toEqual([de.skills.favoriteAdd(de.skills.builtin.daily_briefing.name), 'switch'])
   // Commands read in the body font, and the switch is no filled button.
   for (const row of rows) expect(row.querySelector('code, .le-btn--primary')).toBeNull()
   expect(screen.queryByRole('button', { name: de.skillSettings.removeName(de.skills.builtin.daily_briefing.name) })).toBeNull()
+})
+
+test('the star adds and removes a favorite in this browser, and the / menu lists it first', async () => {
+  setup()
+  const name = de.skills.builtin.daily_briefing.name
+  const add = await screen.findByRole('button', { name: de.skills.favoriteAdd(name) })
+  expect(add.getAttribute('aria-pressed')).toBe('false')
+  const before = requests.length
+  fireEvent.click(add)
+  const remove = await screen.findByRole('button', { name: de.skills.favoriteRemove(name) })
+  expect(remove.getAttribute('aria-pressed')).toBe('true')
+  expect(storedFavorites()).toEqual(['daily'])
+  // A favorite is a browser setting: no request, and the other skill keeps its own state.
+  expect(requests).toHaveLength(before)
+  expect(screen.getByRole('button', { name: de.skills.favoriteAdd('Offene Rechnungen') }).getAttribute('aria-pressed')).toBe('false')
+  // The / menu sorts by the same stored list: by name alone the custom skill would come first.
+  const menu = (favoriteIds: string[]) => buildSlashOptions({ query: '', skills: [custom, builtin], prompts: [], promptDetails: [], favoriteIds, selectedPromptRevisionId: null, busy: false, texts: de }).filter(option => option.kind === 'skill')
+  expect(menu([]).map(option => option.key)).toEqual(['skill:invoices', 'skill:daily'])
+  expect(menu(storedFavorites()).map(option => option.key)).toEqual(['skill:daily', 'skill:invoices'])
+  expect(menu(storedFavorites())[0]!.badge).toBe(de.skills.favoriteBadge)
+
+  fireEvent.click(remove)
+  expect((await screen.findByRole('button', { name: de.skills.favoriteAdd(name) })).getAttribute('aria-pressed')).toBe('false')
+  expect(storedFavorites()).toEqual([])
+})
+
+test('a stored favorite shows as pressed, a disabled skill cannot join the favorites but can leave them', async () => {
+  window.localStorage.setItem(SKILL_FAVORITES_STORAGE_KEY, JSON.stringify(['invoices']))
+  setup({ skills: [{ ...custom, status: 'disabled' }, { ...builtin, status: 'disabled' }] })
+  const remove = await screen.findByRole('button', { name: de.skills.favoriteRemove('Offene Rechnungen') }) as HTMLButtonElement
+  expect(remove.getAttribute('aria-pressed')).toBe('true')
+  expect(remove.disabled).toBe(false)
+  const add = screen.getByRole('button', { name: de.skills.favoriteAdd(de.skills.builtin.daily_briefing.name) }) as HTMLButtonElement
+  expect(add.disabled).toBe(true)
+  fireEvent.click(add)
+  expect(storedFavorites()).toEqual(['invoices'])
+  fireEvent.click(remove)
+  await waitFor(() => expect(storedFavorites()).toEqual([]))
+  // Once it left the favorites, the disabled skill cannot come back before it is switched on.
+  expect((await screen.findByRole('button', { name: de.skills.favoriteAdd('Offene Rechnungen') }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('negative case: the skill creator has a switch and no favorite star', async () => {
+  const creator = skill({ id: 'creator', slug: 'skill_creator', origin: 'builtin', name: 'Server name', description: 'Server description.' })
+  setup({ skills: [creator, custom] })
+  const list = await screen.findByRole('list', { name: de.skillSettings.title })
+  const row = within(list).getAllByRole('listitem').find(item => item.textContent?.includes('/skill_creator')) as HTMLElement
+  expect(within(row).getByRole('switch')).toBeTruthy()
+  expect(row.querySelector('.le-fav-toggle')).toBeNull()
+  expect(within(list).getAllByRole('button', { name: de.skills.favoriteAdd('Offene Rechnungen') })).toHaveLength(1)
+})
+
+test('English favorite labels', async () => {
+  setup({ locale: 'en' })
+  fireEvent.click(await screen.findByRole('button', { name: en.skills.favoriteAdd('Offene Rechnungen') }))
+  expect(await screen.findByRole('button', { name: en.skills.favoriteRemove('Offene Rechnungen') })).toBeTruthy()
 })
 
 test('loading, empty and error states each have their own text', async () => {
@@ -185,4 +244,5 @@ test('rows wrap on narrow screens and keep 44 px actions on touch screens', () =
   expect(css).toMatch(/\.le-skill-row \{[^}]*flex-wrap: wrap/u)
   expect(css).toMatch(/\.le-skill-row-info \{[^}]*min-width: 0/u)
   expect(css).toMatch(/@media \(pointer: coarse\) \{ \.le-skill-row-actions \.le-btn \{ min-height: var\(--control-height-lg\); \} \}/u)
+  expect(css).toMatch(/@media \(pointer: coarse\) \{ \.le-skill-row-actions \.le-icon-btn \{ min-width: var\(--control-height-lg\); min-height: var\(--control-height-lg\); \} \}/u)
 })

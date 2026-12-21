@@ -111,6 +111,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "settings_get",
         "chat_settings_get",
         "chat_model_settings_get",
+        "chat_task_settings_get",
         "calendar_settings_get",
         "mcp_settings_get",
         "chat_mail_reference_get",
