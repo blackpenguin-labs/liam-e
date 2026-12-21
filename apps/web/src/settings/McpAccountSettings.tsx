@@ -120,14 +120,15 @@ function McpAccountSettingsForm() {
         {status === 'error' && <Notice tone="danger">{texts.settingsUi.saveError}</Notice>}
         {status === 'conflict' && <Notice tone="danger" action={{ label: texts.settingsUi.reload, onClick: () => { void reload() } }}>{t.conflict}</Notice>}
       </div>}
+    <div className="le-mcp-revoke">
+      <h3>{t.revokeTitle}</h3>
+      <p>{t.revokeBody}</p>
+    </div>
     <details className="le-mcp-details">
       <summary>{t.details}</summary>
-      <h3>{t.toolsHeading}</h3>
       <ul className="le-mcp-tools">
         {t.tools.map(item => <li key={item}>{item}</li>)}
       </ul>
-      <h3>{t.revokeTitle}</h3>
-      <p>{t.revokeBody}</p>
     </details>
   </section>
 }

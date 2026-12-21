@@ -42,7 +42,7 @@ function setup(opts: SetupOpts = {}) {
       unread: 2,
       state: 'ok',
       error_code: '',
-      last_sync_at: '2026-11-21T08:57:00Z',
+      last_sync_at: new Date().toISOString(),
     }],
     mailScopeVersion = 7,
     calendars = [],
@@ -136,7 +136,6 @@ test('clicking Due today streams from start page to separated conversation reply
 
   const dueBtn = await screen.findByRole('button', { name: /Heute fällig/ })
   expect(dueBtn.textContent).toContain('Mailfristen · Termine · Aufgaben')
-  expect(screen.queryByText(de.taskChat.excludedHint)).toBeNull()
 
   fireEvent.click(dueBtn)
   expect(await screen.findByRole('status')).toBeTruthy()
@@ -165,13 +164,12 @@ test('clicking Due today streams from start page to separated conversation reply
   expect(screen.getByText('Antwort entwerfen', { selector: 'button.le-chip' })).toBeTruthy()
 })
 
-test('without a saved task default Due today leaves tasks out and says so', async () => {
+test('without a saved task default Due today leaves tasks out', async () => {
   const { requests } = setup({
     calendars: [{ id: 'cal-work', name: 'Arbeit', provider: 'google', capabilities: ['read', 'write'], is_active: true, chat_access: 'writable', stale: false, incomplete: false, last_success_at: new Date().toISOString() }],
     defaultSourceId: 'cal-work',
   })
 
-  expect(await screen.findByText(de.taskChat.excludedHint)).toBeTruthy()
   const dueBtn = await screen.findByRole('button', { name: /Heute fällig/ })
   expect(dueBtn.textContent).toContain('Mailfristen · Termine')
   expect(dueBtn.textContent).not.toContain('Aufgaben')
@@ -199,19 +197,19 @@ test('start page keeps danger notices visible and collects info-level source sta
       defaultSourceId: null,
     })
 
-    // Danger notices stay outside the disclosure, each with its way out.
+    // Danger notices, each with its way out.
     const account = (await screen.findByText(t.errors.accountUnavailable('Arbeit'))).closest('.le-notice') as HTMLElement
-    expect(account.closest('details')).toBeNull()
     expect(within(account).getByRole('button', { name: t.shell.accounts })).toBeTruthy()
     const calendar = (await screen.findByText(t.calendarSettings.unreachable('Vereinskalender'))).closest('.le-notice') as HTMLElement
-    expect(calendar.closest('details')).toBeNull()
     expect(within(calendar).getByRole('button', { name: t.calendar.manage })).toBeTruthy()
 
-    const hints = [t.chat.mailIncomplete('Familie', 1), t.calendarSettings.pausedNames('Privatkalender'), t.calendarSettings.incomplete, t.calendarSettings.refreshFailed('Team'), t.taskChat.excludedHint]
-    const disclosure = (await screen.findByText(t.chat.sourceStatus(hints.length))).closest('details') as HTMLDetailsElement
-    expect(disclosure.open).toBe(false)
-    expect(within(disclosure).getAllByRole('listitem').map(item => item.textContent)).toEqual(hints)
-    expect(screen.getAllByText(t.chat.mailIncomplete('Familie', 1))).toHaveLength(1)
+    const stale = (await screen.findByText(t.chat.mailStale('Privat', 1))).closest('.le-notice') as HTMLElement
+    expect(within(stale).getByRole('button', { name: t.shell.accounts })).toBeTruthy()
+    const failed = (await screen.findByText(t.calendarSettings.refreshFailed('Team'))).closest('.le-notice') as HTMLElement
+    expect(within(failed).getByRole('button', { name: t.calendar.manage })).toBeTruthy()
+    // A paused calendar, an account not fetched yet and excluded tasks are not faults; nothing is folded away.
+    expect(document.querySelector('details')).toBeNull()
+    expect(screen.queryByText(/Privatkalender|Familie/u)).toBeNull()
     // Named lines cover every unreadable calendar, so the general line stays out.
     expect(screen.queryByText(t.calendarSettings.unavailable)).toBeNull()
     // The write default is explained on new-appointment cards and in settings, not here.

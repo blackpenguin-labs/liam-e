@@ -129,7 +129,7 @@ test('/settings/mcp lands on /settings/access', async () => {
   expect(router.state.location.pathname).toBe('/settings/access')
 })
 
-test('one notice says what a client reads; tools and the steps to end access wait in a closed disclosure', async () => {
+test('one notice says what a client reads; the steps to end access are in the open, the tools in a closed disclosure', async () => {
   const { container } = renderMcpSettings({ locale: 'en' })
   await screen.findByLabelText(/Work Example/)
   expect(screen.getByText(en.mcpAccounts.description)).toBeTruthy()
@@ -140,10 +140,10 @@ test('one notice says what a client reads; tools and the steps to end access wai
   const details = container.querySelector<HTMLDetailsElement>('details.le-mcp-details')
   expect(details?.open).toBe(false)
   expect(details?.querySelector('summary')?.textContent).toBe(en.mcpAccounts.details)
-  expect(details?.textContent).toContain(en.mcpAccounts.revokeBody)
-  for (const name of ['liam_mail_accounts', 'liam_mail_search', 'liam_mail_read', 'liam_mail_summary']) {
-    expect(details?.textContent).toContain(name)
-  }
+  expect(screen.getByRole('heading', { name: en.mcpAccounts.revokeTitle })).toBeTruthy()
+  expect(screen.getByText(en.mcpAccounts.revokeBody).closest('details')).toBeNull()
+  for (const tool of en.mcpAccounts.tools) expect(details?.textContent).toContain(tool)
+  expect(container.textContent).not.toContain('liam_mail')
   // Negative: the switch sits on the same page, so there is no link to it.
   expect(screen.queryByRole('link', { name: /Outside access/ })).toBeNull()
   for (const box of screen.getAllByRole('checkbox')) expect(box.className).toContain('le-check')

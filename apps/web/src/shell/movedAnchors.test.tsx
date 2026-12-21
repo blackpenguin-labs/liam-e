@@ -19,7 +19,7 @@ function setup(path: string) {
   const root = createRootRoute({ component: Shell })
   const page = (route: string, text: string) => createRoute({ getParentRoute: () => root, path: route, component: () => <p>{text}</p> })
   const router = createRouter({
-    routeTree: root.addChildren([page('/accounts', 'Mailkonten'), page('/settings/calendar', 'Kalender-Einstellungen'), page('/settings/models', 'Modelle und Stimme'), page('/settings/language', 'Sprache'), page('/settings/chat', 'Chat')]),
+    routeTree: root.addChildren([page('/accounts', 'Mailkonten'), page('/settings/calendar', 'Kalender-Einstellungen'), page('/settings/models', 'Modell-Einstellungen'), page('/settings/audio', 'Audio-Einstellungen'),page('/settings/language', 'Sprache'), page('/settings/chat', 'Chat')]),
     history: createMemoryHistory({ initialEntries: [path] }),
   })
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
@@ -31,7 +31,8 @@ test('old anchors of moved sections point to the section’s new page and keep t
   expect(movedAnchor('/accounts/', 'calendar-sources-title')).toEqual({ to: '/settings/calendar', hash: 'calendar-sources-title' })
   expect(movedAnchor('/settings/chat', 'le-chat-model-title')).toEqual({ to: '/settings/models', hash: 'le-chat-model-title' })
   for (const anchor of ['le-voice-model-title', 'le-voice-model-choice', 'le-voices-title', 'le-pace-title', 'le-pace-choice']) {
-    expect(movedAnchor('/SETTINGS/Language', anchor)).toEqual({ to: '/settings/models', hash: anchor })
+    expect(movedAnchor('/SETTINGS/Language', anchor)).toEqual({ to: '/settings/audio', hash: anchor })
+    expect(movedAnchor('/settings/models', anchor)).toEqual({ to: '/settings/audio', hash: anchor })
   }
 })
 
@@ -42,7 +43,8 @@ test('anchors that stayed, empty anchors and other pages are not forwarded', () 
   expect(movedAnchor('/settings/chat', 'le-chat-accounts-title')).toBeUndefined()
   // The new pages never forward again, and an anchor only counts on the page it came from.
   expect(movedAnchor('/settings/calendar', 'calendar-sources')).toBeUndefined()
-  expect(movedAnchor('/settings/models', 'le-voices-title')).toBeUndefined()
+  expect(movedAnchor('/settings/audio', 'le-voices-title')).toBeUndefined()
+  expect(movedAnchor('/settings/models', 'le-chat-model-title')).toBeUndefined()
   expect(movedAnchor('/mail', 'calendar-sources')).toBeUndefined()
   expect(movedAnchor('/constructor', 'calendar-sources')).toBeUndefined()
 })
@@ -52,9 +54,8 @@ test('the forwarded anchors still exist on the new pages', async () => {
   const calendar = await source('../calendar/CalendarSources.tsx'), settings = await source('../settings/CalendarSettings.tsx')
   expect(settings).toContain('<CalendarSources />')
   for (const id of ['calendar-sources', 'calendar-sources-title']) expect(calendar).toContain(`id="${id}"`)
-  const models = await source('../routes/_app/settings/models/index.tsx')
-  expect(models).toContain('<ChatModelSettings />')
-  expect(models).toContain('<LanguageSettings part="voice" />')
+  expect(await source('../routes/_app/settings/models/index.tsx')).toContain('component: ChatModelSettings')
+  expect(await source('../routes/_app/settings/audio/index.tsx')).toContain('<LanguageSettings part="voice" />')
   expect(await source('../settings/ChatModelSettings.tsx')).toContain('id="le-chat-model-title"')
   const language = await source('../settings/LanguageSettings.tsx')
   for (const id of ['le-voice-model-title', 'le-voice-model-choice', 'le-voices-title', 'le-pace-title', 'le-pace-choice']) expect(language).toContain(`id="${id}"`)
@@ -68,10 +69,10 @@ test('a bookmark to the calendars on „Konten“ opens the calendar settings in
   expect(router.history.length).toBe(1)
 })
 
-test('a bookmark to the voices on „Sprache“ opens „Modelle und Stimme“', async () => {
-  const router = setup('/settings/language#le-voices-title')
-  expect(await screen.findByText('Modelle und Stimme')).toBeTruthy()
-  expect(router.state.location.pathname).toBe('/settings/models')
+test.each(['/settings/language', '/settings/models'])('a bookmark to the voices on %s opens „Audio“', async page => {
+  const router = setup(`${page}#le-voices-title`)
+  expect(await screen.findByText('Audio-Einstellungen')).toBeTruthy()
+  expect(router.state.location.pathname).toBe('/settings/audio')
   expect(router.state.location.hash).toBe('le-voices-title')
 })
 

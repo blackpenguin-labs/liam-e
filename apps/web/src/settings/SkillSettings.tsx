@@ -79,7 +79,7 @@ export function SkillSettings() {
             <strong>{name}</strong>
             <span className="le-skill-command"><span className="le-sr">{t.command}: </span>/{skill.slug}</span>
             <span className="le-skill-description">{skillDescription(skill, texts)}</span>
-            <small>{t.version(skill.version)} · {t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
+            <small>{t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
           </div>
           <div className="le-skill-row-actions">
             {/* A disabled skill can still leave the favorites, but not join them. */}

@@ -47,14 +47,13 @@ test('accounts hold only mail accounts: no calendar heading, source or request',
   expect(sdk.calendarSourcesList).not.toHaveBeenCalled()
 })
 
-test('„Konto verbinden“ is the one primary action and leads to the provider choice', async () => {
+test('the provider choice is the only entry to connecting an account', async () => {
   setup()
-  const jump = await screen.findByRole('button', { name: 'Konto verbinden' })
-  expect(jump.className).toContain('le-btn--primary')
-  expect(document.querySelectorAll('.le-btn--primary')).toHaveLength(1)
-  expect(screen.getByRole('button', { name: 'Alle abrufen' }).className).not.toContain('le-btn--primary')
-  fireEvent.click(jump)
-  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Konto verbinden' }))
+  await screen.findByRole('button', { name: /Anderer Anbieter/u })
+  await screen.findByRole('button', { name: 'Alle abrufen' })
+  expect(screen.getAllByRole('heading', { name: 'Konto verbinden' })).toHaveLength(1)
+  expect(screen.queryByRole('button', { name: 'Konto verbinden' })).toBeNull()
+  await settle()
 })
 
 test('coarse pointer account actions and notice links use large touch targets', async () => {
@@ -109,7 +108,23 @@ test('account cards have spaced lists, and on phones only a visible button moves
   const { container } = render(<AccountCard account={{ ...account, unread: 7, message_count: 23 }} {...props} />)
   expect(container.querySelector('.le-account-meta .le-badge')).toBeNull()
   expect(screen.getByText('23 Mails')).toBeTruthy()
-  expect(screen.getByText('IMAP')).toBeTruthy()
+  expect(screen.queryByText('IMAP')).toBeNull()
+})
+
+test('the provider tag lines up with the address, and every card keeps one meta order', async () => {
+  const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
+  expect(css).toMatch(/^\.le-account-meta \.le-tag \{ padding-inline: 0; \}$/mu)
+  const meta = (item: AccountOut) => {
+    const { container } = render(<AccountCard account={item} {...props} />)
+    const parts = [...container.querySelector('.le-account-meta')!.children].map(node => node.className.split(' ')[0])
+    cleanup()
+    return parts
+  }
+  const fresh = new Date().toISOString()
+  expect(meta({ ...account, state: 'ok', last_sync_at: fresh })).toEqual(['le-tag', 'le-num'])
+  for (const item of [{ ...account, state: 'error', error_code: 'login_failed' }, { ...account, state: 'ok', last_sync_at: '2026-01-01T12:00:00Z' }] as AccountOut[]) {
+    expect(meta(item)).toEqual(['le-tag', 'le-status', 'le-num'])
+  }
 })
 
 test('„Abrufen“ waits for a new sign-in and says so, an account that is fine still fetches', () => {
@@ -136,23 +151,26 @@ test('„Abrufen“ waits for a new sign-in and says so, an account that is fine
   expect(onSync).toHaveBeenCalledTimes(1)
 })
 
-test('card shows each state and connection', () => {
+test('card shows each state, and no connection wording', () => {
   const { rerender } = render(<AccountCard account={account} {...props} />)
-  expect(screen.getByText('Yahoo')).toBeTruthy(); expect(screen.getByText('IMAP')).toBeTruthy(); expect(screen.getByText('Noch nicht abgerufen')).toBeTruthy()
+  expect(screen.getByText('Yahoo')).toBeTruthy(); expect(screen.queryByText('IMAP')).toBeNull(); expect(screen.getByText('Noch nicht abgerufen')).toBeTruthy()
   rerender(<AccountCard account={{ ...account, state: 'syncing', connection: 'connector' }} {...props} />)
-  expect(screen.getByText('Wird abgerufen …')).toBeTruthy(); expect(screen.getByText('über Connector')).toBeTruthy()
+  expect(screen.getByText('Wird abgerufen …')).toBeTruthy(); expect(screen.queryByText('über Connector')).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Weitere Aktionen zu Privat' }))
   const fetching = screen.getByRole('menuitem', { name: /^Abrufen/u })
   expect(fetching.getAttribute('aria-disabled')).toBe('true'); expect(fetching.textContent).toContain('Wird gerade abgerufen')
   fireEvent.keyDown(fetching, { key: 'Escape' })
   rerender(<AccountCard account={{ ...account, state: 'auth_expired', connection: 'oauth', provider: 'microsoft' }} {...props} />)
-  expect(screen.getByText('Anmeldung abgelaufen')).toBeTruthy(); expect(screen.getByText('Outlook')).toBeTruthy(); expect(screen.getByText('mit Anmeldung')).toBeTruthy()
+  expect(screen.getByText('Anmeldung abgelaufen')).toBeTruthy(); expect(screen.getByText('Outlook')).toBeTruthy(); expect(screen.queryByText('mit Anmeldung')).toBeNull()
   rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'login_failed', provider: 'gmail' }} {...props} />)
   expect(screen.getByText('Gmail')).toBeTruthy(); expect(screen.getByText('Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort.')).toBeTruthy()
   rerender(<AccountCard account={{ ...account, state: 'error', error_code: 'unknown', email_address: 'a@icloud.com' }} {...props} />)
   expect(screen.getByText('iCloud')).toBeTruthy(); expect(screen.getByText('Beim letzten Abruf ist etwas schiefgegangen. Versuch es gleich noch mal.')).toBeTruthy()
   rerender(<AccountCard account={{ ...account, state: 'ok', last_sync_at: '2026-01-01T12:00:00Z', email_address: 'a@example.com' }} {...props} />)
-  expect(screen.getByText('example.com')).toBeTruthy(); expect(screen.getByText(/^Stand /)).toBeTruthy()
+  expect(screen.getByText('example.com')).toBeTruthy(); expect(screen.getByText('Seit über einem Tag nicht abgerufen')).toBeTruthy()
+  rerender(<AccountCard account={{ ...account, state: 'ok', last_sync_at: new Date().toISOString() }} {...props} />)
+  expect(document.querySelector('.le-status')).toBeNull()
+  expect(screen.queryByText(/Stand /u)).toBeNull()
 })
 test('return error is shown and removed from URL', async () => {
   const { router } = setup('empty', '/accounts?error=oauth_denied')
@@ -521,17 +539,15 @@ test('loading, retry and empty states', async () => {
   setup('empty'); await screen.findByText('Noch kein Konto verbunden. Wähle einen Anbieter, dann holt liam-e deine Mails.'); expect(screen.queryByRole('list', { name: 'Verbundene Konten' })).toBeNull()
 })
 
-test('Gmail connector limitations are visible on the account and before connecting', async () => {
+test('Gmail connector limitations are visible before connecting, not on the account', async () => {
   const gmail = { ...account, provider: 'gmail', connection: 'connector' as const, auth_type: 'mistral_connector', action_capabilities: mailCapabilities(false) }
   setup('row', '/accounts', gmail, [], { ...options, gmail_connector: true }, ['gmail'])
-  const limits = (await screen.findByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).closest('details')!
-  // On the account the limits wait closed inside its row, under their own summary.
-  expect(limits.open).toBe(false)
-  expect(limits.closest('.le-account')).toBeTruthy()
-  expect(limits.querySelector('summary')?.textContent).toBe('Was über den Gmail-Connector geht')
-  fireEvent.click(await screen.findByRole('button', { name: /Gmail/ }))
-  expect(await screen.findAllByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/)).toHaveLength(2)
-  expect(screen.getAllByText(/Spam sowie andere Ordner und Labels beim Anbieter/)).toHaveLength(2)
+  const choice = await screen.findByRole('button', { name: /Über den Gmail-Connector/u })
+  await screen.findByRole('list', { name: 'Verbundene Konten' })
+  expect(screen.queryByText(/Lesen, suchen, zusammenfassen/u)).toBeNull()
+  fireEvent.click(choice)
+  expect((await screen.findByText(/Lesen, suchen, zusammenfassen und nach Bestätigung senden/u)).closest('.le-account')).toBeNull()
+  expect(screen.getByText(/Spam sowie andere Ordner und Labels beim Anbieter/u)).toBeTruthy()
 })
 
 test('a permission pause gives Gmail reconnection instructions and an explicit local retry', async () => {

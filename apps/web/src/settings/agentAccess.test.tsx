@@ -476,5 +476,7 @@ test('„Zugriff von außen“ shows the switch first and the MCP accounts below
   const toggle = await accessSwitch()
   const mcp = await screen.findByRole('heading', { name: de.mcpAccounts.title })
   expect(toggle.compareDocumentPosition(mcp) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(screen.getByRole('heading', { name: de.agentAccess.title })).toBeTruthy()
+  // The settings page supplies the one heading; the section only carries it as its name.
+  expect(screen.getByRole('region', { name: de.agentAccess.title })).toBeTruthy()
+  expect(screen.queryByRole('heading', { name: de.agentAccess.title })).toBeNull()
 })

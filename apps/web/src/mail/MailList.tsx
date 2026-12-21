@@ -194,6 +194,9 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     } catch { notify(texts.inbox.refreshError) } finally { setSyncing(false) }
   }
   const controlSize = breakpoint === 'mobile' || coarse ? 'lg' : 'md'
+  const hasSidebarStand = breakpoint === 'desktop' || breakpoint === 'wide'
+  // Offered only where a keyboard is likely and the list shortcuts work (DESIGN.md §8).
+  const shortcutsButton = (className?: string) => (breakpoint === 'desktop' || breakpoint === 'wide') && !coarse && <IconButton className={className} icon="keyboard" label={texts.mailShortcuts.title} shortcut={shortcutHint('overview', locale)} size={controlSize} onClick={() => setShowShortcuts(true)} />
   const selectionBlocked = bulkBlocked('archive') || bulkBlocked('trash') || bulkBlocked('spam') || bulkBlocked(bulkRead)
   const selectionBar = <div className="le-inbox-selection">
     <IconButton icon="x" label={texts.inbox.endSelection} tip={texts.inbox.endSelectionTip} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('escape', locale) : undefined} size={controlSize} onClick={endSelection} />
@@ -206,7 +209,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
       <IconButton icon="mail-open" label={bulkRead === 'mark_read' ? texts.controls.markRead : texts.controls.markUnread} tip={texts.inbox.bulkTips[bulkRead]} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('read', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked(bulkRead)} onClick={() => bulk(bulkRead)} />
       <IconButton icon="trash-2" label={texts.controls.trash} tip={texts.inbox.bulkTips.trash} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('trash', locale) : undefined} tone="danger" size={controlSize} disabled={!selection.size || bulkBlocked('trash')} onClick={() => bulk('trash')} />
       <IconButton icon="ban" label={texts.mail.spam} tip={texts.inbox.bulkTips.spam} size={controlSize} disabled={!selection.size || bulkBlocked('spam')} onClick={() => bulk('spam')} />
-      <IconButton icon="key-round" label={texts.mailShortcuts.title} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('overview', locale) : undefined} size={controlSize} onClick={() => setShowShortcuts(true)} />
+      {shortcutsButton()}
     </div>
   </div>
   const buttons = <div className="le-inbox-controls">
@@ -216,7 +219,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
       : <IconButton className="le-inbox-control" icon="list-checks" label={texts.inbox.startSelection} tip={texts.inbox.selectTip} size={controlSize} onClick={() => setSelectionMode(true)} />}
     <IconButton className="le-inbox-control" icon="search" label={texts.inbox.search} tip={texts.inbox.searchTip} size={controlSize} onClick={() => { setSearchOpen(true); searchRef.current?.querySelector('input')?.focus() }} />
     <IconButton className="le-inbox-control" icon="refresh-cw" label={texts.inbox.refresh} tip={texts.inbox.refreshTip} size={controlSize} disabled={syncing} onClick={() => { void refresh() }} />
-    <IconButton className="le-inbox-control" icon="key-round" label={texts.mailShortcuts.title} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('overview', locale) : undefined} size={controlSize} onClick={() => setShowShortcuts(true)} />
+    {shortcutsButton('le-inbox-control')}
   </div>
   const time = summary.data?.last_sync_at ? formatTime(new Date(summary.data.last_sync_at), undefined, locale) : undefined
   const selectedAccount = accounts.find(account => account.id === search.account?.[0])
@@ -226,7 +229,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   const labels = new Map(accounts.map(account => [account.id, providerLabel(account)]))
   const groups = groupByDay(items, new Date(), undefined, locale)
   return <>
-    {breakpoint !== 'mobile' && (selectionMode ? selectionBar : <div className="le-topbar le-inbox-topbar"><div className="le-inbox-heading"><h1 className="le-crumb le-inbox-title" title={selectedDestination ? destinationName(selectedDestination) : undefined}>{selectedDestination ? destinationName(selectedDestination) : texts.inbox.title}</h1>{time && <small className="le-muted le-num">{texts.inbox.stand(time)}</small>}</div>{buttons}</div>)}
+    {breakpoint !== 'mobile' && (selectionMode ? selectionBar : <div className="le-topbar le-inbox-topbar"><div className="le-inbox-heading"><h1 className="le-crumb le-inbox-title" title={selectedDestination ? destinationName(selectedDestination) : undefined}>{selectedDestination ? destinationName(selectedDestination) : texts.inbox.title}</h1>{time && !hasSidebarStand && <small className="le-muted le-num">{texts.inbox.stand(time)}</small>}</div>{buttons}</div>)}
     <div className="le-inbox-filters"><Menu trigger={props => <Chip {...props} quiet>{accountLabel}<Icon name="chevron-down" size="sm" /></Chip>} items={[{ label: texts.controls.allAccounts, onSelect: () => changeSearch({ account: undefined }) }, ...accounts.map(account => ({ label: account.display_name || account.email_address, onSelect: () => changeSearch({ account: [account.id] }) }))]} />
       <Menu trigger={props => <Chip {...props} quiet>{selectedDestination ? destinationName(selectedDestination) : texts.mailFiling.filters}<Icon name="chevron-down" size="sm" /></Chip>} items={[
         { label: texts.mailFiling.inbox, onSelect: () => changeSearch({ app_folder: undefined, app_label: undefined }) },

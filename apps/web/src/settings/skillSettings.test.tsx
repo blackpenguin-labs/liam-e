@@ -43,16 +43,16 @@ const refused = (status: number, code: string) => Response.json({ detail: { code
 afterEach(() => { cleanup(); globalThis.fetch = original; api.setConfig(config); window.localStorage.clear() })
 const storedFavorites = () => JSON.parse(window.localStorage.getItem(SKILL_FAVORITES_STORAGE_KEY) ?? '[]') as string[]
 
-test('lists built-in skills first, then custom ones, with command, description, version, origin and status', async () => {
+test('lists built-in skills first, then custom ones, with command, description, origin and status', async () => {
   setup()
   const list = await screen.findByRole('list', { name: de.skillSettings.title })
   const rows = within(list).getAllByRole('listitem')
   expect(rows.map(row => row.querySelector('strong')?.textContent)).toEqual([de.skills.builtin.daily_briefing.name, 'Offene Rechnungen'])
   expect(rows[0]!.textContent).toContain('/daily_briefing')
   expect(rows[0]!.textContent).toContain(de.skills.builtin.daily_briefing.description)
-  expect(rows[0]!.textContent).toContain(`${de.skillSettings.version(1)} · ${de.skillSettings.origins.builtin} · ${de.skillSettings.statuses.active}`)
+  expect(rows[0]!.querySelector('small')?.textContent).toBe(`${de.skillSettings.origins.builtin} · ${de.skillSettings.statuses.active}`)
   expect(rows[1]!.textContent).toContain('/offene-rechnungen')
-  expect(rows[1]!.textContent).toContain(`${de.skillSettings.version(2)} · ${de.skillSettings.origins.custom} · ${de.skillSettings.statuses.active}`)
+  expect(rows[1]!.querySelector('small')?.textContent).toBe(`${de.skillSettings.origins.custom} · ${de.skillSettings.statuses.active}`)
   expect(within(rows[1]!).getByRole('button', { name: de.skillSettings.removeName('Offene Rechnungen') })).toBeTruthy()
   // Negative case: a built-in skill offers the favorite star and the switch, never a delete action.
   expect([...rows[0]!.querySelectorAll('button')].map(button => button.getAttribute('role') ?? button.getAttribute('aria-label'))).toEqual([de.skills.favoriteAdd(de.skills.builtin.daily_briefing.name), 'switch'])
@@ -164,7 +164,7 @@ test('a quick second toggle sends the version the first one returned, before the
   fireEvent.click(await screen.findByRole('switch', { name: de.skillSettings.useName('Offene Rechnungen') }))
   await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('false'))
   await waitFor(() => expect((toggle() as HTMLButtonElement).disabled).toBe(false))
-  expect(screen.getByText(new RegExp(de.skillSettings.version(3)))).toBeTruthy()
+  expect(screen.getByText(`${de.skillSettings.origins.custom} · ${de.skillSettings.statuses.disabled}`)).toBeTruthy()
   fireEvent.click(toggle())
   await waitFor(() => expect(toggle().getAttribute('aria-checked')).toBe('true'))
   expect(requests.filter(request => request.method === 'PATCH').map(request => request.body)).toEqual([{ expected_version: 2, status: 'disabled' }, { expected_version: 3, status: 'active' }])
@@ -181,7 +181,7 @@ test('a stale version shows the current state and does not overwrite it', async 
   fireEvent.click(toggle)
   expect((await screen.findByRole('alert')).textContent).toContain(de.skillSettings.conflict('Offene Rechnungen'))
   await waitFor(() => expect(screen.getByRole('switch', { name: de.skillSettings.useName('Offene Rechnungen') }).getAttribute('aria-checked')).toBe('false'))
-  expect(screen.getByText(new RegExp(de.skillSettings.version(3)))).toBeTruthy()
+  expect(screen.getByText(`${de.skillSettings.origins.custom} · ${de.skillSettings.statuses.disabled}`)).toBeTruthy()
   // Exactly the one refused request: nothing is retried with the newer version.
   expect(requests.filter(request => request.method === 'PATCH')).toHaveLength(1)
 })
@@ -219,7 +219,7 @@ test('a stale delete keeps the skill, shows its current state and returns to its
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.skillSettings.remove }))
   expect((await screen.findByRole('alert')).textContent).toContain(de.skillSettings.conflict('Offene Rechnungen'))
   expect(screen.queryByRole('dialog')).toBeNull()
-  await waitFor(() => expect(screen.getByText(new RegExp(de.skillSettings.version(4)))).toBeTruthy())
+  await waitFor(() => expect(lists()).toBeGreaterThan(1))
   expect(screen.getByText('Offene Rechnungen')).toBeTruthy()
   expect(document.activeElement).toBe(screen.getByRole('button', { name: de.skillSettings.removeName('Offene Rechnungen') }))
 })
@@ -234,7 +234,7 @@ test('English names, states and the delete dialog', async () => {
   setup({ locale: 'en' })
   const list = await screen.findByRole('list', { name: en.skillSettings.title })
   expect(list.textContent).toContain(en.skills.builtin.daily_briefing.name)
-  expect(list.textContent).toContain(`${en.skillSettings.version(2)} · ${en.skillSettings.origins.custom} · ${en.skillSettings.statuses.active}`)
+  expect(list.textContent).toContain(`${en.skillSettings.origins.custom} · ${en.skillSettings.statuses.active}`)
   fireEvent.click(screen.getByRole('button', { name: en.skillSettings.removeName('Offene Rechnungen') }))
   expect((await screen.findByRole('dialog', { name: en.skillSettings.removeTitle })).textContent).toContain(en.skillSettings.removeDescription)
 })

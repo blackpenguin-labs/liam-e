@@ -99,8 +99,7 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
   if (!query.data) {
     // Turning off needs neither the state nor a confirmed identity, so it stays offered when the
     // state can't be loaded, such as while Mistral can't confirm the sign-in (#200).
-    return <section className="le-access">
-      <h2 className="heading">{t.title}</h2>
+    return <section className="le-access" aria-label={t.title}>
       <p className="le-access-description">{t.description}</p>
       {query.isPending
         ? <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
@@ -132,8 +131,8 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
   }
 
   const unbound = !state.enabled && !state.owner_bound
-  return <section className="le-access" aria-labelledby="le-access-title">
-    <h2 id="le-access-title" className="heading">{t.title}</h2>
+  // The page heading already names this area, so the section repeats it only as its accessible name.
+  return <section className="le-access" aria-label={t.title}>
     <p className="le-access-description">{t.description}</p>
     <Switch className="le-access-card" checked={state.enabled} label={t.switchLabel} description={<span className="le-num">{statusText}</span>}
       hint={unbound ? t.errorUnbound : undefined} disabled={busy || unbound} busy={busy}

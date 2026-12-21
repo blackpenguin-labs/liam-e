@@ -62,7 +62,7 @@ test('formats German dates, numbers and plurals', () => {
 test('formats zero, singular and plural catalog strings and subjects', () => {
   expect([0, 1, 2].map(de.shell.accountCount)).toEqual(['kein Konto', '1 Konto', '2 Konten'])
   expect([0, 1, 2].map(de.accountCard.messages)).toEqual(['keine Mails', '1 Mail', '2 Mails'])
-  expect(de.chat.stand(0, 4, '08:57')).toBe('Keine ungelesenen Mails in 4 Konten · Stand 08:57')
+  expect(de.chat.stand(0, 4)).toBe('Keine ungelesenen Mails in 4 Konten')
   expect(de.inbox.unreadStand(2314)).toBe('2.314 ungelesen')
   expect(de.inbox.done.archive('')).toBe('„Ohne Betreff“ archiviert.')
   expect(de.inbox.done.trash('x'.repeat(80))).toBe(`„${'x'.repeat(59)}…“ in den Papierkorb gelegt.`)
