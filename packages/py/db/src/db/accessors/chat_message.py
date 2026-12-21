@@ -93,7 +93,8 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
 
     ``standing_kind`` marks a claim made without the owner's click: it succeeds only while that
     kind still has a standing approval, read under a shared row lock in this transaction, so a
-    turn-off committed before the claim leaves the card pending.
+    turn-off committed before the claim leaves the card pending. The same UPDATE records
+    ``standing_approval`` in the card, so a card recovered after an interrupted run keeps it.
     """
     await user_preference.lock(session)
     context = (await session.execute(select(ChatContext).join(ChatMessage,
@@ -105,8 +106,13 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
         return None
     if not await calendar_source.permits_context(session, context):
         return None
-    if standing_kind is not None and not await chat_approval.permits_in_session(session, standing_kind):
-        return None
+    marker: dict[str, str] = {}
+    if standing_kind is not None:
+        if not await chat_approval.permits_in_session(session, standing_kind):
+            return None
+        stored = (await session.execute(select(ChatMessage.proposal_json).where(
+            ChatMessage.id == message_id).with_for_update())).scalar_one()
+        marker["proposal_json"] = json.dumps({**json.loads(stored), "standing_approval": True}, ensure_ascii=False)
     result = await session.execute(
         update(ChatMessage).where(
             ChatMessage.id == message_id, ChatMessage.role == "proposal",
@@ -114,7 +120,7 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running").returning(ChatMessage)
+        ).values(proposal_status="running", **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
 

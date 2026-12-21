@@ -464,6 +464,7 @@ export const en = {
     errorConflict: 'The approvals were changed in the meantime. Reload them and check the current state.',
     errorUnavailable: 'The approvals can’t be loaded right now. Approvals you have already given may still apply.',
     unknownState: 'You can still turn off each approval.',
+    enableUnknown: action => `It’s not yet clear whether “${action}” was allowed. You can still turn the approval off.`,
     turnOff: 'Turn off approval',
     turnOffKind: action => `Turn off approval: ${action}`,
     cardOption: 'Always allow from now on',
@@ -472,6 +473,7 @@ export const en = {
     cardEnableFailed: 'The approval was not given. This proposal was still carried out.',
     cardEnableUnknown: 'It’s not clear whether the approval was given, because no answer came back. This proposal was still carried out.',
     cardExecuted: 'Carried out without asking, because you always allow this kind of action.',
+    cardApproved: 'Your standing approval applied to this proposal, so you weren’t asked.',
     cardSettings: 'View approvals',
   },
   chatModel: {

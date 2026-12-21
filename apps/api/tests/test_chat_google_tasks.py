@@ -1,5 +1,6 @@
 """Google task chat tools use only selected cached lists and the existing owner write service."""
 
+import asyncio
 import json
 from datetime import date
 from unittest.mock import AsyncMock
@@ -9,12 +10,13 @@ from db.accessors import chat_context, chat_message, google_tasks_connection
 from test_chat_agent import chunk, run, store  # noqa: F401
 from test_google_tasks_write import provider  # noqa: F401
 
+from api.mail import proposals
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.owner_access import OwnerVerdict
 from api.routers.api.v1 import google_tasks
 from api.routers.api.v1.chat.route import ChatTurnRequest
 from api.routers.api.v1.chat.stream import ChatStreamRequest
-from api.tasks import google_chat
+from api.tasks import google_chat, google_write
 
 pytestmark = pytest.mark.anyio
 
@@ -206,10 +208,39 @@ def approved(turn, standing_approvals, monkeypatch):
         options.append(claim_options)
         if claim_options.get("standing_kind") not in (None, *standing_approvals):
             return None
-        return await stored_claim(session, key)
+        claimed = await stored_claim(session, key)
+        # The real claim records the marker in the same update (test_chat_approval_pg.py).
+        if claimed is not None and claim_options.get("standing_kind"):
+            claimed.proposal_json = json.dumps({**json.loads(claimed.proposal_json), "standing_approval": True})
+        return claimed
 
     monkeypatch.setattr(chat_message, "claim_proposal_in_session", claim)
     return options
+
+
+@pytest.mark.parametrize("standing", [True, False])
+async def test_a_card_recovered_after_a_cancelled_stream_says_how_it_was_confirmed(client, store, turn, provider, approved, standing_approvals, monkeypatch, standing):
+    # The write reached the provider, then the stream stopped before the card got its result.
+    execute = google_write.execute
+
+    async def stopped(*args, **kwargs):
+        await execute(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(google_write, "execute", stopped)
+    if not standing:
+        standing_approvals.clear()
+    item = (await search(turn, status="all"))["untrusted_google_tasks"][0]
+    propose_args = {"task_ref": item["task_ref"], "action": "complete", "reason": "Example"}
+    with pytest.raises(asyncio.CancelledError):
+        outcome = await execute_tool("propose_google_task", propose_args, turn)
+        await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    card, = [row for row in store.rows if row.role == "proposal"]
+    assert card.proposal_status == "running" and provider.methods == ["GET", "PATCH"]
+    monkeypatch.setattr(google_write, "execute", execute)
+    recovered = client.post(f"/api/v1/chat/proposals/{card.id}/check").json()
+    assert recovered["proposal_status"] == "done"
+    assert recovered["proposal"]["standing_approval"] is standing
 
 
 async def _propose_approved(ctx, action="complete", **fields):

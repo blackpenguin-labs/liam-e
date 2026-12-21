@@ -1,5 +1,6 @@
 """Calendar proposal scope, confirmation and private serialization contracts."""
 
+import asyncio
 import json
 from datetime import date
 from types import SimpleNamespace
@@ -137,9 +138,29 @@ def approved_calendar(card, standing_approvals, monkeypatch):
     async def claim(proposal_id, **claim_options):
         options.append(claim_options)
         if claim_options.get("standing_kind") not in (None, *standing_approvals): return None
-        return await stored_claim(proposal_id)
+        claimed = await stored_claim(proposal_id)
+        # The real claim records the marker in the same update (test_chat_approval_pg.py).
+        if claimed is not None and claim_options.get("standing_kind"):
+            claimed.proposal_json = json.dumps({**json.loads(claimed.proposal_json), "standing_approval": True})
+        return claimed
     monkeypatch.setattr(chat_message, "claim_proposal", claim)
     return options
+
+
+@pytest.mark.parametrize("standing", [True, False])
+async def test_a_card_recovered_after_a_cancelled_stream_says_how_it_was_confirmed(card, approved_calendar, monkeypatch, standing):
+    # The write reached the provider, then the stream stopped before the result was stored.
+    async def stopped(request, *, write_id): raise asyncio.CancelledError
+    monkeypatch.setattr(writes, "execute", stopped)
+    with pytest.raises(asyncio.CancelledError):
+        if standing:
+            await proposals.confirm_by_standing_approval(card.message)
+        else:
+            await proposals.confirm(card.message.id, selected_ids=[])
+    assert card.message.proposal_status == "running"
+    recovered = await proposals.recheck_calendar_card(card.message.id)
+    assert recovered.proposal_status == "done"
+    assert proposals.proposal_view(recovered).standing_approval is standing
 
 
 async def test_standing_approval_runs_one_write_and_records_it(card, approved_calendar):

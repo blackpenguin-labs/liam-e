@@ -187,6 +187,37 @@ def test_a_claim_without_a_click_needs_the_kind_approved_in_its_own_transaction(
     asyncio.run(run())
 
 
+def test_only_a_claim_without_a_click_records_the_marker_and_in_its_own_update(pg_db):
+    async def run():
+        from api.mail import proposals
+        from db.accessors import chat_approval, chat_message
+        from db.engine import get_session_maker
+
+        await chat_approval.enable('task', 1)
+        card = await _task_card()
+        before = json.loads(card.proposal_json)
+        # A rolled-back claim leaves no marker behind.
+        async with get_session_maker()() as session:
+            claimed = await chat_message.claim_proposal_in_session(session, card.id, standing_kind='task')
+            assert json.loads(claimed.proposal_json)['standing_approval'] is True
+            await session.rollback()
+        assert json.loads((await chat_message.get_message(card.id)).proposal_json) == before
+        # Stored with the claim itself: nothing after it has to run for a recovery to see the marker.
+        await chat_message.claim_proposal(card.id, standing_kind='task')
+        stored = await chat_message.get_message(card.id)
+        assert stored.proposal_status == 'running'
+        assert json.loads(stored.proposal_json) == {**before, 'standing_approval': True}
+        assert proposals.proposal_view(stored).standing_approval is True
+
+        clicked = await _task_card()
+        await chat_message.claim_proposal(clicked.id)
+        stored = await chat_message.get_message(clicked.id)
+        assert stored.proposal_status == 'running' and stored.proposal_json == clicked.proposal_json
+        assert proposals.proposal_view(stored).standing_approval is False
+
+    asyncio.run(run())
+
+
 def test_an_approval_never_lifts_a_revoked_turn_context(pg_db):
     async def run():
         from api.mail import proposals

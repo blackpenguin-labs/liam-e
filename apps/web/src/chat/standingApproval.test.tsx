@@ -54,7 +54,7 @@ const noOption = async (get: { mock: { calls: unknown[] } }, expectedCalls = 1) 
   expect(screen.queryByRole('checkbox', { name: t.cardOption })).toBeNull()
 }
 
-afterEach(() => { cleanup(); mock.restore() })
+afterEach(() => { cleanup(); mock.restore(); window.sessionStorage.clear() })
 
 test('an open archive card offers the choice unticked, and a plain confirmation stores no approval', async () => {
   const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
@@ -154,6 +154,29 @@ test.each([
   expect(get.mock.calls.length).toBeGreaterThan(reads)
   expect(enable).toHaveBeenCalledTimes(1)
   expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
+})
+
+test.each([
+  ['the turn-on committed late', ['archive'] as const, 4],
+  ['another change overtook it', [] as const, 4],
+] as const)('a read with an unchanged revision is no failure; a later read settles it (%s)', async (_case, kinds, revision) => {
+  // The recovery read can finish before the turn-on it asks about is committed.
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => { throw new TypeError('test-only') }) as never)
+  const { client } = mount(card())
+  fireEvent.click(await option())
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  expect(await screen.findByText(containing(t.cardEnableUnknown))).toBeTruthy()
+  expect(screen.queryByText(containing(t.cardEnableFailed))).toBeNull()
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ kinds: [...kinds], revision })) })
+  const settled = kinds.length ? t.cardEnabled(t.kinds.archive) : t.cardEnableFailed
+  expect(await screen.findByText(containing(settled))).toBeTruthy()
+  expect(screen.queryByText(containing(t.cardEnableUnknown))).toBeNull()
+  // Settled stays settled: a later withdrawal does not rewrite what the card reported.
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ revision: 5 })) })
+  expect(screen.getByText(containing(settled))).toBeTruthy()
+  expect(enable).toHaveBeenCalledTimes(1)
 })
 
 test('a server error on the turn-on counts as a lost answer, a refusal with an answer does not', async () => {
@@ -353,6 +376,18 @@ test('a filing a standing approval carried out shows its result and the note, wi
   expect(await screen.findByText(de.mailFiling.filingDone)).toBeTruthy()
   expect(screen.getByText(t.cardExecuted)).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test.each([
+  ['recovered as not applied', 'failed', { failed: [{ id: 's', code: 'calendar_write_not_applied' }] }],
+  ['still unresolved', 'unknown', undefined],
+] as const)('a calendar card %s keeps the marker without claiming that it ran', async (_case, status, result) => {
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [] } as never)
+  const change: Partial<Proposal> = { standing_approval: true, items: [], calendar: { action: 'update', source_id: 's', timezone: 'Europe/Berlin' } as Proposal['calendar'] }
+  mount(card('calendar', status, change, result as unknown as ProposalResult | undefined), { props: { fresh: true } })
+  expect(await screen.findByText(de.calendar.writeErrors.calendar_unavailable)).toBeTruthy()
+  expect(screen.getByText(t.cardApproved)).toBeTruthy()
+  expect(screen.queryByText(t.cardExecuted)).toBeNull()
 })
 
 test('a card that stayed open despite an approval is an ordinary open card', async () => {

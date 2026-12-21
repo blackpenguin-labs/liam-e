@@ -8,7 +8,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import { ChatApprovals } from './ChatApprovals'
-import { APPROVAL_GROUPS, approvableKind, chatApprovalsQuery, type ApprovableKind } from './chatApprovalsApi'
+import { APPROVAL_GROUPS, approvableKind, chatApprovalsQuery, enableChatApproval, type ApprovableKind } from './chatApprovalsApi'
 import { settingsGroups } from './sections'
 import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
 
@@ -68,6 +68,7 @@ afterEach(() => {
   cleanup()
   globalThis.fetch = original
   api.setConfig(config)
+  window.sessionStorage.clear()
 })
 
 test('settings navigation leads to Chat, which holds the approvals, in both languages', () => {
@@ -217,7 +218,6 @@ test('a state changed elsewhere refuses the turn-on, keeps the switch off and of
 for (const [status, code, text] of [
   [403, 'chat_approval_owner_required', de.chatApprovals.errorOwner],
   [409, 'chat_approval_owner_unbound', de.chatApprovals.errorUnbound],
-  [503, 'chat_approval_unavailable', de.chatApprovals.errorUnavailable],
 ] as const) test(`a refused turn-on (${code}) explains itself and leaves the kind without approval`, async () => {
   setup({ respond: request => request.path.endsWith('/enable') ? refused(status, code) : undefined })
   fireEvent.click(await kindSwitch('archive'))
@@ -227,12 +227,219 @@ for (const [status, code, text] of [
   expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
 })
 
+test('a server error on the turn-on is no refusal: the kind keeps its turn-off while the revision is unchanged', async () => {
+  // Storage errors answer this too, also one that hits after the commit.
+  setup({ respond: request => request.path.endsWith('/enable') ? refused(503, 'chat_approval_unavailable') : undefined })
+  fireEvent.click(await kindSwitch('archive'))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
+  expect(await screen.findByText(de.chatApprovals.enableUnknown(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(screen.getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.archive) })).toBeTruthy()
+})
+
 test('an unconfirmed sign-in refuses the turn-on with the identity message', async () => {
   setup({ respond: request => request.path.endsWith('/enable') ? Response.json({ detail: 'caller_identity_unavailable' }, { status: 503 }) : undefined })
   fireEvent.click(await kindSwitch('archive'))
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
   expect(await screen.findByText(de.errors.caller_identity_unavailable)).toBeTruthy()
   expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+})
+
+/** A turn-on whose answer never arrives; `commit` is what the server did before the connection broke. */
+function loseEnable(commit: () => void = () => {}) {
+  return (request: RecordedRequest) => {
+    if (!request.path.endsWith('/enable')) return undefined
+    commit()
+    return Promise.reject(new TypeError('test-only'))
+  }
+}
+
+async function allow(kind: ApprovableKind) {
+  fireEvent.click(await kindSwitch(kind))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
+}
+
+const turnOffButton = (kind: ApprovableKind) => screen.queryByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds[kind]) })
+const openNotice = (kind: ApprovableKind) => screen.queryByText(de.chatApprovals.enableUnknown(de.chatApprovals.kinds[kind]))
+
+test('a lost turn-on answer the server had stored ends with the switch on', async () => {
+  let commit = () => {}
+  const { setState } = setup({ respond: request => loseEnable(commit)(request) })
+  commit = () => setState(stateOf({ kinds: ['archive'], revision: 2 }))
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.turnedOn(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('a lost turn-on answer with an unchanged revision shows the turn-off instead of an off switch until a newer revision settles it', async () => {
+  // The read after the failure overtook the turn-on, which is stored only afterwards.
+  const { setState } = setup({ respond: loseEnable() })
+  await allow('archive')
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  // Only the kind in question: the others keep their switch.
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.trash }))).toBe(false)
+  setState(stateOf({ kinds: ['archive'], revision: 2 }))
+  fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
+  expect(turnOffButton('archive')).toBeNull()
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('turning off a kind whose turn-on is still open settles it', async () => {
+  setup({ respond: loseEnable() })
+  await allow('archive')
+  await waitFor(() => expect(turnOffButton('archive')).toBeTruthy())
+  fireEvent.click(turnOffButton('archive')!)
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'archive' } })
+})
+
+test('a lost turn-on answer whose state cannot be read keeps the turn-off, also after a retry that reads the old revision', async () => {
+  let fail = false
+  setup({ respond: request => loseEnable(() => { fail = true })(request) ?? (request.method === 'GET' && fail ? refused(503, 'chat_approval_unavailable') : undefined) })
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.unknownState)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  fail = false
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(await kindSwitch('trash')).toBeTruthy()
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+})
+
+test('a lost turn-on answer followed by a newer revision without the kind reads off and says the approvals changed', async () => {
+  let commit = () => {}
+  const { setState } = setup({ respond: request => loseEnable(commit)(request) })
+  commit = () => setState(stateOf({ revision: 2 }))
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.errorConflict)).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+/** A reload: the page and its query client are gone, the tab's session storage stays. */
+function reload(options: Parameters<typeof setup>[0] = {}) {
+  cleanup()
+  return setup(options)
+}
+
+for (const [when, respond] of [
+  ['after the answer was lost', loseEnable()],
+  ['while the request is under way', (request: RecordedRequest) => request.path.endsWith('/enable') ? new Promise<Response>(() => {}) : undefined],
+] as const) test(`a reload ${when} keeps the turn-on open when the first read still has the old revision`, async () => {
+  setup({ respond })
+  await allow('archive')
+  await waitFor(() => expect(posts().length).toBe(1))
+  const { setState } = reload()
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  // The turn-on is committed only now.
+  setState(stateOf({ kinds: ['archive'], revision: 2 }))
+  fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('an answered or refused turn-on leaves nothing open after a reload', async () => {
+  setup({ respond: request => request.path.endsWith('/enable') ? refused(403, 'chat_approval_owner_required') : undefined })
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.errorOwner)).toBeTruthy()
+  reload()
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.turnedOn(de.chatApprovals.kinds.archive))).toBeTruthy()
+  // The answer removed it: even a read at the revision it was sent with shows nothing open.
+  reload()
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('a stalled read after a lost turn-on answer closes the dialog and leaves turning off available', async () => {
+  let lost = false, stalled = false
+  setup({ respond: request => {
+    if (request.path.endsWith('/enable')) { lost = true; return Promise.reject(new TypeError('test-only')) }
+    if (request.method === 'GET' && lost && !stalled) { stalled = true; return new Promise<Response>(() => {}) }
+    return undefined
+  } })
+  await allow('archive')
+  await waitFor(() => expect(stalled).toBe(true))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect((turnOffButton('archive') as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(turnOffButton('archive')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'archive' } })
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('after a reload a stalled first read still offers the turn-off of every unanswered turn-on', async () => {
+  setup({ respond: loseEnable() })
+  await allow('archive')
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  await allow('calendar')
+  await waitFor(() => expect(openNotice('calendar')).toBeTruthy())
+  reload({ respond: request => request.method === 'GET' ? new Promise<Response>(() => {}) : undefined })
+  expect(screen.getByText(de.chatApprovals.loading)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  // Only the kinds in question.
+  expect(turnOffButton('trash')).toBeNull()
+  fireEvent.click(turnOffButton('archive')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
+  // The read that follows stalls too and holds up no further turn-off.
+  expect((turnOffButton('calendar') as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(turnOffButton('calendar')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  expect(posts()).toEqual(['archive', 'calendar'].map(kind => ({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind } })))
+})
+
+test('an older turn-on that fails last never replaces the newer unanswered one', async () => {
+  const fail = new Map<number, () => void>()
+  const { client } = setup({ initial: stateOf({ revision: 2 }), respond: request => request.path.endsWith('/enable')
+    ? new Promise<Response>((_, reject) => fail.set((request.body as { expected_revision: number }).expected_revision, () => reject(new TypeError('test-only'))))
+    : undefined })
+  await kindSwitch('archive')
+  // Sent from two chat cards: the first under revision 1, the second under revision 2.
+  const older = enableChatApproval(client, 'archive', 1).catch(() => {})
+  const newer = enableChatApproval(client, 'archive', 2).catch(() => {})
+  await waitFor(() => expect(fail.size).toBe(2))
+  await act(async () => { fail.get(2)!(); await newer })
+  await act(async () => { fail.get(1)!(); await older })
+  expect(openNotice('archive')).toBeTruthy()
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  reload({ initial: stateOf({ revision: 2 }) })
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  expect(turnOffButton('archive')).toBeTruthy()
+})
+
+test('a turn-on that cannot be kept in session storage is not sent and shows the save error', async () => {
+  setup()
+  await kindSwitch('archive')
+  const storage = window.sessionStorage
+  const own = Object.getOwnPropertyDescriptor(window, 'sessionStorage')
+  Object.defineProperty(window, 'sessionStorage', { configurable: true, value: {
+    getItem: (key: string) => storage.getItem(key),
+    setItem: () => { throw new DOMException('test-only', 'QuotaExceededError') },
+    clear: () => storage.clear(),
+  } })
+  try {
+    await allow('archive')
+    expect(await screen.findByText(de.settingsUi.saveError)).toBeTruthy()
+  } finally {
+    if (own) Object.defineProperty(window, 'sessionStorage', own)
+    else delete (window as { sessionStorage?: Storage }).sessionStorage
+  }
+  expect(posts()).toEqual([])
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
 })
 
 test('without a bound owner nothing can be turned on, but a stored approval can still be turned off', async () => {
