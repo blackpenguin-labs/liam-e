@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.mail import crypto, secrets, sync, transport
+from api.mail import connectors, crypto, secrets, sync, transport
 from api.routers.api.v1.mail import accounts
 from utils.mistral import MistralNotConfiguredError
 
@@ -155,3 +155,40 @@ def test_connect_imap_host_refusal_does_not_repeat_the_host(setup):
     assert response.json()["detail"]["code"] == "host_not_allowed"
     assert "test-only" not in response.text
     login.assert_not_called()
+
+
+def test_connect_imap_with_password_stores_it_encrypted(setup, fake_store):
+    client, login, resolve = setup
+    response = client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": "test-only-app-password"})
+    assert response.status_code == 201
+    login.assert_awaited_once_with(
+        email_address="me@yahoo.com", password="test-only-app-password", host="imap.mail.yahoo.com", port=993,
+    )
+    resolve.assert_not_called()
+    payload = crypto.decrypt_payload(fake_store.credentials[(response.json()["id"], "imap_password")])
+    assert payload["password"] == "test-only-app-password"
+    assert "password_secret" not in payload
+
+
+def test_reconnect_with_password_replaces_the_credential_without_a_second_account(setup, fake_store):
+    client, login, _ = setup
+    first = client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": "test-only-old"})
+    assert first.status_code == 201
+    second = client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": "test-only-new"})
+    assert second.status_code == 201
+    assert second.json()["id"] == first.json()["id"]
+    assert len(fake_store.accounts) == 1
+    assert login.await_count == 2
+    payload = crypto.decrypt_payload(fake_store.credentials[(first.json()["id"], "imap_password")])
+    assert payload["password"] == "test-only-new"
+
+
+def test_options_list_the_regional_yahoo_presets(setup, monkeypatch):
+    client, _, _ = setup
+    monkeypatch.setattr(connectors, "list_connectors", AsyncMock(return_value=[]))
+    response = client.get("/accounts/options")
+    assert response.status_code == 200
+    presets = {item["domain"]: item for item in response.json()["imap_presets"]}
+    assert presets["yahoo.de"] == {
+        "domain": "yahoo.de", "imap_host": "imap.mail.yahoo.com", "smtp_host": "smtp.mail.yahoo.com",
+    }

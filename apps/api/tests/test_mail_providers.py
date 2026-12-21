@@ -10,6 +10,21 @@ GMAIL = ("imap.gmail.com", 993, "smtp.gmail.com", 465, False)
 
 FASTMAIL = ("imap.fastmail.com", 993, "smtp.fastmail.com", 465, False)
 
+YAHOO = ("imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, False)
+
+# Independent snapshot of Yahoo's documented mail domains, including the regional ones, from
+# Yahoo's help pages and country sites; not re-verified live on 2026-12-21.
+YAHOO_DOMAINS = """
+yahoo.com ymail.com rocketmail.com
+yahoo.ca yahoo.co.uk yahoo.de yahoo.es yahoo.fr yahoo.it
+yahoo.com.au yahoo.co.nz
+yahoo.co.in yahoo.co.id yahoo.com.my yahoo.com.ph yahoo.com.sg yahoo.com.tw yahoo.com.hk
+yahoo.co.jp yahoo.co.kr yahoo.com.vn yahoo.com.cn
+yahoo.com.br yahoo.com.mx yahoo.com.ar yahoo.cl yahoo.com.co yahoo.com.ve yahoo.com.pe
+yahoo.com.ec yahoo.com.uy yahoo.com.py yahoo.com.bo yahoo.com.gt yahoo.com.pa yahoo.com.do
+yahoo.com.pr yahoo.com.sv yahoo.com.ni yahoo.com.hn yahoo.com.cr
+""".split()
+
 # Independent snapshot of Fastmail's published domain list, checked 2026-11-26.
 FASTMAIL_DOMAINS = """
 123mail.org 150mail.com 150ml.com 16mail.com 2-mail.com 4email.net 50mail.com
@@ -85,6 +100,20 @@ def test_official_fastmail_domains(domain):
 def test_fastmail_domain_inventory_matches_documented_snapshot():
     actual = {domain for domain, preset in providers.IMAP_PRESETS.items() if preset == FASTMAIL}
     assert actual == set(FASTMAIL_DOMAINS)
+
+
+def test_regional_yahoo_address_uses_the_yahoo_hosts():
+    assert providers.guess_imap_settings("x@yahoo.de") == YAHOO
+
+
+@pytest.mark.parametrize("domain", YAHOO_DOMAINS)
+def test_official_yahoo_domains(domain):
+    assert providers.guess_imap_settings(f"me@{domain}") == YAHOO
+
+
+def test_yahoo_domain_inventory_matches_documented_snapshot():
+    actual = {domain for domain, preset in providers.IMAP_PRESETS.items() if preset == YAHOO}
+    assert actual == set(YAHOO_DOMAINS)
 
 
 def test_fastmail_domain_matching_ignores_case():

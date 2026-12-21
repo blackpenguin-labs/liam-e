@@ -88,7 +88,7 @@ other users on the host out.
 | `selfhost_proxy_secret` | `caddy`, `api` | At least 32 characters; shared between Caddy and the API. |
 | `oauth2_proxy_cookie_secret` | `oauth2-proxy` | 32 random bytes, base64 encoded. |
 | `oidc_client_secret` | `oauth2-proxy` | From your identity provider. |
-| `mail/<name>-app-password` | `api` | One per IMAP account, see [Connect mail](#4-connect-mail). |
+| `mail/<name>-app-password` | `api` | Operator alternative for an IMAP account's app password, see [Connect mail](#4-connect-mail). Not needed when the password is entered in the app. |
 | `optional/…` | `api` | Own OAuth client secrets or a model server key, named in the `.env` as `/run/secrets/optional/<file>`. |
 
 Every setting the app marks as a secret can be given as a file this way: `<NAME>_FILE` names the file
@@ -187,10 +187,12 @@ missing.
 
 ## 4. Connect mail
 
-- **IMAP (iCloud, Yahoo and others).** Write the account's app password into
+- **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's
+  connect form; liam-e checks the login and stores the password encrypted, and no secret file is
+  needed. As the operator alternative, write the app password into
   `deploy/selfhost/secrets/mail/<name>-app-password` (for example `yahoo-app-password`, lowercase
-  letters, digits and hyphens), then connect the account in the app with that name as the secret.
-  The file is read on every use: replacing it rotates the password without reconnecting. Own
+  letters, digits and hyphens) and pass that name as `password_secret` through the API; the file
+  is read on every use, so replacing it rotates the password without reconnecting. Own
   server names go into `MAIL_IMAP_ALLOWED_HOSTS`.
 - **Gmail and Outlook.** Register your own OAuth client with the redirect URI
   `https://<LIAM_DOMAIN>/api/v1/mail/accounts/oauth/<google|microsoft>/callback`, set its client ID
