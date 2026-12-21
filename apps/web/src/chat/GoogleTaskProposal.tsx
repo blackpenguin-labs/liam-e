@@ -1,4 +1,5 @@
 // i18n-exempt: protocol statuses, actions and shared comparison styles.
+import type { ReactNode } from 'react'
 import type { ChatMessageOut, RemoteTask } from '../api/generated/types.gen'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
@@ -15,6 +16,8 @@ function Values({ task }: { task: RemoteTask }) {
 }
 
 type Props = {
+  /** A choice that belongs to the confirmation, such as „Ab jetzt immer erlauben“. */
+  option?: ReactNode
   message: ChatMessageOut
   busy: boolean
   confirm: () => void
@@ -22,7 +25,7 @@ type Props = {
   check: () => void
 }
 
-export function GoogleTaskProposal({ message, busy, confirm, cancel, check }: Props) {
+export function GoogleTaskProposal({ message, busy, confirm, cancel, check, option }: Props) {
   const { texts } = useI18n()
   const t = texts.googleTasks
   const command = message.proposal?.google_task
@@ -49,6 +52,7 @@ export function GoogleTaskProposal({ message, busy, confirm, cancel, check }: Pr
       {status === 'pending' ? <>
         {!after && <p>{t.deleteWarning}</p>}
         <p className="le-hint">{t.writeRisk}</p>
+        {option}
         <div className="le-calendar-proposal-actions">
           <Button variant={after ? 'primary' : 'danger'} disabled={busy} onClick={confirm}>{after ? texts.taskChat.confirm : t.remove}</Button>
           <Button variant="ghost" disabled={busy} onClick={cancel}>{texts.controls.cancel}</Button>

@@ -31,7 +31,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
       item('preferences', '/settings/preferences', 'user-round-cog'),
     ] },
     { id: 'privacy', label: n.groups.privacy, items: [
-      item('chat', '/settings/chat', 'mail'),
+      item('chat', '/settings/chat', 'message-circle'),
       item('access', '/settings/access', 'shield'),
     ] },
   ]

@@ -15,6 +15,7 @@ import { GoogleTaskProposal } from './GoogleTaskProposal'
 import { TaskProposal } from './TaskProposal'
 import { PreferenceProposal } from './PreferenceProposal'
 import { CalendarProposal } from './CalendarProposal'
+import { STANDING_UNDO_MS, StandingApprovalNote, useStandingApproval } from './StandingApproval'
 import { SkillProposal, SkillSaved, skillEditFrom } from './SkillProposal'
 import type { TaskFormDraft } from '../tasks/TaskForm'
 
@@ -23,7 +24,8 @@ const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setT
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
-type CardState = { deadline?: number; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
+// `reloaded`: the status under which a card carried out without a click last reloaded what it changed.
+type CardState = { deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -32,19 +34,21 @@ function cardState(client: QueryClient, id: string): CardState {
   if (!entry) { entry = {}; entries.set(id, entry) }
   return entry
 }
+// The deadline is read on every render: a card carried out by a standing approval gets its window
+// only once its turn shows it, which can be after the card's history row is already on screen.
 function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
-  const [deadline] = useState(() => cardState(client, id).deadline ?? 0)
-  const [visible, setVisible] = useState(() => clock.now() < deadline)
+  const deadline = cardState(client, id).deadline ?? 0
+  const [, tick] = useState(0)
   useEffect(() => {
     const remaining = deadline - clock.now()
-    if (remaining <= 0) { setVisible(false); return }
-    const timer = clock.setTimeout(() => setVisible(false), remaining)
+    if (remaining <= 0) return
+    const timer = clock.setTimeout(() => tick(n => n + 1), remaining)
     return () => clock.clearTimeout(timer)
   }, [clock, deadline])
   return {
-    visible: visible && clock.now() < deadline,
-    beforeDeadline: () => clock.now() < deadline,
-    expire: () => { cardState(client, id).deadline = 0; setVisible(false) },
+    visible: clock.now() < deadline,
+    beforeDeadline: () => clock.now() < (cardState(client, id).deadline ?? 0),
+    expire: () => { cardState(client, id).deadline = 0; tick(n => n + 1) },
   }
 }
 
@@ -175,8 +179,11 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   return true
 }
 
-/** `composer`: the conversation still shows its message field (not a restart notice in its place). */
-export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean }) {
+/**
+ * `composer`: the conversation still shows its message field (not a restart notice in its place).
+ * `fresh`: the card belongs to the turn this session ran last, however that turn ended, so one a standing approval carried out still offers „Rückgängig“.
+ */
+export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient()
   const [updated, setUpdated] = useState<ChatMessageOut | null>(null)
@@ -191,6 +198,21 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const current = updated && canApplyResult(message, updated) ? updated : message
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
+  const approval = useStandingApproval(current, !oldGrant)
+  // Carried out by a standing approval, without a click on this card.
+  const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
+  if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
+  // Nobody clicked, so nothing on screen has reloaded what the card changed: the same data a
+  // confirmation click refreshes. It runs when the card's turn shows it, also after an answer that
+  // was stopped or failed, and again when a card still running then settles.
+  const ranUnasked = unasked && fresh ? current.proposal_status : undefined
+  useEffect(() => {
+    const saved = cardState(client, current.id)
+    if (!ranUnasked || saved.reloaded === ranUnasked) return
+    saved.reloaded = ranUnasked
+    for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
+    void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
+  }, [client, current.id, ranUnasked])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' })
@@ -209,9 +231,11 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false) => {
     if (pending.current) return
     pending.current = true; setBusy(true); setError(undefined)
+    // „Ab jetzt immer erlauben“ counts as ticked on screen at this click, not as read once the answer is back.
+    if (confirm) approval.beforeConfirm()
     try {
       const result = await operation()
-      if (confirm) cardState(client, result.id).deadline = clock.now() + 10_000
+      if (confirm) { cardState(client, result.id).deadline = clock.now() + 10_000; approval.afterConfirm(result) }
       if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
       setUpdated(result)
       client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => canApplyResult(row, result) ? { ...result, context: result.context ?? row.context } : row))
@@ -278,11 +302,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
   </>
   if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
-  if (proposal.kind === 'calendar') return <CalendarProposal key={current.id} message={current} />
-  const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}</div>
+  const unaskedNote = unasked && <StandingApprovalNote />
+  if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
+  const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
   if (proposal.kind === 'google_task') {
     const path = { proposal_id: current.id }
-    const card = <><GoogleTaskProposal message={current} busy={busy}
+    const card = <><GoogleTaskProposal message={current} busy={busy} option={approval.option}
       confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path, body: { selected_ids: [] }, throwOnError: true })), true) }}
       cancel={() => { void apply(() => unwrap(chatProposalCancel({ path, throwOnError: true }))) }}
       check={() => { void apply(() => unwrap(chatProposalCheck({ path, throwOnError: true }))) }}
@@ -306,7 +331,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       confirm={skill_edit => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [], skill_edit }, throwOnError: true })), true) }}
       cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />
   }
-  if (proposal.kind === 'task') return <><TaskProposal key={current.id} grantVersion={grantVersion ?? undefined}
+  if (proposal.kind === 'task') return <><TaskProposal key={current.id} option={approval.option} grantVersion={grantVersion ?? undefined}
     contextId={!oldGrant && grantVersion != null && current.context?.mail_scope_version === grantVersion && !current.context.revoked ? current.context.id : undefined} proposal={proposal} busy={busy} draft={cardState(client, current.id).task ??= {}}
     confirm={task_edit => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [], task_edit }, throwOnError: true })), true) }}
     cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}
@@ -352,7 +377,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         ...sortNamed(added.filter(row => row !== undefined), locale).map(row => t.addLabel(row.name)),
         ...sortNamed(removed.filter(row => row !== undefined), locale).map(row => t.removeLabel(row.name))]
     const details = [t.filingPending, ...destinationDetails, proposal.reason].filter(Boolean).join(' · ')
-    return <><ConfirmCard title={title} reason={details} items={proposal.items} confirmLabel={() => t.file} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} busy={busy} confirmDisabled={unavailable} onConfirm={selected_ids => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{(error || loadError) && <Notice tone="danger">{t.error}</Notice>}{missingDestination && <Notice tone="info">{t.missingDestination}</Notice>}</>
+    return <><ConfirmCard option={approval.option} title={title} reason={details} items={proposal.items} confirmLabel={() => t.file} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} busy={busy} confirmDisabled={unavailable} onConfirm={selected_ids => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{(error || loadError) && <Notice tone="danger">{t.error}</Notice>}{missingDestination && <Notice tone="info">{t.missingDestination}</Notice>}</>
   }
   const saved = cardState(client, current.id)
   const items = proposal.items.map(item => item.kind === 'sender' && !['one_click', 'one-click', 'post', 'mailto'].includes(item.method ?? '') ? { ...item, subtitle: `${item.subtitle} · ${texts.proposal.manualSubtitle}` } : item)
@@ -380,5 +405,5 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
     ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true }))) }
     : undefined
-  return <><ConfirmCard key={current.id} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+  return <><ConfirmCard key={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
 }

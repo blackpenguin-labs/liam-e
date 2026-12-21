@@ -196,6 +196,69 @@ async def test_scope_and_selection_cannot_be_forged_on_confirm(client, turn, pro
     assert not provider.methods and not provider.receipts
 
 
+@pytest.fixture
+def approved(turn, standing_approvals, monkeypatch):
+    """The Google Tasks kind is approved; like the real claim, one without a click rechecks that."""
+    standing_approvals.append("google_task")
+    stored_claim, options = chat_message.claim_proposal_in_session, []
+
+    async def claim(session, key, **claim_options):
+        options.append(claim_options)
+        if claim_options.get("standing_kind") not in (None, *standing_approvals):
+            return None
+        return await stored_claim(session, key)
+
+    monkeypatch.setattr(chat_message, "claim_proposal_in_session", claim)
+    return options
+
+
+async def _propose_approved(ctx, action="complete", **fields):
+    item = (await search(ctx, status="all"))["untrusted_google_tasks"][0]
+    return await execute_tool("propose_google_task", {"task_ref": item["task_ref"], "action": action, "reason": "Example", **fields}, ctx)
+
+
+async def test_standing_approval_writes_once_and_records_it(turn, provider, approved):
+    outcome = await _propose_approved(turn, "edit", due="2027-01-03")
+    card = outcome.proposal_message
+    assert card.proposal_status == "done" and json.loads(outcome.content)["status"] == "done"
+    assert json.loads(card.proposal_json)["standing_approval"] is True
+    assert approved == [{"standing_kind": "google_task"}]
+    assert provider.patch == {"due": "2027-01-03T00:00:00.000Z"} and provider.methods == ["GET", "PATCH"]
+
+
+async def test_standing_approval_keeps_the_conflict_check(turn, provider, approved):
+    item = (await search(turn, status="all"))["untrusted_google_tasks"][0]
+    provider.task.update(title="Revised", etag='"v3"')
+    outcome = await execute_tool("propose_google_task", {"task_ref": item["task_ref"], "action": "complete", "reason": "Example"}, turn)
+    card = outcome.proposal_message
+    assert card.proposal_status == "failed"
+    assert json.loads(card.proposal_json)["result"]["google_task"]["status"] == "conflict"
+    assert provider.methods == ["GET"]
+
+
+async def test_standing_approval_never_deletes_a_google_task(client, turn, provider, approved):
+    outcome = await _propose_approved(turn, "delete")
+    card = outcome.proposal_message
+    assert card.proposal_status == "pending" and json.loads(outcome.content)["status"] == "pending"
+    assert not approved and not provider.methods and not provider.receipts
+    # The owner's click still deletes it.
+    response = client.post(f"/api/v1/chat/proposals/{card.id}/confirm", json={"selected_ids": []})
+    assert response.status_code == 200 and response.json()["proposal_status"] == "done"
+    assert response.json()["proposal"]["standing_approval"] is False
+
+
+async def test_standing_approval_respects_a_revoked_context_and_a_changed_scope(turn, provider, approved):
+    context = (await chat_context.get_contexts({"turn"}))["turn"]
+    context.google_tasks_scope_json = "{}"
+    # The claim's transaction is rolled back with the refusal; this stand-in has none to roll back.
+    await _propose_approved(turn)
+    assert not provider.methods and not provider.receipts
+    context.revoked = True
+    outcome = await _propose_approved(turn)
+    assert outcome.proposal_message.proposal_status == "pending" and json.loads(outcome.content)["status"] == "pending"
+    assert not provider.methods and not provider.receipts
+
+
 async def test_pages_missing_lists_and_old_snapshot_without_etag(turn, provider):
     provider.row.import_list_ids.append("missing")
     turn.google_tasks_scope = google_tasks_connection.chat_scope(provider.row)

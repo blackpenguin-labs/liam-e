@@ -306,8 +306,19 @@ async def _proposal(ctx, proposal):
         ctx.calendar_sequence_id = row.id
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
-    payload: dict[str, str | list[str]] = {
+    # A kind the owner approved once for all runs through the confirm path right away; any other
+    # card, and one whose claim was refused, stays pending for the owner's click.
+    row = await proposals.confirm_by_standing_approval(row)
+    payload: dict[str, str | bool | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
+    # Only the card's own record of a standing approval says that it ran without a click; a status
+    # other than pending alone never does.
+    card = proposals.proposal_view(row)
+    if card is not None and card.standing_approval and row.proposal_status != 'pending':
+        payload['status'] = row.proposal_status
+        payload['standing_approval'] = True
+        payload['note'] = ('The owner approved this kind of action once for all, so it ran without a confirmation. '
+                           'The card shows the outcome; report it and do not ask the owner to confirm.')
     if proposal.excluded_accounts:
         payload['excluded_accounts'] = proposal.excluded_accounts
     return result(payload, proposal_message=row)

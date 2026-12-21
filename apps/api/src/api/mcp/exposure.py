@@ -14,7 +14,9 @@ part of the read-only inventory documented in AGENTS.md.
   ``agent_access_disabled``. While it is on they may use only the read-only GETs, and everything
   else gets 403 ``agent_operation_refused``.
 - Turning access off (``agent_access_disable``) passes for every caller without any lookup, so the
-  emergency stop never depends on the Users API.
+  emergency stop never depends on the Users API. The other operations in
+  :data:`ALWAYS_ALLOWED_OPERATIONS` pass the same way: they only switch an audio feature off or
+  withdraw a standing approval.
 - The gateway sends a new token on (almost) every request, so the gate also accepts the web app's
   per-tab caller pass (:data:`api.caller_identity.CALLER_PASS_HEADER`, #229): it stands for the
   user verdict that a lookup gave for a request bearing it, is checked again once a minute, and is
@@ -69,7 +71,7 @@ from api.selfhost_auth import ProxyVerdict, proxy_verdict
 _LOG = logging.getLogger(__name__)
 _POLICY_INDEX_ATTR = "v1_agent_policy_index"
 # Turning access off only ever reduces access, so anyone may do it, with no lookup at all.
-ALWAYS_ALLOWED_OPERATIONS: frozenset[str] = frozenset({"agent_access_disable", "audio_settings_disable"})
+ALWAYS_ALLOWED_OPERATIONS: frozenset[str] = frozenset({"agent_access_disable", "audio_settings_disable", "chat_approval_disable"})
 _AGENT_KINDS: dict[CallerKind, str] = {
     CallerKind.API_KEY: "v1-api-key",
     CallerKind.NO_TOKEN: "v1-no-token",
@@ -110,6 +112,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "preference_context_get",
         "settings_get",
         "chat_settings_get",
+        "chat_approvals_get",  # The owner's standing approvals are browser-only.
         "chat_model_settings_get",
         "chat_task_settings_get",
         "calendar_settings_get",

@@ -90,6 +90,8 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "agent_access_enable",
         "audio_settings_disable",  # The owner's audio switches (#228).
         "audio_settings_enable",
+        "chat_approval_disable",  # The owner's standing approvals for chat proposals.
+        "chat_approval_enable",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",

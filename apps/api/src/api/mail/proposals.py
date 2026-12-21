@@ -1,10 +1,17 @@
-"""Persist proposals and execute them only after an explicit, atomic confirmation."""
+"""Persist proposals and execute them only after an explicit, atomic confirmation.
 
+The confirmation is the owner's click on the card or, for a kind the owner approved once
+(:func:`confirm_by_standing_approval`), the same :func:`confirm` call made right after the card was
+stored. There is no other way to execute a proposal.
+"""
+
+import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Annotated, Literal, Sequence
+from typing import Annotated, Any, Coroutine, Literal, Sequence
 
+from db.accessors import chat_approval as approval_access
 from db.accessors import chat_settings
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
@@ -45,6 +52,12 @@ MAIL_ACTION_FOLDERS = {
     "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
     "flag": ("INBOX", "ARCHIVE", "TRASH"), "unflag": ("INBOX", "ARCHIVE", "TRASH"),
 }
+
+ApprovableKind = Literal["archive", "trash", "mark_read", "mark_unread", "restore", "move", "label", "spam", "flag", "unflag",
+                         "filing", "task", "google_task", "calendar"]
+# The kinds a standing approval may cover: the mail actions with undo, filing, and task, Google
+# Tasks and calendar changes. Never send, unsubscribe, rule, preference or skill.
+APPROVABLE_KINDS: frozenset[str] = frozenset(MAIL_ACTION_FOLDERS) | {"filing", "task", "google_task", "calendar"}
 
 
 def acts_in_folder(kind: str, folder: str) -> bool:
@@ -179,6 +192,8 @@ class Proposal(BaseModel):
     provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
     excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
+    # True once a standing approval confirmed the card instead of the owner's click.
+    standing_approval: bool = False
     result: ProposalResult | None = None
 
     @model_validator(mode="after")
@@ -244,6 +259,24 @@ class ProposalSelectionError(Exception):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+class StandingApprovalRefused(Exception):
+    """The card's kind or content may never be confirmed by a standing approval."""
+
+
+def standing_approval_allowed(proposal: Proposal) -> bool:
+    """Whether a standing approval may ever confirm this card.
+
+    Only an approvable kind, and never a deletion that cannot be undone (a calendar or Google
+    Tasks ``delete``), whatever is stored as approved.
+    """
+    return proposal.kind in APPROVABLE_KINDS and not proposal.irreversible
+
+
+def _claim_options(kind: str, standing: bool) -> dict[str, str]:
+    """Extra claim arguments of a confirmation made without a click: the claim rechecks the approval."""
+    return {"standing_kind": kind} if standing else {}
 
 
 def proposal_view(message: ChatMessage) -> Proposal | None:
@@ -651,10 +684,10 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail("action_failed")
 
 
-async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCommand | None = None) -> ChatMessage:
+async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCommand | None = None, *, standing: bool = False) -> ChatMessage:
     """One local transaction; retries use the existing not-pending conflict."""
     async with get_session_maker()() as session:
-        claimed = await message_access.claim_proposal_in_session(session, message.id)
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options('task', standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
             if current and current.proposal_status == 'pending' and (not current.context_id or not await context_access.is_live(current.context_id)):
@@ -662,6 +695,7 @@ async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCom
             raise ProposalStateError
         proposal = proposal_view(claimed)
         assert proposal is not None and proposal.task is not None
+        proposal.standing_approval = standing
         if edit is not None:
             if not isinstance(proposal.task, task_proposals.TaskCreateCommand) or (
                 edit.source_account_id, edit.source_message_id
@@ -696,11 +730,11 @@ async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCom
         return updated
 
 
-async def _confirm_filing(message: ChatMessage, selected_ids: list[str]) -> ChatMessage:
+async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, standing: bool = False) -> ChatMessage:
     from db.accessors import mail_filing
 
     async with get_session_maker()() as session:
-        claimed = await message_access.claim_proposal_in_session(session, message.id)
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("filing", standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
             if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
@@ -708,6 +742,7 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str]) -> Chat
             raise ProposalStateError
         proposal = proposal_view(claimed)
         assert proposal is not None and proposal.filing is not None
+        proposal.standing_approval = standing
         selected = set(selected_ids)
         if not selected or not selected.issubset({item.id for item in proposal.items}):
             raise ProposalSelectionError("selection_invalid")
@@ -835,12 +870,12 @@ async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMe
         return updated
 
 
-async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: bool = False) -> ChatMessage:
+async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: bool = False, standing: bool = False) -> ChatMessage:
     command = proposal.google_task
     assert command is not None
 
     async def claim(session):
-        claimed = await message_access.claim_proposal_in_session(session, message.id)
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("google_task", standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
             if current and current.proposal_status == "pending":
@@ -867,6 +902,8 @@ async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: 
     except google_provider.ProviderUnavailable:
         raise refuse(503, "google_tasks_unavailable", "Google Tasks is unavailable. Try again shortly.") from None
 
+    if standing:
+        proposal.standing_approval = True
     proposal.result = ProposalResult(done=int(outcome.status == "done"), google_task=outcome)
     status = "failed" if outcome.status == "conflict" else outcome.status
     updated = await message_access.set_proposal(
@@ -909,9 +946,9 @@ async def _unclaimed_outcome(proposal_id: str) -> calendar_writes.WriteOutcome:
     return calendar_writes.WriteOutcome(write_id=proposal_id, status="unknown", error_code="calendar_write_unknown")
 
 
-async def _confirm_calendar(message: ChatMessage) -> ChatMessage:
+async def _confirm_calendar(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
     from db.accessors import calendar_source, calendar_write
-    claimed = await message_access.claim_proposal(message.id)
+    claimed = await message_access.claim_proposal(message.id, **_claim_options("calendar", standing))
     if claimed is None:
         current = await message_access.get_message(message.id)
         if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
@@ -919,6 +956,7 @@ async def _confirm_calendar(message: ChatMessage) -> ChatMessage:
         raise ProposalStateError
     proposal = proposal_view(claimed)
     assert proposal is not None and proposal.calendar is not None
+    proposal.standing_approval = standing
     command = proposal.calendar
     try:
         context = await context_access.get_context(claimed.context_id) if claimed.context_id else None
@@ -980,10 +1018,16 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
 async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None = None,
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
-                  skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
+                  skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = (),
+                  standing: bool = False) -> ChatMessage:
+    """Execute a pending card. ``standing`` marks a confirmation made by a standing approval
+    instead of a click: every check is the same, the claim also requires the approval, and the
+    card records it."""
     message = await _get_proposal(proposal_id)
     proposal = proposal_view(message)
     assert proposal is not None
+    if standing and not standing_approval_allowed(proposal):
+        raise StandingApprovalRefused
     if proposal.kind == 'skill':
         if selected_ids or body is not None or task_edit is not None or preference_decision is not None:
             raise ProposalSelectionError('selection_invalid')
@@ -999,19 +1043,19 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     if proposal.kind == 'google_task':
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
-        return await _google_task_card(message, proposal)
+        return await _google_task_card(message, proposal, standing=standing)
     if proposal.kind == 'calendar':
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
-        return await _confirm_calendar(message)
+        return await _confirm_calendar(message, standing=standing)
     if proposal.kind == 'task':
         if selected_ids or body is not None:
             raise ProposalSelectionError('selection_invalid')
-        return await _confirm_task(message, task_edit)
+        return await _confirm_task(message, task_edit, standing=standing)
     if proposal.kind == 'filing':
         if body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
-        return await _confirm_filing(message, selected_ids)
+        return await _confirm_filing(message, selected_ids, standing=standing)
     if proposal.kind == 'rule':
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
@@ -1039,7 +1083,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         mail_ids = selected
     try:
         claimed = await message_access.claim_proposal(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
-            label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None)
+            label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None, **_claim_options(proposal.kind, standing))
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -1053,7 +1097,19 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         raise ProposalStateError
     result = ProposalResult()
     proposal.result = result
+    proposal.standing_approval = standing
     status = "failed"
+    started: set[str] = set()
+
+    def outcome() -> str:
+        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+
+    async def settle() -> ChatMessage | None:
+        stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+        # The card left the pending state: its browser uploads are released, sent or not.
+        await draft_attachment_access.delete_for_proposal(proposal_id)
+        return stored
+
     try:
         for item in proposal.items:
             item.selected = item.id in selected
@@ -1070,11 +1126,79 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             folder_lists: dict[str, list[ProviderFolder]] = {}
             for item in proposal.items:
                 if item.selected:
-                    await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
-        status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+                    started.add(item.id)
+                    # A stopped answer ends the run between two items, never inside one: an item
+                    # the provider has changed is always recorded with its undo ID.
+                    await _uninterrupted(_apply(item, proposal, result, mail_targets, label_lists, folder_lists))
+        status = outcome()
+    except asyncio.CancelledError:
+        if proposal.kind != "send":
+            # Stopped part-way: what ran keeps its result and undo IDs, the rest counts as not done.
+            result.failed.extend(ItemProblem(id=item.id, code="interrupted")
+                                 for item in proposal.items if item.selected and item.id not in started)
+            status = outcome()
+        raise
     finally:
-        updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
-        # The card left the pending state: its browser uploads are released, sent or not.
-        await draft_attachment_access.delete_for_proposal(proposal_id)
+        # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
+        updated = await _uninterrupted(settle())
     assert updated is not None
     return updated
+
+
+async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
+    """Run ``work`` to its end even if the caller is cancelled meanwhile, then pass the cancellation on.
+
+    A stopped or dropped answer cancels the turn while it confirms a card under a standing approval.
+    """
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while True:
+        try:
+            value = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return value
+
+
+async def confirm_by_standing_approval(message: ChatMessage) -> ChatMessage:
+    """Confirm a card the turn has just stored when the owner approved its kind once for all.
+
+    Called only from the owner's own chat turn, right after the tool stored the pending card. It
+    runs :func:`confirm` with everything the card offers and no edits, so the claim, the grant,
+    scope, capability, version and conflict checks and the stored result are those of a click.
+    Returns the card as it stands afterwards. It stays pending, for the owner to confirm or
+    cancel, when no approval applies or the approvals cannot be read, the kind or card may never
+    be approved, or the claim or a check refused it (a revoked turn context, a withdrawn grant or
+    approval, a version conflict).
+    Nothing is retried.
+    """
+    proposal = proposal_view(message)
+    if proposal is None or message.proposal_status != "pending" or not standing_approval_allowed(proposal):
+        return message
+    try:
+        approved = (await approval_access.state()).kinds
+    except Exception as error:
+        # Unreadable approvals are no approval: the card waits for the owner's click.
+        logger.warning("standing_approval=unreadable kind=%s error=%s", proposal.kind, type(error).__name__)
+        return message
+    if proposal.kind not in approved:
+        return message
+    selected = [item.id for item in proposal.items] if proposal.kind in MAIL_ACTION_FOLDERS or proposal.kind == "filing" else []
+    try:
+        confirmed = await confirm(message.id, selected_ids=selected, standing=True)
+    except (ProposalNotFoundError, ProposalStateError, ProposalContextRevokedError, ProposalSelectionError, StandingApprovalRefused) as error:
+        logger.info("standing_approval=refused kind=%s reason=%s", proposal.kind, type(error).__name__)
+    except HTTPException as error:
+        # A refusal a click would have answered with this status; the card is still pending.
+        logger.info("standing_approval=refused kind=%s status=%s", proposal.kind, error.status_code)
+    except Exception as error:
+        logger.warning("standing_approval=failed kind=%s error=%s", proposal.kind, type(error).__name__)
+    else:
+        logger.info("standing_approval=executed kind=%s status=%s", proposal.kind, confirmed.proposal_status)
+        return confirmed
+    return await message_access.get_message(message.id) or message

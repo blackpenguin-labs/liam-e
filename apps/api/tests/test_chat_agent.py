@@ -540,6 +540,72 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
     assert store.mail.messages[mail.id].is_flagged is not flagged
 
 
+@pytest.mark.parametrize('approved', [False, True])
+async def test_turn_with_a_standing_approval_executes_the_card_and_tells_the_model(store, standing_approvals, monkeypatch, approved):
+    """An approved kind runs in the same turn; the card arrives settled with its undo, the answer after it."""
+    from api.mail import proposals
+
+    async def claim(id, **options):
+        row = next(r for r in store.rows if r.id == id)
+        if row.proposal_status != 'pending' or options.get('standing_kind') not in (None, *standing_approvals):
+            return None
+        row.proposal_status = 'running'
+        return row
+
+    async def set_proposal(id, **fields):
+        row = next(r for r in store.rows if r.id == id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        return row
+
+    archive = AsyncMock(return_value=NS(id='undo-test'))
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.actions, 'apply_action', archive)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    if approved:
+        standing_approvals.append('archive')
+    call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Aufräumen'})
+    events, fake = await run(store, monkeypatch, [[call], ['Antwort']])
+
+    assert events[-1].event == 'done'
+    card, = [event.message for event in events if event.event == 'proposal']
+    told = json.loads(next(m for m in fake.requests[-1]['messages'] if m['role'] == 'tool')['content'])
+    if approved:
+        archive.assert_awaited_once_with(mail.id, 'archive')
+        assert card.proposal_status == told['status'] == 'done'
+        assert told['standing_approval'] is True
+        assert card.proposal.standing_approval is True and card.proposal.result.undo_action_ids == ['undo-test']
+    else:
+        archive.assert_not_awaited()
+        assert card.proposal_status == told['status'] == 'pending'
+        assert 'standing_approval' not in told
+        assert card.proposal.standing_approval is False and card.proposal.result is None
+
+
+async def test_a_settled_card_without_a_standing_approval_is_not_reported_as_run_by_one(store, monkeypatch):
+    """Only the card's own record counts: a status other than pending alone tells the model nothing ran by itself."""
+    from api.mail import proposals
+
+    async def settled_elsewhere(row):
+        # The owner's click or a cancellation reached the card first; no standing approval ran it.
+        row.proposal_status = 'done'
+        return row
+
+    monkeypatch.setattr(proposals, 'confirm_by_standing_approval', settled_elsewhere)
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Aufräumen'})
+    events, fake = await run(store, monkeypatch, [[call], ['Antwort']])
+
+    assert events[-1].event == 'done'
+    told = json.loads(next(m for m in fake.requests[-1]['messages'] if m['role'] == 'tool')['content'])
+    assert told['status'] == 'pending' and 'standing_approval' not in told
+    assert 'ran without a confirmation' not in told['note']
+
+
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])
 async def test_confirmed_named_folder_flag_undo_restores_live_state(store, monkeypatch, kind):
     from api.mail import action_backends, proposals, transport

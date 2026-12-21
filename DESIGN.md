@@ -35,7 +35,7 @@ until something needs doing; then the effect of a click is clear.
 
 - **One goal per surface.** At most one primary action per view.
 - **Nothing happens without confirmation.** The assistant proposes what it changes or sends;
-  only a click executes it (§9.2).
+  only a click executes it, unless you allowed that kind of action once for all (§9.2).
 - **Every button explains itself.** Icon buttons carry a name and tooltip; so do buttons with
   non-obvious consequences.
 - **Calm before density.** Prefer one fewer line to one more border.
@@ -341,7 +341,7 @@ Quoted German labels and the German icon names in this section are UI text.
 - **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
   `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Aufgaben ·
   `sliders-horizontal` Modell · `audio-lines` Audio · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
-  Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen.
+  Präferenzen · `message-circle` Chat · `shield` Zugriff von außen.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
   stroke whose hyphen runs into the crossbar of a lowercase e. `BrandMark` (class `le-mark`)
   draws it in `on-accent` on the `accent` circle beside the name in the sidebar and the drawer.
@@ -685,7 +685,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 
 - The assistant may search, read and summarize. Everything that changes mail or sends something
   (send, reply, forward, unsubscribe, archive, move to trash) it proposes in a **confirmation card**.
-  Only a click executes it.
+  Only a click executes it; the one exception is a standing approval (below).
 - The card names count and object, gives a one-sentence reason, preselects everything and lets
   individual entries be deselected. Irreversible consequences are a sentence in the card, not only
   in the tooltip.
@@ -694,7 +694,24 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   An Outlook or IMAP move names the destination folder at the provider, including its parent path.
   The card names accounts where the action is unavailable and omits their mails from the selection.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
-  confirm automatically, never two open cards at once.
+  confirm automatically without a standing approval, never two open cards at once.
+- **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt
+  immer erlauben“ above its buttons, unticked. Ticked, it names the consequence and where to turn
+  it off; it changes nothing until the card is confirmed with its own click, and then a notice
+  says the approval was given. Send, unsubscribe, deletion that cannot be undone, rule, preference
+  and skill cards never carry it. A card of an approved kind arrives already carried out: the
+  result notice in place of the card, below it the line „Ohne Nachfrage ausgeführt, weil du diese
+  Art von Aktion dauerhaft erlaubt hast.“ with the link „Freigaben ansehen“. Mail actions offer
+  „Rückgängig“ for 30 seconds from the moment the answer shows the card (after a click: 10 seconds),
+  also when the answer was stopped or failed after the card ran, and when the owner asks again
+  before the conversation has reloaded; a card stopped part-way keeps „Rückgängig“ for the mails
+  it had already changed;
+  filing, task, Google task and calendar changes have none, and the setting says so before the
+  owner approves them. A card that could not run by itself stays an ordinary open card. A tick
+  made before the approvals changed elsewhere no longer counts: the box reads unticked again.
+  When no answer comes back for the approval, the card reads the approvals again and says what it
+  finds; while that fails too it says „Ob die Freigabe erteilt wurde, steht nicht fest, weil keine
+  Antwort kam.“, never that the approval was or was not given.
 - **Send card:** the card lists its attachments with name and size, each preselected like the entries
   above, so single files can be deselected before sending (a forward preselects the original mail’s
   files). „Datei anhängen“ adds files from the browser; they live only until the card is confirmed or
@@ -936,7 +953,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
   Mailregeln, Kalender, Aufgaben), **Assistent** (Modell, Audio, Vorlagen,
-  Skills, Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
+  Skills, Präferenzen) and **Zugriff und Datenschutz** (Chat with its mail accounts and approvals, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
   „Darstellung“ menu in the shell; there is no separate settings area for them.
@@ -965,7 +982,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
   fixed above the safe area with both buttons side by side, and the page keeps room below its
   content; from 640 px it sticks to the bottom of the pane. Changes that apply at once (skills, the
-  switch „Zugriff von außen“, the audio switches) never show it. Existing endpoint revision and
+  switch „Zugriff von außen“, the audio switches, the approvals under „Chat“) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
 - „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
@@ -982,8 +999,18 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   ausschalten“ as a button. „Mailkonten für MCP“ follows on the same page: the accounts as `.le-check`
   boxes for the save bar, one notice on what a client reads, the steps under „Zugriff beenden“ in the
   open, and a closed disclosure „Was ein Client lesen kann“ in plain sentences. `/settings/mcp`
-  redirects here. „Mailkonten für den Chat“ (`/settings/chat`)
-  holds only the chat accounts, also as `.le-check` boxes.
+  redirects here.
+- „Chat“ (`/settings/chat`) starts with „Mailkonten für den Chat freigeben“: the chat accounts as
+  `.le-check` boxes for the save bar. „Freigaben“ follows: one switch per action kind the chat may
+  carry out without a click (§9.2), grouped as „Mails“, „Ordner und Labels“, „Aufgaben“ and „Kalender“ with
+  one `surface-soft` card per group. A kind without „Rückgängig“ says so as the switch's
+  description. Turning a switch on opens a confirmation dialog that names the kind, is bound to
+  the current revision and has „Dauerhaft erlauben“ as its primary button; the switch reads „an“
+  only once the API answers. Turning one off acts at once. Without a bound owner one notice says
+  why, and only switches that are on stay usable. A line below names what always needs a click.
+  While the approvals cannot be loaded, also after an earlier successful read, the notice says
+  that approvals already given may still apply, never that every proposal needs a click. No switch is shown then, because none could
+  read on or off; each kind keeps a secondary button „Freigabe ausschalten“ in its place.
 - „Audio“ (`/settings/audio`, #228) holds every speech setting. Under „Sprechen und Vorlesen“ are
   three switches on `surface-soft` cards: „Sprachmodus“, „Diktieren“ and „Antworten vorlesen“, each
   with what it does as its description. Below it the hint says where the check stands, without model
@@ -1058,7 +1085,7 @@ Binding. `settingsGroups` matches this table in every entry, order, label and de
 | assistant | Assistent | Assistant | prompts | `/settings/prompts` | Vorlagen | Templates | Gespeicherte Anweisungen für den Chat | Saved instructions for the chat |
 | assistant | Assistent | Assistant | skills | `/settings/skills` | Skills | Skills | Befehle mit / im Chat | Commands with / in the chat |
 | assistant | Assistent | Assistant | preferences | `/settings/preferences` | Präferenzen | Preferences | Was liam-e beim Antworten beachtet | What liam-e keeps in mind when answering |
-| privacy | Zugriff und Datenschutz | Access and privacy | chat | `/settings/chat` | Mailkonten für den Chat | Mail accounts for the chat | Welche Konten der Chat lesen darf | Which accounts the chat may read |
+| privacy | Zugriff und Datenschutz | Access and privacy | chat | `/settings/chat` | Chat | Chat | Mailkonten und Freigaben für den Chat | Mail accounts and approvals for the chat |
 | privacy | Zugriff und Datenschutz | Access and privacy | access | `/settings/access` | Zugriff von außen | Outside access | Assistenten von außen und MCP-Clients | Outside assistants and MCP clients |
 
 #### Settings sections
@@ -1097,6 +1124,11 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | preferences | `/settings/preferences/new` | Präferenz hinzufügen | Add a preference |
 | preferences | `/settings/preferences/$preferenceId` | Bearbeiten | Edit |
 | chat | `/settings/chat` | Mailkonten für den Chat freigeben | Allow mail accounts in chat |
+| chat | `/settings/chat` | Freigaben | Approvals |
+| chat | `/settings/chat` | Mails | Email |
+| chat | `/settings/chat` | Ordner und Labels | Folders and labels |
+| chat | `/settings/chat` | Aufgaben | Tasks |
+| chat | `/settings/chat` | Kalender | Calendar |
 | access | `/settings/access` | Mailkonten für MCP | Mail accounts for MCP |
 | access | `/settings/access` | Zugriff beenden | Ending access |
 | access | `/settings/access` | Was ein Client lesen kann | What a client can read |
@@ -1174,8 +1206,10 @@ Quoted German labels in this section are UI text.
 1. **New design system**, style direction C „Weich“; no existing design system is adopted.
 2. **Home page is chat** with the quick actions „Ungelesenes zusammenfassen“, „Priorisieren“,
    „Newsletter aufräumen“ and „Heute fällig“.
-3. **Propose and confirm with one click**, nothing without confirmation (§9.2). Rules that act
-   without asking are to be decided separately later.
+3. **Propose and confirm with one click**, nothing without confirmation (§9.2). The owner may
+   allow single kinds of action once for all („Freigaben“); sending, unsubscribing and deletion
+   that cannot be undone always need the click. Rules that act without asking are to be decided
+   separately later.
 4. **Design:** tidy, clearly recognizable buttons with tooltips, clean navigation, fluid transitions,
    clean streaming in chat.
 5. **Text** sounds as though written in German (§2), benchmark „Hallo, was kann ich für dich tun?“.

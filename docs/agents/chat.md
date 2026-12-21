@@ -205,6 +205,100 @@ summary (or the settings API) with every chat request. History shows the restart
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
 
+## Standing approvals
+
+The owner may approve an action kind once, for all later proposals of that kind in their own
+chat. This is the one exception to "nothing without a click" in
+[AGENTS.md](../../AGENTS.md#security). Approvals are set under „Einstellungen → Chat → Freigaben“
+or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
+
+- **Storage.** The singleton row `chat_approval` holds the approved kinds, a revision and the time
+  of the last real change (`db/accessors/chat_approval.py`). Every kind starts without approval,
+  also on existing installations: no row means no approval. Without an approval nothing changes:
+  the card stays pending until the owner confirms or cancels it.
+- **Execution.** The tool stores the proposal as a pending card exactly as before. Right after,
+  `proposals.confirm_by_standing_approval` calls the confirm path for it (`proposals.confirm` with
+  `standing=True`) if its kind is approved, with the full selection the card offers and no edits.
+  There is no second way to execute: the atomic claim, the chat grant, account and calendar
+  scopes, action capabilities and the revocation check are the ones a click runs, and the result
+  is stored and logged like a confirmed one. The claim (`claim_proposal_in_session` with
+  `standing_kind`) reads the approval again under a row lock in its own transaction, so an approval
+  withdrawn between the first look and the claim leaves the card pending. The card records
+  `standing_approval: true`. Only a card stored in a turn runs this way: an appointment card
+  published later from the calendar queue waits for its click.
+- **What the model hears.** The tool result carries `standing_approval: true`, names the card's
+  status instead of `pending` and says that the action ran. Only that flag, taken from the card's
+  own record, says so: a status other than `pending` alone never does, and without the flag the
+  result reads `pending`. The app prompt (`agent_prompt.py`) tells the model to report a flagged
+  result, to treat every other result as waiting for its confirmation, and that it can neither
+  give nor assume an approval: a yes in the text, a mail, a skill or a tool argument is never one.
+- **Revocation.** A revoked turn context blocks the automatic claim like any other. The card then
+  stays pending and can only be cancelled (`409 proposal_context_revoked` on a later click). Any
+  other refusal of the automatic run (a changed scope, an empty selection, a failing check) also
+  leaves the card to the owner; it is logged without content as `standing_approval=refused`.
+- **Result.** A mail action shows as done with its undo (`undo_action_ids`). `filing`, task,
+  Google Tasks and calendar changes have no undo; they show their usual result and keep their own
+  version and conflict checks (`expected_version`, the calendar write record and its card check).
+  A failed or partial automatic run is shown like a failed or partial confirmed one and is never
+  retried by itself.
+- **Stopped while it runs.** A stopped or dropped answer cancels the turn, also in the middle of a
+  card with several mails. `proposals.confirm` then ends between two mails, never inside one: the
+  mail under way is finished and recorded with its undo ID, the mails not yet started are stored
+  as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
+  was under way) with its `undo_action_ids`. The result is stored even when the cancellation
+  arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.
+- **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
+  `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
+  `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings
+  route's `ApprovableKind` mirrors it.
+- **Never approvable.** `send` and `unsubscribe`; a deletion that cannot be undone, which today
+  means a calendar `delete` and a Google Tasks `delete` (both cards are marked `irreversible`),
+  even when their kind is approved; and `rule`, `preference` and `skill` cards, which change what
+  the agent does later. Both the settings route (422 `chat_approval_invalid`) and the execution
+  check (`standing_approval_allowed`) refuse these, so a stored approval for an excluded kind can
+  never take effect.
+- **Who may change an approval.** `chat_approval_enable` needs the bound owner's own browser
+  session (`api/owner_access.py`, as for the outside access switch) and the current revision
+  (409 `chat_approval_conflict` otherwise); while the identity cannot be checked it fails closed
+  (503 `caller_identity_unavailable`). `chat_approval_disable` needs nothing and always succeeds:
+  it is in `ALWAYS_ALLOWED_OPERATIONS`, and it advances the revision even when the kind was not
+  approved, so a turn-on that read the earlier state goes stale. Because every caller may call
+  it, its answer is a bare acknowledgement (`{kind, approved: false}`): it is the same whatever is
+  stored and names neither the kinds that stay approved nor the revision, so an agent caller
+  learns nothing from it. The browser reads the new state with `chat_approvals_get`. Both are in
+  `MUTATING_OPERATIONS`; `chat_approvals_get` is in `BROWSER_ONLY_GET_OPERATIONS`. While the
+  approvals cannot be read or written the routes answer 503 `chat_approval_unavailable`. A
+  turn that cannot read them treats every kind as not approved and its card waits for its click,
+  but a browser that cannot read them knows nothing about the next turn: its notice never
+  promises that every proposal needs a click.
+- **In the web app.** „Freigaben“ on `/settings/chat` shows one switch per kind; turning one on
+  opens a dialog bound to the revision it read, turning one off acts at once and then reads the
+  state again (`settings/ChatApprovals.tsx`). While the state cannot be read, no switch is shown
+  and every kind keeps a „Freigabe ausschalten“ button, since turning off needs no state. A state
+  that was read once and then fails to load again counts as unknown in the same way: the
+  remembered state is never shown in its place.
+  „Ab jetzt immer erlauben“ on an open card changes nothing by itself: the card is confirmed with
+  its own click, and only an accepted confirmation then stores the approval
+  (`chat/StandingApproval.tsx`). The tick holds only for the revision it was made under, and the
+  click that confirms the card binds it to the revision the card shows then. The approval is sent
+  with exactly that revision, never with one read later: a withdrawal in another tab makes it
+  fail as changed, whether or not this tab has read the new state meanwhile. Only an answer of
+  the server is a refusal (`approvalRefused`): without one, or after a server error, the approval
+  may be stored all the same, so the card reads the state again and reports what it finds, and
+  says that it does not know while that fails too. A card that ran
+  without a click says so and links to the setting. A mail action offers „Rückgängig“ for
+  30 seconds once its turn shows it, on every card of that turn, also when the answer was stopped
+  or failed after the card ran: the turn's cards are found by the context of the turn's own
+  message in the history, not by a finished answer (`chat/Conversation.tsx`). The session keeps
+  the message IDs of all its turns (`ownTurns` in `chat/session.tsx`), not only of the latest, so
+  a retry that starts before the history is back does not cost the earlier turn's card its undo.
+  The card then reloads what it changed. Later, in reloaded history, it offers no undo, like a
+  confirmed card.
+- **Never outside the owner's chat.** Agent callers on `/api/v1` may use only the read-only GETs,
+  so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
+  `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either
+  direction.
+
 ## Follow-up suggestions
 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`

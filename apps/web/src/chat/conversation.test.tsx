@@ -41,6 +41,8 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatHistory').mockImplementation((async () => { if (historyGone) throw { detail: { code: 'conversation_not_found' } }; return { data: history } }) as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => { await summaryGate; return { data: summary } }) as never)
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
+  // No owner is bound, so open cards offer no standing approval and look as they always did.
+  spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockImplementation((async () => ({ data: taskDefault })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
@@ -369,6 +371,97 @@ test('history replaces the live turn when the answer is persisted', async () => 
   act(() => { client.setQueryData(['history', 'c'], history) })
   await waitFor(() => expect(screen.queryByText('Meine Frage')).toBeNull())
   expect(screen.getAllByText('Gespeichert', { selector: 'p' })).toHaveLength(1)
+})
+
+test('cards a standing approval carried out arrive settled with undo, keep it in history and reload what they changed', async () => {
+  const executed = (id: string): ChatMessageOut => ({ id, conversation_id: 'c', role: 'proposal', content: '', created_at: '', extras: {}, proposal_status: 'done', stopped: false, context: currentContext, tool_name: '', proposal: { kind: 'archive', reason: 'Erledigt.', standing_approval: true, items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }], result: { done: 1, undo_action_ids: [`undo-${id}`] } } })
+  // An earlier turn's card, carried out long ago: the same kind, but not part of the turn that just ended.
+  const old: ChatMessageOut = { ...executed('old'), context: { ...currentContext, id: 'earlier-turn' } }
+  const answer: ChatMessageOut = { id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '', extras: {}, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' }
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  const undo = spyOn(sdk, 'mailActionsUndo').mockImplementation((async () => ({ data: { restored: ['undo-first'], skipped: [], expired: [], failed: [] } })) as never)
+  const { client } = setup('/chat/c')
+  await waitFor(() => expect(client.getQueryData(['history', 'c'])).toEqual([]))
+  const invalidate = spyOn(client, 'invalidateQueries')
+  let resolveHistory!: (value: { data: ChatMessageOut[] }) => void
+  spyOn(sdk, 'chatHistory').mockImplementation((() => new Promise(resolve => { resolveHistory = resolve })) as never)
+  await send()
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'proposal', message: executed('last') }); frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+  // The stream's card: done, explained, undoable, and never a confirm button or a confirm request.
+  expect(await screen.findByText('1 Mail archiviert.')).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.cardExecuted)).toBeTruthy()
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(1)
+  expect(screen.queryByRole('button', { name: '1 archivieren' })).toBeNull()
+  for (const key of ['summary', 'messages', 'message']) expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] })
+  // History brings the turn's earlier card and an old one: only this turn's cards offer undo.
+  await waitFor(() => expect(resolveHistory).toBeDefined())
+  await act(async () => { resolveHistory({ data: [old, executed('first'), answer, executed('last')] }) })
+  await waitFor(() => expect(screen.getAllByText('1 Mail archiviert.')).toHaveLength(3))
+  expect(screen.getAllByText(de.chatApprovals.cardExecuted)).toHaveLength(3)
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(2)
+  fireEvent.click(screen.getAllByRole('button', { name: 'Rückgängig' })[0]!)
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-first'] }, throwOnError: true }))
+  expect(await screen.findByText(de.proposal.undone)).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+})
+
+test.each(['error', 'stop'] as const)('a card a standing approval carried out keeps its undo when the answer ends with a model %s', async ending => {
+  // Regression: only a finished answer delivers its card, so an archive that had already run showed
+  // no „Rückgängig“ once the model failed or the owner stopped the answer.
+  const turn = { ...currentContext, id: 'this-turn' }
+  const row = (id: string, role: string, context: object, over: Partial<ChatMessageOut> = {}): ChatMessageOut => ({ id, conversation_id: 'c', role, content: '', created_at: '', extras: {}, proposal: null, proposal_status: '', stopped: false, context, tool_name: '', ...over } as ChatMessageOut)
+  const executed = (id: string, context: object) => row(id, 'proposal', context, { proposal_status: 'done', proposal: { kind: 'archive', reason: 'Erledigt.', standing_approval: true, items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }], result: { done: 1, undo_action_ids: [`undo-${id}`] } } })
+  const undo = spyOn(sdk, 'mailActionsUndo').mockImplementation((async () => ({ data: { restored: ['undo-ran'], skipped: [], expired: [], failed: [] } })) as never)
+  const { client } = setup('/chat/c')
+  await waitFor(() => expect(client.getQueryData(['history', 'c'])).toEqual([]))
+  const invalidate = spyOn(client, 'invalidateQueries')
+  await send()
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }) })
+  // What the server had saved when the answer broke off: the question and the card that already ran.
+  history = [executed('old', { ...currentContext, id: 'earlier-turn' }), row('u', 'user', turn, { content: 'Meine Frage' }), executed('ran', turn)]
+  if (ending === 'error') await act(async () => { frame({ event: 'error', code: 'model_unavailable' }) })
+  else fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  await waitFor(() => expect(screen.getAllByText('1 Mail archiviert.')).toHaveLength(2))
+  expect(screen.getAllByText(de.chatApprovals.cardExecuted)).toHaveLength(2)
+  // Only the card of the turn that just broke off offers undo, and what it changed is reloaded.
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(1)
+  for (const key of ['summary', 'messages', 'message']) expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] })
+  fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-ran'] }, throwOnError: true }))
+})
+
+test.each(['error', 'stop'] as const)('a card a standing approval carried out keeps its undo when the owner retries after a model %s before the history is back', async ending => {
+  // Regression: the retry starts a new turn, which used to forget the turn before it. Its card,
+  // carried out before the answer broke off, then arrived with the delayed history without „Rückgängig“.
+  const turn = { ...currentContext, id: 'this-turn' }
+  const row = (id: string, role: string, context: object, over: Partial<ChatMessageOut> = {}): ChatMessageOut => ({ id, conversation_id: 'c', role, content: '', created_at: '', extras: {}, proposal: null, proposal_status: '', stopped: false, context, tool_name: '', ...over } as ChatMessageOut)
+  const executed = (id: string, context: object) => row(id, 'proposal', context, { proposal_status: 'done', proposal: { kind: 'archive', reason: 'Erledigt.', standing_approval: true, items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }], result: { done: 1, undo_action_ids: [`undo-${id}`] } } })
+  const undo = spyOn(sdk, 'mailActionsUndo').mockImplementation((async () => ({ data: { restored: ['undo-ran'], skipped: [], expired: [], failed: [] } })) as never)
+  const { client } = setup('/chat/c')
+  await waitFor(() => expect(client.getQueryData(['history', 'c'])).toEqual([]))
+  const invalidate = spyOn(client, 'invalidateQueries')
+  // The history that follows the broken-off answer stays out until the retry is under way.
+  let resolveHistory: ((value: { data: ChatMessageOut[] }) => void) | undefined
+  spyOn(sdk, 'chatHistory').mockImplementation((() => new Promise(resolve => { resolveHistory = resolve })) as never)
+  await send()
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }) })
+  if (ending === 'error') await act(async () => { frame({ event: 'error', code: 'model_unavailable' }) })
+  else fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  fireEvent.click(await screen.findByRole('button', { name: ending === 'error' ? 'Noch mal versuchen' : 'Noch mal fragen' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: de.controls.stop })).toBeTruthy())
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u2' }) })
+  expect(screen.queryByText('1 Mail archiviert.')).toBeNull()
+  await waitFor(() => expect(resolveHistory).toBeDefined())
+  await act(async () => {
+    resolveHistory!({ data: [executed('old', { ...currentContext, id: 'earlier-turn' }), row('u', 'user', turn, { content: 'Meine Frage' }), executed('ran', turn),
+      row('u2', 'user', { ...currentContext, id: 'retry-turn' }, { content: 'Meine Frage' })] })
+  })
+  await waitFor(() => expect(screen.getAllByText('1 Mail archiviert.')).toHaveLength(2))
+  // The card of the turn before the retry still offers undo and reloads what it changed; old history does not.
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(1)
+  for (const key of ['summary', 'messages', 'message']) expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] })
+  fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-ran'] }, throwOnError: true }))
 })
 
 test('selection survives the live proposal being replaced by history', async () => {

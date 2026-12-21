@@ -762,6 +762,73 @@ export type CandidateProposeIn = {
 };
 
 /**
+ * ChatApprovalDisable
+ */
+export type ChatApprovalDisable = {
+    /**
+     * Kind
+     */
+    kind: 'archive' | 'trash' | 'mark_read' | 'mark_unread' | 'restore' | 'move' | 'label' | 'spam' | 'flag' | 'unflag' | 'filing' | 'task' | 'google_task' | 'calendar';
+};
+
+/**
+ * ChatApprovalEnable
+ *
+ * Approving one kind; the owner scope and identity are not part of the contract.
+ */
+export type ChatApprovalEnable = {
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+    /**
+     * Kind
+     */
+    kind: 'archive' | 'trash' | 'mark_read' | 'mark_unread' | 'restore' | 'move' | 'label' | 'spam' | 'flag' | 'unflag' | 'filing' | 'task' | 'google_task' | 'calendar';
+};
+
+/**
+ * ChatApprovalWithdrawn
+ *
+ * All a turn-off answers: the kind the caller named, now without approval.
+ *
+ * Nothing here depends on the stored state, so a caller that may only withdraw learns nothing
+ * about the other kinds, the revision or whether this kind was approved before.
+ */
+export type ChatApprovalWithdrawn = {
+    /**
+     * Approved
+     */
+    approved?: false;
+    /**
+     * Kind
+     */
+    kind: 'archive' | 'trash' | 'mark_read' | 'mark_unread' | 'restore' | 'move' | 'label' | 'spam' | 'flag' | 'unflag' | 'filing' | 'task' | 'google_task' | 'calendar';
+};
+
+/**
+ * ChatApprovalsOut
+ */
+export type ChatApprovalsOut = {
+    /**
+     * Changed At
+     */
+    changed_at: string | null;
+    /**
+     * Kinds
+     */
+    kinds: Array<'archive' | 'trash' | 'mark_read' | 'mark_unread' | 'restore' | 'move' | 'label' | 'spam' | 'flag' | 'unflag' | 'filing' | 'task' | 'google_task' | 'calendar'>;
+    /**
+     * Owner Bound
+     */
+    owner_bound: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * ChatConversationUpdateIn
  */
 export type ChatConversationUpdateIn = {
@@ -3657,6 +3724,10 @@ export type Proposal = {
     result?: ProposalResult | null;
     rule?: RuleIn | null;
     skill?: SkillDraft | null;
+    /**
+     * Standing Approval
+     */
+    standing_approval?: boolean;
     /**
      * Task
      */
@@ -9697,6 +9768,93 @@ export type ChatSettingsUpdateResponses = {
 };
 
 export type ChatSettingsUpdateResponse = ChatSettingsUpdateResponses[keyof ChatSettingsUpdateResponses];
+
+export type ChatApprovalsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/chat/approvals';
+};
+
+export type ChatApprovalsGetErrors = {
+    /**
+     * The approvals cannot be read or changed right now
+     */
+    503: unknown;
+};
+
+export type ChatApprovalsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatApprovalsOut;
+};
+
+export type ChatApprovalsGetResponse = ChatApprovalsGetResponses[keyof ChatApprovalsGetResponses];
+
+export type ChatApprovalDisableData = {
+    body: ChatApprovalDisable;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/chat/approvals/disable';
+};
+
+export type ChatApprovalDisableErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * The approvals cannot be read or changed right now
+     */
+    503: unknown;
+};
+
+export type ChatApprovalDisableError = ChatApprovalDisableErrors[keyof ChatApprovalDisableErrors];
+
+export type ChatApprovalDisableResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatApprovalWithdrawn;
+};
+
+export type ChatApprovalDisableResponse = ChatApprovalDisableResponses[keyof ChatApprovalDisableResponses];
+
+export type ChatApprovalEnableData = {
+    body: ChatApprovalEnable;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/chat/approvals/enable';
+};
+
+export type ChatApprovalEnableErrors = {
+    /**
+     * Not the bound owner's own browser session
+     */
+    403: unknown;
+    /**
+     * No owner binding, or the expected revision is stale
+     */
+    409: unknown;
+    /**
+     * Invalid body or a kind that may never be approved; the rejected payload is not echoed
+     */
+    422: unknown;
+    /**
+     * The approvals cannot be read or changed right now
+     */
+    503: unknown;
+};
+
+export type ChatApprovalEnableResponses = {
+    /**
+     * Successful Response
+     */
+    200: ChatApprovalsOut;
+};
+
+export type ChatApprovalEnableResponse = ChatApprovalEnableResponses[keyof ChatApprovalEnableResponses];
 
 export type ChatModelSettingsGetData = {
     body?: never;
