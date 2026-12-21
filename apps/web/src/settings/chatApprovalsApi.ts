@@ -61,8 +61,21 @@ export function withoutApproval(cached: ChatApprovalsOut | undefined, kind: Appr
   return cached && { ...cached, kinds: cached.kinds.filter(item => item !== kind) }
 }
 
-export const enableChatApproval = (kind: ApprovableKind, expectedRevision: number): Promise<ChatApprovalsOut> =>
-  call(chatApprovalEnable({ body: { kind, expected_revision: expectedRevision } }))
+/** Turns one kind on. A request without an answer stays open, see `useOpenEnables`. */
+export async function enableChatApproval(client: QueryClient, kind: ApprovableKind, expectedRevision: number): Promise<ChatApprovalsOut> {
+  // Read what an earlier page left before storing this request: it is not open yet.
+  openEnables(client)
+  storeSentEnable(kind, expectedRevision)
+  try {
+    const next = await call(chatApprovalEnable({ body: { kind, expected_revision: expectedRevision } }))
+    dropSentEnable(kind, expectedRevision)
+    return next
+  } catch (cause) {
+    if (approvalRefused(cause)) dropSentEnable(kind, expectedRevision)
+    else noteUnansweredEnable(client, kind, expectedRevision)
+    throw cause
+  }
+}
 
 /** A newer answer never gives way to an older one that arrives late. */
 export function keepNewestApprovals(cached: ChatApprovalsOut | undefined, next: ChatApprovalsOut): ChatApprovalsOut {
@@ -70,18 +83,54 @@ export function keepNewestApprovals(cached: ChatApprovalsOut | undefined, next: 
 }
 
 // A turn-on without an answer may still be committed later, as long as the approvals stay at the
-// revision it was sent with. That revision is kept beside the query client, so a card and the
-// settings treat the same kind as open until a read settles it.
+// revision it was sent with. So every turn-on is written to session storage before it is sent, and
+// only an answer removes it: a reload, also one while the request is under way, keeps it open.
+// Within the page it counts as open once it ended without an answer; that is kept beside the query
+// client, so a card and the settings treat the same kind as open until a read settles it.
+const SENT_ENABLES_STORAGE_KEY = 'liam-chat-approval-enables'
+type SentEnable = [kind: ApprovableKind, revision: number]
 const unanswered = new WeakMap<QueryClient, Map<ApprovableKind, number>>()
 const listeners = new Set<() => void>()
 let version = 0
 const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
 const snapshot = () => version
 
-export function noteUnansweredEnable(client: QueryClient, kind: ApprovableKind, revision: number) {
+function sentEnables(): SentEnable[] {
+  try {
+    const value: unknown = JSON.parse(window.sessionStorage.getItem(SENT_ENABLES_STORAGE_KEY) ?? '[]')
+    return Array.isArray(value) ? value.filter((entry): entry is SentEnable => Array.isArray(entry) && APPROVABLE.has(entry[0] as string) && typeof entry[1] === 'number') : []
+  } catch { return [] }
+}
+
+function storeSentEnables(entries: SentEnable[]) {
+  // Blocked or full storage: an unanswered turn-on then stays open only until a reload.
+  try { window.sessionStorage.setItem(SENT_ENABLES_STORAGE_KEY, JSON.stringify(entries)) } catch { /* nowhere to keep it */ }
+}
+
+function storeSentEnable(kind: ApprovableKind, revision: number) {
+  // The approvals have reached `revision`: a turn-on sent under an older one can't arrive anymore.
+  storeSentEnables([...sentEnables().filter(([, sent]) => sent >= revision), [kind, revision]])
+}
+
+function dropSentEnable(kind: ApprovableKind, revision: number) {
+  const entries = sentEnables()
+  const index = entries.findIndex(([sentKind, sent]) => sentKind === kind && sent === revision)
+  if (index >= 0) storeSentEnables(entries.filter((_, position) => position !== index))
+}
+
+function openEnables(client: QueryClient): Map<ApprovableKind, number> {
   let kinds = unanswered.get(client)
-  if (!kinds) { kinds = new Map(); unanswered.set(client, kinds) }
-  kinds.set(kind, revision)
+  if (!kinds) {
+    // What an earlier page sent and never saw answered.
+    kinds = new Map()
+    for (const [kind, revision] of sentEnables()) kinds.set(kind, Math.max(revision, kinds.get(kind) ?? revision))
+    unanswered.set(client, kinds)
+  }
+  return kinds
+}
+
+function noteUnansweredEnable(client: QueryClient, kind: ApprovableKind, revision: number) {
+  openEnables(client).set(kind, revision)
   version += 1
   for (const listener of listeners) listener()
 }
@@ -98,10 +147,10 @@ export function enableSettlement(state: ChatApprovalsOut | undefined, kind: Appr
 /** The kinds whose unanswered turn-on `state` doesn't settle yet. */
 export function useOpenEnables(client: QueryClient, state: ChatApprovalsOut | undefined): ApprovableKind[] {
   useSyncExternalStore(subscribe, snapshot, snapshot)
-  return [...unanswered.get(client) ?? []].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
+  return [...openEnables(client)].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
 }
 
-export type ApprovalFailure ='unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable'
+export type ApprovalFailure = 'unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable'
 
 export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue): string {
   const t = texts.chatApprovals

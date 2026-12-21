@@ -68,6 +68,7 @@ afterEach(() => {
   cleanup()
   globalThis.fetch = original
   api.setConfig(config)
+  window.sessionStorage.clear()
 })
 
 test('settings navigation leads to Chat, which holds the approvals, in both languages', () => {
@@ -318,6 +319,63 @@ test('a lost turn-on answer followed by a newer revision without the kind reads 
   await allow('archive')
   expect(await screen.findByText(de.chatApprovals.errorConflict)).toBeTruthy()
   expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+/** A reload: the page and its query client are gone, the tab's session storage stays. */
+function reload(options: Parameters<typeof setup>[0] = {}) {
+  cleanup()
+  return setup(options)
+}
+
+for (const [when, respond] of [
+  ['after the answer was lost', loseEnable()],
+  ['while the request is under way', (request: RecordedRequest) => request.path.endsWith('/enable') ? new Promise<Response>(() => {}) : undefined],
+] as const) test(`a reload ${when} keeps the turn-on open when the first read still has the old revision`, async () => {
+  setup({ respond })
+  await allow('archive')
+  await waitFor(() => expect(posts().length).toBe(1))
+  const { setState } = reload()
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  // The turn-on is committed only now.
+  setState(stateOf({ kinds: ['archive'], revision: 2 }))
+  fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('an answered or refused turn-on leaves nothing open after a reload', async () => {
+  setup({ respond: request => request.path.endsWith('/enable') ? refused(403, 'chat_approval_owner_required') : undefined })
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.errorOwner)).toBeTruthy()
+  reload()
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+  await allow('archive')
+  expect(await screen.findByText(de.chatApprovals.turnedOn(de.chatApprovals.kinds.archive))).toBeTruthy()
+  // The answer removed it: even a read at the revision it was sent with shows nothing open.
+  reload()
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('a stalled read after a lost turn-on answer closes the dialog and leaves turning off available', async () => {
+  let lost = false, stalled = false
+  setup({ respond: request => {
+    if (request.path.endsWith('/enable')) { lost = true; return Promise.reject(new TypeError('test-only')) }
+    if (request.method === 'GET' && lost && !stalled) { stalled = true; return new Promise<Response>(() => {}) }
+    return undefined
+  } })
+  await allow('archive')
+  await waitFor(() => expect(stalled).toBe(true))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect((turnOffButton('archive') as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(turnOffButton('archive')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'archive' } })
+  expect(isOn(await kindSwitch('archive'))).toBe(false)
   expect(openNotice('archive')).toBeNull()
 })
 

@@ -199,7 +199,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
   const approval = useStandingApproval(current, !oldGrant)
-  // Carried out by a standing approval, without a click on this card.
+  // Confirmed by a standing approval, without a click on this card.
   const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
   if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
   // Nobody clicked, so nothing on screen has reloaded what the card changed: the same data a
@@ -302,7 +302,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
   </>
   if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
-  const unaskedNote = unasked && <StandingApprovalNote />
+  const unaskedNote = unasked && <StandingApprovalNote carriedOut={current.proposal_status === 'done' || current.proposal_status === 'partial'} />
   if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
   const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
   if (proposal.kind === 'google_task') {

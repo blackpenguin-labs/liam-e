@@ -473,6 +473,7 @@ export const en = {
     cardEnableFailed: 'The approval was not given. This proposal was still carried out.',
     cardEnableUnknown: 'It’s not clear whether the approval was given, because no answer came back. This proposal was still carried out.',
     cardExecuted: 'Carried out without asking, because you always allow this kind of action.',
+    cardApproved: 'Your standing approval applied to this proposal, so you weren’t asked.',
     cardSettings: 'View approvals',
   },
   chatModel: {

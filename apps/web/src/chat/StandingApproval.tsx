@@ -14,7 +14,6 @@ import {
   enableChatApproval,
   enableSettlement,
   keepNewestApprovals,
-  noteUnansweredEnable,
   type ApprovalFailure,
   type ChatApprovalsOut,
 } from '../settings/chatApprovalsApi'
@@ -111,7 +110,7 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
     saved.storing = true
     void (async () => {
       try {
-        const next = await enableChatApproval(kind, revision)
+        const next = await enableChatApproval(client, kind, revision)
         await client.cancelQueries({ queryKey, exact: true })
         client.setQueryData<ChatApprovalsOut>(queryKey, cached => keepNewestApprovals(cached, next))
         saved.outcome = 'enabled'
@@ -124,7 +123,6 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
           // the state read again says which. While it is unreadable or still at the revision that
           // was sent, the card says that it does not know.
           saved.sent = revision
-          noteUnansweredEnable(client, kind, revision)
           try {
             await client.cancelQueries({ queryKey, exact: true })
             const state = await client.fetchQuery({ ...chatApprovalsQuery(), staleTime: 0 })
@@ -147,8 +145,11 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   return { option, outcome, beforeConfirm, afterConfirm }
 }
 
-/** Under a card a standing approval carried out: why nobody was asked, and where to change that. */
-export function StandingApprovalNote() {
+/**
+ * Under a card confirmed by a standing approval: why nobody was asked, and where to change that.
+ * Only a `carriedOut` card says that it ran; a failed or unresolved one may have changed nothing.
+ */
+export function StandingApprovalNote({ carriedOut }: { carriedOut: boolean }) {
   const { texts } = useI18n()
-  return <p className="le-hint le-approval-note">{texts.chatApprovals.cardExecuted} <Link className="le-link" to="/settings/chat">{texts.chatApprovals.cardSettings}</Link></p>
+  return <p className="le-hint le-approval-note">{carriedOut ? texts.chatApprovals.cardExecuted : texts.chatApprovals.cardApproved} <Link className="le-link" to="/settings/chat">{texts.chatApprovals.cardSettings}</Link></p>
 }

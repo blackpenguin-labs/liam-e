@@ -463,6 +463,7 @@ export const de = {
     cardEnableFailed: 'Die Freigabe wurde nicht erteilt. Dieser Vorschlag ist trotzdem ausgeführt.',
     cardEnableUnknown: 'Ob die Freigabe erteilt wurde, steht nicht fest, weil keine Antwort kam. Dieser Vorschlag ist trotzdem ausgeführt.',
     cardExecuted: 'Ohne Nachfrage ausgeführt, weil du diese Art von Aktion dauerhaft erlaubt hast.',
+    cardApproved: 'Für diesen Vorschlag galt deine dauerhafte Freigabe, deshalb wurde nicht nachgefragt.',
     cardSettings: 'Freigaben ansehen',
   },
   chatModel: {

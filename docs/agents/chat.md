@@ -288,8 +288,12 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   may be stored all the same, or still be on its way. Card and settings then read the state again.
   The kind being approved, or a revision newer than the one sent, settles it; an unreadable state
   or an unchanged revision does not (`enableSettlement`). Until then the card says that it does
-  not know, and the settings show the kind's turn-off button instead of its switch. A card that ran
-  without a click says so and links to the setting. A mail action offers „Rückgängig“ for
+  not know, and the settings show the kind's turn-off button instead of its switch. A turn-on is
+  written to the tab's session storage before it is sent and removed only by an answer, so it stays
+  open across a reload, also one while the request is under way. The read after a lost answer holds
+  nothing: the dialog closes and turning off stays available while it is pending. A card that ran
+  without a click says so and links to the setting; a failed or unresolved one only says that the
+  approval applied, never that the action ran. A mail action offers „Rückgängig“ for
   30 seconds once its turn shows it, on every card of that turn, also when the answer was stopped
   or failed after the card ran: the turn's cards are found by the context of the turn's own
   message in the history, not by a finished answer (`chat/Conversation.tsx`). The session keeps

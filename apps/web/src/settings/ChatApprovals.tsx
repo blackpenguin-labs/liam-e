@@ -14,7 +14,6 @@ import {
   enableChatApproval,
   enableSettlement,
   keepNewestApprovals,
-  noteUnansweredEnable,
   useOpenEnables,
   withoutApproval,
   type ApprovableKind,
@@ -36,7 +35,7 @@ function approvalNoUndo(kind: ApprovableKind, texts: Catalogue): string | undefi
  * at once, outside the settings save bar, and reads „an“ only once the API confirms. Turning one on
  * asks first and sends the revision the dialog opened with; turning one off needs no confirmation
  * and stays offered for every kind while the state can't be loaded. A turn-on without an answer
- * keeps its kind on the turn-off control until a read settles it.
+ * keeps its kind on the turn-off control until a read settles it, also after a reload.
  */
 export function ChatApprovals() {
   const { texts } = useI18n()
@@ -47,11 +46,26 @@ export function ChatApprovals() {
   const [confirm, setConfirm] = useState<{ kind: ApprovableKind; revision: number }>()
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
+  const changes = useRef(0)
   const openKinds = useOpenEnables(client, query.data)
+
+  // Reads the state after a turn-on without an answer. It runs beside the changes: a stalled read
+  // must not keep the dialog open or block turning off. A later change keeps its own outcome.
+  const readAfterLostEnable = async (kind: ApprovableKind, revision: number, turn: number) => {
+    const { queryKey } = chatApprovalsQuery()
+    await client.cancelQueries({ queryKey, exact: true })
+    await client.invalidateQueries({ queryKey, exact: true })
+    if (turn !== changes.current) return
+    // While this stays open, the kind's turn-off and its notice say so instead of an outcome.
+    const settled = enableSettlement(client.getQueryData<ChatApprovalsOut>(queryKey), kind, revision)
+    if (settled === 'on') setOutcome({ tone: 'success', text: t.turnedOn(t.kinds[kind]) })
+    else if (settled === 'off') setOutcome({ tone: 'danger', text: approvalFailureText('conflict', texts) })
+  }
 
   const change = async (kind: ApprovableKind, revision: number | null) => {
     if (lock.current) return
     lock.current = true; setBusyKind(kind); setOutcome(undefined)
+    const turn = ++changes.current
     const { queryKey } = chatApprovalsQuery()
     try {
       if (revision === null) {
@@ -61,7 +75,7 @@ export function ChatApprovals() {
         client.setQueryData<ChatApprovalsOut>(queryKey, cached => withoutApproval(cached, kind))
         await client.invalidateQueries({ queryKey, exact: true })
       } else {
-        const next = await enableChatApproval(kind, revision)
+        const next = await enableChatApproval(client, kind, revision)
         await client.cancelQueries({ queryKey, exact: true })
         client.setQueryData<ChatApprovalsOut>(queryKey, cached => keepNewestApprovals(cached, next))
       }
@@ -69,13 +83,7 @@ export function ChatApprovals() {
     } catch (cause) {
       if (revision !== null && !approvalRefused(cause)) {
         // No answer, or a server error: the approval may be stored, now or a moment later.
-        noteUnansweredEnable(client, kind, revision)
-        await client.cancelQueries({ queryKey, exact: true })
-        await client.invalidateQueries({ queryKey, exact: true })
-        // While this stays open, the kind's turn-off and its notice say so instead of an outcome.
-        const settled = enableSettlement(client.getQueryData<ChatApprovalsOut>(queryKey), kind, revision)
-        if (settled === 'on') setOutcome({ tone: 'success', text: t.turnedOn(t.kinds[kind]) })
-        else if (settled === 'off') setOutcome({ tone: 'danger', text: approvalFailureText('conflict', texts) })
+        void readAfterLostEnable(kind, revision, turn)
       } else {
         const failure = approvalFailure(cause)
         setOutcome({ tone: 'danger', text: approvalFailureText(failure, texts), reload: failure === 'conflict' })
