@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import type { ChatMessageOut, MailSummaryOut, SourceOut } from '../api/generated/types.gen'
+import type { ChatMessageOut, ChatTaskSettingsOut, MailSummaryOut, SourceOut } from '../api/generated/types.gen'
 import { Conversation } from './Conversation'
 import { ChatSessionProvider } from './session'
 import { de } from '../i18n/de'
@@ -24,6 +24,8 @@ type SetupOpts = {
   calendars?: Partial<SourceOut>[]
   defaultSourceId?: string | null
   history?: ChatMessageOut[]
+  // The saved task default of new conversations (Einstellungen → Aufgaben).
+  taskDefault?: Partial<ChatTaskSettingsOut>
 }
 
 function setup(opts: SetupOpts = {}) {
@@ -40,12 +42,13 @@ function setup(opts: SetupOpts = {}) {
       unread: 2,
       state: 'ok',
       error_code: '',
-      last_sync_at: '2026-11-21T08:57:00Z',
+      last_sync_at: new Date().toISOString(),
     }],
     mailScopeVersion = 7,
     calendars = [],
     defaultSourceId = null,
     history = [],
+    taskDefault = {},
   } = opts
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
   const requests: Record<string, unknown>[] = []
@@ -73,6 +76,7 @@ function setup(opts: SetupOpts = {}) {
   spyOn(sdk, 'chatModelsList').mockResolvedValue({ data: [{ id: 'm1', label: 'Standardmodell', group: 'general', description: '', is_default: true }] } as never)
   spyOn(sdk, 'chatConversationsList').mockResolvedValue({ data: [{ id: 'c-due', title: 'Heute fällig', model: 'm1', version: 1, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: accounts.map(a => a.id), selection: null }), created_at: '', updated_at: '' }] } as never)
   spyOn(sdk, 'chatHistory').mockImplementation((async () => ({ data: history })) as never)
+  spyOn(sdk, 'chatTaskSettingsGet').mockResolvedValue({ data: { version: 1, task_source: 'none', task_source_account_id: null, google_tasks_enabled: false, ...taskDefault } } as never)
   spyOn(sdk, 'chatMailReferenceGet').mockResolvedValue({
     data: { id: 'mail-1', account_id: 'a', color_index: 0, sender_name: 'Buchhaltung', subject: 'Rechnung fällig', internal_date: null, deadline: '2026-11-21', is_flagged: true },
   } as never)
@@ -126,21 +130,14 @@ test('clicking Due today streams from start page to separated conversation reply
   const { router, requests, frame } = setup({
     calendars: [{ id: 'cal-work', name: 'Arbeit', provider: 'google', capabilities: ['read', 'write'], is_active: true, chat_access: 'writable', stale: false, incomplete: false, last_success_at: new Date().toISOString() }],
     defaultSourceId: 'cal-work',
+    // Tasks are part of new conversations by the saved default.
+    taskDefault: { task_source: 'all' },
   })
 
-  expect(await screen.findByText(de.taskChat.excludedHint)).toBeTruthy()
-  const dueBtnBefore = await screen.findByRole('button', { name: /Heute fällig/ })
-  expect(dueBtnBefore.textContent).toContain('Mailfristen · Termine')
-  expect(dueBtnBefore.textContent).not.toContain('Aufgaben')
+  const dueBtn = await screen.findByRole('button', { name: /Heute fällig/ })
+  expect(dueBtn.textContent).toContain('Mailfristen · Termine · Aufgaben')
 
-  // Select tasks in the composer before clicking Due today.
-  fireEvent.click(screen.getByRole('button', { name: de.taskChat.none }))
-  fireEvent.click(await screen.findByRole('menuitemradio', { name: de.tasks.allSources }))
-  expect(screen.queryByText(de.taskChat.excludedHint)).toBeNull()
-  const dueBtnAfter = screen.getByRole('button', { name: /Heute fällig/ })
-  expect(dueBtnAfter.textContent).toContain('Mailfristen · Termine · Aufgaben')
-
-  fireEvent.click(dueBtnAfter)
+  fireEvent.click(dueBtn)
   expect(await screen.findByRole('status')).toBeTruthy()
   await waitFor(() => expect(requests).toHaveLength(1))
   expect(requests[0]).toMatchObject({
@@ -167,7 +164,22 @@ test('clicking Due today streams from start page to separated conversation reply
   expect(screen.getByText('Antwort entwerfen', { selector: 'button.le-chip' })).toBeTruthy()
 })
 
-test('start page keeps danger notices visible and collects info-level source states in one closed disclosure in de and en', async () => {
+test('without a saved task default Due today leaves tasks out', async () => {
+  const { requests } = setup({
+    calendars: [{ id: 'cal-work', name: 'Arbeit', provider: 'google', capabilities: ['read', 'write'], is_active: true, chat_access: 'writable', stale: false, incomplete: false, last_success_at: new Date().toISOString() }],
+    defaultSourceId: 'cal-work',
+  })
+
+  const dueBtn = await screen.findByRole('button', { name: /Heute fällig/ })
+  expect(dueBtn.textContent).toContain('Mailfristen · Termine')
+  expect(dueBtn.textContent).not.toContain('Aufgaben')
+
+  fireEvent.click(dueBtn)
+  await waitFor(() => expect(requests).toHaveLength(1))
+  expect(requests[0]).toMatchObject({ text: de.quickActions.dueToday.prompt, task_source: 'none', google_tasks_enabled: false })
+})
+
+test('start page shows danger notices and folds no source states away in de and en',async () => {
   for (const locale of ['de', 'en'] as const) {
     const t = locale === 'de' ? de : en
     setup({
@@ -185,19 +197,19 @@ test('start page keeps danger notices visible and collects info-level source sta
       defaultSourceId: null,
     })
 
-    // Danger notices stay outside the disclosure, each with its way out.
+    // Danger notices, each with its way out.
     const account = (await screen.findByText(t.errors.accountUnavailable('Arbeit'))).closest('.le-notice') as HTMLElement
-    expect(account.closest('details')).toBeNull()
     expect(within(account).getByRole('button', { name: t.shell.accounts })).toBeTruthy()
     const calendar = (await screen.findByText(t.calendarSettings.unreachable('Vereinskalender'))).closest('.le-notice') as HTMLElement
-    expect(calendar.closest('details')).toBeNull()
     expect(within(calendar).getByRole('button', { name: t.calendar.manage })).toBeTruthy()
 
-    const hints = [t.chat.mailIncomplete('Familie', 1), t.calendarSettings.pausedNames('Privatkalender'), t.calendarSettings.incomplete, t.calendarSettings.refreshFailed('Team'), t.taskChat.excludedHint]
-    const disclosure = (await screen.findByText(t.chat.sourceStatus(hints.length))).closest('details') as HTMLDetailsElement
-    expect(disclosure.open).toBe(false)
-    expect(within(disclosure).getAllByRole('listitem').map(item => item.textContent)).toEqual(hints)
-    expect(screen.getAllByText(t.chat.mailIncomplete('Familie', 1))).toHaveLength(1)
+    const stale = (await screen.findByText(t.chat.mailStale('Privat', 1))).closest('.le-notice') as HTMLElement
+    expect(within(stale).getByRole('button', { name: t.shell.accounts })).toBeTruthy()
+    const failed = (await screen.findByText(t.calendarSettings.refreshFailed('Team'))).closest('.le-notice') as HTMLElement
+    expect(within(failed).getByRole('button', { name: t.calendar.manage })).toBeTruthy()
+    // A paused calendar, an account not fetched yet and excluded tasks are not faults; nothing is folded away.
+    expect(document.querySelector('details')).toBeNull()
+    expect(screen.queryByText(/Privatkalender|Familie/u)).toBeNull()
     // Named lines cover every unreadable calendar, so the general line stays out.
     expect(screen.queryByText(t.calendarSettings.unavailable)).toBeNull()
     // The write default is explained on new-appointment cards and in settings, not here.
@@ -220,16 +232,15 @@ test('all mail accounts unreachable show a dedicated state while an unusable wri
   expect(screen.queryByText(de.calendarSettings.defaultUnavailable('Verein', de.calendarSettings.reason.read_only))).toBeNull()
 })
 
-test('revoking mail grant on settings change clears stale new-chat task account and invalid chatAccount focus', async () => {
+test('revoking the mail grant drops a saved task account and an invalid chatAccount focus from a new chat', async () => {
   const { client, summarySpy, requests } = setup({
     path: '/?chatAccount=a',
     calendars: [{ id: 'cal-w', name: 'Arbeit', provider: 'google', capabilities: ['read', 'write'], is_active: true, chat_access: 'writable', stale: false, incomplete: false, last_success_at: new Date().toISOString() }],
     defaultSourceId: 'cal-w',
+    // The saved default names the tasks of account 'a'.
+    taskDefault: { task_source: 'account', task_source_account_id: 'a' },
   })
 
-  // User picks tasks for account 'a' on the start page.
-  fireEvent.click(await screen.findByRole('button', { name: de.taskChat.none }))
-  fireEvent.click(await screen.findByRole('menuitemradio', { name: de.taskChat.thisAccount }))
   const btn = await screen.findByRole('button', { name: /Heute fällig/ })
   expect(btn.textContent).toContain('Mailfristen · Termine · Aufgaben')
 
@@ -238,7 +249,6 @@ test('revoking mail grant on settings change clears stale new-chat task account 
   await act(() => client.invalidateQueries({ queryKey: ['summary', 'chat'] }))
 
   expect(await screen.findByText(de.errors.chat_account_not_granted)).toBeTruthy()
-  expect(await screen.findByRole('button', { name: de.taskChat.none })).toBeTruthy()
   const updatedBtn = await screen.findByRole('button', { name: /Heute fällig/ })
   expect(updatedBtn.textContent).toBe('Heute fälligTermine')
 

@@ -174,7 +174,7 @@ function ChatModelSettingsForm({
     </div>
     {storedMissing && (
       <Notice tone="info" action={{ label: texts.chat.modelRefresh, onClick: refreshCatalogue }}>
-        {texts.chatModel.unlistedNotice(base.default_model!, modelLabel(models, base.app_default_model))}
+        {texts.chatModel.unlistedNotice(modelLabel(models, base.app_default_model))}
       </Notice>
     )}
     {storedUnverified && (

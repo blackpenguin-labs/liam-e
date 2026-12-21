@@ -8,12 +8,6 @@ export const errorCode = (error: unknown): string | undefined => {
   return parsed.success ? parsed.data.detail.code : undefined;
 };
 
-/** The setting an error names for the operator to correct (`detail.setting`), if any. */
-export const errorSetting = (error: unknown): string | undefined => {
-  const parsed = z.object({ detail: z.object({ setting: z.string() }) }).safeParse(rawBody(error));
-  return parsed.success ? parsed.data.detail.setting : undefined;
-};
-
 /** One field FastAPI refused (422), named by its path under the request: "phone: …". */
 const fieldProblem = z
   .object({ loc: z.array(z.union([z.string(), z.number()])), msg: z.string() })

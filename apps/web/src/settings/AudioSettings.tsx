@@ -38,9 +38,9 @@ function probeLine(kind: Check, probe: ProbeOut, texts: Texts, locale: Locale): 
   const t = texts.audioSettings
   const when = stamp(probe.checked_at, locale)
   switch (probe.status) {
-    case 'passed': return t[`${kind}Passed`](probe.model ?? '', when)
+    case 'passed': return t[`${kind}Passed`](when)
     case 'failed': return t[`${kind}Failed`](when)
-    case 'model_changed': return t.modelChanged(probe.probed_model ?? '', probe.model ?? '')
+    case 'model_changed': return t.modelChanged
     case 'server_changed': return t.serverChanged
     case 'invalid_model_configuration': return t.invalidModel
     case 'not_run': return t[`${kind}NotRun`]

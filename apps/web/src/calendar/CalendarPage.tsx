@@ -25,14 +25,15 @@ import { UnresolvedNotice } from './UnresolvedNotice'
 import { SourceIssues } from './SourceBar'
 import { ApiError, apiErrorMessage } from '../api/unwrap'
 
-export function SourceStatus({ source, from, to }: { source: SourceOut; from?: string; to?: string }) {
+// `time={false}` leaves out when the calendar was last fetched, for views that already carry „Stand“ elsewhere.
+export function SourceStatus({ source, from, to, time = true }: { source: SourceOut; from?: string; to?: string; time?: boolean }) {
   const { texts, locale } = useI18n()
   const googleError = source.last_error === 'reconnect_required' ? texts.calendar.googleReconnectError
     : source.last_error === 'calendar_unavailable' ? texts.calendar.googleUnavailableError : texts.calendar.googleProviderError
   return <div className="le-calendar-status">
     <strong>{source.name}</strong>
     <span>{source.provider === 'ics' ? texts.calendar.ics : source.provider === 'google' ? (source.capabilities.includes('write') ? texts.calendar.googleWritable : texts.calendar.google) : texts.calendar.readOnly}</span>
-    <span>{source.last_success_at ? texts.calendar.stored(formatStamp(new Date(source.last_success_at), new Date(), undefined, locale)) : texts.calendar.never}</span>
+    {!source.last_success_at ? <span>{texts.calendar.never}</span> : time && <span>{texts.calendar.stored(formatStamp(new Date(source.last_success_at), new Date(), undefined, locale))}</span>}
     {!source.is_active ? <Notice tone="info">{texts.calendar.paused}</Notice> : <>
       {source.last_error && <Notice tone="danger">{source.provider === 'google' ? googleError : source.last_error === 'address_check' ? texts.calendar.feedAddressError : texts.calendar.feedSyncError}</Notice>}
       {source.incomplete && <Notice tone="info">{texts.calendar.incomplete}</Notice>}
@@ -132,7 +133,7 @@ export function CalendarAgenda() {
       </div>)}
       {page.hasNextPage && <Button variant="secondary" disabled={page.isFetching || page.isPlaceholderData} onClick={() => { void page.fetchNextPage() }}>{texts.calendar.more}</Button>}
     </>}
-    {/* Appointments first (#220): the calendars' state waits below them in one closed line. */}
+    {/* Appointments first (#220): a problem with a calendar is named below them. */}
     <SourceIssues sources={visibleSources?.filter(s => !s.is_active || !sourceId || s.id === sourceId) ?? []} from={valid ? from : undefined} to={valid ? to : undefined} />
   </section>
 }

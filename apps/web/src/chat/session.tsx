@@ -1,11 +1,11 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { ChatMessageOut, ChatStreamRequest, ConversationOut, MailRefOut, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
+import type { ChatMessageOut, ChatStreamRequest, ChatTaskSettingsOut, ConversationOut, MailRefOut, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
 import { ChatStreamError, SKILL_REFUSALS, streamChatTurn, streamVoiceChatTurn, type ChatRefusal, type VoiceAudio } from './transport'
 import { useI18n } from '../i18n/I18n'
 import { createTypewriter } from './typewriter'
-import { chatSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
+import { chatSettingsQuery, chatTaskSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
 import type { ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
@@ -17,7 +17,7 @@ export type SkillPersistence = 'turn' | 'until_stopped'
 export type SelectedSkillEntry = { skill: ActiveSkillSelection; persistence: SkillPersistence }
 /** `onError` receives the code a failed turn ends with; a stopped turn reports none. */
 type SendOptions = { preserveDraft?: boolean; voiceAudio?: VoiceAudio; onConversationCreated?: (id: string) => void; onError?: (code: ErrorCode) => void }
-type Session = { taskScopes: Record<string, TaskScope>; setTaskScope: (id: string, scope: TaskScope) => void; composerTexts: Record<string, string>; setComposerText: (id: string, text: string | ((previous: string) => string)) => void; selectedSkills: Record<string, SelectedSkillEntry | null>; setSelectedSkill: (id: string, skill: ActiveSkillSelection | null, persistence?: SkillPersistence) => void; setSkillPersistence: (id: string, persistence: SkillPersistence) => void; audioDraftLocked: boolean; setAudioDraftLocked: (locked: boolean) => void; state: State; send: (request: ChatStreamRequest, options?: SendOptions) => Promise<{ conversationId: string; messageId: string } | undefined>; stop: () => void; retry: () => Promise<void>; retryWithoutPreferences: () => Promise<void> }
+type Session = { composerTexts: Record<string, string>; setComposerText: (id: string, text: string | ((previous: string) => string)) => void; selectedSkills: Record<string, SelectedSkillEntry | null>; setSelectedSkill: (id: string, skill: ActiveSkillSelection | null, persistence?: SkillPersistence) => void; setSkillPersistence: (id: string, persistence: SkillPersistence) => void; audioDraftLocked: boolean; setAudioDraftLocked: (locked: boolean) => void; state: State; send: (request: ChatStreamRequest, options?: SendOptions) => Promise<{ conversationId: string; messageId: string } | undefined>; stop: () => void; retry: () => Promise<void>; retryWithoutPreferences: () => Promise<void> }
 const initial = (): State => ({ phase: 'idle', text: '', mails: [], proposal: null, suggestions: [] })
 const Context = createContext<Session | null>(null)
 
@@ -41,8 +41,6 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
   const client = useQueryClient()
   const { browserLocale } = useI18n()
   const [state, setState] = useState<State>(initial)
-  const [taskScopes, setTaskScopes] = useState<Record<string, TaskScope>>({})
-  const setTaskScope = (id: string, scope: TaskScope) => setTaskScopes(previous => ({ ...previous, [id]: scope }))
   const [composerTexts, setComposerTexts] = useState<Record<string, string>>({})
   const setComposerText = (id: string, text: string | ((previous: string) => string)) =>
     setComposerTexts(previous => ({ ...previous, [id]: typeof text === 'function' ? text(previous[id] ?? '') : text }))
@@ -85,7 +83,8 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     if (active.current) return
     const composerKey = composerDraftKey(request.conversation_id, request.context_message_id)
     const liveTasks = request.conversation_id && conversation.current === request.conversation_id ? last.current : undefined
-    const tasks = taskScopes[composerKey] ?? (liveTasks ? requestTaskScope(liveTasks) : savedTaskScope(request.conversation_id ? client.getQueryData(historyQuery(request.conversation_id).queryKey) : undefined))
+    // A request that names no task access keeps its conversation's own; a new conversation then gets none.
+    const tasks = liveTasks ? requestTaskScope(liveTasks) : savedTaskScope(request.conversation_id ? client.getQueryData(historyQuery(request.conversation_id).queryKey) : undefined)
     request = { ...request, locale: browserLocale, google_tasks_enabled: request.google_tasks_enabled ?? (!!request.conversation_id && !!tasks.google), task_source: request.task_source ?? tasks.source, task_source_account_id: request.task_source !== undefined ? request.task_source_account_id : tasks.account_id, calendar_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }
     last.current = request
     conversation.current = request.conversation_id ?? undefined
@@ -188,10 +187,10 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       options?.onError?.(code)
       invalidate(turn.conversationId)
     }
-  }, [client, invalidate, refreshAfterApproval, taskScopes, browserLocale])
+  }, [client, invalidate, refreshAfterApproval, browserLocale])
   const retry = useCallback(async () => { if (last.current) await send({ ...last.current, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
   const retryWithoutPreferences = useCallback(async () => { if (last.current) await send({ ...last.current, without_preferences: true, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
-  return <Context.Provider value={{ state, taskScopes, setTaskScope, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked, send, stop, retry, retryWithoutPreferences }}>{children}</Context.Provider>
+  return <Context.Provider value={{ state, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked, send, stop, retry, retryWithoutPreferences }}>{children}</Context.Provider>
 }
 // A mail entry point narrows the central grant. Existing conversations retain that focus.
 export function useConversationScope(id?: string, mail?: ComposerMail) {
@@ -213,13 +212,9 @@ export function useRestartConversation(id?: string) {
     let focus: string | undefined
     if (id) {
       const live = session.state.conversationId === id ? session.state.request : undefined
-      const task = session.taskScopes[id] ?? (live ? requestTaskScope(live) : savedTaskScope(client.getQueryData(historyQuery(id).queryKey)))
       const allowed = client.getQueryData(summaryQuery(true).queryKey)?.accounts
       const previous = live?.account_id ?? savedSelection(client.getQueryData(conversationsQuery().queryKey)?.find(item => item.id === id))
       focus = previous && allowed?.some(account => account.id === previous) ? previous : undefined
-      const valid = (!task.account_id || allowed?.some(account => account.id === task.account_id)) &&
-        (task.source !== 'account_and_unlinked' || Boolean(focus && focus === task.account_id))
-      session.setTaskScope('new', valid ? task : { source: 'none' })
       session.setSelectedSkill(id, null)
       session.setSelectedSkill('new', null)
       const text = session.composerTexts[id]
@@ -246,15 +241,35 @@ function savedTaskScope(messages?: ChatMessageOut[]): TaskScope {
   return { source: 'none' }
 }
 
-export function useTaskScope(id?: string, messageId?: string) {
+/**
+ * The task access a new conversation starts with: the owner's saved default, narrowed to what the
+ * conversation's mail account selection allows. With an account in focus, "all" means that account's
+ * tasks plus personal ones, and any other source must name that same account. An account the chat
+ * may not use, or a default that has not loaded, grants nothing.
+ */
+export function defaultTaskScope(settings: ChatTaskSettingsOut | undefined, focus: string | null | undefined, accounts: { id: string }[] | undefined): TaskScope {
+  if (!settings) return { source: 'none' }
+  const google = settings.google_tasks_enabled
+  const account = settings.task_source_account_id ?? undefined
+  if (settings.task_source === 'all') return focus ? { source: 'account_and_unlinked', account_id: focus, google } : { source: 'all', google }
+  if (settings.task_source === 'unlinked' && !focus) return { source: 'unlinked', google }
+  if (settings.task_source === 'account' && account && (!focus || focus === account) && accounts?.some(item => item.id === account)) return { source: 'account', account_id: account, google }
+  return { source: 'none', google }
+}
+
+// A conversation with history keeps the scope of its turns; only a new one reads the saved default.
+// `focus` is the mail account a new conversation is limited to, if any.
+export function useTaskScope(id?: string, focus?: string | null) {
   const session = useChatSession()
   const history = useQuery({ ...historyQuery(id ?? ''), enabled: !!id })
+  const defaults = useQuery({ ...chatTaskSettingsQuery(), enabled: !id })
+  const summary = useQuery({ ...summaryQuery(true), enabled: !id })
   const live = id && session.state.conversationId === id ? session.state.request : undefined
-  const key = composerDraftKey(id, messageId)
+  if (id) return { scope: live ? requestTaskScope(live) : savedTaskScope(history.data), ready: live !== undefined || history.isSuccess }
   return {
-    scope: session.taskScopes[key] ?? (live ? requestTaskScope(live) : savedTaskScope(history.data)),
-    ready: !id || session.taskScopes[key] !== undefined || live !== undefined || history.isSuccess,
-    set: (scope: TaskScope) => session.setTaskScope(key, scope),
+    scope: defaultTaskScope(defaults.data, focus, summary.data?.accounts),
+    // An account default needs the chat's account list before it can count.
+    ready: !defaults.isPending && (defaults.data?.task_source !== 'account' || !summary.isPending),
   }
 }
 

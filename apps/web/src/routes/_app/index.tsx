@@ -1,7 +1,7 @@
 import { oldSource } from '../../calendar/state'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createFileRoute, redirect, useNavigate, useSearch } from '@tanstack/react-router'
-import { useEffect, useState, type SyntheticEvent } from 'react'
+import { useEffect, useState } from 'react'
 import { chatCalendarSourcesQuery, chatMailReferenceQuery, MessageNotFoundError, modelsQuery, skillsQuery, summaryQuery } from '../../api/queries'
 import { CalendarReference, readableCalendar } from '../../chat/CalendarContext'
 import { ChatComposer } from '../../chat/Conversation'
@@ -10,9 +10,9 @@ import { ChatHeader } from '../../chat/ChatHeader'
 import { composerDraftKey, retryHelps, useChatSession, useTaskScope } from '../../chat/session'
 import { SKILL_REFUSALS } from '../../chat/transport'
 import { Button as ActionButton, IconButton, MailReference, Notice, QuickAction } from '../../ds'
+import { staleAccount } from '../../ds/accountStale'
 import { providerLabel } from '../../ds/providerLabel'
 import { useI18n } from '../../i18n/I18n'
-import { formatTime } from '../../i18n/format'
 export const Route = createFileRoute('/_app/')({
   staticData: { landing: true },
   validateSearch: (search: Record<string, unknown>): { about?: string; calendarAbout?: string; chatAccount?: string } => ({ chatAccount: typeof search.chatAccount === 'string' ? search.chatAccount : undefined, about: typeof search.about === 'string' ? search.about : undefined, calendarAbout: typeof search.calendarAbout === 'string' ? search.calendarAbout : undefined }),
@@ -26,14 +26,13 @@ export const Route = createFileRoute('/_app/')({
   component: Greeting,
 })
 function Greeting() {
-  const { texts, locale } = useI18n()
+  const { texts } = useI18n()
   const client = useQueryClient()
   const { state, selectedSkills, send, retry, retryWithoutPreferences, audioDraftLocked } = useChatSession()
   const navigate = useNavigate()
   const search = useSearch({ strict: false })
   const calendarAbout = typeof search.calendarAbout === 'string' ? search.calendarAbout : undefined
   const about = typeof search.about === 'string' ? search.about : undefined
-  const tasks = useTaskScope(undefined, about)
   const summary = useQuery(summaryQuery(true))
   const calendars = useQuery(chatCalendarSourcesQuery())
   const reference = useQuery(chatMailReferenceQuery(about ?? '', summary.data?.mail_scope_version))
@@ -52,30 +51,24 @@ function Greeting() {
   const activeSkill = selectedSkills[composerDraftKey(undefined, mail?.id)] ?? null
   const account = mail && data?.accounts.find(item => item.id === mail.account_id)
   const mailScope = about ? mail?.account_id : focusedAccount?.id
-  const taskScopeValid = (!tasks.scope.account_id || grantedAccounts.some(item => item.id === tasks.scope.account_id)) &&
-    (tasks.scope.source !== 'account_and_unlinked' || Boolean(mailScope && mailScope === tasks.scope.account_id))
-  const { scope: rawTaskScope, set: setTaskScope } = tasks
-  useEffect(() => {
-    if (summary.isSuccess && (!about || mail) && !taskScopeValid && rawTaskScope.source !== 'none') {
-      setTaskScope({ source: 'none', google: rawTaskScope.google })
-    }
-  }, [summary.isSuccess, about, mail, taskScopeValid, rawTaskScope.source, setTaskScope])
-  const effectiveTaskScope = summary.isSuccess && (!about || mail) && !taskScopeValid ? { source: 'none' as const } : rawTaskScope
+  // The owner's saved default (Einstellungen → Aufgaben), narrowed to the account this conversation is limited to.
+  const tasks = useTaskScope(undefined, mailScope)
+  const taskScope = tasks.scope
   const busy = state.phase === 'working' || state.phase === 'streaming'
   const quickSend = (text: string) => {
-    if (busy || audioDraftLocked) return
+    if (busy || audioDraftLocked || !tasks.ready) return
     setStarted(true)
     void send({
       text,
-      account_id: about ? mail?.account_id : focusedAccount?.id,
+      account_id: mailScope,
       context_message_id: mail?.id,
       context_occurrence_id: calendarAbout,
       model,
       prompt_revision_id: revision,
       ...(activeSkill ? { skill_id: activeSkill.skill.id, skill_revision_id: activeSkill.skill.revision_id } : {}),
-      google_tasks_enabled: !!rawTaskScope.google,
-      task_source: effectiveTaskScope.source,
-      task_source_account_id: effectiveTaskScope.account_id,
+      google_tasks_enabled: !!taskScope.google,
+      task_source: taskScope.source,
+      task_source_account_id: taskScope.account_id,
     })
   }
   const modelGone = started && state.phase === 'error' && !state.conversationId && state.errorCode === 'model_unknown'
@@ -92,16 +85,15 @@ function Greeting() {
   useEffect(() => {
     if (started && !voiceActive && state.conversationId) {
       setStarted(false)
-      if (rawTaskScope.google) setTaskScope({ ...rawTaskScope, google: false })
       void navigate({ to: '/chat/$conversationId', params: { conversationId: state.conversationId } })
     }
-  }, [started, voiceActive, state.conversationId, navigate, rawTaskScope, setTaskScope])
+  }, [started, voiceActive, state.conversationId, navigate])
   const readable = calendars.data?.filter(readableCalendar) ?? []
   const dueSources = [
     ...(effectiveAccounts.length ? [texts.calendarSettings.deadlines] : []),
     ...(readable.length ? [texts.calendarSettings.events] : []),
-    ...(rawTaskScope.google ? [texts.googleTasks.title] : []),
-    ...(effectiveTaskScope.source !== 'none' ? [texts.calendarSettings.tasks] : []),
+    ...(taskScope.google ? [texts.googleTasks.title] : []),
+    ...(taskScope.source !== 'none' ? [texts.calendarSettings.tasks] : []),
   ]
   const accountLabel = (item: typeof effectiveAccounts[number]) => item.display_name || item.email_address || providerLabel(item)
   const unreachableAccounts = effectiveAccounts.filter(item => item.state === 'auth_expired' || item.state === 'error')
@@ -114,28 +106,21 @@ function Greeting() {
   const incompleteCalendars = readable.filter(source => source.stale || source.incomplete || oldSource(source) || Boolean(source.last_error))
   const erroredReadableCalendars = readable.filter(source => Boolean(source.last_error))
   const coveredCalendars = pausedCalendars.length + disconnectedCalendars.length + unreadableCalendars.length
-  // Info-level source states share one quiet disclosure; danger notices stay visible on their own.
-  const sourceHints = about ? [] : [
-    ...(incompleteAccounts.length ? [texts.chat.mailIncomplete(incompleteAccounts.map(accountLabel).join(', '), incompleteAccounts.length)] : []),
-    ...(calendars.isSuccess && !calendars.data.length ? [texts.calendarSettings.empty] : []),
+  // Only something actually wrong earns a notice here; unreachable accounts and calendars have their own danger notices.
+  // A paused calendar, an account still being fetched and excluded tasks are not faults.
+  const staleAccounts = effectiveAccounts.filter(item => staleAccount(item))
+  const sourceNames = (items: { name: string }[]) => items.map(source => source.name).join(', ')
+  const outdatedCalendars = incompleteCalendars.filter(source => !source.last_error)
+  const calendarProblems = [
     // The general line only covers unreadable calendars no named line below explains.
     ...(unavailableCalendars.length > coveredCalendars ? [texts.calendarSettings.unavailable] : []),
-    ...(pausedCalendars.length ? [texts.calendarSettings.pausedNames(pausedCalendars.map(source => source.name).join(', '))] : []),
-    ...(unreadableCalendars.length ? [texts.calendarSettings.unreadableNames(unreadableCalendars.map(source => source.name).join(', '))] : []),
-    ...(incompleteCalendars.length ? [texts.calendarSettings.incomplete] : []),
-    ...(erroredReadableCalendars.length ? [texts.calendarSettings.refreshFailed(erroredReadableCalendars.map(source => source.name).join(', '))] : []),
-    ...((data || calendars.isSuccess) && effectiveTaskScope.source === 'none' ? [texts.taskChat.excludedHint] : []),
+    ...(unreadableCalendars.length ? [texts.calendarSettings.unreadableNames(sourceNames(unreadableCalendars))] : []),
+    ...(erroredReadableCalendars.length ? [texts.calendarSettings.refreshFailed(sourceNames(erroredReadableCalendars))] : []),
+    ...(outdatedCalendars.length ? [texts.calendarSettings.incomplete(sourceNames(outdatedCalendars))] : []),
   ]
   const hasDueCaveats = unreachableAccounts.length > 0 || incompleteAccounts.length > 0 || unavailableCalendars.length > 0 || incompleteCalendars.length > 0
   const turnError = started && state.phase === 'error' && !state.conversationId
   const resetFocus = () => { void navigate({ to: '/', search: { about, calendarAbout } }) }
-  // Opened under the quick actions, the list would run on behind the composer: bring all of it into view (#163).
-  const revealSources = (event: SyntheticEvent<HTMLDetailsElement>) => {
-    const node = event.currentTarget
-    if (!node.open) return
-    const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    node.scrollIntoView?.({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' })
-  }
   return <div className={about ? 'le-chat-view le-chat-view--mail-question' : 'le-chat-view'}>
     <ChatHeader modelMenu={<ModelMenu disabled={audioDraftLocked} model={model} onChange={setModel} />} />
     {about && <h1 className="le-sr">{texts.mail.askInChat}</h1>}
@@ -147,23 +132,21 @@ function Greeting() {
       {summary.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void summary.refetch() } }}>{texts.chat.summaryError}</Notice>}
       {!about && data && (data.accounts.length === 0
         ? <><Notice tone="info">{texts.chatAccounts.empty}</Notice><ActionButton variant="primary" onClick={() => { void navigate({ to: '/settings/chat' }) }}>{texts.chatAccounts.section}</ActionButton></>
-        : <p className="le-hint">{texts.chat.stand(data.unread_total, data.accounts.length, data.last_sync_at ? formatTime(new Date(data.last_sync_at), undefined, locale) : undefined)}</p>)}
+        : <p className="le-hint">{texts.chat.stand(data.unread_total, data.accounts.length)}</p>)}
       {!about && unreachableAccounts.length > 0 && <Notice tone="danger" action={{ label: texts.shell.accounts, onClick: () => { void navigate({ to: '/accounts' }) } }}>{allAccountsUnreachable ? texts.chat.allAccountsUnreachable(unreachableAccounts.map(accountLabel).join(', '), unreachableAccounts.length) : texts.errors.accountUnavailable(unreachableAccounts.map(accountLabel).join(', '))}</Notice>}
       {started && busy && <div className="le-working" role="status">{texts.status.thinking}</div>}
-      {!about && (data || calendars.isSuccess) && <div className="le-chat-quick-actions">
+      {!about && (data || calendars.isSuccess) && tasks.ready && <div className="le-chat-quick-actions">
         {!!effectiveAccounts.length && <>
           <QuickAction icon="mail-open" title={texts.quickActions.unread.title} sub={texts.quickActions.unread.subtitle(data?.unread_total ?? 0)} onClick={() => quickSend(texts.quickActions.unread.prompt)} />
           <QuickAction icon="flag" title={texts.quickActions.priority.title} sub={texts.quickActions.priority.subtitle} onClick={() => quickSend(texts.quickActions.priority.prompt)} />
           <QuickAction icon="newspaper" title={texts.quickActions.newsletters.title} sub={texts.quickActions.newsletters.subtitle(data?.newsletter_senders ?? 0)} onClick={() => quickSend(texts.quickActions.newsletters.prompt)} />
         </>}
-        {dueSources.length > 0 && <QuickAction icon="clock" title={texts.quickActions.dueToday.title} sub={dueSources.join(' · ')} tip={texts.quickActions.dueTodayTip(dueSources.join(' · '), hasDueCaveats, effectiveTaskScope.source === 'none')} onClick={() => quickSend(texts.quickActions.dueToday.prompt)} />}
+        {dueSources.length > 0 && <QuickAction icon="clock" title={texts.quickActions.dueToday.title} sub={dueSources.join(' · ')} tip={texts.quickActions.dueTodayTip(dueSources.join(' · '), hasDueCaveats, taskScope.source === 'none')} onClick={() => quickSend(texts.quickActions.dueToday.prompt)} />}
       </div>}
       {!about && calendars.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void calendars.refetch() } }}>{texts.calendar.error}</Notice>}
       {!about && disconnectedCalendars.length > 0 && <Notice tone="danger" action={{ label: texts.calendar.manage, onClick: () => { void navigate({ to: '/accounts' }) } }}>{texts.calendarSettings.unreachable(disconnectedCalendars.map(source => source.name).join(', '))}</Notice>}
-      {sourceHints.length > 0 && <details className="le-chat-source-status" onToggle={revealSources}>
-        <summary>{texts.chat.sourceStatus(sourceHints.length)}</summary>
-        <ul>{sourceHints.map(hint => <li key={hint}>{hint}</li>)}</ul>
-      </details>}
+      {!about && staleAccounts.length > 0 && <Notice tone="info" action={{ label: texts.shell.accounts, onClick: () => { void navigate({ to: '/accounts' }) } }}>{texts.chat.mailStale(staleAccounts.map(accountLabel).join(', '), staleAccounts.length)}</Notice>}
+      {!about && calendarProblems.length > 0 && <Notice tone="info" action={{ label: texts.calendar.manage, onClick: () => { void navigate({ to: '/settings/calendar' }) } }}>{calendarProblems.join(' ')}</Notice>}
     </div></div>}
     {(about || data || calendars.data?.some(source => source.is_active) || calendarAbout) && <div className="le-chat-composer">
       {calendarAbout && <div className="le-chat-reference"><CalendarReference occurrenceId={calendarAbout} /><IconButton icon="x" label={texts.calendar.removeReference} onClick={() => { void navigate({ to: '/', search: { about } }) }} /></div>}

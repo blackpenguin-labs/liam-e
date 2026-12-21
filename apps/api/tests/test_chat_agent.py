@@ -584,6 +584,68 @@ async def test_turn_with_a_standing_approval_executes_the_card_and_tells_the_mod
 
 
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])
+async def test_confirmed_named_folder_flag_undo_restores_live_state(store, monkeypatch, kind):
+    from api.mail import action_backends, proposals, transport
+    from api.mail.agent_tools import execute_tool, TurnContext
+
+    async def claim(id, **_):
+        row = next(r for r in store.rows if r.id == id)
+        row.proposal_status = 'running'
+        return row
+
+    async def set_proposal(id, **fields):
+        row = next(r for r in store.rows if r.id == id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        return row
+
+    live = kind == 'flag'
+    provider = {'flagged': live}
+    connection = Mock(capabilities=())
+    connection.login.return_value = connection.select.return_value = ('OK', [])
+    connection.list.return_value = ('OK', [b'(\\HasNoChildren) "/" "Projects"'])
+    connection.response.return_value = ('UIDVALIDITY', [b'9'])
+
+    def uid(command, *args):
+        if command == 'SEARCH':
+            return 'OK', [b'1']
+        if command == 'STORE':
+            provider['flagged'] = args[1] == '+FLAGS'
+            return 'OK', []
+        assert command == 'FETCH'
+        flags = b'\\Flagged' if provider['flagged'] else b''
+        return 'OK', [b'1 (UID 1 FLAGS (' + flags + b'))']
+
+    connection.uid.side_effect = uid
+    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
+    monkeypatch.setattr(action_backends.ImapBackend, '_credentials',
+                        AsyncMock(return_value=('imap.example.test', 993, 'test-only')))
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    mail = MailMessage(account_id=store.account.id, provider_uid='9:1', subject='Termin',
+                       folder='PROVIDER:Projects', is_flagged=not live, rfc_message_id='<one@example.test>')
+    store.mail.messages[mail.id] = mail
+    outcome = await execute_tool('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Wichtig'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
+
+    result = await proposals.confirm(outcome.proposal_message.id, selected_ids=[mail.id])
+
+    assert result.proposal_status == 'done'
+    assert len(store.mail.actions) == 1
+    action = next(iter(store.mail.actions.values()))
+    assert json.loads(action.previous_json)['is_flagged'] is live
+    assert provider['flagged'] is live
+    undo = await actions.undo_actions([action.id], now=datetime.now(UTC))
+    assert undo.restored == [action.id]
+    assert provider['flagged'] is live
+    assert store.mail.messages[mail.id].is_flagged is live
+    assert [call.args[2] for call in connection.uid.call_args_list if call.args[0] == 'STORE'] == [
+        '+FLAGS' if live else '-FLAGS', '+FLAGS' if live else '-FLAGS']
+    assert all(call.args[0] == '"Projects"' for call in connection.select.call_args_list)
+
+
+@pytest.mark.parametrize('kind', ['flag', 'unflag'])
 @pytest.mark.parametrize('folder', ['PROVIDER:Projects', 'ARCHIVE', 'TRASH'])
 @pytest.mark.parametrize('cached', [True, False])
 async def test_flag_proposal_keeps_mail_outside_the_inbox_whatever_the_index_says(store, kind, folder, cached):
@@ -1667,6 +1729,22 @@ async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch
     tools_for_context(calendar)
     steps = [{'text': 'Show meeting schedule', 'tool': 'search_calendar'}, {'text': 'Cancel tomorrow’s meeting', 'tool': 'search_calendar'}]
     assert (await execute_tool('suggest_followups', {'steps': steps}, calendar)).suggestions == ['Show meeting schedule']
+
+
+async def test_flag_chips_follow_the_flag_capability(store):
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    steps = [{'text': 'Als wichtig markieren', 'tool': 'propose_action'}, {'text': 'Mark as important', 'tool': 'propose_action'},
+             {'text': 'Wichtig-Markierung entfernen', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'}]
+    off = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(off, available_actions={'archive', 'trash', 'mark_read'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, off)).suggestions == ['Archivieren']
+    on = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(on, available_actions={'archive', 'flag', 'unflag'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, on)).suggestions == steps_texts(steps)[:3]
+
+
+def steps_texts(steps):
+    return [step['text'] for step in steps]
 
 
 async def test_briefing_steps_need_the_scope_the_briefing_reads(store):

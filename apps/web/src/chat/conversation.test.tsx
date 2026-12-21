@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import type { ChatMessageOut, ConversationOut, MailSummaryOut } from '../api/generated/types.gen'
+import type { ChatMessageOut, ChatTaskSettingsOut, ConversationOut, MailSummaryOut } from '../api/generated/types.gen'
 import { Route as StartRoute } from '../routes/_app/index'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -25,8 +25,12 @@ let requestBody: Record<string, unknown>
 let summary: MailSummaryOut = { accounts: [], unread_total: 0, newsletter_senders: 0, last_sync_at: null }
 // A test can hold the account summary back to see the state while it loads.
 let summaryGate: Promise<void> | null = null
+// The saved task default of new conversations; a test sets it before `setup`.
+const noTasks: ChatTaskSettingsOut = { version: 1, task_source: 'none', task_source_account_id: null, google_tasks_enabled: false }
+let taskDefault = noTasks
 function setup(path = '/', historyGone = false, selection: string | null = null, voiceTrigger = false, locale: 'de' | 'en' = 'de') {
   history = []
+  requestBody = {}
   summary = { mail_scope_version: 4, accounts: [{ id: 'a', display_name: 'Privat', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' } as MailSummaryOut['accounts'][number]], unread_total: 0, newsletter_senders: 0, last_sync_at: null }
   window.matchMedia = ((query: string) => ({ matches: query !== '(max-width: 639px)', addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   globalThis.fetch = ((_url: unknown, init: RequestInit) => { signal = init.signal!; requestBody = JSON.parse(String(init.body)) as Record<string, unknown>; return Promise.resolve(new Response(new ReadableStream({ start(c) { stream = c } }))) }) as typeof fetch
@@ -39,6 +43,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
   // No owner is bound, so open cards offer no standing approval and look as they always did.
   spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
+  spyOn(sdk, 'chatTaskSettingsGet').mockImplementation((async () => ({ data: taskDefault })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
@@ -59,42 +64,121 @@ async function send() {
   fireEvent.change(input, { target: { value: 'Meine Frage' } })
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
 }
-afterEach(() => { cleanup(); mock.restore(); summaryGate = null; globalThis.fetch = originalFetch; window.matchMedia = originalMatchMedia })
+afterEach(() => { cleanup(); mock.restore(); summaryGate = null; taskDefault = noTasks; globalThis.fetch = originalFetch; window.matchMedia = originalMatchMedia })
 
-// The task chip opens its menu; the choices are radio items, the chip names the current one.
-const taskChoice = async (chip: string, choice: string) => {
-  const trigger = await screen.findByRole('button', { name: chip })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  fireEvent.click(trigger)
-  fireEvent.click(await screen.findByRole('menuitemradio', { name: new RegExp(`^${choice}`) }))
-}
+// A turn's context as history stores it, with the task access the conversation started with.
+const scopedContext = (tasks: object, google = false) => ({
+  ...currentContext, task_scope_json: JSON.stringify(tasks),
+  ...(google ? { google_tasks_scope_json: JSON.stringify({ binding_id: 'binding', revision: 1, list_ids: ['list'] }) } : {}),
+}) as ChatMessageOut['context']
 
-test('account chat explicitly includes personal tasks without granting other accounts', async () => {
-  setup('/chat/c', false, 'a')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  fireEvent.click(trigger)
-  const items = await screen.findAllByRole('menuitemradio')
-  expect(items.map(item => item.querySelector('.le-menu-title')?.textContent)).toEqual(['Keine Aufgaben', 'Alle Aufgaben', 'Aufgaben dieses Kontos'])
-  expect(items[1]!.textContent).toContain('persönliche Aufgaben ohne Konto- und Mailbezug')
-  expect(items[0]!.getAttribute('aria-checked')).toBe('true')
-  fireEvent.click(items[1]!)
-  expect(await screen.findByRole('button', { name: 'Alle Aufgaben' })).toBeTruthy()
-  await send()
-  expect(requestBody.account_id).toBe('a')
-  expect(requestBody.task_source).toBe('account_and_unlinked')
-  expect(requestBody.task_source_account_id).toBe('a')
+test.each(['/', '/chat/c'])('the composer at %s has no favorites, task or Google Tasks control', async path => {
+  taskDefault = { ...noTasks, task_source: 'all', google_tasks_enabled: true }
+  setup(path)
+  await screen.findByPlaceholderText(de.chat.placeholder)
+  const composer = (await screen.findByRole('button', { name: de.controls.send })).closest('.le-composer') as HTMLElement
+  expect(within(composer).queryAllByRole('button', { name: /Favorit|Aufgaben/u })).toHaveLength(0)
+  expect(screen.queryAllByRole('button', { name: de.controls.composerOptions })).toHaveLength(0)
+  expect(document.querySelector('.le-composer-options')).toBeNull()
 })
 
-test('a general chat offers only granted task accounts and has no mail account selector', async () => {
+test('a new conversation sends the saved task default and Google Tasks switch', async () => {
+  taskDefault = { version: 3, task_source: 'unlinked', task_source_account_id: null, google_tasks_enabled: true }
+  setup()
+  await send()
+  expect(requestBody).toMatchObject({ account_id: null, task_source: 'unlinked', google_tasks_enabled: true, expected_mail_scope_version: 4 })
+  expect(requestBody.task_source_account_id).toBeUndefined()
+  expect(requestBody.conversation_id).toBeUndefined()
+})
+
+test('a new conversation without a saved default sends no tasks and no Google Tasks', async () => {
+  setup()
+  await send()
+  expect(requestBody).toMatchObject({ task_source: 'none', google_tasks_enabled: false })
+})
+
+test('a new conversation sends the saved task account while the chat may use it', async () => {
+  taskDefault = { ...noTasks, task_source: 'account', task_source_account_id: 'b' }
   setup()
   summary.accounts.push({ ...summary.accounts[0]!, id: 'b', display_name: 'Arbeit' })
-  fireEvent.click(await screen.findByRole('button', { name: 'Keine Aufgaben' }))
-  expect(screen.queryByRole('button', { name: 'Alle Konten' })).toBeNull()
-  const choice = await screen.findByRole('menuitemradio', { name: /Arbeit/ })
-  fireEvent.click(choice)
   await send()
+  expect(screen.queryByRole('button', { name: 'Alle Konten' })).toBeNull()
   expect(requestBody).toMatchObject({ account_id: null, task_source: 'account', task_source_account_id: 'b', expected_mail_scope_version: 4 })
+})
+
+test('with a mail account in focus the default "all" becomes that account plus personal tasks', async () => {
+  taskDefault = { ...noTasks, task_source: 'all' }
+  setup('/?chatAccount=a')
+  summary.accounts.push({ ...summary.accounts[0]!, id: 'b', display_name: 'Arbeit' })
+  await send()
+  expect(requestBody).toMatchObject({ account_id: 'a', task_source: 'account_and_unlinked', task_source_account_id: 'a', google_tasks_enabled: false })
+})
+
+test('without a mail account in focus the default "all" stays "all"', async () => {
+  taskDefault = { ...noTasks, task_source: 'all' }
+  setup()
+  await send()
+  expect(requestBody).toMatchObject({ account_id: null, task_source: 'all' })
+  expect(requestBody.task_source_account_id).toBeUndefined()
+})
+
+test.each([
+  ['an unknown account', '/', 'gone'],
+  ['another account than the one in focus', '/?chatAccount=a', 'b'],
+] as const)('negative case: a default naming %s sends no tasks', async (_case, path, account) => {
+  taskDefault = { ...noTasks, task_source: 'account', task_source_account_id: account, google_tasks_enabled: true }
+  setup(path)
+  // "b" is granted, yet not the account this conversation is limited to; "gone" is not granted at all.
+  summary.accounts.push({ ...summary.accounts[0]!, id: 'b', display_name: 'Arbeit' })
+  await send()
+  expect(requestBody.text).toBe('Meine Frage')
+  expect(requestBody.task_source).toBe('none')
+  expect(requestBody.task_source_account_id).toBeUndefined()
+})
+
+test('negative case: with a mail account in focus a default of personal tasks only sends no tasks', async () => {
+  taskDefault = { ...noTasks, task_source: 'unlinked' }
+  setup('/?chatAccount=a')
+  await send()
+  expect(requestBody).toMatchObject({ account_id: 'a', task_source: 'none' })
+})
+
+test('a default that cannot be loaded sends no tasks', async () => {
+  setup()
+  spyOn(sdk, 'chatTaskSettingsGet').mockRejectedValue({ detail: { code: 'settings_unavailable' } } as never)
+  await send()
+  expect(requestBody).toMatchObject({ text: 'Meine Frage', task_source: 'none', google_tasks_enabled: false })
+})
+
+test.each([
+  ['wider', { ...noTasks, task_source: 'all', google_tasks_enabled: true }, scopedContext({ source: 'unlinked' }), { task_source: 'unlinked', google_tasks_enabled: false }],
+  ['narrower', noTasks, scopedContext({ source: 'account', account_id: 'a' }, true), { task_source: 'account', task_source_account_id: 'a', google_tasks_enabled: true }],
+  ['wider', { ...noTasks, task_source: 'all', google_tasks_enabled: true }, scopedContext({ source: 'none' }), { task_source: 'none', google_tasks_enabled: false }],
+] as const)('negative case: a %s default leaves an existing conversation on the task access of its history (%#)', async (_case, saved, context, sent) => {
+  taskDefault = saved as ChatTaskSettingsOut
+  setup('/chat/c')
+  history = [{ ...historyRow('a1', 'assistant'), context }]
+  await screen.findByText('Antwort a1')
+  await send()
+  expect(requestBody).toMatchObject({ conversation_id: 'c', ...sent })
+  if (!('task_source_account_id' in sent)) expect(requestBody.task_source_account_id).toBeUndefined()
+})
+
+test('negative case: a conversation keeps the task access of its first turn when the default changes afterwards', async () => {
+  taskDefault = { ...noTasks, task_source: 'all', google_tasks_enabled: true }
+  const { client, router } = setup()
+  await send()
+  expect(requestBody).toMatchObject({ task_source: 'all', google_tasks_enabled: true })
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }) })
+  await waitFor(() => expect(router.state.location.pathname).toBe('/chat/c'))
+  await act(async () => { frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+  taskDefault = { ...noTasks, version: 2 }
+  act(() => { client.setQueryData(['chat-task-settings'], taskDefault) })
+  const input = await screen.findByPlaceholderText(de.chat.placeholder)
+  await waitFor(() => expect(screen.getByRole('button', { name: de.controls.send })).toBeTruthy())
+  fireEvent.change(input, { target: { value: 'Noch eine Frage' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  expect(requestBody).toMatchObject({ text: 'Noch eine Frage', conversation_id: 'c', task_source: 'all', google_tasks_enabled: true })
 })
 
 test('shows status, streams text and stops the answer', async () => {
@@ -542,86 +626,35 @@ test('a conversation whose preferences went to another model provider offers a n
   await waitFor(() => expect(router.state.location.pathname).toBe('/'))
 })
 
-test('in a conversation the other task choices say they need a new conversation', async () => {
+test('a saved task account the chat no longer offers is still sent as the conversation stored it', async () => {
+  // The server decides whether a stored scope still holds; the browser never swaps it for the default.
+  taskDefault = { ...noTasks, task_source: 'all' }
   setup('/chat/c')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  fireEvent.click(trigger)
-  const items = await screen.findAllByRole('menuitemradio')
-  expect(items[0]!.textContent).not.toContain('Braucht eine neue Unterhaltung.')
-  for (const item of items.slice(1)) expect(item.textContent).toContain('Braucht eine neue Unterhaltung.')
+  history = [{ ...historyRow('a1', 'assistant'), context: scopedContext({ source: 'account', account_id: 'gone' }) }]
+  await screen.findByText('Antwort a1')
+  await send()
+  expect(requestBody).toMatchObject({ conversation_id: 'c', task_source: 'account', task_source_account_id: 'gone' })
 })
 
-test('a restored task choice the list cannot offer still names itself', async () => {
-  const { client } = setup('/chat/c')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  const context = { id: 'ctx', mail_scope_version: 4, account_scope_json: '{}', app_prompt_version: '1', preference_revision_id: null, prompt_hash: null, prompt_revision_id: null, revoked: false, task_scope_json: JSON.stringify({ source: 'account', account_id: 'gone' }) } as ChatMessageOut['context']
-  act(() => { client.setQueryData(['history', 'c'], [{ ...historyRow('a1', 'assistant'), context }]) })
-  expect(await screen.findByRole('button', { name: 'Aufgaben: Gespeichertes Konto nicht verfügbar' })).toBeTruthy()
-  expect(screen.queryByRole('button', { name: 'Keine Aufgaben' })).toBeNull()
-})
-
-const restoredContext = (scope: object) => ({ id: 'ctx', mail_scope_version: 4, account_scope_json: '{}', app_prompt_version: '1', preference_revision_id: null, prompt_hash: null, prompt_revision_id: null, revoked: false, task_scope_json: JSON.stringify(scope) }) as ChatMessageOut['context']
-
-test('a restored task choice never repeats an offered label', async () => {
-  const { client } = setup('/chat/c', false, 'a')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  act(() => { client.setQueryData(['history', 'c'], [{ ...historyRow('a1', 'assistant'), context: restoredContext({ source: 'all' }) }]) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Gespeichert: Alle Aufgaben' }))
-  const names = (await screen.findAllByRole('menuitemradio')).map(item => item.querySelector('.le-menu-title')?.textContent)
-  expect(names).toEqual(['Keine Aufgaben', 'Alle Aufgaben', 'Aufgaben dieses Kontos', 'Gespeichert: Alle Aufgaben'])
-})
-
-test('a restored account-and-personal choice without a mail account is marked as saved', async () => {
-  const { client } = setup('/chat/c')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  act(() => { client.setQueryData(['history', 'c'], [{ ...historyRow('a1', 'assistant'), context: restoredContext({ source: 'account_and_unlinked', account_id: 'a' }) }]) })
-  fireEvent.click(await screen.findByRole('button', { name: 'Gespeichert: Alle Aufgaben' }))
-  const names = (await screen.findAllByRole('menuitemradio')).map(item => item.querySelector('.le-menu-title')?.textContent)
-  expect(new Set(names).size).toBe(names.length)
-})
-
-test('a restored account the menu does not offer shows its listed name', async () => {
-  const { client } = setup('/chat/c', false, 'a')
-  summary.accounts.push({ ...summary.accounts[0]!, id: 'b', display_name: 'Arbeit', email_address: 'work@example.org' })
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  act(() => { client.setQueryData(['history', 'c'], [{ ...historyRow('a1', 'assistant'), context: restoredContext({ source: 'account', account_id: 'b' }) }]) })
-  expect(await screen.findByRole('button', { name: 'Aufgaben: Arbeit' })).toBeTruthy()
-})
-
-test('a restored account choice waits for the account list before calling the account unavailable', async () => {
-  let release = () => {}
-  summaryGate = new Promise<void>(resolve => { release = resolve })
-  const { client } = setup('/chat/c')
-  const trigger = await screen.findByRole('button', { name: 'Keine Aufgaben' })
-  await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false))
-  act(() => { client.setQueryData(['history', 'c'], [{ ...historyRow('a1', 'assistant'), context: restoredContext({ source: 'account', account_id: 'gone' }) }]) })
-  expect(await screen.findByRole('button', { name: 'Aufgaben: …' })).toBeTruthy()
-  expect(screen.queryByRole('button', { name: /nicht verfügbar/ })).toBeNull()
-  await act(async () => { release() })
-  expect(await screen.findByRole('button', { name: 'Aufgaben: Gespeichertes Konto nicht verfügbar' })).toBeTruthy()
-})
-
-test.each([null, 'a'])('a restarted chat preserves the permitted mail and task focus %s', async selection => {
+test.each([null, 'a'])('a restarted chat keeps the permitted mail focus %s and takes the saved task default', async selection => {
+  taskDefault = { ...noTasks, task_source: 'all', google_tasks_enabled: true }
   const { router } = setup('/chat/c', false, selection)
-  await taskChoice('Keine Aufgaben', 'Alle Aufgaben')
+  history = [{ ...historyRow('a1', 'assistant'), context: scopedContext({ source: 'none' }) }]
+  await screen.findByText('Antwort a1')
   globalThis.fetch = ((_url: unknown, init: RequestInit) => {
     requestBody = JSON.parse(String(init.body))
     return Promise.resolve(Response.json({ detail: { code: 'conversation_scope_change_requires_new' } }, { status: 409 }))
   }) as typeof fetch
   await send()
   const notice = (await screen.findByText(/Für andere Konten, Kalender oder Aufgaben/)).closest('[role="alert"]') as HTMLElement
-  expect(requestBody.task_source).toBe(selection ? 'account_and_unlinked' : 'all')
+  // The old conversation asked with its own task access, not with the default.
+  expect(requestBody).toMatchObject({ conversation_id: 'c', task_source: 'none', google_tasks_enabled: false })
   fireEvent.click(within(notice).getByRole('button', { name: 'Neue Unterhaltung' }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/'))
-  expect(await screen.findByRole('button', { name: 'Alle Aufgaben' })).toBeTruthy()
   await send()
   await waitFor(() => expect(requestBody.conversation_id).toBeUndefined())
   expect(requestBody.task_source).toBe(selection ? 'account_and_unlinked' : 'all')
+  expect(requestBody.google_tasks_enabled).toBe(true)
   expect(requestBody.account_id).toBe(selection)
   if (selection) expect(requestBody.task_source_account_id).toBe(selection)
   expect(requestBody.text).toBe('Meine Frage')
@@ -1203,26 +1236,14 @@ test.each([[['de'], true], [['en'], false], [null, true]] as const)('read-aloud 
   }
 })
 
-test('Google Tasks is off by default and independent of the local task choice', async () => {
-  setup()
-  await taskChoice(de.googleTasks.chatOff, de.googleTasks.chatOn)
-  await taskChoice(de.taskChat.none, de.tasks.allSources)
-  await send()
-  expect(requestBody).toMatchObject({ google_tasks_enabled: true, task_source: 'all' })
-})
-
-test('restores Google Tasks from turn history and warns when changing the scope', async () => {
+test('an existing conversation restores Google Tasks from its turn history', async () => {
   setup('/chat/c')
   history = [{ ...historyRow('a1', 'assistant'), context: {
     ...currentContext, google_tasks_scope_json: JSON.stringify({ binding_id: 'binding', revision: 1, list_ids: ['list'] }),
   } }]
-  const chip = await screen.findByRole('button', { name: de.googleTasks.chatOn })
-  fireEvent.click(chip)
-  const off = await screen.findByRole('menuitemradio', { name: /Google Aufgaben aus/ })
-  expect(off.textContent).toContain(de.taskChat.needsNew)
-  fireEvent.click(off)
+  await screen.findByText('Antwort a1')
   await send()
-  expect(requestBody).toMatchObject({ google_tasks_enabled: false, task_source: 'none' })
+  expect(requestBody).toMatchObject({ conversation_id: 'c', google_tasks_enabled: true, task_source: 'none' })
 })
 
 test('saved question chips are hidden, steps stay clickable', () => {

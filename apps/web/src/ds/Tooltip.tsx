@@ -63,9 +63,11 @@ const PLACEMENT: Record<Pos, [Side, Align]> = { top: ['top', 'center'], 'top-end
 // The bubble hangs in <body> with fixed coordinates from floating.ts; `pos` is only the preferred side.
 // `clearOf`: a box around the trigger the bubble keeps clear of above or below (floating.ts).
 // `describes={false}`: the trigger already carries the same text as a lasting description, so the bubble is not announced again.
-export function Tooltip({ content, children, pos = 'top', clearOf, describes = true }: { content: string; children: ReactElement<TriggerProps>; pos?: Pos; clearOf?: RefObject<HTMLElement | null>; describes?: boolean }) {
+// Without `content` only the anchor renders: a control with an optional tip keeps one layout.
+export function Tooltip({ content = '', children, pos = 'top', clearOf, describes = true }: { content?: string; children: ReactElement<TriggerProps>; pos?: Pos; clearOf?: RefObject<HTMLElement | null>; describes?: boolean }) {
   ensureModalityListeners()
-  const [visible, setVisible] = useState(false)
+  const [requested, setVisible] = useState(false)
+  const visible = requested && content !== ''
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const anchor = useRef<HTMLSpanElement>(null)
   const bubble = useRef<HTMLSpanElement>(null)
@@ -80,6 +82,10 @@ export function Tooltip({ content, children, pos = 'top', clearOf, describes = t
       document.removeEventListener('liam-menu-open', onOverlayOpen)
     }
   }, [])
+  // A tip whose text goes away must not open later, neither after the hover delay nor when text returns.
+  useEffect(() => {
+    if (content === '') hide()
+  }, [content])
   useEffect(() => {
     if (!visible) return
     const dismiss = () => { clear(); setVisible(false) }
@@ -112,13 +118,13 @@ export function Tooltip({ content, children, pos = 'top', clearOf, describes = t
     onMouseEnter: (event) => {
       children.props.onMouseEnter?.(event)
       clear()
-      if (isTouchActive()) return
+      if (content === '' || isTouchActive()) return
       timer.current = setTimeout(() => {
         if (!isTouchActive()) setVisible(true)
       }, HOVER_DELAY_MS)
     },
     onMouseLeave: (event) => { children.props.onMouseLeave?.(event); hide() },
-    onFocus: (event) => { children.props.onFocus?.(event); clear(); if (keyboardFocus(event.currentTarget)) setVisible(true) },
+    onFocus: (event) => { children.props.onFocus?.(event); clear(); if (content !== '' && keyboardFocus(event.currentTarget)) setVisible(true) },
     onBlur: (event) => { children.props.onBlur?.(event); hide() },
   })}{visible && createPortal(
     <span ref={bubble} role="tooltip" id={id} className="le-tooltip" style={{ left: coords?.left ?? 0, top: coords?.top ?? 0, visibility: coords ? 'visible' : 'hidden' }}>{content}</span>,

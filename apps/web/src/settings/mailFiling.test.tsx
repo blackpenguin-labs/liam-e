@@ -640,8 +640,8 @@ test('an overridden folder is not presented as a completed filing', async () => 
 })
 
 test.each([
-  ['skipped_imap_rebuild', /Nach dem Neuaufbau dieses IMAP-Postfachs.*Konto: Work/],
-  ['skipped_initial_import', /Beim Import dieses Kontos ohne gespeicherten Synchronisationsstand.*Konto: Work/],
+  ['skipped_imap_rebuild', /Dieses Konto wurde neu eingelesen.*Konto: Work/],
+  ['skipped_initial_import', /Beim ersten Einlesen dieses Kontos.*Konto: Work/],
 ])('a %s notice names the account and offers manual application', async (status, notice) => {
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -768,7 +768,7 @@ test('rule history describes reconciliation, partial writes and permission indep
   expect(await screen.findByText(/Die Mail wurde nicht verschoben/)).toBeTruthy()
   expect(screen.queryByText(/Die Liste zeigt ihren aktuellen Ordner/)).toBeNull()
   expect(screen.getByText(/Der Anbieter hat nur einen Teil der Änderung ausgeführt/)).toBeTruthy()
-  expect(screen.getByText(/Für diese Aktion fehlt dem Connector die Berechtigung/)).toBeTruthy()
+  expect(screen.getByText(/Für diese Aktion fehlt liam-e die Berechtigung/)).toBeTruthy()
 })
 
 test('rule editor saves multiple labels and lists their names', async () => {
@@ -1191,7 +1191,7 @@ test('label group describes its hint and keeps the label prefix with a long name
   await openRule()
   expect(await screen.findByRole('checkbox', { name: longName })).toBeTruthy()
   const group = screen.getByRole('group', { name: 'Labels' })
-  const hint = screen.getByText('Wähle bis zu 20 Labels.')
+  const hint = screen.getByText('Du kannst mehrere Labels wählen.')
   expect(group.getAttribute('aria-describedby')).toBe(hint.id)
 })
 
@@ -1240,7 +1240,7 @@ test('English rule editing uses the save hint and describes the label group', as
   await openRule('Save')
   expect(screen.getByRole('heading', { name: 'Edit rule' })).toBeTruthy()
   const group = screen.getByRole('group', { name: 'Labels' })
-  expect(group.getAttribute('aria-describedby')).toBe(screen.getByText('Choose up to 20 labels.').id)
+  expect(group.getAttribute('aria-describedby')).toBe(screen.getByText('You can choose more than one label.').id)
   expect(screen.getByText('Choose a folder or label to save the rule.')).toBeTruthy()
   expect(screen.queryByText('Actions:')).toBeNull()
 })

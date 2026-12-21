@@ -9,11 +9,15 @@ import { inboxSearchSchema } from './filters'
 
 const originalMatchMedia = window.matchMedia
 const row = { id: 'm1', account_id: 'a', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
-function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false) {
+// `width` is the viewport in px for min-width queries (640, 1024, 1440); a phone (`mobile`) matches none.
+function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailFoldersList').mockImplementation((async () => ({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Projects', kind: 'label' }] })) as never)
-  window.matchMedia = ((query: string) => ({ matches: (!mobile && query.includes('1024px')) || (coarse && query.includes('pointer: coarse')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
-  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' }, ...(limited ? [{ id: 'limited', display_name: 'Studio', email_address: 'studio@example.test', provider: 'gmail', connection: 'connector', color_index: 1, state: 'ok', provider_actions_blocked: paused, action_capabilities: mailCapabilities(false) }] : [])], unread_total: 1, last_sync_at: null } })) as never)
+  window.matchMedia = ((query: string) => {
+    const min = /min-width: (\d+)px/u.exec(query)
+    return { matches: min ? !mobile && width >= Number(min[1]) : coarse && query.includes('pointer: coarse'), addEventListener() {}, removeEventListener() {} }
+  }) as unknown as typeof window.matchMedia
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' }, ...(limited ? [{ id: 'limited', display_name: 'Studio', email_address: 'studio@example.test', provider: 'gmail', connection: 'connector', color_index: 1, state: 'ok', provider_actions_blocked: paused, action_capabilities: mailCapabilities(false) }] : [])], unread_total: 1, last_sync_at: synced ? '2026-12-21T08:00:00Z' : null } })) as never)
   const list = spyOn(sdk, 'mailMessagesList').mockImplementation((async () => {
     if (mode === 'loading') return await new Promise(() => {})
     if (mode === 'error') throw new Error('unavailable')
@@ -44,6 +48,16 @@ test('shortcut overview is visible by button and the question-mark key', async (
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   fireEvent.keyDown(document.body, { key: '?', shiftKey: true })
   expect(await screen.findByRole('dialog', { name: 'Tastenkürzel' })).toBeTruthy()
+})
+
+test.each([['a coarse pointer', true, false], ['a phone', false, true], ['a touch phone', true, true]])('the toolbar shows no shortcuts button with %s', async (_name, coarse, mobile) => {
+  setup('row', '/mail', coarse, mobile)
+  await screen.findByText('Termin')
+  expect(screen.queryByRole('button', { name: 'Tastenkürzel' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Auswählen' }))
+  expect(screen.getByRole('button', { name: 'Auswahl beenden' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Tastenkürzel' })).toBeNull()
+  await settle()
 })
 
 test('filing shortcuts open the matching choices for current and selected mail', async () => {
@@ -582,6 +596,15 @@ test('a swipe on Gmail Studio explains the restriction without an action', async
   expect(screen.getAllByText(hint)).toHaveLength(1)
   expect(action).not.toHaveBeenCalled()
   expect(screen.getByText('Zweite')).toBeTruthy()
+})
+
+// The sync time sits in the list header, except where the sidebar already shows it (desktop and wide).
+test.each([['a phone', true, 1280, true], ['a tablet', false, 800, true], ['a desktop', false, 1280, false], ['a wide screen', false, 1600, false]] as const)('"Stand" is shown on %s', async (_name, mobile, width, shows) => {
+  const { client } = setup('row', '/mail', false, mobile, false, false, true, width)
+  await screen.findByText('Termin')
+  await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
+  await settle()
+  expect(screen.queryAllByText(/Stand /u)).toHaveLength(shows ? 1 : 0)
 })
 
 test('folder filter selects the global app-side folder', async () => {

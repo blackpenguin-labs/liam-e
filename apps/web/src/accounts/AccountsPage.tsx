@@ -11,7 +11,7 @@ import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
 import { redirect } from './redirect'
 import { RemoveDialog } from './RemoveDialog'
 import { ConnectPanel } from './ConnectPanel'
-import { GmailCapabilitiesNotice, GmailLimits } from './GmailCapabilitiesNotice'
+import { GmailCapabilitiesNotice } from './GmailCapabilitiesNotice'
 
 type PageNotice = { tone: 'success' | 'info' | 'danger'; text: string }
 const gmailConnector = (account: AccountOut) => account.connection === 'connector' && ['gmail', 'google_mail'].includes(account.provider)
@@ -94,16 +94,15 @@ export function AccountsPage() {
     setRemoving(undefined); setNotice({ tone: 'success', text: texts.accounts.removed(account.display_name || account.email_address) }); setFocusAfterRemove(true)
   }
   const refreshButton = accounts.data?.length ? <Tooltip content={texts.accounts.refreshAllTip}><Button variant="ghost" icon="refresh-cw" className="le-btn--sm le-accounts-refresh" disabled={allPending} onClick={() => { void refreshAll() }}>{texts.accounts.refreshAll}</Button></Tooltip> : null
-  // The one primary action leads to the provider choice, which sits below the list on narrow screens.
-  const connectButton = accounts.data?.length ? <Button variant="primary" icon="plus" className="le-btn--sm le-accounts-connect-jump" onClick={() => connectHeading.current?.focus()}>{texts.accounts.connect}</Button> : null
+  // Connecting starts in the provider choice only: beside the list, below it on narrow screens.
   return <>
-    {breakpoint !== 'mobile' ? <div className="le-topbar"><h1 className="le-crumb">{texts.accounts.title}</h1><span className="le-grow" />{refreshButton}{connectButton}</div> : <div className="le-inbox-mobile-status">{connectButton}<span className="le-grow" />{refreshButton}</div>}
+    {breakpoint !== 'mobile' ? <div className="le-topbar"><h1 className="le-crumb">{texts.accounts.title}</h1><span className="le-grow" />{refreshButton}</div> : refreshButton && <div className="le-inbox-mobile-status"><span className="le-grow" />{refreshButton}</div>}
     <div className="le-accounts-scroll">{notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
       {accounts.isError && !accounts.data && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void accounts.refetch() } }}>{texts.accounts.loadError}</Notice>}
       {accounts.data?.length === 0 && <p className="le-hint">{texts.accounts.empty}</p>}
       <div className="le-accounts-layout">
         {(accounts.isPending || Boolean(accounts.data?.length)) && <section className="le-accounts-list"><h2 className="heading" id="accounts-heading" ref={listHeading} tabIndex={-1}>{texts.accounts.connectedAccounts}</h2>
-          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}><AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} limits={gmailConnector(account) && !account.provider_actions_blocked ? <GmailLimits account={account} /> : undefined} />{gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}</li>)}</ul>}
+          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}><AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />{gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}</li>)}</ul>}
           {Boolean(accounts.data?.length) && <p className="small le-muted le-accounts-note">{texts.accounts.removeNote}</p>}
         </section>}
         <ConnectPanel headingRef={connectHeading} reconnect={imapReconnect} onConnected={account => { setNotice({ tone: 'success', text: texts.accounts.connected }); invalidate(); void sync(account.id) }} />

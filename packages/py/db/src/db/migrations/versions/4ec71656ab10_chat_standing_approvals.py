@@ -1,7 +1,7 @@
 """chat standing approvals
 
 Revision ID: 4ec71656ab10
-Revises: 509e1f11bace
+Revises: f1a32c07f79e
 Create Date: 2026-12-21 11:01:47.023073
 
 """
@@ -13,7 +13,7 @@ from alembic import op
 
 
 revision: str = '4ec71656ab10'
-down_revision: str | Sequence[str] | None = '509e1f11bace'
+down_revision: str | Sequence[str] | None = 'f1a32c07f79e'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

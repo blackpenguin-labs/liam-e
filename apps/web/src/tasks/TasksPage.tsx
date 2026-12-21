@@ -8,6 +8,7 @@ import { accountsQuery, taskListQuery, taskOccurrencesQuery } from '../api/queri
 import { unwrap } from '../api/unwrap'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { useBreakpoint } from '../shell/useBreakpoint'
 import { GoogleTaskExport } from './GoogleTaskExport'
 import { GoogleTasksView } from './GoogleTasksView'
 import { googleTasksQuery } from './googleTasksApi'
@@ -23,6 +24,8 @@ import './tasks.css'
 export function TasksPage() {
   const { texts, locale } = useI18n()
   const t = texts.tasks
+  // On phones the header already names the page (DESIGN.md §7.7); the heading stays for screen readers.
+  const titleClass = useBreakpoint() === 'mobile' ? 'le-sr' : 'title'
   const [exportBinding, setExportBinding] = useState<{ binding_id: string; revision: number }>()
   const [creating, setCreating] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const search = useSearch({ strict: false }) as TaskSearch
@@ -98,20 +101,21 @@ export function TasksPage() {
       ...(google.data?.binding_id && google.data.import_list_ids.length ? [{ value: 'google', label: texts.googleTasks.title }] : []),
       ...(accounts.data?.map(account => ({ value: account.id, label: account.email_address })) ?? [])]} />
   if (googleSource) return <main className="le-tasks">
-    <h1 className="title">{t.title}</h1>
-    {sourceControl}
+    <h1 className={titleClass}>{t.title}</h1>
+    <div className="le-tasks-filters">{sourceControl}</div>
     {showGoogle && google.data ? <GoogleTasksView key={`${google.data.binding_id}:${google.data.revision}`} current={google.data} />
       : google.isPending ? <p role="status">{t.loading}</p>
         : google.isError ? <Notice tone="danger" action={{ label: t.retry, onClick: () => { void google.refetch() } }}>{texts.googleTasks.error}</Notice>
           : <Notice tone="info">{texts.googleTasks.noImported} <Link to="/settings/tasks">{texts.googleTasks.settingsLink}</Link></Notice>}
   </main>
   if (exportBinding) return <main className="le-tasks">
-    <h1 className="title">{t.title}</h1>
+    <h1 className={titleClass}>{t.title}</h1>
     <GoogleTaskExport binding={exportBinding}
       stale={google.data?.binding_id !== exportBinding.binding_id || google.data.revision !== exportBinding.revision}
       close={() => setExportBinding(undefined)} />
   </main>
   if (creating) return <main className="le-tasks"><div className="le-tasks-controls"><Button variant="ghost" onClick={() => setCreating(false)}>{t.back}</Button></div><TaskForm save={body => { void save(body) }} busy={busy} error={error} /></main>
+  const from = formatTaskDue(window.due_from, locale), to = formatTaskDue(window.due_to, locale)
   const visible = rows.filter(row => status !== 'archived' || row.archived)
   const seriesById = new Map(visible.map(row => [row.id, row]))
   const joined = entries.flatMap(item => { const row = seriesById.get(item.series_id); return row ? [{ row, item }] : [] })
@@ -130,7 +134,7 @@ export function TasksPage() {
   const reload = () => { void Promise.all([series.refetch(), occurrences.refetch()]).then(results => { if (results.every(result => !result.isError)) { setConflict(false); setActionError(undefined) } }) }
   const row = (entry: { row: SeriesOut; item?: Occurrence; further: number }) => <TaskRow key={entry.item?.id ?? entry.row.id} {...entry} listed={status}
     onComplete={status === 'open' && entry.item ? () => { void complete(entry.item!) } : undefined} disabled={!!completing || conflict} />
-  return <main className="le-tasks"><h1 className="title">{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button>{google.data?.binding_id && google.data.export_list_id && <Button variant="secondary" onClick={() => {
+  return <main className="le-tasks"><h1 className={titleClass}>{t.title}</h1><div className="le-tasks-controls"><Button variant="primary" onClick={() => { setError(undefined); setCreating(true) }}>{t.create}</Button>{google.data?.binding_id && google.data.export_list_id && <Button variant="secondary" onClick={() => {
     if (google.data?.binding_id) setExportBinding({ binding_id: google.data.binding_id, revision: google.data.revision })
   }}>{texts.googleTasks.previewExport}</Button>}</div>
     <div className="le-tasks-filters"><div className="le-segmented" role="group" aria-label={t.status}>{(['open', 'completed', 'archived'] as const).map(value => <Button key={value} variant="ghost" aria-pressed={status === value} onClick={() => changeSearch({ status: value === 'open' ? undefined : value })}>{value === 'open' ? t.open : value === 'completed' ? t.completed : t.archived}</Button>)}</div>
@@ -140,11 +144,11 @@ export function TasksPage() {
     {actionError && <Notice tone="danger" action={conflict ? { label: t.refresh, onClick: reload } : undefined}>{actionError}</Notice>}
     {(reconciling || incomplete) && <p role="status">{t.incomplete} {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p>}
     {reconcileError && <Notice tone="danger" action={{ label: t.retry, onClick: () => { seen.current.clear(); setReconcileError(false); setRetryReconcile(value => value + 1) } }}>{t.error}</Notice>}
-    {!loading && !failed && status !== 'archived' && !joined.length && !hasMore && !reconciling && !incomplete && <p>{status === 'completed' ? t.emptyCompleted : t.empty}</p>}
+    {!loading && !failed && status !== 'archived' && !joined.length && !hasMore && !reconciling && !incomplete && <p>{status === 'completed' ? t.emptyCompleted(from, to) : t.empty(from, to)}</p>}
     {status === 'archived' ? <ul className="le-task-list">{visible.map(entry => row({ row: entry, further: 0 }))}</ul>
       : status === 'completed' ? shown.length > 0 && <ul className="le-task-list">{shown.map(row)}</ul>
         : groups.map(label => { const items = shown.filter(({ row, item }) => group(item.due_local.slice(0, 10), row.schedule?.timezone ?? null) === label); return items.length ? <section key={label}><h2 className="heading">{label}</h2><ul className="le-task-list">{items.map(row)}</ul></section> : null })}
     {hasMore && <Button variant="secondary" onClick={() => { if (series.hasNextPage) void series.fetchNextPage(); if (occurrences.hasNextPage) void occurrences.fetchNextPage(); if (skippedActive && skipped.hasNextPage) void skipped.fetchNextPage() }}>{t.more}</Button>}
-    <div className="le-tasks-controls"><Button variant="ghost" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="ghost" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button></div>
+    <div className="le-tasks-controls"><Button variant="ghost" onClick={() => setPeriod(value => value - 1)}>{t.previousPeriod}</Button><Button variant="ghost" onClick={() => setPeriod(value => value + 1)}>{t.nextPeriod}</Button><span className="le-task-state">{t.duePeriod(from, to)}</span></div>
   </main>
 }

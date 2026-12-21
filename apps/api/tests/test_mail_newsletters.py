@@ -137,6 +137,47 @@ def test_find_newsletters_includes_never_opened_and_last_read(monkeypatch):
     assert [s.method for s in found] == ['link', 'none']
 
 
+def _methods(monkeypatch, row):
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[row]))
+    monkeypatch.setattr(newsletters.mail_account, 'list_accounts', AsyncMock(return_value=[]))
+    return [(s.method, s.link) for s in run(newsletters.find_newsletters())]
+
+
+def test_find_newsletters_falls_back_to_older_mail_without_header(monkeypatch):
+    older = (('<https://example.test/old>', ''),)
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 3, 1, None, '', '', '[]', older)
+    assert _methods(monkeypatch, row) == [('link', 'https://example.test/old')]
+
+
+def test_find_newsletters_falls_back_past_unusable_value(monkeypatch):
+    older = (('<https://user@example.test/u>', ''), ('<mailto:leave@list.example.test>', ''))
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 3, 1, None, '<https://user@example.test/u>', '', '[]', older)
+    assert _methods(monkeypatch, row) == [('mailto', 'mailto:leave@list.example.test')]
+
+
+def test_find_newsletters_keeps_usable_route_of_newest_mail(monkeypatch):
+    older = (('<mailto:leave@list.example.test>', ''),)
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 3, 1, None, '<https://example.test/new>', '', '[]', older)
+    assert _methods(monkeypatch, row) == [('link', 'https://example.test/new')]
+
+
+def test_find_newsletters_without_any_usable_route_gives_none(monkeypatch):
+    older = (('<https://user@example.test/u>', ''), ('<ftp://example.test/u>', ''))
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 3, 1, None, '<https://192.0.2.10/u>', 'List-Unsubscribe=One-Click', '[]', older)
+    assert _methods(monkeypatch, row) == [('none', None)]
+
+
+def test_find_newsletters_with_only_an_unparseable_mailto_gives_none(monkeypatch):
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 1, 1, None, '<mailto:no-at-sign>', '', '[]')
+    assert _methods(monkeypatch, row) == [('none', None)]
+
+
+def test_find_newsletters_takes_link_after_unparseable_mailto_of_newest_mail(monkeypatch):
+    older = (('<mailto:leave@list.example.test>', ''),)
+    row = NewsletterRow('a', 'news@beispiel-shop.test', '', 2, 1, None, '<mailto:no-at-sign>, <https://example.test/new>', '', '[]', older)
+    assert _methods(monkeypatch, row) == [('link', 'https://example.test/new')]
+
+
 def test_find_newsletters_ignores_category_updates_on_connector_accounts(monkeypatch):
     rows = [NewsletterRow('b', 'orders@example.test', '', 2, 1, None, '', '', labels) for labels in ('["CATEGORY_UPDATES"]', '["CATEGORY_UPDATES", "INBOX"]', '["INBOX"]', 'not json', '{"CATEGORY_PROMOTIONS": 1}')]
     monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))

@@ -185,6 +185,63 @@ describe('Tooltip accessibility', () => {
   })
 })
 
+describe('Tooltip without content', () => {
+  test('hover and focus start no show timer and never make the tip visible', () => {
+    const timers = spyOn(globalThis, 'setTimeout')
+    const hoverDelays = () => timers.mock.calls.filter(([, delay]) => delay === 350).length
+    // Control: with text, hovering does start the 350 ms show timer.
+    layout(box(400, 400, 40, 40))
+    const withText = render(<Tooltip content="Hilfe"><button>Mit Text</button></Tooltip>)
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    fireEvent.mouseEnter(withText.getByRole('button'))
+    expect(hoverDelays()).toBe(1)
+    cleanup()
+    timers.mockClear()
+
+    render(<Tooltip content=""><button>Ohne Text</button></Tooltip>)
+    const button = screen.getByRole('button')
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    fireEvent.mouseEnter(button)
+    act(() => button.focus())
+    expect(hoverDelays()).toBe(0)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(button.getAttribute('aria-describedby')).toBeNull()
+  })
+
+  test('focus without text does not open the tip once text arrives', () => {
+    layout(box(400, 400, 40, 40))
+    const view = render(<Tooltip content=""><button>Trigger</button></Tooltip>)
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    act(() => screen.getByRole('button').focus())
+    view.rerender(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  test('an open tip whose text goes away stays closed once text returns', () => {
+    layout(box(400, 400, 40, 40))
+    const { view } = show()
+    const rerender = (content: string) => view.rerender(
+      <div className="le-inbox-reading" style={{ overflowY: 'auto' }}>
+        <Tooltip content={content}><button>Trigger</button></Tooltip>
+      </div>,
+    )
+    rerender('')
+    rerender('Hilfe')
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  test('text that goes away during the hover delay cancels the pending tip', async () => {
+    layout(box(400, 400, 40, 40))
+    const view = render(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    fireEvent.keyDown(document.body, { key: 'Tab' })
+    fireEvent.mouseEnter(screen.getByRole('button'))
+    view.rerender(<Tooltip content=""><button>Trigger</button></Tooltip>)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+    view.rerender(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+})
+
 test('the bubble is fixed, ignores the pointer and sits above the scrim of dialogs', () => {
   const css = readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8')
   const rule = (selector: string) => css.match(new RegExp(`^${selector.replace('.', '\\.')} \\{([^}]*)\\}`, 'mu'))?.[1] ?? ''

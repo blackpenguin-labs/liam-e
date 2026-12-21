@@ -264,6 +264,11 @@ class NewsletterRow:
     list_unsubscribe: str
     list_unsubscribe_post: str
     labels_json: str
+    # (List-Unsubscribe, List-Unsubscribe-Post) of older inbox mail with a header, newest first.
+    older_headers: tuple[tuple[str, str], ...] = ()
+
+
+NEWSLETTER_FALLBACK_MAILS = 20
 
 
 def _listed_folder(folder: str):
@@ -368,6 +373,9 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
         func.max(MailMessage.internal_date).filter(MailMessage.is_read.is_(True)).over(partition_by=partition).label("last_read_at"),
         MailMessage.list_unsubscribe, MailMessage.list_unsubscribe_post, MailMessage.labels_json,
         func.row_number().over(partition_by=partition, order_by=(date_key.desc(), MailMessage.id.desc())).label("rank"),
+        # Ranks mail with and without the header separately, so headerless mail does not use up the fallback cap.
+        func.row_number().over(partition_by=(*partition, MailMessage.list_unsubscribe != ""),
+                               order_by=(date_key.desc(), MailMessage.id.desc())).label("header_rank"),
     ).where(MailMessage.folder == "INBOX", MailMessage.sender_address != "")
     if account_ids is not None:
         ranked = ranked.where(MailMessage.account_id.in_(account_ids))
@@ -376,9 +384,21 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
     if chat_only:
         ranked = ranked.where(MailMessage.unverified_connector.is_(False))
     ranked = ranked.subquery()
-    stmt = select(ranked.c.account_id, ranked.c.sender_address, ranked.c.sender, ranked.c.total, ranked.c.unread, ranked.c.last_read_at, ranked.c.list_unsubscribe, ranked.c.list_unsubscribe_post, ranked.c.labels_json).where(ranked.c.rank == 1).order_by(ranked.c.total.desc(), ranked.c.sender_address, ranked.c.account_id)
+    older = (ranked.c.rank > 1) & (ranked.c.header_rank <= NEWSLETTER_FALLBACK_MAILS) & (ranked.c.list_unsubscribe != "")
+    stmt = select(ranked.c.account_id, ranked.c.sender_address, ranked.c.sender, ranked.c.total, ranked.c.unread, ranked.c.last_read_at, ranked.c.list_unsubscribe, ranked.c.list_unsubscribe_post, ranked.c.labels_json, ranked.c.rank).where((ranked.c.rank == 1) | older).order_by(ranked.c.total.desc(), ranked.c.sender_address, ranked.c.account_id, ranked.c.rank)
     async with get_session_maker()() as session:
-        return [NewsletterRow(*row) for row in (await session.execute(stmt)).all()]
+        found = (await session.execute(stmt)).all()
+    rows: list[NewsletterRow] = []
+    by_sender: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for *values, rank in found:
+        if rank == 1:
+            rows.append(NewsletterRow(*values))
+            by_sender[(values[0], values[1])] = []
+        else:
+            by_sender[(values[0], values[1])].append((values[6], values[7]))
+    for row in rows:
+        row.older_headers = tuple(by_sender[(row.account_id, row.sender_address)])
+    return rows
 
 
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:

@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { Settings, SettingsIndex } from '../prompts/Settings'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
+import { designTable } from '../test/designTable'
 import { settingsGroups, settingsLocation, settingsSections } from './sections'
 
 let width = 1280
@@ -39,6 +40,16 @@ test('the four groups name every area once, in both languages', () => {
       expect(item.description.length).toBeGreaterThan(0)
     }
   }
+})
+
+// A new or renamed entry needs the owner's approval in its issue and its row in DESIGN.md §9.7.
+test('the menu is exactly the „Settings menu“ table in DESIGN.md', () => {
+  const english = settingsGroups(en)
+  const menu = settingsGroups(de).flatMap((group, g) => group.items.map((item, i) => {
+    const other = english[g]!.items[i]!
+    return [group.id, group.label, english[g]!.label, item.id, item.to, item.label, other.label, item.description, other.description]
+  }))
+  expect(menu).toEqual(designTable('Settings menu'))
 })
 
 test('every settings destination is a real route, so there are no placeholder areas', () => {

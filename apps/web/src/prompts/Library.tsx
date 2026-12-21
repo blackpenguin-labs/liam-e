@@ -13,6 +13,6 @@ export function Library() {
     {query.isPending && <><p role="status">{texts.prompts.loading}</p>{[0, 1, 2].map(i => <div key={i} className="le-prompt-placeholder" aria-hidden="true" />)}</>}
     {query.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{texts.prompts.error}</Notice>}
     {query.data?.length === 0 && <p>{texts.prompts.empty}</p>}
-    {query.data?.map(prompt => <Link className="le-prompt-row" key={prompt.id} to="/settings/prompts/$promptId" params={{ promptId: prompt.id }}><strong>{prompt.name}</strong><span className="le-prompt-preview">{prompt.text}</span><small>{texts.prompts.version(prompt.version)}{prompt.updated_at && <> · <time dateTime={prompt.updated_at}>{formatListDate(new Date(prompt.updated_at), new Date(), undefined, locale)}</time></>}</small></Link>)}
+    {query.data?.map(prompt => <Link className="le-prompt-row" key={prompt.id} to="/settings/prompts/$promptId" params={{ promptId: prompt.id }}><strong>{prompt.name}</strong><span className="le-prompt-preview">{prompt.text}</span>{prompt.updated_at && <small><time dateTime={prompt.updated_at}>{formatListDate(new Date(prompt.updated_at), new Date(), undefined, locale)}</time></small>}</Link>)}
   </section>
 }

@@ -1,5 +1,6 @@
 // i18n-exempt: route path and fixed OAuth result values.
 import { createFileRoute } from '@tanstack/react-router'
+import { ChatTaskSettings } from '../../../../settings/ChatTaskSettings'
 import { GoogleTasksSettings } from '../../../../settings/GoogleTasksSettings'
 
 export const Route = createFileRoute('/_app/settings/tasks/')({
@@ -11,5 +12,5 @@ export const Route = createFileRoute('/_app/settings/tasks/')({
 })
 
 function SettingsRoute() {
-  return <GoogleTasksSettings outcome={Route.useSearch().google} />
+  return <><ChatTaskSettings /><GoogleTasksSettings outcome={Route.useSearch().google} /></>
 }

@@ -175,6 +175,7 @@ function setup({
     },
   })) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 7, account_ids: ['a'] } } as never)
+  spyOn(sdk, 'chatTaskSettingsGet').mockResolvedValue({ data: { version: 1, task_source: 'none', task_source_account_id: null, google_tasks_enabled: false } } as never)
   spyOn(sdk, 'chatModelsList').mockResolvedValue({ data: defaultModels } as never)
   spyOn(sdk, 'chatHistory').mockImplementation((async () => ({ data: storedHistory })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: storedConversations })) as never)
@@ -332,62 +333,27 @@ test('detectSlashQuery ignores ordinary slash text and strips only the active sl
   ])
 })
 
-test('header has no TemplateMenu button while + Favoriten persists favorites locally and selects without auto-sending', async () => {
-  const { unmount } = setup()
-  const favTrigger = await screen.findByRole('button', { name: de.skills.favoritesChip })
-  expect(screen.queryByRole('button', { name: /Vorlage:/ })).toBeNull()
-
-  fireEvent.click(favTrigger)
-  expect(await screen.findByText(de.skills.favoritesEmpty)).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: de.skills.manageFavorites }))
-  fireEvent.click(screen.getByRole('button', { name: de.skills.favoriteAdd(dailySkill.name) }))
-  expect(JSON.parse(window.localStorage.getItem(SKILL_FAVORITES_STORAGE_KEY) ?? '[]')).toEqual([dailySkill.id])
-
-  fireEvent.click(screen.getByRole('button', { name: de.skills.manageFavorites }))
-  expect(await screen.findByRole('button', { name: new RegExp(`/${dailySkill.slug}`) })).toBeTruthy()
-  unmount()
-
+test('the composer has neither a template nor a favorites button; a stored favorite comes first in the / menu and selects without auto-sending', async () => {
+  window.localStorage.setItem(SKILL_FAVORITES_STORAGE_KEY, JSON.stringify([digestSkill.id]))
   setup()
-  fireEvent.click(await screen.findByRole('button', { name: de.skills.favoritesChip }))
-  const favoriteOption = await screen.findByRole('button', { name: new RegExp(`/${dailySkill.slug}`) })
-  fireEvent.click(favoriteOption)
+  const field = await screen.findByPlaceholderText(de.chat.placeholder)
+  expect(screen.queryByRole('button', { name: /Vorlage:/ })).toBeNull()
+  // Favorites are managed under Einstellungen → Skills; the composer offers no control for them.
+  expect(screen.queryByRole('button', { name: /Favorit/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: de.controls.composerOptions })).toBeNull()
 
-  expect(await screen.findByText(de.skills.activeSkill(dailySkill.name))).toBeTruthy()
+  fireEvent.change(field, { target: { value: '/', selectionStart: 1 } })
+  const options = await screen.findAllByRole('option')
+  expect(options[0]!.textContent).toContain(digestSkill.name)
+  expect(options[0]!.textContent).toContain(de.skills.favoriteBadge)
+  expect(options[1]!.textContent).not.toContain(de.skills.favoriteBadge)
+  fireEvent.click(options[0]!)
+
+  expect(await screen.findByText(de.skills.activeSkill(digestSkill.name))).toBeTruthy()
   expect(screen.getByText(de.skills.activeDuration)).toBeTruthy()
   expect(sentBodies).toHaveLength(0)
-
-  fireEvent.click(screen.getByRole('button', { name: de.skills.favoritesChip }))
-  fireEvent.click(await screen.findByRole('button', { name: de.skills.favoriteRemove(dailySkill.name) }))
-  expect(JSON.parse(window.localStorage.getItem(SKILL_FAVORITES_STORAGE_KEY) ?? '[]')).toEqual([])
-})
-
-test('disabled favorite cannot be activated and error state offers retry in + Favoriten', async () => {
-  window.localStorage.setItem(SKILL_FAVORITES_STORAGE_KEY, JSON.stringify([disabledSkill.id]))
-  setup({ skills: [disabledSkill] })
-  fireEvent.click(await screen.findByRole('button', { name: de.skills.favoritesChip }))
-  const disabledRow = await screen.findByRole('button', { name: new RegExp(`/${disabledSkill.slug}`) })
-  expect(disabledRow.getAttribute('aria-disabled')).toBe('true')
-  expect(screen.getByText(de.skills.disabledHint)).toBeTruthy()
-  fireEvent.click(disabledRow)
-  expect(screen.queryByText(de.skills.activeSkill(disabledSkill.name))).toBeNull()
-  expect(sentBodies).toHaveLength(0)
-
-  cleanup()
-  mock.restore()
-  window.localStorage.clear()
-  setup({ skills: [] })
-  let failOnce = true
-  spyOn(sdk, 'skillsList').mockImplementation((async () => {
-    if (failOnce) {
-      failOnce = false
-      throw new Error('temporary failure')
-    }
-    return { data: [dailySkill] }
-  }) as never)
-  fireEvent.click(await screen.findByRole('button', { name: de.skills.favoritesChip }))
-  expect(await screen.findByText(de.skills.loadError)).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
-  await waitFor(() => expect(screen.queryByText(de.skills.loadError)).toBeNull())
+  // Choosing a skill never changes the stored favorites.
+  expect(JSON.parse(window.localStorage.getItem(SKILL_FAVORITES_STORAGE_KEY) ?? '[]')).toEqual([digestSkill.id])
 })
 
 test('slash picker dismisses via Close button and outside pointer tap on touch/mouse', async () => {
@@ -689,9 +655,7 @@ test('templates and older revisions combine cleanly with skills and mail-about r
   expect(await screen.findByText(/Vorlage: Fristen · Version 1/)).toBeTruthy()
   expect(await screen.findByRole('button', { name: de.prompts.adopt })).toBeTruthy()
 
-  const closeBtn = screen.getByRole('button', { name: de.skills.favoritesChip })
-  fireEvent.click(closeBtn)
-  fireEvent.click(screen.getByRole('button', { name: de.skills.browseAll }))
+  fireEvent.change(field, { target: { value: '/', selectionStart: 1 } })
   expect(await screen.findByRole('listbox')).toBeTruthy()
   fireEvent.click(await screen.findByRole('option', { name: new RegExp(digestSkill.name) }))
   expect(await screen.findByText(de.skills.activeSkill(digestSkill.name))).toBeTruthy()
@@ -846,7 +810,6 @@ test('the skill creator is only a slash action, hidden while active, and built-i
 })
 
 test('creating a skill starts a fresh conversation that keeps the creator until it is ended', async () => {
-  window.localStorage.setItem(SKILL_FAVORITES_STORAGE_KEY, JSON.stringify([creatorSkill.id, dailySkill.id]))
   const { router } = setup({ path: '/chat/c1', skills: [creatorSkill, dailySkill, digestSkill] })
   const field = await screen.findByPlaceholderText(de.chat.placeholder)
   fireEvent.change(field, { target: { value: 'Wochenbericht /erstellen', selectionStart: 24 } })
@@ -866,12 +829,6 @@ test('creating a skill starts a fresh conversation that keeps the creator until 
   expect(screen.queryByRole('button', { name: de.skills.durationUntilStopped })).toBeNull()
   expect(screen.queryByRole('button', { name: de.skills.showSteps(1) })).toBeNull()
   expect(sentBodies).toHaveLength(0)
-
-  // A stored favorite id for the creator is ignored.
-  fireEvent.click(screen.getByRole('button', { name: de.skills.favoritesChip }))
-  expect(await screen.findByRole('button', { name: new RegExp(`/${dailySkill.slug}`) })).toBeTruthy()
-  expect(screen.queryByRole('button', { name: new RegExp(`/${creatorSkill.slug}`) })).toBeNull()
-  fireEvent.pointerDown(document.body)
 
   fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
   expect(sentBodies[0]).toMatchObject({ text: 'Wochenbericht ', skill_id: creatorSkill.id, skill_revision_id: creatorSkill.revision_id })
@@ -917,7 +874,8 @@ test('an attached skill and template each take one row, the duration note is a l
   setup()
   const field = await screen.findByPlaceholderText(de.chat.placeholder)
   fireEvent.change(field, { target: { value: '/Fristen', selectionStart: 8 } })
-  fireEvent.click(await screen.findByRole('option', { name: new RegExp(promptTemplate.name) }))
+  // The older revision of the template matches the same query, so the name rules it out.
+  fireEvent.click(await screen.findByRole('option', { name: new RegExp(`^${promptTemplate.name}(?!.*${de.prompts.version(1)})`) }))
   const template = (await screen.findByText(de.prompts.chip(promptTemplate.name))).closest('.le-composer-active-row') as HTMLElement
   expect(within(template).getByText(de.prompts.durationNew)).toBeTruthy()
   expect(within(template).getByRole('button', { name: de.prompts.clearSelection }).closest('.le-composer-active-close')).toBeTruthy()
@@ -1020,7 +978,7 @@ test('the compact phone composer shows a short skill or creator placeholder and 
 test.each([
   ['skill', '/daily', (): RegExp => new RegExp(dailySkill.name), (): string => de.skills.removeSelection],
   ['skill creator', '/erstellen', (): RegExp => new RegExp(de.skills.createSkillHint), (): string => de.skills.endSkill],
-  ['template', '/Fristen', (): RegExp => new RegExp(promptTemplate.name), (): string => de.prompts.clearSelection],
+  ['template', '/Fristen', (): RegExp => new RegExp(`^${promptTemplate.name}(?!.*${de.prompts.version(1)})`), (): string => de.prompts.clearSelection],
 ] as const)('removing the %s banner with its x moves the focus to the message field', async (_kind, command, option, close) => {
   setup({ skills: [creatorSkill, dailySkill, digestSkill] })
   const field = await screen.findByPlaceholderText(de.chat.placeholder)
@@ -1033,14 +991,4 @@ test.each([
   await waitFor(() => expect(screen.queryByRole('button', { name: close() })).toBeNull())
   await waitFor(() => expect(document.activeElement).toBe(field))
   expect(field.getAttribute('role')).toBe('combobox')
-})
-
-test('the favorites trigger announces the dialog it opens', async () => {
-  setup()
-  const trigger = await screen.findByRole('button', { name: de.skills.favoritesChip })
-  expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
-  fireEvent.click(trigger)
-  const popup = await screen.findByRole('dialog', { name: de.skills.favoritesMenuLabel })
-  expect(trigger.getAttribute('aria-controls')).toBe(popup.id)
-  expect(popup.getAttribute('role')).toBe(trigger.getAttribute('aria-haspopup'))
 })
