@@ -51,9 +51,15 @@ function views(file: string, seen: Set<string>): Set<string> {
   if (seen.has(file)) return seen
   seen.add(file)
   for (const { fileName } of ts.preProcessFile(readFileSync(join(source, file), 'utf8')).importedFiles) {
-    if (!fileName.startsWith('.')) continue
-    const view = relative(source, join(source, dirname(file), `${fileName}.tsx`))
-    if (!view.startsWith('ds/') && existsSync(join(source, view))) views(view, seen)
+    // Relative imports and the `@/` alias of tsconfig.json; anything else is a package.
+    const alias = fileName.startsWith('@/')
+    if (!alias && !fileName.startsWith('.')) continue
+    const target = alias ? join(source, fileName.slice(2)) : join(source, dirname(file), fileName)
+    const candidates = fileName.endsWith('.tsx') ? [target] : [`${target}.tsx`, join(target, 'index.tsx')]
+    const found = candidates.find((candidate) => existsSync(candidate))
+    if (!found) continue
+    const view = relative(source, found)
+    if (!view.startsWith('ds/')) views(view, seen)
   }
   return seen
 }

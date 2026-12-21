@@ -217,6 +217,19 @@ describe('Tooltip without content', () => {
     expect(screen.queryByRole('tooltip')).toBeNull()
   })
 
+  test('an open tip whose text goes away stays closed once text returns', () => {
+    layout(box(400, 400, 40, 40))
+    const { view } = show()
+    const rerender = (content: string) => view.rerender(
+      <div className="le-inbox-reading" style={{ overflowY: 'auto' }}>
+        <Tooltip content={content}><button>Trigger</button></Tooltip>
+      </div>,
+    )
+    rerender('')
+    rerender('Hilfe')
+    expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
   test('text that goes away during the hover delay cancels the pending tip', async () => {
     layout(box(400, 400, 40, 40))
     const view = render(<Tooltip content="Hilfe"><button>Trigger</button></Tooltip>)

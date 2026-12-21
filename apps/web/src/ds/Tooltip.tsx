@@ -82,9 +82,9 @@ export function Tooltip({ content = '', children, pos = 'top', clearOf, describe
       document.removeEventListener('liam-menu-open', onOverlayOpen)
     }
   }, [])
-  // A tip whose text goes away during the hover delay must not open later.
+  // A tip whose text goes away must not open later, neither after the hover delay nor when text returns.
   useEffect(() => {
-    if (content === '') clear()
+    if (content === '') hide()
   }, [content])
   useEffect(() => {
     if (!visible) return
