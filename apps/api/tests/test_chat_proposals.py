@@ -318,8 +318,9 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     proposal.kind = "unsubscribe"
     for item in proposal.items:
         item.kind = "sender"
-        item.method = "none"
-    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="none", link=None)))
+        item.method = "link"
+        item.target = "https://newsletter.example.org/leave"
+    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="link", link="https://newsletter.example.org/leave")))
     monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=[
         SimpleNamespace(status="done", archived_action_ids=["undo-1"]),
         SimpleNamespace(status="manual", link="https://newsletter.example.org/leave", archived_action_ids=["undo-2"]),
@@ -333,19 +334,6 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     assert result.manual[0].id == "1"
     assert result.failed[0].code == "unsubscribe_failed"
     assert result.undo_action_ids == ["undo-1", "undo-2"]
-
-
-async def test_unsubscribe_without_link_is_manual_step(store, monkeypatch):
-    proposal = proposals.Proposal(kind="unsubscribe", reason="Newsletter", items=[proposals.ProposalItem(id="sender|news@example.org", kind="sender", title="News", subtitle="", count=2, unread=0, last_read_at=None, method="none")], draft=None, irreversible=True, result=None)
-    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="none", link=None)))
-    monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(return_value=SimpleNamespace(status="manual", link=None, archived_action_ids=["a1", "a2"])))
-    row = await proposals.create_proposal("chat", proposal)
-    await proposals.confirm(row.id, selected_ids=["sender|news@example.org"])
-    result = proposals.proposal_view(row).result
-    assert row.proposal_status == "done"
-    assert [step.model_dump() for step in result.manual] == [{"id": "sender|news@example.org", "link": None}]
-    assert result.failed == []
-    assert result.undo_action_ids == ["a1", "a2"]
 
 
 @pytest.mark.parametrize("old,new,changed", [
@@ -389,6 +377,18 @@ async def test_unsubscribe_missing_stored_target_fails_closed(store, monkeypatch
     unsubscribe = AsyncMock()
     monkeypatch.setattr(proposals.newsletters, "unsubscribe", unsubscribe)
     item = proposals.ProposalItem(id="sender", kind="sender", title="News", subtitle="", method="mailto")
+    row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Alt", items=[item]))
+    await proposals.confirm(row.id, selected_ids=[item.id])
+    assert proposals.proposal_view(row).result.failed[0].code == "item_changed"
+    unsubscribe.assert_not_awaited()
+
+
+async def test_old_unsubscribe_card_without_usable_route_archives_nothing(store, monkeypatch):
+    sender = SimpleNamespace(account_id=store.id, method="none", link=None)
+    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    unsubscribe = AsyncMock()
+    monkeypatch.setattr(proposals.newsletters, "unsubscribe", unsubscribe)
+    item = proposals.ProposalItem(id="sender", kind="sender", title="News", subtitle="", method="none")
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Alt", items=[item]))
     await proposals.confirm(row.id, selected_ids=[item.id])
     assert proposals.proposal_view(row).result.failed[0].code == "item_changed"

@@ -1688,6 +1688,22 @@ async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch
     assert (await execute_tool('suggest_followups', {'steps': steps}, calendar)).suggestions == ['Show meeting schedule']
 
 
+async def test_flag_chips_follow_the_flag_capability(store):
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    steps = [{'text': 'Als wichtig markieren', 'tool': 'propose_action'}, {'text': 'Mark as important', 'tool': 'propose_action'},
+             {'text': 'Wichtig-Markierung entfernen', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'}]
+    off = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(off, available_actions={'archive', 'trash', 'mark_read'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, off)).suggestions == ['Archivieren']
+    on = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(on, available_actions={'archive', 'flag', 'unflag'})
+    assert (await execute_tool('suggest_followups', {'steps': steps}, on)).suggestions == steps_texts(steps)[:3]
+
+
+def steps_texts(steps):
+    return [step['text'] for step in steps]
+
+
 async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
     from api.mail.agent_tools import TurnContext, execute_tool
     steps = [{'text': 'Show tomorrow’s meetings', 'tool': 'collect_daily_briefing'}, {'text': 'Show tomorrow’s tasks', 'tool': 'collect_daily_briefing'}]

@@ -95,6 +95,8 @@ _ACTION_KIND_WORDS = (
     (re.compile(r'\blabel', re.IGNORECASE), 'label'),
     (re.compile(r'ungelesen|unread', re.IGNORECASE), 'mark_unread'),
     (re.compile(r'wiederherstell|restore', re.IGNORECASE), 'restore'),
+    (re.compile(r'als wichtig|wichtig markier|mark(ed)? as important|\bflag|\bstar\b|\bstern|flagge', re.IGNORECASE), 'flag'),
+    (re.compile(r'wichtig-markierung|markierung .*(entfern|aufheb)|(entfern|aufheb)\w* .*(markierung|flagge|stern)|unflag|unstar|remove .*(flag|star|important)', re.IGNORECASE), 'unflag'),
 )
 _TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
 _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
