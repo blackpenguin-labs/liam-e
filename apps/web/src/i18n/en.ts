@@ -464,6 +464,7 @@ export const en = {
     errorConflict: 'The approvals were changed in the meantime. Reload them and check the current state.',
     errorUnavailable: 'The approvals can’t be loaded right now. Approvals you have already given may still apply.',
     unknownState: 'You can still turn off each approval.',
+    enableUnknown: action => `It’s not yet clear whether “${action}” was allowed. You can still turn the approval off.`,
     turnOff: 'Turn off approval',
     turnOffKind: action => `Turn off approval: ${action}`,
     cardOption: 'Always allow from now on',

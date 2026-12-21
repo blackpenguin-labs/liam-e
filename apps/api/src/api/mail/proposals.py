@@ -883,7 +883,8 @@ async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: 
             raise ProposalStateError
         context = await context_access.get_context_in_session(session, claimed.context_id)
         if (not context or context.revoked or context.conversation_id != claimed.conversation_id
-                or claimed.proposal_json != message.proposal_json):
+                # The claim itself may only have added the standing-approval marker.
+                or proposal_view(claimed).model_copy(update={"standing_approval": False}) != proposal):
             raise ProposalContextRevokedError
         scope = json.loads(context.google_tasks_scope_json)
         if (scope.get("binding_id") != command.binding_id or scope.get("revision") != command.revision

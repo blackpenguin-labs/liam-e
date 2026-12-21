@@ -223,8 +223,9 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   scopes, action capabilities and the revocation check are the ones a click runs, and the result
   is stored and logged like a confirmed one. The claim (`claim_proposal_in_session` with
   `standing_kind`) reads the approval again under a row lock in its own transaction, so an approval
-  withdrawn between the first look and the claim leaves the card pending. The card records
-  `standing_approval: true`. Only a card stored in a turn runs this way: an appointment card
+  withdrawn between the first look and the claim leaves the card pending. The claim's own update
+  records `standing_approval: true` on the card, so a calendar or Google Tasks card recovered by
+  its check after a cancelled stream keeps it. Only a card stored in a turn runs this way: an appointment card
   published later from the calendar queue waits for its click.
 - **What the model hears.** The tool result carries `standing_approval: true`, names the card's
   status instead of `pending` and says that the action ran. Only that flag, taken from the card's
@@ -284,8 +285,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   with exactly that revision, never with one read later: a withdrawal in another tab makes it
   fail as changed, whether or not this tab has read the new state meanwhile. Only an answer of
   the server is a refusal (`approvalRefused`): without one, or after a server error, the approval
-  may be stored all the same, so the card reads the state again and reports what it finds, and
-  says that it does not know while that fails too. A card that ran
+  may be stored all the same, or still be on its way. Card and settings then read the state again.
+  The kind being approved, or a revision newer than the one sent, settles it; an unreadable state
+  or an unchanged revision does not (`enableSettlement`). Until then the card says that it does
+  not know, and the settings show the kind's turn-off button instead of its switch. A card that ran
   without a click says so and links to the setting. A mail action offers „Rückgängig“ for
   30 seconds once its turn shows it, on every card of that turn, also when the answer was stopped
   or failed after the card ran: the turn's cards are found by the context of the turn's own

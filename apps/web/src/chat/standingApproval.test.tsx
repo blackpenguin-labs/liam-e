@@ -156,6 +156,29 @@ test.each([
   expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
 })
 
+test.each([
+  ['the turn-on committed late', ['archive'] as const, 4],
+  ['another change overtook it', [] as const, 4],
+] as const)('a read with an unchanged revision is no failure; a later read settles it (%s)', async (_case, kinds, revision) => {
+  // The recovery read can finish before the turn-on it asks about is committed.
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => { throw new TypeError('test-only') }) as never)
+  const { client } = mount(card())
+  fireEvent.click(await option())
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  expect(await screen.findByText(containing(t.cardEnableUnknown))).toBeTruthy()
+  expect(screen.queryByText(containing(t.cardEnableFailed))).toBeNull()
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ kinds: [...kinds], revision })) })
+  const settled = kinds.length ? t.cardEnabled(t.kinds.archive) : t.cardEnableFailed
+  expect(await screen.findByText(containing(settled))).toBeTruthy()
+  expect(screen.queryByText(containing(t.cardEnableUnknown))).toBeNull()
+  // Settled stays settled: a later withdrawal does not rewrite what the card reported.
+  act(() => { client.setQueryData(['chat-approvals'], approvals({ revision: 5 })) })
+  expect(screen.getByText(containing(settled))).toBeTruthy()
+  expect(enable).toHaveBeenCalledTimes(1)
+})
+
 test('a server error on the turn-on counts as a lost answer, a refusal with an answer does not', async () => {
   const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
   spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)

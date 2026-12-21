@@ -1,5 +1,6 @@
 // i18n-exempt: API query keys, error codes and proposal kinds.
-import { queryOptions } from '@tanstack/react-query'
+import { queryOptions, type QueryClient } from '@tanstack/react-query'
+import { useSyncExternalStore } from 'react'
 import { chatApprovalDisable, chatApprovalEnable, chatApprovalsGet } from '../api/generated/sdk.gen'
 import type { ChatApprovalEnable, ChatApprovalsOut, ChatApprovalWithdrawn, Proposal } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
@@ -68,7 +69,39 @@ export function keepNewestApprovals(cached: ChatApprovalsOut | undefined, next: 
   return cached && cached.revision > next.revision ? cached : next
 }
 
-export type ApprovalFailure = 'unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable'
+// A turn-on without an answer may still be committed later, as long as the approvals stay at the
+// revision it was sent with. That revision is kept beside the query client, so a card and the
+// settings treat the same kind as open until a read settles it.
+const unanswered = new WeakMap<QueryClient, Map<ApprovableKind, number>>()
+const listeners = new Set<() => void>()
+let version = 0
+const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
+const snapshot = () => version
+
+export function noteUnansweredEnable(client: QueryClient, kind: ApprovableKind, revision: number) {
+  let kinds = unanswered.get(client)
+  if (!kinds) { kinds = new Map(); unanswered.set(client, kinds) }
+  kinds.set(kind, revision)
+  version += 1
+  for (const listener of listeners) listener()
+}
+
+/**
+ * What a read says about a turn-on sent with `sent`: the kind is approved (`on`), a newer revision
+ * without it means the request can no longer take effect (`off`), and otherwise it is still `open`.
+ */
+export function enableSettlement(state: ChatApprovalsOut | undefined, kind: ApprovableKind, sent: number): 'on' | 'off' | 'open' {
+  if (state?.kinds.includes(kind)) return 'on'
+  return state && state.revision > sent ? 'off' : 'open'
+}
+
+/** The kinds whose unanswered turn-on `state` doesn't settle yet. */
+export function useOpenEnables(client: QueryClient, state: ChatApprovalsOut | undefined): ApprovableKind[] {
+  useSyncExternalStore(subscribe, snapshot, snapshot)
+  return [...unanswered.get(client) ?? []].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
+}
+
+export type ApprovalFailure ='unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable'
 
 export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue): string {
   const t = texts.chatApprovals

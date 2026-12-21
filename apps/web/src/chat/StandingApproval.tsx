@@ -1,7 +1,7 @@
 // i18n-exempt: query keys, route paths, proposal statuses and CSS classes.
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useId, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useId, useSyncExternalStore, type ReactNode } from 'react'
 import type { ChatMessageOut } from '../api/generated/types.gen'
 import { Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
@@ -12,7 +12,9 @@ import {
   approvalRefused,
   chatApprovalsQuery,
   enableChatApproval,
+  enableSettlement,
   keepNewestApprovals,
+  noteUnansweredEnable,
   type ApprovalFailure,
   type ChatApprovalsOut,
 } from '../settings/chatApprovalsApi'
@@ -26,8 +28,11 @@ export const STANDING_UNDO_MS = 30_000
 // `always` is the revision of the approvals the box was ticked under; a tick holds only for that
 // state. `confirmed` is the revision the owner's click on the card bound the ticked box to. Nothing
 // read later, such as a refetch after a change in another tab, replaces either. The outcome
-// `unknown` stands for a request without an answer whose effect could not be read back either.
-type Choice = { always?: number; confirmed?: number; storing?: boolean; outcome?: 'enabled' | 'unknown' | ApprovalFailure }
+// `unknown` stands for a request without an answer that no read has settled yet; `sent` is the
+// revision it went out with.
+type Choice = { always?: number; confirmed?: number; sent?: number; storing?: boolean; outcome?: 'enabled' | 'unknown' | ApprovalFailure }
+// `off` is a newer revision without the kind: the approvals changed and the request can't arrive anymore.
+const SETTLED = { on: 'enabled', off: 'conflict', open: 'unknown' } as const
 const choices = new WeakMap<QueryClient, Map<string, Choice>>()
 const listeners = new Set<() => void>()
 let version = 0
@@ -61,8 +66,16 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   useSyncExternalStore(subscribe, snapshot, snapshot)
   const kind = approvableKind(message.proposal)
   const open = offered && message.proposal_status === 'pending' && kind !== undefined
-  const approvals = useQuery({ ...chatApprovalsQuery(), enabled: open })
   const saved = choice(client, message.id)
+  const unsettled = saved.outcome === 'unknown'
+  // Also read while the outcome is unknown, so that a later revision can settle it.
+  const approvals = useQuery({ ...chatApprovalsQuery(), enabled: open || unsettled })
+  useEffect(() => {
+    if (!unsettled || !kind || saved.sent === undefined) return
+    const settled = SETTLED[enableSettlement(approvals.data, kind, saved.sent)]
+    if (settled === 'unknown') return
+    saved.outcome = settled; changed()
+  }, [unsettled, kind, saved, approvals.data])
   const available = open && kind !== undefined && approvals.data?.owner_bound === true && !approvals.data.kinds.includes(kind)
   // The state the box is offered under. Once the approvals change, here or in another tab, an
   // earlier tick no longer counts and the box reads unticked again.
@@ -107,12 +120,15 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
           saved.outcome = approvalFailure(cause)
           void client.invalidateQueries({ queryKey, exact: true })
         } else {
-          // No answer, or a server error: the approval may be stored all the same. Only the state
-          // read again says which, and while that fails too the card says that it does not know.
+          // No answer, or a server error: the approval may be stored, now or a moment later. Only
+          // the state read again says which. While it is unreadable or still at the revision that
+          // was sent, the card says that it does not know.
+          saved.sent = revision
+          noteUnansweredEnable(client, kind, revision)
           try {
             await client.cancelQueries({ queryKey, exact: true })
             const state = await client.fetchQuery({ ...chatApprovalsQuery(), staleTime: 0 })
-            saved.outcome = state.kinds.includes(kind) ? 'enabled' : approvalFailure(cause)
+            saved.outcome = SETTLED[enableSettlement(state, kind, revision)]
           } catch {
             saved.outcome = 'unknown'
           }

@@ -454,6 +454,7 @@ export const de = {
     errorConflict: 'Die Freigaben wurden inzwischen geändert. Lade sie neu und prüf den Stand.',
     errorUnavailable: 'Die Freigaben sind gerade nicht abrufbar. Freigaben, die du schon erteilt hast, können weiter gelten.',
     unknownState: 'Ausschalten kannst du jede Freigabe trotzdem.',
+    enableUnknown: (action: string) => `Ob „${action}“ erlaubt wurde, steht noch nicht fest. Ausschalten kannst du die Freigabe trotzdem.`,
     turnOff: 'Freigabe ausschalten',
     turnOffKind: (action: string) => `Freigabe ausschalten: ${action}`,
     cardOption: 'Ab jetzt immer erlauben',
