@@ -168,8 +168,35 @@ small { font-size: var(--font-size-small); }
 .le-typing i:nth-child(2) { animation-delay: .15s; }
 .le-typing i:nth-child(3) { animation-delay: .3s; }
 .le-caret::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: 4px; border-radius: 50%; background: var(--accent); vertical-align: .05em; animation: le-blink 1s ease-in-out infinite; }
+/* Assistant answer (SafeMarkdown): GFM blocks keep list markers and get consistent spacing. */
+.le-answer { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .le-answer-h { margin: 0; font-size: var(--font-size-heading); line-height: 1.35; font-weight: 700; }
 .le-answer-p { margin: 0; }
+.le-answer a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--accent-line); }
+.le-answer a:hover { text-decoration-color: var(--accent); }
+.le-answer ul, .le-answer ol { margin: 0; padding-inline-start: var(--space-5); }
+.le-answer ul { list-style: disc; }
+.le-answer ol { list-style: decimal; }
+.le-answer li { margin: 0; padding-inline-start: var(--space-1); }
+.le-answer li::marker { color: var(--ink-muted); }
+.le-answer li + li { margin-top: var(--space-1); }
+.le-answer li > ul, .le-answer li > ol { margin-top: var(--space-1); }
+.le-answer li > p { margin: 0; }
+/* Task lists render read-only checkboxes instead of a marker. */
+.le-answer ul.contains-task-list { list-style: none; padding-inline-start: 0; }
+.le-answer .task-list-item { padding-inline-start: 0; }
+.le-answer .task-list-item input[type="checkbox"] { margin: 0 var(--space-2) 0 0; accent-color: var(--accent); }
+.le-answer code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--font-size-small); background: var(--surface-soft); border-radius: calc(var(--radius-sm) / 2); padding: 0 var(--space-1); }
+.le-answer pre { margin: 0; padding: var(--space-3); background: var(--surface-soft); border-radius: var(--radius-sm); overflow-x: auto; }
+.le-answer pre code { background: transparent; border-radius: 0; padding: 0; }
+.le-answer blockquote { margin: 0; padding-inline-start: var(--space-3); border-inline-start: 2px solid var(--line-strong); color: var(--ink-muted); }
+.le-answer hr { height: 0; margin: 0; border: 0; border-top: 1px solid var(--line); }
+.le-answer-table { max-width: 100%; overflow-x: auto; }
+.le-answer-table table { width: 100%; margin: 0; border-collapse: collapse; }
+.le-answer th, .le-answer td { padding: var(--space-1) var(--space-2); border: 1px solid var(--line); text-align: start; vertical-align: top; }
+.le-answer th { background: var(--surface-soft); font-weight: 700; }
+/* remark-gfm hides the footnote label heading with `sr-only`; mirror the app's own .le-sr. */
+.le-answer .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .le-suggestions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* Mail reference (inside an answer) */
