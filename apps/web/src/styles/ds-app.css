@@ -169,7 +169,6 @@
 .le-chat-start { width: 100%; margin: auto 0; display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-4); }
 .le-chat-quick-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); width: 100%; }
 .le-chat-quick-actions > * { min-width: 0; }
-.le-chat-quick-actions > .le-tooltip-anchor > .le-qa { flex: 1; min-width: 0; }
 .le-chat-reference { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
 .le-chat-reference .le-mailref { flex: 1; min-width: 0; }
 .le-mailref--compact { align-items: center; text-align: start; border: 0; color: var(--ink); font: inherit; cursor: pointer; min-height: var(--control-height-lg); }
