@@ -74,9 +74,10 @@ export function ChatApprovals() {
   </>
   const busy = busyKind !== undefined
   const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
-  if (!query.data) {
+  if (!query.data || query.isError) {
     // Turning off needs neither the state nor a confirmed identity, so every kind keeps its turn-off
-    // while the state can't be loaded. Nothing reads as on or off: the state is unknown.
+    // while the state can't be loaded. Nothing reads as on or off: the state is unknown. That also
+    // holds when reading it again failed: what was read earlier may have changed elsewhere since.
     return <section className="le-access" aria-labelledby="le-chat-approvals-title">
       {heading}
       {query.isPending

@@ -9,6 +9,7 @@ import {
   approvableKind,
   approvalFailure,
   approvalFailureText,
+  approvalRefused,
   chatApprovalsQuery,
   enableChatApproval,
   keepNewestApprovals,
@@ -24,8 +25,9 @@ export const STANDING_UNDO_MS = 30_000
 // choice and its outcome therefore live beside the query client, and every mounted card hears a change.
 // `always` is the revision of the approvals the box was ticked under; a tick holds only for that
 // state. `confirmed` is the revision the owner's click on the card bound the ticked box to. Nothing
-// read later, such as a refetch after a change in another tab, replaces either.
-type Choice = { always?: number; confirmed?: number; storing?: boolean; outcome?: 'enabled' | ApprovalFailure }
+// read later, such as a refetch after a change in another tab, replaces either. The outcome
+// `unknown` stands for a request without an answer whose effect could not be read back either.
+type Choice = { always?: number; confirmed?: number; storing?: boolean; outcome?: 'enabled' | 'unknown' | ApprovalFailure }
 const choices = new WeakMap<QueryClient, Map<string, Choice>>()
 const listeners = new Set<() => void>()
 let version = 0
@@ -101,8 +103,20 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
         client.setQueryData<ChatApprovalsOut>(queryKey, cached => keepNewestApprovals(cached, next))
         saved.outcome = 'enabled'
       } catch (cause) {
-        saved.outcome = approvalFailure(cause)
-        void client.invalidateQueries({ queryKey, exact: true })
+        if (approvalRefused(cause)) {
+          saved.outcome = approvalFailure(cause)
+          void client.invalidateQueries({ queryKey, exact: true })
+        } else {
+          // No answer, or a server error: the approval may be stored all the same. Only the state
+          // read again says which, and while that fails too the card says that it does not know.
+          try {
+            await client.cancelQueries({ queryKey, exact: true })
+            const state = await client.fetchQuery({ ...chatApprovalsQuery(), staleTime: 0 })
+            saved.outcome = state.kinds.includes(kind) ? 'enabled' : approvalFailure(cause)
+          } catch {
+            saved.outcome = 'unknown'
+          }
+        }
       } finally {
         saved.storing = false; changed()
       }
@@ -112,6 +126,7 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   const settings = <Link className="le-link" to="/settings/chat">{t.cardSettings}</Link>
   const outcome = !kind || !saved.outcome ? null
     : saved.outcome === 'enabled' ? <Notice tone="info"><span>{t.cardEnabled(t.kinds[kind])} {settings}</span></Notice>
+    : saved.outcome === 'unknown' ? <Notice tone="danger"><span>{t.cardEnableUnknown} {settings}</span></Notice>
     : <Notice tone="danger"><span>{t.cardEnableFailed} {approvalFailureText(saved.outcome, texts)} {settings}</span></Notice>
   return { option, outcome, beforeConfirm, afterConfirm }
 }

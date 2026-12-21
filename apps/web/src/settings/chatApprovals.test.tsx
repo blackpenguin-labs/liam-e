@@ -1,7 +1,7 @@
 // i18n-exempt: synthetic API fixtures and test labels.
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import type { ChatApprovalsOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
@@ -166,13 +166,39 @@ test('a turn-off is answered without the state, so the section reads it again an
   expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/enable', body: { kind: 'task', expected_revision: 8 } })
 })
 
-test('a turn-off whose state cannot be read again still shows the kind as off', async () => {
+test('a turn-off whose state cannot be read again is reported, and the state then counts as unknown', async () => {
   let reads = 0
   setup({ initial: stateOf({ kinds: ['archive', 'calendar'], revision: 7 }), respond: request => request.method === 'GET' && ++reads > 1 ? refused(503, 'chat_approval_unavailable') : undefined })
   fireEvent.click(await kindSwitch('calendar'))
   expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  // What was read before the turn-off is no longer shown as the state: no switch reads on or off.
+  expect(await screen.findByText(de.chatApprovals.errorUnavailable)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(screen.getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.archive) })).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+})
+
+test('a state that was read once and then cannot be read again counts as unknown: every kind keeps its turn-off', async () => {
+  // Regression: the switches kept showing the remembered state, so a kind approved on another
+  // device meanwhile read as off and could not be turned off here.
+  let fail = false
+  const { client } = setup({ initial: stateOf({ kinds: ['archive'], revision: 7 }), respond: request => request.method === 'GET' && fail ? refused(503, 'chat_approval_unavailable') : undefined })
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
   expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.calendar }))).toBe(false)
-  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true)
+  fail = true
+  await act(async () => { await client.refetchQueries({ queryKey: chatApprovalsQuery().queryKey, exact: true }) })
+  expect(await screen.findByText(de.chatApprovals.errorUnavailable)).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.unknownState)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: de.chatApprovals.turnOffKind(de.chatApprovals.kinds.calendar) }))
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'calendar' } }])
+  // The state is still unreadable after the turn-off, so nothing reads as on or off.
+  await waitFor(() => expect(screen.getByText(de.chatApprovals.errorUnavailable)).toBeTruthy())
+  expect(screen.queryByRole('switch')).toBeNull()
+  fail = false
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
 })
 
 test('a state changed elsewhere refuses the turn-on, keeps the switch off and offers a reload', async () => {

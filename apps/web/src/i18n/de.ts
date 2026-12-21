@@ -460,6 +460,7 @@ export const de = {
     cardOptionHint: (action: string) => `liam-e führt „${action}“ dann ohne deinen Klick aus. Unter Einstellungen → Chat → Freigaben schaltest du das wieder aus.`,
     cardEnabled: (action: string) => `Freigabe erteilt: ${action}. Solche Vorschläge führt liam-e ab jetzt ohne deinen Klick aus.`,
     cardEnableFailed: 'Die Freigabe wurde nicht erteilt. Dieser Vorschlag ist trotzdem ausgeführt.',
+    cardEnableUnknown: 'Ob die Freigabe erteilt wurde, steht nicht fest, weil keine Antwort kam. Dieser Vorschlag ist trotzdem ausgeführt.',
     cardExecuted: 'Ohne Nachfrage ausgeführt, weil du diese Art von Aktion dauerhaft erlaubt hast.',
     cardSettings: 'Freigaben ansehen',
   },

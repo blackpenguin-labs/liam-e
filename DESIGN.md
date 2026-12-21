@@ -703,10 +703,15 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   result notice in place of the card, below it the line „Ohne Nachfrage ausgeführt, weil du diese
   Art von Aktion dauerhaft erlaubt hast.“ with the link „Freigaben ansehen“. Mail actions offer
   „Rückgängig“ for 30 seconds from the moment the answer shows the card (after a click: 10 seconds),
-  also when the answer was stopped or failed after the card ran;
+  also when the answer was stopped or failed after the card ran, and when the owner asks again
+  before the conversation has reloaded; a card stopped part-way keeps „Rückgängig“ for the mails
+  it had already changed;
   filing, task, Google task and calendar changes have none, and the setting says so before the
   owner approves them. A card that could not run by itself stays an ordinary open card. A tick
   made before the approvals changed elsewhere no longer counts: the box reads unticked again.
+  When no answer comes back for the approval, the card reads the approvals again and says what it
+  finds; while that fails too it says „Ob die Freigabe erteilt wurde, steht nicht fest, weil keine
+  Antwort kam.“, never that the approval was or was not given.
 - **Send card:** the card lists its attachments with name and size, each preselected like the entries
   above, so single files can be deselected before sending (a forward preselects the original mail’s
   files). „Datei anhängen“ adds files from the browser; they live only until the card is confirmed or
@@ -1003,8 +1008,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   the current revision and has „Dauerhaft erlauben“ as its primary button; the switch reads „an“
   only once the API answers. Turning one off acts at once. Without a bound owner one notice says
   why, and only switches that are on stay usable. A line below names what always needs a click.
-  While the approvals cannot be loaded, the notice says that approvals already given may still
-  apply, never that every proposal needs a click. No switch is shown then, because none could
+  While the approvals cannot be loaded, also after an earlier successful read, the notice says
+  that approvals already given may still apply, never that every proposal needs a click. No switch is shown then, because none could
   read on or off; each kind keeps a secondary button „Freigabe ausschalten“ in its place.
 - „Audio“ (`/settings/audio`, #228) holds every speech setting. Under „Sprechen und Vorlesen“ are
   three switches on `surface-soft` cards: „Sprachmodus“, „Diktieren“ and „Antworten vorlesen“, each

@@ -5,6 +5,7 @@ suites (``test_calendar_proposals.py``, ``test_chat_google_tasks.py``), local ta
 itself with the live contracts (``packages/py/db/tests/test_chat_approval_pg.py``).
 """
 
+import asyncio
 import json
 from datetime import date
 from types import SimpleNamespace
@@ -154,6 +155,96 @@ async def test_a_partial_run_is_stored_like_a_confirmed_one_and_not_retried(clai
     assert (card.result.done, [problem.code for problem in card.result.failed]) == (2, ["item_gone"])
     assert (await proposals.confirm_by_standing_approval(partial)).proposal_status == "partial"
     assert action.await_count == 2 and len(claims.options) == 1
+
+
+def _archive_held_at(monkeypatch, held_id):
+    """The archive action, which waits at one mail until the test lets it go on."""
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def get(message_id):
+        return SimpleNamespace(id=message_id, account_id="account", folder="INBOX", unverified_connector=False)
+
+    async def act(message_id, kind):
+        if message_id == held_id:
+            reached.set()
+            await release.wait()
+        return SimpleNamespace(id=f"undo-{message_id}")
+
+    action = AsyncMock(side_effect=act)
+    monkeypatch.setattr(proposals.mail_access, "get_message", get)
+    monkeypatch.setattr(proposals.actions, "apply_action", action)
+    return action, reached, release
+
+
+async def test_a_stop_between_two_mails_keeps_what_ran_with_its_undo_ids(claims, standing_approvals, monkeypatch):
+    standing_approvals.append("archive")
+    action, reached, release = _archive_held_at(monkeypatch, "1")
+    row = await proposals.create_proposal("chat", mail_proposal(), context_id="live")
+    turn = asyncio.ensure_future(proposals.confirm_by_standing_approval(row))
+    await reached.wait()
+    # The owner stops the answer after the first mail is archived, while the second is under way.
+    turn.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    stored = await proposals.message_access.get_message(row.id)
+    card = proposals.proposal_view(stored)
+    assert stored.proposal_status == "partial" and card.standing_approval is True
+    # The mail under way is finished and recorded, never left changed without an undo ID.
+    assert (card.result.done, card.result.undo_action_ids) == (2, ["undo-0", "undo-1"])
+    assert [(problem.id, problem.code) for problem in card.result.failed] == [("2", "interrupted")]
+    assert action.await_count == 2
+    # Nothing runs again, with or without a click.
+    assert (await proposals.confirm_by_standing_approval(stored)).proposal_status == "partial"
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(row.id, selected_ids=["2"])
+    assert action.await_count == 2
+
+
+async def test_a_stop_during_the_last_mail_stores_the_finished_run(claims, standing_approvals, monkeypatch):
+    standing_approvals.append("archive")
+    _, reached, release = _archive_held_at(monkeypatch, "2")
+    row = await proposals.create_proposal("chat", mail_proposal())
+    turn = asyncio.ensure_future(proposals.confirm_by_standing_approval(row))
+    await reached.wait()
+    turn.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    stored = await proposals.message_access.get_message(row.id)
+    assert stored.proposal_status == "done"
+    assert proposals.proposal_view(stored).result.undo_action_ids == ["undo-0", "undo-1", "undo-2"]
+
+
+async def test_a_second_stop_while_the_result_is_stored_does_not_lose_it(claims, standing_approvals, monkeypatch):
+    standing_approvals.append("archive")
+    _, reached, release = _archive_held_at(monkeypatch, "1")
+    storing, stored_now = asyncio.Event(), asyncio.Event()
+    set_proposal = proposals.message_access.set_proposal
+
+    async def slow_store(proposal_id, **changes):
+        storing.set()
+        await stored_now.wait()
+        return await set_proposal(proposal_id, **changes)
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", slow_store)
+    row = await proposals.create_proposal("chat", mail_proposal())
+    turn = asyncio.ensure_future(proposals.confirm_by_standing_approval(row))
+    await reached.wait()
+    turn.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    await storing.wait()
+    turn.cancel()
+    await asyncio.sleep(0)
+    stored_now.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    stored = await proposals.message_access.get_message(row.id)
+    assert stored.proposal_status == "partial"
+    assert proposals.proposal_view(stored).result.undo_action_ids == ["undo-0", "undo-1"]
 
 
 def _unsubscribe():

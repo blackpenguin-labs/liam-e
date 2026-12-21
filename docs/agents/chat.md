@@ -241,6 +241,12 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   version and conflict checks (`expected_version`, the calendar write record and its card check).
   A failed or partial automatic run is shown like a failed or partial confirmed one and is never
   retried by itself.
+- **Stopped while it runs.** A stopped or dropped answer cancels the turn, also in the middle of a
+  card with several mails. `proposals.confirm` then ends between two mails, never inside one: the
+  mail under way is finished and recorded with its undo ID, the mails not yet started are stored
+  as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
+  was under way) with its `undo_action_ids`. The result is stored even when the cancellation
+  arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings
@@ -268,18 +274,26 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
 - **In the web app.** „Freigaben“ on `/settings/chat` shows one switch per kind; turning one on
   opens a dialog bound to the revision it read, turning one off acts at once and then reads the
   state again (`settings/ChatApprovals.tsx`). While the state cannot be read, no switch is shown
-  and every kind keeps a „Freigabe ausschalten“ button, since turning off needs no state.
+  and every kind keeps a „Freigabe ausschalten“ button, since turning off needs no state. A state
+  that was read once and then fails to load again counts as unknown in the same way: the
+  remembered state is never shown in its place.
   „Ab jetzt immer erlauben“ on an open card changes nothing by itself: the card is confirmed with
   its own click, and only an accepted confirmation then stores the approval
   (`chat/StandingApproval.tsx`). The tick holds only for the revision it was made under, and the
   click that confirms the card binds it to the revision the card shows then. The approval is sent
   with exactly that revision, never with one read later: a withdrawal in another tab makes it
-  fail as changed, whether or not this tab has read the new state meanwhile. A card that ran
+  fail as changed, whether or not this tab has read the new state meanwhile. Only an answer of
+  the server is a refusal (`approvalRefused`): without one, or after a server error, the approval
+  may be stored all the same, so the card reads the state again and reports what it finds, and
+  says that it does not know while that fails too. A card that ran
   without a click says so and links to the setting. A mail action offers „Rückgängig“ for
   30 seconds once its turn shows it, on every card of that turn, also when the answer was stopped
   or failed after the card ran: the turn's cards are found by the context of the turn's own
-  message in the history, not by a finished answer (`chat/Conversation.tsx`). The card then
-  reloads what it changed. Later, in reloaded history, it offers no undo, like a confirmed card.
+  message in the history, not by a finished answer (`chat/Conversation.tsx`). The session keeps
+  the message IDs of all its turns (`ownTurns` in `chat/session.tsx`), not only of the latest, so
+  a retry that starts before the history is back does not cost the earlier turn's card its undo.
+  The card then reloads what it changed. Later, in reloaded history, it offers no undo, like a
+  confirmed card.
 - **Never outside the owner's chat.** Agent callers on `/api/v1` may use only the read-only GETs,
   so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
   `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either

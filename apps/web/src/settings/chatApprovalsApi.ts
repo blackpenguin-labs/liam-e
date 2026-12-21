@@ -79,6 +79,17 @@ export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue):
   return t.errorUnavailable
 }
 
+/**
+ * Whether a failed change was refused for certain. Without an answer (a lost connection, a
+ * timeout) or with a server error, the change may have been stored all the same: only the state
+ * read again tells.
+ */
+export function approvalRefused(cause: unknown): boolean {
+  const status = cause instanceof ChatApprovalError ? cause.status : undefined
+  // The identity check answers 503 before anything is written.
+  return (status !== undefined && status >= 400 && status < 500) || approvalFailure(cause) === 'identity'
+}
+
 /** Why a change was refused, in the terms the UI explains. */
 export function approvalFailure(cause: unknown): ApprovalFailure {
   const status = cause instanceof ChatApprovalError ? cause.status : undefined

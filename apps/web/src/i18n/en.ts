@@ -470,6 +470,7 @@ export const en = {
     cardOptionHint: action => `liam-e will then carry out “${action}” without your click. You turn this off under Settings → Chat → Approvals.`,
     cardEnabled: action => `Approval given: ${action}. From now on liam-e carries out such proposals without your click.`,
     cardEnableFailed: 'The approval was not given. This proposal was still carried out.',
+    cardEnableUnknown: 'It’s not clear whether the approval was given, because no answer came back. This proposal was still carried out.',
     cardExecuted: 'Carried out without asking, because you always allow this kind of action.',
     cardSettings: 'View approvals',
   },

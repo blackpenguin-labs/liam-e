@@ -7,6 +7,7 @@ import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { ChatApprovalsOut, ChatMessageOut, Proposal, ProposalResult } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
+import { approvalRefused, ChatApprovalError } from '../settings/chatApprovalsApi'
 import { ProposalCard } from './ProposalCard'
 import { ChatSessionProvider } from './session'
 import { STANDING_UNDO_MS } from './StandingApproval'
@@ -126,6 +127,50 @@ test('an approval changed elsewhere is not stored: the card stays carried out an
   expect(enable).toHaveBeenCalledTimes(1)
   expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
   expect(screen.queryByText(t.cardEnabled(t.kinds.archive))).toBeNull()
+})
+
+test.each([
+  ['stored', 'enabled'], ['not stored', 'failed'], ['unreadable', 'unknown'],
+] as const)('a turn-on whose answer is lost reads the state again and reports what it finds (%s)', async (_case, expected) => {
+  // No answer is no refusal: the server may have stored the approval before the connection broke.
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
+  const enable = spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => { throw new TypeError('test-only') }) as never)
+  const { get } = mount(card())
+  fireEvent.click(await option())
+  const reads = get.mock.calls.length
+  get.mockImplementation((async () => expected === 'unknown' ? refusal(503, 'chat_approval_unavailable')
+    : answer(approvals({ revision: 4, kinds: expected === 'enabled' ? ['archive'] : [] }))) as never)
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  if (expected === 'enabled') expect(await screen.findByText(containing(t.cardEnabled(t.kinds.archive)))).toBeTruthy()
+  else if (expected === 'failed') expect(await screen.findByText(containing(t.cardEnableFailed))).toBeTruthy()
+  else expect(await screen.findByText(containing(t.cardEnableUnknown))).toBeTruthy()
+  // Only an unreadable state leaves the outcome open; nothing then claims the approval was or was not given.
+  expect(screen.queryByText(containing(t.cardEnableUnknown)) !== null).toBe(expected === 'unknown')
+  if (expected === 'unknown') {
+    expect(screen.queryByText(containing(t.cardEnableFailed))).toBeNull()
+    expect(screen.queryByText(containing(t.cardEnabled(t.kinds.archive)))).toBeNull()
+  }
+  expect(get.mock.calls.length).toBeGreaterThan(reads)
+  expect(enable).toHaveBeenCalledTimes(1)
+  expect(screen.getByText('2 Mails archiviert.')).toBeTruthy()
+})
+
+test('a server error on the turn-on counts as a lost answer, a refusal with an answer does not', async () => {
+  const done = card('archive', 'done', {}, { done: 2, undo_action_ids: ['u1', 'u2'] })
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
+  spyOn(sdk, 'chatApprovalEnable').mockImplementation((async () => ({ error: 'test-only', response: { ok: false, status: 502 } })) as never)
+  const { get } = mount(card())
+  fireEvent.click(await option())
+  get.mockImplementation((async () => answer(approvals({ revision: 4, kinds: ['archive'] }))) as never)
+  fireEvent.click(screen.getByRole('button', { name: '2 archivieren' }))
+  expect(await screen.findByText(containing(t.cardEnabled(t.kinds.archive)))).toBeTruthy()
+  expect(approvalRefused(new ChatApprovalError(502, 'test-only'))).toBe(false)
+  expect(approvalRefused(new ChatApprovalError(undefined, undefined))).toBe(false)
+  expect(approvalRefused(new TypeError('test-only'))).toBe(false)
+  expect(approvalRefused(new ChatApprovalError(409, { detail: { code: 'chat_approval_conflict' } }))).toBe(true)
+  expect(approvalRefused(new ChatApprovalError(403, { detail: { code: 'chat_approval_owner_required' } }))).toBe(true)
+  expect(approvalRefused(new ChatApprovalError(503, { detail: { code: 'caller_identity_unavailable' } }))).toBe(true)
 })
 
 test('a withdrawal in another tab that is read while the card is confirmed is not undone with the newer revision', async () => {
@@ -271,6 +316,17 @@ test('a card a standing approval carried out says so and offers undo while its t
   expect(undo.mock.calls[0]?.[0]?.body).toEqual({ action_ids: ['u1', 'u2'] })
   act(() => { now += STANDING_UNDO_MS; callback() })
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test('a card stopped part-way says how far it got and offers undo for the mails it changed', async () => {
+  // The answer was stopped after the first of two mails: the server stores the card as partial.
+  const undo = spyOn(sdk, 'mailActionsUndo').mockImplementation((async () => ({ data: { restored: ['u1'], skipped: [], expired: [], failed: [] } })) as never)
+  mount(card('archive', 'partial', { standing_approval: true }, { done: 1, undo_action_ids: ['u1'], failed: [{ id: 'm2', code: 'interrupted' }] }), { props: { fresh: true } })
+  expect(await screen.findByText(containing('1 Mail archiviert.'))).toBeTruthy()
+  expect(screen.getByText(containing(de.proposal.partial.archive(1).trim()))).toBeTruthy()
+  expect(screen.getByText(t.cardExecuted)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(undo.mock.calls[0]?.[0]?.body).toEqual({ action_ids: ['u1'] }))
 })
 
 test('the undo of a card carried out without asking ends with its window and is not offered in old history', async () => {

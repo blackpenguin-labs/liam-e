@@ -5,10 +5,11 @@ The confirmation is the owner's click on the card or, for a kind the owner appro
 stored. There is no other way to execute a proposal.
 """
 
+import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Annotated, Literal, Sequence
+from typing import Annotated, Any, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
 from db.accessors import chat_settings
@@ -1098,6 +1099,17 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     proposal.result = result
     proposal.standing_approval = standing
     status = "failed"
+    started: set[str] = set()
+
+    def outcome() -> str:
+        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+
+    async def settle() -> ChatMessage | None:
+        stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+        # The card left the pending state: its browser uploads are released, sent or not.
+        await draft_attachment_access.delete_for_proposal(proposal_id)
+        return stored
+
     try:
         for item in proposal.items:
             item.selected = item.id in selected
@@ -1114,14 +1126,43 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             folder_lists: dict[str, list[ProviderFolder]] = {}
             for item in proposal.items:
                 if item.selected:
-                    await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
-        status = "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+                    started.add(item.id)
+                    # A stopped answer ends the run between two items, never inside one: an item
+                    # the provider has changed is always recorded with its undo ID.
+                    await _uninterrupted(_apply(item, proposal, result, mail_targets, label_lists, folder_lists))
+        status = outcome()
+    except asyncio.CancelledError:
+        if proposal.kind != "send":
+            # Stopped part-way: what ran keeps its result and undo IDs, the rest counts as not done.
+            result.failed.extend(ItemProblem(id=item.id, code="interrupted")
+                                 for item in proposal.items if item.selected and item.id not in started)
+            status = outcome()
+        raise
     finally:
-        updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
-        # The card left the pending state: its browser uploads are released, sent or not.
-        await draft_attachment_access.delete_for_proposal(proposal_id)
+        # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
+        updated = await _uninterrupted(settle())
     assert updated is not None
     return updated
+
+
+async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
+    """Run ``work`` to its end even if the caller is cancelled meanwhile, then pass the cancellation on.
+
+    A stopped or dropped answer cancels the turn while it confirms a card under a standing approval.
+    """
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while True:
+        try:
+            value = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return value
 
 
 async def confirm_by_standing_approval(message: ChatMessage) -> ChatMessage:
