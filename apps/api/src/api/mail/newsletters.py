@@ -95,7 +95,7 @@ def unsubscribe_method(list_unsubscribe: str, list_unsubscribe_post: str) -> tup
     https = next((u for u in uris if u.lower().startswith('https://')), None)
     if list_unsubscribe_post.strip() == 'List-Unsubscribe=One-Click' and https and one_click_url_usable(https):
         return 'one_click', https
-    mailto = next((u for u in uris if u.lower().startswith('mailto:')), None)
+    mailto = next((u for u in uris if u.lower().startswith('mailto:') and parse_mailto(u) is not None), None)
     if mailto:
         return 'mailto', mailto
     # A manual link only where it can be offered; a broken one-click URL never falls back to it.
@@ -146,7 +146,16 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
     result = []
     for row in rows:
         method, link = unsubscribe_method(row.list_unsubscribe, row.list_unsubscribe_post)
-        if not row.list_unsubscribe:
+        if not route_usable(method, link):
+            # The newest mail gives no usable route: take the newest older mail that does.
+            for older_unsubscribe, older_post in row.older_headers:
+                older_method, older_link = unsubscribe_method(older_unsubscribe, older_post)
+                if route_usable(older_method, older_link):
+                    method, link = older_method, older_link
+                    break
+            else:
+                method, link = 'none', None
+        if not row.list_unsubscribe and method == 'none':
             try:
                 labels = json.loads(row.labels_json)
             except (ValueError, TypeError):
