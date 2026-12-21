@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
@@ -39,13 +39,38 @@ function problems(code: string, file: string): string[] {
   return [...new Set(found)]
 }
 
-const files = roots.flatMap((root) => readdirSync(join(source, root), { recursive: true, encoding: 'utf8' })
-  .filter((name) => /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name))
-  .map((name) => relative(source, join(source, root, name))))
+const own = [
+  'routes/_app/settings.tsx',
+  ...roots.flatMap((root) => readdirSync(join(source, root), { recursive: true, encoding: 'utf8' })
+    .filter((name) => /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name))
+    .map((name) => relative(source, join(source, root, name)))),
+]
+
+/** The component files `file` imports, without the design system, and what those import in turn. */
+function views(file: string, seen: Set<string>): Set<string> {
+  if (seen.has(file)) return seen
+  seen.add(file)
+  for (const { fileName } of ts.preProcessFile(readFileSync(join(source, file), 'utf8')).importedFiles) {
+    // Relative imports and the `@/` alias of tsconfig.json; anything else is a package.
+    const alias = fileName.startsWith('@/')
+    if (!alias && !fileName.startsWith('.')) continue
+    const target = alias ? join(source, fileName.slice(2)) : join(source, dirname(file), fileName)
+    const candidates = fileName.endsWith('.tsx') ? [target] : [`${target}.tsx`, join(target, 'index.tsx')]
+    const found = candidates.find((candidate) => existsSync(candidate))
+    if (!found) continue
+    const view = relative(source, found)
+    if (!view.startsWith('ds/')) views(view, seen)
+  }
+  return seen
+}
+
+// A settings view may live anywhere: the scan follows what the settings files import.
+const files = [...own.reduce((seen, file) => views(file, seen), new Set<string>())]
 
 test('settings pages hold no other link schemes and no test or debug controls', () => {
   expect(files).toContain('settings/AudioSettings.tsx')
   expect(files).toContain('routes/_app/settings/controls/index.tsx')
+  for (const view of ['prompts/Settings.tsx', 'prompts/Library.tsx', 'prompts/Editor.tsx', 'calendar/CalendarSources.tsx']) expect(files).toContain(view)
   expect(files.flatMap((file) => problems(readFileSync(join(source, file), 'utf8'), file))).toEqual([])
 })
 

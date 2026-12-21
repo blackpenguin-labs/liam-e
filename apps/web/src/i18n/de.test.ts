@@ -58,17 +58,23 @@ const settingsForbidden: [string, RegExp][] = [
 // A settings text that really needs one of these goes here, each with a one-line reason.
 const settingsExceptions = new Set<string>([])
 
-// The namespaces settings pages take their text from. A new settings namespace belongs in this list.
+// Every top-level namespace belongs to exactly one of the next two lists.
+// The namespaces settings pages take their text from: the wording rules check all their texts.
 const settingsNamespaces = [
   'settingsNav', 'settingsUi', 'language', 'chatModel', 'voiceModel', 'voiceSelection', 'speechPace', 'audioSettings',
   'agentAccess', 'mcpAccounts', 'chatAccounts', 'calendarSettings', 'calendar', 'googleCalendarAccount', 'googleTasks', 'chatTasks',
-  'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls',
+  'skills', 'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls',
+] as const
+// The namespaces of other pages. Those in `settingsKeys` lend settings pages single keys.
+const otherNamespaces = [
+  'offline', 'mailShortcuts', 'taskChat', 'tasks', 'skillProposal', 'mailHtml', 'rootScreens', 'shell', 'audio', 'chat',
+  'status', 'errors', 'accountCard', 'proposal', 'proposalErrors', 'assistant', 'inbox', 'mail', 'accounts', 'quickActions', 'date',
 ] as const
 // Settings pages take only some keys from these shared namespaces.
 const settingsKeys = [
   ['chat', /^model/],
   ['audio', /^checkedLanguages$/],
-  ['errors', /^(?:audio_|caller_identity|calendar_|chat_settings|google_|mcp_|model_unknown|model_catalog|preference|prompt|provider_p|request_failed|skill|ui_settings)/],
+  ['errors', /^(?:audio_|caller_identity|calendar_|chat_settings|google_|mcp_|model_unknown|model_catalog|preference|prompt|provider_p|request_failed|settings_unavailable|skill|ui_settings)/],
 ] as const
 
 function settingsTexts(catalogue: typeof de | typeof en): [string, string][] {
@@ -81,6 +87,10 @@ function settingsTexts(catalogue: typeof de | typeof en): [string, string][] {
 function broken(text: string): string[] {
   return settingsForbidden.filter(([, rule]) => rule.test(text)).map(([reason]) => reason)
 }
+
+test.each([['de', de], ['en', en]] as const)('every %s namespace is classified as settings or other text', (_locale, catalogue) => {
+  expect(Object.keys(catalogue).sort()).toEqual([...settingsNamespaces, ...otherNamespaces].sort())
+})
 
 test.each([['de', de], ['en', en]] as const)('the %s settings text holds no developer wording', (_locale, catalogue) => {
   const found = settingsTexts(catalogue)
