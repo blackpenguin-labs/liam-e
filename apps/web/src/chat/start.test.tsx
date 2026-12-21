@@ -6,7 +6,6 @@ import * as sdk from '../api/generated/sdk.gen'
 import type { ChatModelOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { I18nProvider } from '../i18n/I18n'
-import { formatTime } from '../i18n/format'
 import { Route } from '../routes/_app/index'
 import { ChatSessionProvider } from './session'
 
@@ -45,11 +44,11 @@ test('greeting, status and four quick actions show summary counts', async () => 
   expect(screen.getByText('Standardmodell')).toBeTruthy()
 })
 
-test('status uses singular and includes the sync time when available', async () => {
-  const date = '2026-01-01T08:57:00Z'
-  setup(true, '/', 1, date)
-  expect(await screen.findByText(`1 ungelesene Mail in 1 Konto · Stand ${formatTime(new Date(date))}`)).toBeTruthy()
+test('status uses singular and leaves the sync time to the sidebar', async () => {
+  setup(true, '/', 1, '2026-01-01T08:57:00Z')
+  expect(await screen.findByText('1 ungelesene Mail in 1 Konto')).toBeTruthy()
   expect(screen.getByText('1 Mail')).toBeTruthy()
+  expect(screen.queryByText(/Stand \d/u)).toBeNull()
 })
 
 test('empty grants offer settings and keep general chat available', async () => {
@@ -100,37 +99,18 @@ test('Today includes readable calendars without mail and reflects a pause', asyn
   const action = await screen.findByRole('button', { name: /Heute fällig/ })
   expect(action.textContent).toContain(de.calendarSettings.events)
   expect(action.textContent).not.toContain(de.calendarSettings.deadlines)
-  const status = () => screen.getByText(/^Stand der Quellen anzeigen/).closest('details') as HTMLDetailsElement
-  await waitFor(() => expect(within(status()).getByText(de.calendarSettings.incomplete)).toBeTruthy())
+  await waitFor(() => expect(screen.getByText(de.calendarSettings.incomplete('Arbeit'))).toBeTruthy())
   expect(screen.queryByRole('button', { name: de.calendar.addToChat })).toBeNull()
+  // A pause is the owner's choice: the notice goes, and no other one takes its place.
   sources.mockResolvedValue({ data: [{ ...source, is_active: false, chat_access: 'paused' }] } as never)
   await act(() => testClient.invalidateQueries({ queryKey: ['calendar', 'sources'] }))
-  await waitFor(() => expect(within(status()).getByText(de.calendarSettings.pausedNames('Arbeit'))).toBeTruthy())
+  await waitFor(() => expect(screen.queryByText(de.calendarSettings.incomplete('Arbeit'))).toBeNull())
   expect(screen.queryByText(de.calendarSettings.unavailable)).toBeNull()
   expect(screen.queryByRole('button', { name: /Heute fällig/ })).toBeNull()
   // A calendar that is unreadable without a named reason keeps the general line.
   sources.mockResolvedValue({ data: [{ ...source, is_active: false, chat_access: 'read_only' }] } as never)
   await act(() => testClient.invalidateQueries({ queryKey: ['calendar', 'sources'] }))
-  await waitFor(() => expect(within(status()).getByText(de.calendarSettings.unavailable)).toBeTruthy())
-})
-
-test.each([[false, 'smooth'], [true, 'auto']] as const)('opening the source status brings the whole list into view (reduced motion: %p)', async (reduced, behavior) => {
-  setup(false)
-  const media = window.matchMedia
-  window.matchMedia = ((query: string) => query === '(prefers-reduced-motion: reduce)' ? { ...media(query), matches: reduced } : media(query)) as typeof window.matchMedia
-  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 'work', name: 'Arbeit', is_active: true, chat_access: 'read_only', incomplete: true }] } as never)
-  const scrolls: { element: Element, options?: unknown }[] = []
-  spyOn(Element.prototype, 'scrollIntoView').mockImplementation(function (this: Element, options?: unknown) { scrolls.push({ element: this, options }) })
-  const summary = await screen.findByText(/^Stand der Quellen anzeigen/)
-  const status = summary.closest('details') as HTMLDetailsElement
-  fireEvent.click(summary)
-  // Compared by identity: a deep diff of a DOM node never finishes.
-  await waitFor(() => expect(scrolls.map(({ element, options }) => [element === status, options])).toEqual([[true, { block: 'nearest', behavior }]]))
-  // Negative case: closing it again leaves the scroll position alone.
-  fireEvent.click(summary)
-  await waitFor(() => expect(status.open).toBe(false))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-  expect(scrolls).toHaveLength(1)
+  await waitFor(() => expect(screen.getByText(de.calendarSettings.unavailable)).toBeTruthy())
 })
 
 test('priority sends its fixed prompt and central grant revision', async () => {

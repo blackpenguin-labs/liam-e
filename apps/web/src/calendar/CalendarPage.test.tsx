@@ -49,7 +49,9 @@ test('pausing a source hides its cached agenda rows without waiting for a refetc
   act(() => { client.setQueryData(['calendar', 'sources'], sources.map(item => item.id === source.id ? { ...item, is_active: false } : item)) })
   await waitFor(() => expect(screen.queryByRole('link', { name: /Termin Planung/ })).toBeNull())
   expect(screen.getByRole('link', { name: /Termin Verein/ })).toBeTruthy()
-  expect(screen.getByText(de.calendar.paused)).toBeTruthy()
+  // Pausing is the owner's choice, not a fault: no notice about it.
+  expect(screen.queryByText(de.calendar.paused)).toBeNull()
+  expect(screen.queryByText(/Planung/u)?.closest('.le-notice') ?? null).toBeNull()
   expect(occurrences).toHaveBeenCalledTimes(2)
 })
 
@@ -80,15 +82,14 @@ test('„Bis“ names the last day shown, so one day is a valid range and the da
   expect(screen.getByText(de.calendar.range)).toBeTruthy()
 })
 
-test('appointments come first; the calendars’ state waits below them in one closed line (#220)', async () => {
+test('appointments come first; a calendar problem is named below them in a short notice (#220)', async () => {
   spyOn(sdk, 'calendarOccurrencesList').mockResolvedValue({ data: { items: [{ id: 'occurrence-a', source_id: source.id, title: 'Termin A', start_date: todayLocal(), end_date: addDays(todayLocal(), 1), start_at: null, end_at: null, timezone: 'UTC' }], next_cursor: null } } as never)
   renderAgenda([{ ...coveredSource(), incomplete: true }])
   const link = await screen.findByRole('link', { name: /Termin A/ })
-  const details = document.querySelector<HTMLDetailsElement>('details.le-calendar-issues')!
-  expect(details.open).toBe(false)
-  expect(details.querySelector('summary')?.textContent).toBe(`${de.calendar.sourceDetails} (1)`)
-  expect(link.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(details.textContent).toContain(de.calendar.incomplete)
+  const notice = screen.getByText(de.calendarSettings.incomplete(source.name))
+  expect(link.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.calendar.manage })).toBeTruthy()
+  expect(document.querySelector('details')).toBeNull()
 })
 
 test('an invalid range keeps the calendars’ own state but checks no coverage (#220)', async () => {
@@ -97,11 +98,9 @@ test('an invalid range keeps the calendars’ own state but checks no coverage (
   const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
   fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
   expect(screen.getByText(de.calendar.range)).toBeTruthy()
-  const details = document.querySelector<HTMLDetailsElement>('details.le-calendar-issues')!
-  // Only the calendar with an error counts; the healthy one is not called uncovered for the invalid dates.
-  expect(details.querySelector('summary')?.textContent).toBe(`${de.calendar.sourceDetails} (1)`)
-  expect(details.textContent).toContain(de.calendar.googleProviderError)
-  expect(details.textContent).not.toContain(de.calendar.uncovered)
+  // Only the calendar with an error counts; the healthy one is not called incomplete for the invalid dates.
+  expect(screen.getByText(de.calendarSettings.refreshFailed('Feed'))).toBeTruthy()
+  expect(screen.queryByText(de.calendarSettings.incomplete(source.name), { exact: false })).toBeNull()
 })
 
 test('a healthy calendar shows no state line, with a valid or an invalid range', async () => {
@@ -109,10 +108,10 @@ test('a healthy calendar shows no state line, with a valid or an invalid range',
   renderAgenda()
   const until = await screen.findByLabelText(de.calendar.to) as HTMLInputElement
   await waitFor(() => expect(sdk.calendarOccurrencesList).toHaveBeenCalled())
-  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+  expect(screen.queryByRole('button', { name: de.calendar.manage })).toBeNull()
   fireEvent.change(until, { target: { value: addDays(todayLocal(), -1) } })
   expect(screen.getByText(de.calendar.range)).toBeTruthy()
-  expect(document.querySelector('details.le-calendar-issues')).toBeNull()
+  expect(screen.queryByRole('button', { name: de.calendar.manage })).toBeNull()
 })
 
 test('an empty first page with a cursor does not claim there are no events', async () => {

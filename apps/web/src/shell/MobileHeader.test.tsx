@@ -20,10 +20,6 @@ function ChatRoute() {
   const { setComposerText } = useChatSession()
   return <button onClick={() => setComposerText('one', 'Noch offen')}>type</button>
 }
-function MailRoute() {
-  const { setComposerText } = useChatSession()
-  return <button onClick={() => { setComposerText('new', 'Bleibt') }}>start draft</button>
-}
 function setup(path: string) {
   width = 375
   spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
@@ -34,8 +30,7 @@ function setup(path: string) {
   const root = createRootRoute({ component: Shell })
   const index = createRoute({ getParentRoute: () => root, path: '/', component: StartProbe })
   const chat = createRoute({ getParentRoute: () => root, path: '/chat/$conversationId', component: ChatRoute })
-  const mail = createRoute({ getParentRoute: () => root, path: '/mail', component: MailRoute })
-  const router = createRouter({ routeTree: root.addChildren([index, chat, mail]), history: createMemoryHistory({ initialEntries: [path] }) })
+  const router = createRouter({ routeTree: root.addChildren([index, chat]),history: createMemoryHistory({ initialEntries: [path] }) })
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
   return router
 }
@@ -48,13 +43,25 @@ test('the phone plus carries the open conversation draft', async () => {
   const start = await screen.findByTestId('start')
   expect(start.dataset.draft).toBe('Noch offen')
 })
-test('the phone plus outside a conversation leaves the start draft alone', async () => {
-  const router = setup('/mail')
-  fireEvent.click(await screen.findByRole('button', { name: 'start draft' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Neue Unterhaltung' }))
-  await waitFor(() => expect(router.state.location.pathname).toBe('/'))
-  const start = await screen.findByTestId('start')
-  expect(start.dataset.draft).toBe('Bleibt')
+test.each(['/', '/chat/one'])('the phone header offers a new conversation on %s', async path => {
+  setup(path)
+  expect(await screen.findByRole('button', { name: 'Neue Unterhaltung' })).toBeTruthy()
+})
+test.each(['/mail', '/calendar', '/tasks', '/accounts', '/settings', '/settings/language'])('the phone header offers no new conversation on %s', async path => {
+  width = 375
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: summary })) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(['summary'], summary)
+  client.setQueryData(['conversations'], conversations)
+  const root = createRootRoute({ component: Shell })
+  const page = createRoute({ getParentRoute: () => root, path, component: () => <p>Seite</p> })
+  const router = createRouter({ routeTree: root.addChildren([page]), history: createMemoryHistory({ initialEntries: [path] }) })
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
+  expect(await screen.findByText('Seite')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Neue Unterhaltung' })).toBeNull()
+  // The spacer keeps the title centred.
+  expect(document.querySelector('.le-mobile-header-spacer')).toBeTruthy()
 })
 // The router matches paths case-insensitively; the phone plus reads the conversation from the match.
 test('the phone plus carries state from a conversation path in any spelling', async () => {

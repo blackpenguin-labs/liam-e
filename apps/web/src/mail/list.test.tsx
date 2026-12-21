@@ -46,6 +46,16 @@ test('shortcut overview is visible by button and the question-mark key', async (
   expect(await screen.findByRole('dialog', { name: 'Tastenkürzel' })).toBeTruthy()
 })
 
+test.each([['a coarse pointer', true, false], ['a phone', false, true], ['a touch phone', true, true]])('the toolbar shows no shortcuts button with %s', async (_name, coarse, mobile) => {
+  setup('row', '/mail', coarse, mobile)
+  await screen.findByText('Termin')
+  expect(screen.queryByRole('button', { name: 'Tastenkürzel' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Auswählen' }))
+  expect(screen.getByRole('button', { name: 'Auswahl beenden' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Tastenkürzel' })).toBeNull()
+  await settle()
+})
+
 test('filing shortcuts open the matching choices for current and selected mail', async () => {
   const assign = spyOn(sdk, 'mailFilingAssign').mockResolvedValue({ data: { ok: true } } as never)
   setup('row')
