@@ -120,6 +120,17 @@ def test_rule_tool_requires_explicit_current_user_request(pg_db):
         denied = await execute_tool("propose_rule", args, ctx)
         assert denied.proposal_message is None
         assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
+        # The same conversation under a different context stays out too: the gate reads only the
+        # current stored user message of the same conversation and context.
+        _, different_context, _ = await chat_context.resolve(
+            conversation_id=conversation.id, title="Test", model=None, revision_id=None,
+            account_id=account.id, app_prompt_version="test-only")
+        stale = await chat_message.add_message(conversation_id=conversation.id, role="user",
+                                               content="Create a rule for these messages", context_id=different_context.id)
+        ctx.source_message_id = stale.id
+        denied = await execute_tool("propose_rule", args, ctx)
+        assert denied.proposal_message is None
+        assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
         request = await chat_message.add_message(conversation_id=conversation.id, role="user", content="Create a rule for these messages", context_id=context.id)
         ctx.source_message_id = request.id
         allowed = await execute_tool("propose_rule", args, ctx)

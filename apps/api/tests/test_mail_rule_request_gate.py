@@ -8,6 +8,8 @@ conversation and context of the stored message, which the live-Postgres suite
 (packages/py/db/tests/test_mail_filing_chat_pg.py) covers.
 """
 
+import time
+
 import pytest
 
 from api.mail.agent_tools import _is_direct_rule_request
@@ -56,6 +58,12 @@ ACCEPTED = [
     "Richte eine Regel ein",
     "Would you create a rule for me?",
     "Could you please set up a new rule?",
+    # Negation inside a relative clause, after the main clause has ended.
+    "Erstelle eine Regel, die nicht gelesene Mails archiviert",
+    "Create a rule that does not touch invoices",
+    # Question forms with an auxiliary verb, not imperative questions.
+    "Can you create a rule?",
+    "Kannst du eine Regel anlegen?",
 ]
 
 REFUSED = [
@@ -76,7 +84,7 @@ REFUSED = [
     "What rules do I have?",
     "Regeln verwalten",
     "Manage rules",
-    # Negated requests.
+    # Negated requests: a negation in the main clause always refuses.
     "Erstelle keine Regel",
     "Lege bitte keine Regel an",
     "Erstelle nicht eine Regel",
@@ -86,6 +94,13 @@ REFUSED = [
     "I don't want a rule",
     "Can you not create a rule?",
     "Kannst du eine Regel nicht anlegen?",
+    "Erstelle für Yahoo keine Regel",
+    "Erstelle bitte für Yahoo keine neue Regel",
+    "Lege eine Regel nicht an",
+    "Leg die Regel nicht an",
+    # Imperatives that are themselves questions.
+    "Create a rule? What does that option do?",
+    "Regel erstellen? Was macht das?",
     # Quotes and text that does not start with the request.
     "\"Create a rule for X\"",
     "„Create a rule for X“",
@@ -111,3 +126,12 @@ def test_direct_rule_request_phrase_is_accepted(phrase):
 @pytest.mark.parametrize("phrase", REFUSED)
 def test_non_request_phrase_is_refused(phrase):
     assert not _is_direct_rule_request(phrase)
+
+
+def test_long_whitespace_message_finishes_quickly():
+    """Matching takes linear time: whitespace is normalized before the frame expressions run."""
+    text = " " * 4000 + "Create" + " " * 3990 + "a rule"
+    start = time.perf_counter()
+    _is_direct_rule_request(text)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 1.0, f"took {elapsed:.3f}s on an 8000-character message"

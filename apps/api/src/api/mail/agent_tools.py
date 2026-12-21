@@ -158,8 +158,69 @@ _RULE_REQUEST_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in
 ))
 
 
+# Negation words that refuse a rule request when they appear in the request's main clause.
+# The main clause ends at the first comma, colon, sentence end or relative word following the
+# rule object, so "Erstelle eine Regel, die nicht gelesene Mails archiviert" and "Create a rule
+# that does not touch invoices" keep their negation inside the relative clause and stay accepted.
+_NEGATION_WORDS = re.compile(
+    r"\b(?:nicht|kein|keine|keinen|keinem|keiner|keines|niemals|nie|"
+    r"not|no|never|n't|cannot|can't|don't|doesn't|didn't|won't|wouldn't|shouldn't|couldn't|mustn't)\b",
+    re.IGNORECASE)
+# Words that introduce a relative clause. They end the main clause only after the rule object,
+# so the article in "Leg die Regel nicht an" does not hide the negation that follows it.
+_RELATIVE_WORDS = re.compile(
+    r"\b(?:die|der|den|dem|das|welche|welcher|welches|was|that|which|who|whom|whose|what)\b",
+    re.IGNORECASE)
+_RULE_OBJECT_WORD = re.compile(r"\b(?:regel|regeln|rule|rules)\b", re.IGNORECASE)
+# Verbs that open an imperative request. A message that starts with one and whose first sentence
+# is a question ("Create a rule? What does that option do?") asks about the option instead of
+# requesting it; the question forms ("Can you create a rule?") start with an auxiliary and stay in.
+_IMPERATIVE_START = re.compile(
+    r"^\s*(?:(?:please|bitte)\s+)?(?:create|make|add|set\s+up|erstelle|erstell|erstellt|erstellen|"
+    r"lege|leg|legen|legt|legst|mach|mache|machen|erzeuge|erzeug|erzeugt|erzeugen|"
+    r"richt|richtet|richten|einrichte|einrichtet|einrichten|anlege|anlegen|anlegt)\b",
+    re.IGNORECASE)
+
+
+def _normalize_ws(text: str) -> str:
+    """Collapse whitespace runs so the frame expressions match in linear time."""
+    return re.sub(r"\s+", " ", text)
+
+
+def _main_clause(text: str) -> str:
+    """The request's main clause: text up to the first comma, colon, sentence end, or a relative
+    word following the rule object. An article before the rule object ("Leg die Regel nicht an")
+    does not end the main clause, so its negation stays visible."""
+    punct = re.search(r"[,.:;!?]", text)
+    end = punct.start() if punct else len(text)
+    obj = _RULE_OBJECT_WORD.search(text, 0, end)
+    if obj:
+        rel = _RELATIVE_WORDS.search(text, obj.end(), end)
+        if rel:
+            end = rel.start()
+    return text[:end]
+
+
+def _has_main_clause_negation(text: str) -> bool:
+    """Whether the main clause contains a negation, which always refuses the request."""
+    return bool(_NEGATION_WORDS.search(_main_clause(text)))
+
+
+def _is_imperative_question(text: str) -> bool:
+    """Whether the message opens with an imperative verb whose first sentence ends in a question
+    mark. "Create a rule? What does that option do?" asks about the option; "Can you create a
+    rule?" is a question form that starts with an auxiliary and is not caught here."""
+    if not _IMPERATIVE_START.match(text):
+        return False
+    sentence = re.search(r"[^.!?]*[.!?]", text)
+    return bool(sentence and sentence.group(0).rstrip().endswith("?"))
+
+
 def _is_direct_rule_request(text: str) -> bool:
     """Whether the stored user message directly asks the agent to create a mail rule."""
+    text = _normalize_ws(text)
+    if _has_main_clause_negation(text) or _is_imperative_question(text):
+        return False
     return any(pattern.match(text) for pattern in _RULE_REQUEST_PATTERNS)
 
 
