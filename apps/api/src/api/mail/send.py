@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -100,7 +101,14 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
             raise service.CredentialError("SMTP login rejected") from None
         server.send_message(message, to_addrs=[*to, *cc])
     finally:
-        server.quit()
+        # A failing QUIT must not replace an error the send already raised (the sanitized
+        # credential error); it surfaces only when the send itself succeeded.
+        failed = sys.exc_info()[0] is not None
+        try:
+            server.quit()
+        except Exception:
+            if not failed:
+                raise
     return {"status": "sent", "via": "smtp"}
 
 

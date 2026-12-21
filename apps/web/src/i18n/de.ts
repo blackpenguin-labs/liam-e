@@ -902,7 +902,7 @@ export const de = {
     secret_not_allowed: 'Der Name muss auf „-app-password“ enden, etwa „yahoo-app-password“, und darf nur Kleinbuchstaben, Ziffern und Bindestriche enthalten. Leg das Secret in Mistral Studio unter so einem Namen an.',
     secret_not_found: 'Das Secret wurde nicht gefunden oder ist nicht lesbar. Prüfe den Namen und die Freigabe in Mistral Studio.',
     login_failed: 'Die Anmeldung beim Mailserver hat nicht geklappt. Prüfe die Serveradresse und das App-Passwort.',
-    account_request_invalid: 'Prüfe die Angaben zum Konto: Adresse, Server und entweder ein App-Passwort oder den Namen des Secrets, nicht beides.',
+    account_request_invalid: 'Prüfe die Angaben zum Konto: Adresse, beide Server und das App-Passwort.',
     connectors_unavailable: 'Ohne Mistral Studio gibt es keine Connectoren. Verbinde Mail über die eigene Anmeldung oder IMAP und abonniere Kalender über ihre Adresse.',
     mistral_not_configured: 'liam-e hat keinen Zugang zu Mistral Studio. Hinterleg für die App einen MISTRAL_API_KEY aus diesem Workspace, starte sie neu und versuch es dann noch mal.',
     secret_access_denied: 'Mistral Studio lässt liam-e die Secrets nicht lesen. Prüfe, ob der MISTRAL_API_KEY der App zu diesem Workspace gehört und noch gültig ist.',

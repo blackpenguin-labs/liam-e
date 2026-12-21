@@ -411,6 +411,15 @@ for (const [code, text] of [
   expect(await screen.findByText(text)).toBeTruthy()
   expect(screen.getByRole('alert').textContent).toContain(text)
 })
+test('IMAP displays account_request_invalid refusal without secret-name wording', async () => {
+  spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ error: { detail: { code: 'account_request_invalid' } } })) as never)
+  setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
+  const text = 'Prüfe die Angaben zum Konto: Adresse, beide Server und das App-Passwort.'
+  expect(await screen.findByText(text)).toBeTruthy()
+  const refusal = screen.getByRole('alert').textContent ?? ''
+  expect(refusal).toContain(text)
+  expect(refusal).not.toMatch(/secret|geheimnis|studio|workspace/i)
+})
 test('IMAP login_failed keeps address and servers and clears the password', async () => {
   spyOn(sdk, 'mailAccountConnectImap').mockImplementation((async () => ({ error: { detail: { code: 'login_failed' } } })) as never)
   setup('empty'); await openImap(); fillImap(); fireEvent.click(screen.getByRole('button', { name: 'Konto verbinden' }))
