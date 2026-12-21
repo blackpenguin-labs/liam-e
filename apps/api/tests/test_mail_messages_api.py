@@ -49,6 +49,20 @@ def test_messages_list_maps_filters_to_accessor(client, access):
     access.page.assert_awaited_once_with(folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
+def test_messages_list_accepts_named_provider_folder(client, access):
+    response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")])
+    assert response.status_code == 200
+    access.page.assert_awaited_once_with(folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
+
+
+@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX ", "PROVIDER:" + "x" * 300])
+def test_messages_list_rejects_unknown_folder(client, access, folder):
+    response = client.get("/api/v1/mail/messages", params={"folder": folder})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_invalid"
+    access.page.assert_not_awaited()
+
+
 def test_messages_list_sets_next_cursor_only_when_page_full(client, access):
     access.page.return_value = [message()]
     response = client.get("/api/v1/mail/messages", params={"limit": 1})

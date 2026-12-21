@@ -1,9 +1,9 @@
-import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query'
 import { useLocation, useNavigate, useParams, useRouter, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { mailSyncAll } from '../api/generated/sdk.gen'
 import type { MailActionCapabilities, MessageListItemOut, MessagePageOut, UiSettingsOut } from '../api/generated/types.gen'
-import { messageQuery, messagesInfiniteQuery, summaryQuery } from '../api/queries'
+import { messageQuery, messagesInfiniteQuery, providerFoldersQuery, summaryQuery } from '../api/queries'
 import { Button, Chip, Icon, IconButton, Menu, Notice, TextField, Tooltip } from '../ds'
 import { providerLabel } from '../ds/providerLabel'
 import { useI18n } from '../i18n/I18n'
@@ -81,6 +81,11 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   }
   const accounts = summary.data?.accounts ?? []
   const listedAccounts = new Map(accounts.map(account => [account.id, account]))
+  // Named provider folders are read live per account; an account without folder support answers
+  // with an error status and contributes no group, so it shows no folder list.
+  const providerFolders = useQueries({ queries: accounts.map(account => providerFoldersQuery(account.id)) })
+  const folderGroups = accounts.map((account, index) => ({ account, folders: providerFolders[index]?.data ?? [] })).filter(group => group.folders.length > 0)
+  const selectedProviderFolder = folderGroups.flatMap(group => group.folders).find(folder => folder.key === search.provider_folder)
   type ListAction = 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread'
   const supports = (mail: MessageListItemOut, kind: keyof MailActionCapabilities) => listedAccounts.get(mail.account_id)?.action_capabilities?.[kind] !== false
   const allow = (mail: MessageListItemOut, kind: ListAction) => {
@@ -226,15 +231,17 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   const accountLabel = selectedAccount ? selectedAccount.display_name || selectedAccount.email_address : texts.controls.allAccounts
   const destinationName = (row: { kind: string; name: string }) => `${row.kind === 'folder' ? texts.mailFiling.folder : texts.mailFiling.label}: ${row.name}`
   const selectedDestination = destinations.data?.find(row => row.id === (search.app_folder ?? search.app_label))
+  const heading = selectedProviderFolder?.name ?? (selectedDestination ? destinationName(selectedDestination) : texts.inbox.title)
   const labels = new Map(accounts.map(account => [account.id, providerLabel(account)]))
   const groups = groupByDay(items, new Date(), undefined, locale)
   return <>
-    {breakpoint !== 'mobile' && (selectionMode ? selectionBar : <div className="le-topbar le-inbox-topbar"><div className="le-inbox-heading"><h1 className="le-crumb le-inbox-title" title={selectedDestination ? destinationName(selectedDestination) : undefined}>{selectedDestination ? destinationName(selectedDestination) : texts.inbox.title}</h1>{time && !hasSidebarStand && <small className="le-muted le-num">{texts.inbox.stand(time)}</small>}</div>{buttons}</div>)}
-    <div className="le-inbox-filters"><Menu trigger={props => <Chip {...props} quiet>{accountLabel}<Icon name="chevron-down" size="sm" /></Chip>} items={[{ label: texts.controls.allAccounts, onSelect: () => changeSearch({ account: undefined }) }, ...accounts.map(account => ({ label: account.display_name || account.email_address, onSelect: () => changeSearch({ account: [account.id] }) }))]} />
+    {breakpoint !== 'mobile' && (selectionMode ? selectionBar : <div className="le-topbar le-inbox-topbar"><div className="le-inbox-heading"><h1 className="le-crumb le-inbox-title" title={selectedDestination || selectedProviderFolder ? heading : undefined}>{heading}</h1>{time && !hasSidebarStand && <small className="le-muted le-num">{texts.inbox.stand(time)}</small>}</div>{buttons}</div>)}
+    <div className="le-inbox-filters"><Menu trigger={props => <Chip {...props} quiet>{accountLabel}<Icon name="chevron-down" size="sm" /></Chip>} items={[{ label: texts.controls.allAccounts, onSelect: () => changeSearch({ account: undefined, provider_folder: undefined }) }, ...accounts.map(account => ({ label: account.display_name || account.email_address, onSelect: () => changeSearch({ account: [account.id], provider_folder: undefined }) }))]} />
       <Menu trigger={props => <Chip {...props} quiet>{selectedDestination ? destinationName(selectedDestination) : texts.mailFiling.filters}<Icon name="chevron-down" size="sm" /></Chip>} items={[
-        { label: texts.mailFiling.inbox, onSelect: () => changeSearch({ app_folder: undefined, app_label: undefined }) },
-        ...sortDestinations(destinations.data ?? [], locale).filter(row => row.id).map(row => ({ label: destinationName(row), icon: row.kind === 'folder' ? 'folder' as const : 'tag' as const, onSelect: () => changeSearch(row.kind === 'folder' ? { app_folder: row.id, app_label: undefined } : { app_folder: undefined, app_label: row.id }) })),
+        { label: texts.mailFiling.inbox, onSelect: () => changeSearch({ app_folder: undefined, app_label: undefined, provider_folder: undefined }) },
+        ...sortDestinations(destinations.data ?? [], locale).filter(row => row.id).map(row => ({ label: destinationName(row), icon: row.kind === 'folder' ? 'folder' as const : 'tag' as const, onSelect: () => changeSearch(row.kind === 'folder' ? { app_folder: row.id, app_label: undefined, provider_folder: undefined } : { app_folder: undefined, app_label: row.id, provider_folder: undefined }) })),
       ]} />
+      {folderGroups.length > 0 && <Menu trigger={props => <Chip {...props} quiet>{selectedProviderFolder?.name ?? texts.inbox.providerFolders}<Icon name="chevron-down" size="sm" /></Chip>} label={texts.inbox.providerFolders} groups={folderGroups.map(group => ({ label: group.account.display_name || group.account.email_address, items: group.folders.map(folder => ({ label: folder.name, icon: 'folder' as const, checked: search.provider_folder === folder.key, onSelect: () => changeSearch({ provider_folder: folder.key, account: [group.account.id], app_folder: undefined, app_label: undefined }) })) }))} items={search.provider_folder ? [{ label: texts.mailFiling.inbox, onSelect: () => changeSearch({ provider_folder: undefined }) }] : []} />}
       {(['unread', 'important', 'attachments'] as const).map(key => <Chip key={key} pressed={Boolean(search[key])} quiet={!search[key]} onClick={() => changeSearch({ [key]: search[key] ? undefined : true })}>{texts.inbox[key]}</Chip>)}
     </div>
     {breakpoint === 'mobile' && (selectionMode ? selectionBar : <div className="le-inbox-mobile-status"><small className="le-muted le-num">{texts.inbox.unreadStand(summary.data?.unread_total ?? 0, time)}</small><span className="le-grow" />{buttons}</div>)}

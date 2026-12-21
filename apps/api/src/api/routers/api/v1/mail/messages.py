@@ -7,7 +7,7 @@ import json
 from urllib.parse import urlsplit
 import logging
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated
 
 from db.accessors import mail_account as account_access
 from db.accessors import mail_insight as insight_access
@@ -15,7 +15,7 @@ from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
-from db.models.mail_message import MailMessage
+from db.models.mail_message import PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Query, Response
 
 from api.errors import refuse
@@ -29,6 +29,15 @@ from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActi
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
+# A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+MAX_FOLDER_KEY = 255
+
+
+def valid_folder(folder: str) -> bool:
+    if folder in BUILTIN_FOLDERS:
+        return True
+    return folder.startswith(PROVIDER_FOLDER) and len(PROVIDER_FOLDER) < len(folder) <= MAX_FOLDER_KEY
 
 
 def encode_cursor(message: MailMessage) -> str:
@@ -72,11 +81,18 @@ async def list_messages(
     important: bool = False,
     attachments: bool = False,
     q: str = "",
-    folder: Literal["INBOX", "ARCHIVE", "TRASH"] = "INBOX",
+    folder: str = "INBOX",
     app_folder_id: str | None = None,
     app_label_id: str | None = None,
 ) -> MessagePageOut:
-    """List messages with filters and an opaque cursor for the next page."""
+    """List messages with filters and an opaque cursor for the next page.
+
+    ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+    folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
+    ``account_id`` because folder keys are only unique per account.
+    """
+    if not valid_folder(folder):
+        raise refuse(422, "folder_invalid", "Dieser Ordner ist ungültig.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
         folder=folder, account_ids=account_id or None, unread_only=unread,

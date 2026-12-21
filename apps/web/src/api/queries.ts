@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query'
-import { promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
+import { promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
 import { REFERENCE_LOCALE, type Locale } from '../i18n/locales'
 import type { SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
 import { calendarIndexCache, readCalendarIndex, refreshChangedIndexes, sourceScope } from '../calendar/cache'
@@ -29,6 +29,18 @@ export const chatModelSettingsQuery = () => queryOptions({ queryKey: ['chat-mode
 export const chatTaskSettingsQuery = () => queryOptions({ queryKey: ['chat-task-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatTaskSettingsGet({ signal, throwOnError: true })) })
 export const conversationsQuery = () => queryOptions({ queryKey: ['conversations'], refetchOnWindowFocus: 'always', queryFn: () => unwrap(chatConversationsList({ throwOnError: true })) })
 export const accountsQuery = () => queryOptions({ queryKey: ['accounts'], queryFn: () => unwrap(mailAccountsList({ throwOnError: true })) })
+// Named folders live at the provider and are read live per account. An account without folder
+// support answers 409 (or 404 once gone), and the mail view then shows no folder list for it;
+// a failed read shows none either, and the next stale refetch tries again.
+export const providerFoldersQuery = (accountId: string) => queryOptions({
+  queryKey: ['provider-folders', accountId],
+  staleTime: 5 * 60_000,
+  retry: 1,
+  queryFn: async () => {
+    const result = await mailAccountProviderFoldersList({ path: { account_id: accountId } })
+    return result.response?.ok ? (result.data ?? []) : []
+  },
+})
 export const accountOptionsQuery = () => queryOptions({ queryKey: ['account-options'], queryFn: () => unwrap(mailAccountOptions({ throwOnError: true })) })
 export const connectorsQuery = () => queryOptions({ queryKey: ['connectors'], queryFn: () => unwrap(mailConnectorsList({ throwOnError: true })) })
 export const messagesInfiniteQuery = (filters: Omit<NonNullable<MailMessagesListData['query']>, 'cursor'>) => infiniteQueryOptions({ queryKey: ['messages', filters], initialPageParam: undefined as string | undefined, queryFn: ({ pageParam }) => unwrap(mailMessagesList({ query: { ...filters, cursor: pageParam }, throwOnError: true })), getNextPageParam: page => page.next_cursor ?? undefined })

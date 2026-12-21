@@ -5714,6 +5714,25 @@
         "title": "ModelRecipientOut",
         "type": "object"
       },
+      "NamedProviderFolderOut": {
+        "description": "One named folder at the provider; ``key`` is the ``folder`` filter of the message list.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "name"
+        ],
+        "title": "NamedProviderFolderOut",
+        "type": "object"
+      },
       "NewFilingDestination": {
         "additionalProperties": false,
         "properties": {
@@ -14474,6 +14493,50 @@
         "summary": "Update Account"
       }
     },
+    "/api/v1/mail/accounts/{account_id}/provider-folders": {
+      "get": {
+        "description": "Read the account's folders live from the provider and return the named ones (#361).\n\nSpecial folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;\nthe web's built-in views cover them. Answers 409 ``provider_action_unsupported`` when the\naccount has no folder support, so the web shows no folder list for it.",
+        "operationId": "mail_account_provider_folders_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamedProviderFolderOut"
+                  },
+                  "title": "Response Mail Account Provider Folders List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List the named provider folders of one account"
+      }
+    },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {
       "post": {
         "operationId": "mail_account_retry_provider_actions",
@@ -15020,7 +15083,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\n``account_id`` because folder keys are only unique per account.",
         "operationId": "mail_messages_list",
         "parameters": [
           {
@@ -15104,11 +15167,6 @@
             "required": false,
             "schema": {
               "default": "INBOX",
-              "enum": [
-                "INBOX",
-                "ARCHIVE",
-                "TRASH"
-              ],
               "title": "Folder",
               "type": "string"
             }

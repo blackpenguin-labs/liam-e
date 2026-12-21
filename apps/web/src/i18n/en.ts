@@ -1086,6 +1086,7 @@ export const en = {
     },
     bulkUndoFailed: n => plural(n, { one: 'Couldn’t undo # action.', other: 'Couldn’t undo # actions.' }),
     title: 'Inbox', groups: { today: 'Today', yesterday: 'Yesterday', week: 'This week', older: 'Older' },
+    providerFolders: 'Provider folders',
     done: {
       archive: subject => 'Archived “' + noticeSubject(subject) + '”.',
       trash: subject => 'Moved “' + noticeSubject(subject) + '” to trash.',

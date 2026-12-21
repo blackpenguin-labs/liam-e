@@ -3190,6 +3190,22 @@ export type ModelRecipientOut = {
 };
 
 /**
+ * NamedProviderFolderOut
+ *
+ * One named folder at the provider; ``key`` is the ``folder`` filter of the message list.
+ */
+export type NamedProviderFolderOut = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
  * NewFilingDestination
  */
 export type NewFilingDestination = {
@@ -8191,6 +8207,38 @@ export type MailAccountUpdateResponses = {
 
 export type MailAccountUpdateResponse = MailAccountUpdateResponses[keyof MailAccountUpdateResponses];
 
+export type MailAccountProviderFoldersListData = {
+    body?: never;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/accounts/{account_id}/provider-folders';
+};
+
+export type MailAccountProviderFoldersListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailAccountProviderFoldersListError = MailAccountProviderFoldersListErrors[keyof MailAccountProviderFoldersListErrors];
+
+export type MailAccountProviderFoldersListResponses = {
+    /**
+     * Response Mail Account Provider Folders List
+     *
+     * Successful Response
+     */
+    200: Array<NamedProviderFolderOut>;
+};
+
+export type MailAccountProviderFoldersListResponse = MailAccountProviderFoldersListResponses[keyof MailAccountProviderFoldersListResponses];
+
 export type MailAccountRetryProviderActionsData = {
     body?: never;
     path: {
@@ -8609,7 +8657,7 @@ export type MailMessagesListData = {
         /**
          * Folder
          */
-        folder?: 'INBOX' | 'ARCHIVE' | 'TRASH';
+        folder?: string;
         /**
          * App Folder Id
          */

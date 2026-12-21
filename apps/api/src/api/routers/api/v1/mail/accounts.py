@@ -27,7 +27,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_capabilities, connectors, crypto, oauth_intents, providers, secrets, transport
+from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
@@ -73,6 +73,38 @@ async def retry_provider_actions(account_id: str) -> AccountOut:
     if not account.is_active or not gmail_studio(account) or not await sync_state_access.retry_connector_writes(account_id):
         raise action_capabilities.unsupported()
     return await current_account_out(account)
+
+
+class NamedProviderFolderOut(BaseModel):
+    """One named folder at the provider; ``key`` is the ``folder`` filter of the message list."""
+
+    key: str
+    name: str
+
+
+@router.get("/{account_id}/provider-folders", operation_id="mail_account_provider_folders_list",
+            summary="List the named provider folders of one account")
+async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]:
+    """Read the account's folders live from the provider and return the named ones (#361).
+
+    Special folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;
+    the web's built-in views cover them. Answers 409 ``provider_action_unsupported`` when the
+    account has no folder support, so the web shows no folder list for it.
+    """
+    account = await account_access.get_account(account_id)
+    if account is None:
+        raise refuse(404, "account_not_found", "Das Konto ist nicht mehr da.")
+    try:
+        await action_capabilities.require_action(account, "move")
+        folders = await action_backends.folder_backend(account).list_folders()
+    except actions.ActionUnsupportedError:
+        raise action_capabilities.unsupported() from None
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.warning("Provider folder listing failed: %s", type(error).__name__)
+        raise refuse(502, "provider_failed", "Die Ordner ließen sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
+    return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in folders if folder.special is None]
 
 
 class AccountUpdateIn(BaseModel):

@@ -55,6 +55,11 @@ on mixed cards and have no selectable items. App folders and labels use `propose
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
+The browser reads the same live list per account through `mail_account_provider_folders_list`
+(browser-only, named folders only) and filters the message list by the folder key
+(`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
+a named folder stays reachable without the chat. An account without folder support answers
+409 `provider_action_unsupported` and shows no folder list.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation

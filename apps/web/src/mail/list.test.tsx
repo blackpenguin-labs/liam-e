@@ -10,9 +10,14 @@ import { inboxSearchSchema } from './filters'
 const originalMatchMedia = window.matchMedia
 const row = { id: 'm1', account_id: 'a', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
 // `width` is the viewport in px for min-width queries (640, 1024, 1440); a phone (`mobile`) matches none.
-function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280) {
+function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280, folders: Record<string, { key: string; name: string }[]> = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailFoldersList').mockImplementation((async () => ({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Projects', kind: 'label' }] })) as never)
+  // Named provider folders per account; an account without folder support answers 409.
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockImplementation((async (options: { path: { account_id: string } }) => {
+    const listed = folders[options.path.account_id]
+    return listed ? { data: listed, response: { ok: true, status: 200 } } : { error: { detail: { code: 'provider_action_unsupported' } }, response: { ok: false, status: 409 } }
+  }) as never)
   window.matchMedia = ((query: string) => {
     const min = /min-width: (\d+)px/u.exec(query)
     return { matches: min ? !mobile && width >= Number(min[1]) : coarse && query.includes('pointer: coarse'), addEventListener() {}, removeEventListener() {} }
@@ -615,4 +620,29 @@ test('folder filter selects the global app-side folder', async () => {
   await waitFor(() => expect(router.state.location.searchStr).toContain('app_folder='))
   expect(await screen.findByRole('heading', { name: 'Ordner: Projects' })).toBeTruthy()
   await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.app_folder_id === 'folder')).toBe(true))
+})
+
+test('named provider folders filter the list per account, unsupported accounts show no group', async () => {
+  // Account "a" has a named folder; the second account (limited) has no folder support.
+  const { router, list, client } = setup('rows', '/mail', false, false, true, false, false, 1280, { a: [{ key: 'PROVIDER:child', name: 'April' }] })
+  fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
+  const menu = await screen.findByRole('menu', { name: 'Anbieter-Ordner' })
+  expect(within(menu).getByRole('group', { name: 'ich@example.com' })).toBeTruthy()
+  expect(within(menu).queryByRole('group', { name: 'studio@example.test' })).toBeNull()
+  fireEvent.click(within(menu).getByRole('menuitemradio', { name: 'April' }))
+  await waitFor(() => expect(router.state.location.searchStr).toContain('provider_folder='))
+  expect(await screen.findByRole('heading', { name: 'April' })).toBeTruthy()
+  await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.folder === 'PROVIDER:child' && options?.query?.account_id?.[0] === 'a')).toBe(true))
+  // Back to the inbox through the same menu.
+  fireEvent.click(await screen.findByRole('button', { name: 'April' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Posteingang' }))
+  await waitFor(() => expect(router.state.location.searchStr).not.toContain('provider_folder='))
+  await settleFetches(client)
+})
+
+test('no provider folder menu while no account has a named folder', async () => {
+  const { client } = setup('row', '/mail', false, false, true)
+  await screen.findByText('Termin')
+  await settleFetches(client)
+  expect(screen.queryByRole('button', { name: 'Anbieter-Ordner' })).toBeNull()
 })

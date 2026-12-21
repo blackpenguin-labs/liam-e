@@ -1,9 +1,10 @@
 import pytest
 from db.models.mail_account import MailAccount
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-from api.mail import connectors, crypto, providers, transport
+from api.mail import action_backends, connectors, crypto, providers, transport
+from api.mail.provider_folders import ProviderFolder
 from utils.mistral import MistralNotConfiguredError
 
 BASE = '/api/v1/mail/accounts'
@@ -169,3 +170,55 @@ def test_connector_routes_explain_missing_app_credential(client, fake_store, mon
     assert r.json()['detail']['code'] == 'mistral_not_configured'
     assert 'private data' not in r.text
     assert not fake_store.accounts
+
+
+def provider_account(store, **kwargs):
+    row = MailAccount(provider='microsoft', auth_type='oauth2', email_address='w@example.test', **kwargs)
+    store.accounts[row.id] = row
+    return row
+
+
+def test_provider_folders_unknown_account(client, fake_store):
+    r = client.get(f'{BASE}/missing/provider-folders')
+    assert r.status_code == 404
+    assert r.json()['detail']['code'] == 'account_not_found'
+
+
+def test_provider_folders_list_named_folders_only(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    backend = Mock()
+    backend.list_folders = AsyncMock(return_value=[
+        ProviderFolder(id='inbox-id', name='Inbox', special='INBOX'),
+        ProviderFolder(id='child', name='Invoices/April'),
+        ProviderFolder(id='archive-id', name='Archive', special='ARCHIVE'),
+    ])
+    monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 200
+    assert r.json() == [{'key': 'PROVIDER:child', 'name': 'Invoices/April'}]
+
+
+def test_provider_folders_without_folder_support_show_none(client, fake_store):
+    # Own-OAuth Google moves through labels and has no named folders to list.
+    row = account(fake_store)
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 409
+    assert r.json()['detail']['code'] == 'provider_action_unsupported'
+
+
+def test_provider_folders_inactive_account_shows_none(client, fake_store):
+    row = provider_account(fake_store, is_active=False)
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 409
+    assert r.json()['detail']['code'] == 'provider_action_unsupported'
+
+
+def test_provider_folders_provider_failure(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=RuntimeError('private host name'))
+    monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 502
+    assert r.json()['detail']['code'] == 'provider_failed'
+    assert 'private host name' not in r.text

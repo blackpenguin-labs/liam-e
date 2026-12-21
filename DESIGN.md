@@ -489,7 +489,11 @@ Quoted German labels in this section are UI text.
   `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
   long folder name ends with „…“.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
-  (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. On `mobile` the header
+  (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. When accounts have named
+  folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
+  choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
+  to the inbox. An account without folder support adds no group, and while no account has a named
+  folder the menu does not appear. On `mobile` the header
   carries the title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
   Search opens a field „In allen Konten suchen …“. The list groups by day: „Heute“, „Gestern“,
