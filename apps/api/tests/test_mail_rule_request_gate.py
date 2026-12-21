@@ -64,6 +64,9 @@ ACCEPTED = [
     # Question forms with an auxiliary verb, not imperative questions.
     "Can you create a rule?",
     "Kannst du eine Regel anlegen?",
+    # A dot inside an address never ends a clause, so the request still spans the address.
+    "Erstelle für example.org eine Regel",
+    "Create a rule for example.org",
 ]
 
 REFUSED = [
@@ -101,6 +104,10 @@ REFUSED = [
     # Imperatives that are themselves questions.
     "Create a rule? What does that option do?",
     "Regel erstellen? Was macht das?",
+    "Richte eine Regel ein? Was macht das?",
+    "Create a rule for example.org? What does that option do?",
+    # A dot inside an address never ends a clause, so the negation stays in the first clause.
+    "Erstelle für example.org keine Regel.",
     # Quotes and text that does not start with the request.
     "\"Create a rule for X\"",
     "„Create a rule for X“",
@@ -128,9 +135,11 @@ def test_non_request_phrase_is_refused(phrase):
     assert not _is_direct_rule_request(phrase)
 
 
-def test_long_whitespace_message_finishes_quickly():
-    """Matching takes linear time: whitespace is normalized before the frame expressions run."""
-    text = " " * 4000 + "Create" + " " * 3990 + "a rule"
+def test_long_message_finishes_quickly():
+    """Matching and negation checks take linear time: no step searches each suffix of the
+    message. An 8,000-character message that stays long after whitespace normalization and has
+    no sentence punctuation finishes quickly."""
+    text = "Erstelle für " + "a" * 7987  # 8,000 chars, no whitespace runs, no sentence punctuation
     start = time.perf_counter()
     _is_direct_rule_request(text)
     elapsed = time.perf_counter() - start
