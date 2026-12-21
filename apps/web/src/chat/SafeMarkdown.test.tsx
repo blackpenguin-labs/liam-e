@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { cleanup, render } from '@testing-library/react'
 import { SafeMarkdown } from './SafeMarkdown'
 afterEach(cleanup)
@@ -39,15 +40,21 @@ test('renders GFM tables, strikethrough, task lists and autolinks inside the ans
 })
 
 test('autolinks and explicit links keep the scheme allowlist', () => {
-  const { container } = render(<SafeMarkdown text={'https://example.org www.example.org ftp://example.org [x](javascript:alert(1))'} />)
+  // Angle brackets make CommonMark link any absolute URI, whatever its scheme — a bare ftp:// stays
+  // text because GFM only autolinks http(s) and www. The allowlist must leave such anchors href-less.
+  const { container } = render(<SafeMarkdown text={'https://example.org www.example.org <ftp://example.org> <javascript:alert(1)> [x](javascript:alert(1))'} />)
   const links = Array.from(container.querySelectorAll('a'))
   const hrefs = links.map(link => link.getAttribute('href'))
   expect(hrefs).toContain('https://example.org')
   expect(hrefs).toContain('http://www.example.org')
-  expect(hrefs).not.toContain('ftp://example.org')
-  const bad = links.find(link => link.textContent === 'x')
-  expect(bad).toBeDefined()
-  expect(bad?.hasAttribute('href')).toBe(false)
+  for (const uri of ['ftp://example.org', 'javascript:alert(1)']) {
+    const bad = links.find(link => link.textContent === uri)
+    expect(bad).toBeDefined()
+    expect(bad?.hasAttribute('href')).toBe(false)
+  }
+  const explicit = links.find(link => link.textContent === 'x')
+  expect(explicit).toBeDefined()
+  expect(explicit?.hasAttribute('href')).toBe(false)
 })
 
 test('footnote references and backrefs get no href', () => {
@@ -55,4 +62,34 @@ test('footnote references and backrefs get no href', () => {
   const links = Array.from(container.querySelectorAll('a'))
   expect(links.length).toBeGreaterThan(0)
   for (const link of links) expect(link.hasAttribute('href')).toBe(false)
+})
+
+test('a mixed list keeps a plain item next to a task item', () => {
+  const { container } = render(<SafeMarkdown text={'- Summary\n- [ ] Follow up'} />)
+  const items = container.querySelectorAll('li')
+  expect(items.length).toBe(2)
+  const plain = items[0]!
+  const task = items[1]!
+  // remark-gfm marks only the task item; the plain item must keep its own list-item rendering.
+  expect(plain.classList.contains('task-list-item')).toBe(false)
+  expect(plain.querySelector('input[type="checkbox"]')).toBeNull()
+  expect(plain.textContent).toBe('Summary')
+  expect(task.classList.contains('task-list-item')).toBe(true)
+  expect(task.querySelector('input[type="checkbox"]')).not.toBeNull()
+})
+
+test('the answer CSS hides markers on the task item, never on a list that contains one', () => {
+  const css = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8').replace(/\/\*[^]*?\*\//g, '')
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => ({ selector: match[1]!.trim(), body: match[2]! }))
+  // remark-gfm puts `contains-task-list` on the whole list as soon as one item is a task; no rule
+  // may strip markers or indent based on that class, or plain items in a mixed list lose them.
+  for (const rule of rules) {
+    if (rule.selector.includes('contains-task-list')) {
+      expect(rule.body).not.toContain('list-style')
+      expect(rule.body).not.toContain('padding-inline-start')
+    }
+  }
+  const hiders = rules.filter(rule =>
+    rule.selector.includes('.task-list-item') && !rule.selector.includes('input') && rule.body.includes('list-style: none'))
+  expect(hiders.length).toBeGreaterThan(0)
 })

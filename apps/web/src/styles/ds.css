@@ -182,10 +182,12 @@ small { font-size: var(--font-size-small); }
 .le-answer li + li { margin-top: var(--space-1); }
 .le-answer li > ul, .le-answer li > ol { margin-top: var(--space-1); }
 .le-answer li > p { margin: 0; }
-/* Task lists render read-only checkboxes instead of a marker. */
-.le-answer ul.contains-task-list { list-style: none; padding-inline-start: 0; }
-.le-answer .task-list-item { padding-inline-start: 0; }
-.le-answer .task-list-item input[type="checkbox"] { margin: 0 var(--space-2) 0 0; accent-color: var(--accent); }
+/* Task lists render read-only checkboxes. remark-gfm puts `contains-task-list` on the whole list
+   as soon as one item is a task, so the marker is hidden on the task item only — plain items in a
+   mixed list keep their bullets and indent. The negative start margin pulls the checkbox into the
+   marker position so it aligns with the sibling items. */
+.le-answer .task-list-item { list-style: none; }
+.le-answer .task-list-item input[type="checkbox"] { margin: 0 var(--space-2) 0 calc(-1 * var(--space-4)); accent-color: var(--accent); }
 .le-answer code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--font-size-small); background: var(--surface-soft); border-radius: calc(var(--radius-sm) / 2); padding: 0 var(--space-1); }
 .le-answer pre { margin: 0; padding: var(--space-3); background: var(--surface-soft); border-radius: var(--radius-sm); overflow-x: auto; }
 .le-answer pre code { background: transparent; border-radius: 0; padding: 0; }
