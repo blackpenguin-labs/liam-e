@@ -425,7 +425,7 @@ test('a full reload with an unanswered turn-on hydrates the server render, then 
   expect(html).not.toContain(de.chatApprovals.turnOff)
 
   // The browser hydrates with the unanswered turn-on back in session storage and a first read that never answers.
-  globalThis.fetch = (() => new Promise<Response>(() => {})) as typeof fetch
+  globalThis.fetch = (() => new Promise<Response>(() => {})) as unknown as typeof fetch
   const container = document.createElement('div')
   container.innerHTML = html
   document.body.append(container)
