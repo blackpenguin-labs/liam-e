@@ -141,3 +141,68 @@ test('dictation takes the audio session only while the microphone runs and gives
     else delete (document as unknown as Record<string, unknown>).hidden
   }
 })
+
+test('a stale dictation attempt whose microphone resolves late does not reset a newer attempt\'s audio session', async () => {
+  const original = { recorder: globalThis.MediaRecorder, media: navigator.mediaDevices }
+  const session = { type: 'ambient' as string }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  const permissionResolvers: ((stream: unknown) => void)[] = []
+  const stopped: string[] = []
+  const track = (name: string) => ({ stop: () => { stopped.push(name) } })
+  class FakeRecorder {
+    state = 'inactive'; mimeType = 'audio/webm'
+    listeners = new Map<string, ((event: { data?: Blob }) => void)[]>()
+    addEventListener(name: string, listener: (event: { data?: Blob }) => void) {
+      this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener])
+    }
+    emit(name: string, event: { data?: Blob } = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event) }
+    start() {
+      this.state = 'recording'
+      queueMicrotask(() => this.emit('dataavailable', { data: new Blob(['synthetic-capture'], { type: 'audio/webm' }) }))
+    }
+    stop() { this.state = 'inactive'; queueMicrotask(() => this.emit('stop')) }
+    static isTypeSupported() { return true }
+  }
+  Object.assign(globalThis, { MediaRecorder: FakeRecorder })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: () =>
+    new Promise(resolve => { permissionResolvers.push(resolve) }),
+  } })
+  try {
+    // Stable callbacks, as the composer's useCallback ones: a rerender must not reset the capture.
+    const onLock = () => {}
+    const onTranscript = () => {}
+    const client = new QueryClient()
+    client.setQueryData(['audio', 'capabilities'], null)
+    render(<QueryClientProvider client={client}><I18nProvider locale="de">
+      <AudioRecorder format="audio/webm" limits={limits} disabled={false}
+        onLock={onLock} onTranscript={onTranscript} /></I18nProvider></QueryClientProvider>)
+
+    // First attempt: the microphone request stays pending.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await waitFor(() => expect(permissionResolvers).toHaveLength(1))
+    expect(session.type).toBe('play-and-record')
+    // Cancel it while the microphone request is still pending.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.cancel }))
+    expect(session.type).toBe('ambient')
+    // Second attempt: starts and takes the session again.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await waitFor(() => expect(permissionResolvers).toHaveLength(2))
+    expect(session.type).toBe('play-and-record')
+    // The second attempt's microphone resolves; it is now the active capture.
+    await act(async () => { permissionResolvers[1]!({ getTracks: () => [track('second')] }) })
+    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    expect(session.type).toBe('play-and-record')
+    // The first (stale) attempt's microphone resolves late. It must stop its own track but must
+    // not reset the second attempt's session to ambient.
+    await act(async () => { permissionResolvers[0]!({ getTracks: () => [track('first')] }) })
+    expect(stopped).toEqual(['first'])
+    expect(session.type).toBe('play-and-record')
+    // Ending the second attempt gives the session back.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.discard }))
+    expect(session.type).toBe('ambient')
+  } finally {
+    Object.assign(globalThis, { MediaRecorder: original.recorder })
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
+    delete (navigator as { audioSession?: unknown }).audioSession
+  }
+})

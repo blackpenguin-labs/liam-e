@@ -522,3 +522,95 @@ test('a voice sample download that finishes while the page is hidden never takes
     else delete (document as unknown as Record<string, unknown>).hidden
   }
 })
+
+test('unmounting the settings view during a voice sample stops it and gives the audio session back', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  spyOn(sdk, 'audioVoicePreview').mockResolvedValue({ data: new Blob(['mp3'], { type: 'audio/mpeg' }) } as never)
+  const original = {
+    Audio: Object.getOwnPropertyDescriptor(globalThis, 'Audio'),
+    create: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+    revoke: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+  }
+  const session = { type: 'ambient' as string }
+  const playTypes: string[] = []
+  const listeners = new Map<string, () => void>()
+  let paused = 0
+  class FakeAudio {
+    constructor(readonly url: string) {}
+    addEventListener(name: string, listener: () => void) { listeners.set(name, listener) }
+    play() { playTypes.push(session.type); return Promise.resolve() }
+    pause() { paused++ }
+  }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  Object.defineProperty(globalThis, 'Audio', { configurable: true, value: FakeAudio })
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: () => 'blob:fake' })
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: () => {} })
+  try {
+    const { view } = open(undefined, ['voice'])
+    const buttons = await waitFor(() => {
+      const found = screen.getAllByRole('button', { name: de.voiceSelection.preview }) as HTMLButtonElement[]
+      expect(found.map(button => button.disabled)).toEqual([false, false])
+      return found
+    })
+    fireEvent.click(buttons[0]!)
+    await waitFor(() => expect(playTypes).toEqual(['playback']))
+    expect(session.type).toBe('playback')
+    // The view unmounts while the sample plays; neither 'ended' nor 'error' fires, so only the
+    // unmount cleanup can stop the sample and give the session back.
+    view.unmount()
+    expect(paused).toBe(1)
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (original.Audio) Object.defineProperty(globalThis, 'Audio', original.Audio)
+    else delete (globalThis as Record<string, unknown>).Audio
+    if (original.create) Object.defineProperty(URL, 'createObjectURL', original.create)
+    else delete (URL as unknown as Record<string, unknown>).createObjectURL
+    if (original.revoke) Object.defineProperty(URL, 'revokeObjectURL', original.revoke)
+    else delete (URL as unknown as Record<string, unknown>).revokeObjectURL
+  }
+})
+
+test('a refused voice sample playback gives the audio session back and shows the error', async () => {
+  spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: browserDefaults } as never)
+  spyOn(sdk, 'audioVoicePreview').mockResolvedValue({ data: new Blob(['mp3'], { type: 'audio/mpeg' }) } as never)
+  const original = {
+    Audio: Object.getOwnPropertyDescriptor(globalThis, 'Audio'),
+    create: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+    revoke: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+  }
+  const session = { type: 'ambient' as string }
+  const playTypes: string[] = []
+  class FakeAudio {
+    constructor(readonly url: string) {}
+    addEventListener() {}
+    play() { playTypes.push(session.type); return Promise.reject(new Error('refused')) }
+    pause() {}
+  }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  Object.defineProperty(globalThis, 'Audio', { configurable: true, value: FakeAudio })
+  Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: () => 'blob:fake' })
+  Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: () => {} })
+  try {
+    open(undefined, ['voice'])
+    const buttons = await waitFor(() => {
+      const found = screen.getAllByRole('button', { name: de.voiceSelection.preview }) as HTMLButtonElement[]
+      expect(found.map(button => button.disabled)).toEqual([false, false])
+      return found
+    })
+    fireEvent.click(buttons[0]!)
+    await waitFor(() => expect(playTypes).toEqual(['playback']))
+    // play() was refused while the session was playback (playTypes records the type at play time);
+    // the catch gives the session back and shows the preview error.
+    await waitFor(() => expect(session.type).toBe('ambient'))
+    expect(await screen.findByText(de.voiceSelection.previewError)).toBeTruthy()
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (original.Audio) Object.defineProperty(globalThis, 'Audio', original.Audio)
+    else delete (globalThis as Record<string, unknown>).Audio
+    if (original.create) Object.defineProperty(URL, 'createObjectURL', original.create)
+    else delete (URL as unknown as Record<string, unknown>).createObjectURL
+    if (original.revoke) Object.defineProperty(URL, 'revokeObjectURL', original.revoke)
+    else delete (URL as unknown as Record<string, unknown>).revokeObjectURL
+  }
+})

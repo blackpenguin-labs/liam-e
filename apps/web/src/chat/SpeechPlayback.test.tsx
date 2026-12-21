@@ -69,6 +69,15 @@ test('read-aloud sets playback before play and ambient when the audio ends', asy
   expect(screen.getByLabelText('phase').textContent).toBe('finished')
 })
 
+test('a media error during read-aloud gives the audio session back', async () => {
+  render(<Harness load={load} />)
+  fireEvent.click(screen.getByRole('button', { name: 'read' }))
+  await waitFor(() => expect(session.type).toBe('playback'))
+  act(() => { FakeAudio.instances[0]!.emit('error') })
+  expect(session.type).toBe('ambient')
+  expect(screen.getByLabelText('phase').textContent).toBe('error')
+})
+
 test('stopping read-aloud gives the audio session back', async () => {
   render(<Harness load={load} />)
   fireEvent.click(screen.getByRole('button', { name: 'read' }))
