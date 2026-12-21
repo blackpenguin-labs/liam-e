@@ -8,6 +8,9 @@ import { GoogleTasksSettings } from '../settings/GoogleTasksSettings'
 import { TasksPage } from './TasksPage'
 import { Route as TasksRoute } from '../routes/_app/tasks'
 import { TaskDetail } from './TaskDetail'
+import { de } from '../i18n/de'
+import { formatTaskDue } from './format'
+import { taskWindow } from './window'
 
 const oldFetch = globalThis.fetch, oldConfig = api.getConfig()
 const accountId = '1d0bfa17-2fa4-4e13-92ec-38426a2820ab'
@@ -139,7 +142,7 @@ test('a finished run keeps the notice while the stored progress is incomplete', 
   // The run answers at once; afterwards only the stored progress can keep the notice.
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
   expect(screen.getByText(/^Fälligkeiten werden ergänzt/)).toBeTruthy()
-  expect(screen.queryByText('Keine offenen Aufgaben.')).toBeNull()
+  expect(screen.queryByText(/^Keine offenen Aufgaben/u)).toBeNull()
 })
 
 test('an incomplete archived series does not claim that dues are being added', async () => {
@@ -298,6 +301,47 @@ test('the page follows the shared layout: one primary button, status as a segmen
   expect(earlier.parentElement).toBe(later.parentElement)
   expect(earlier.parentElement).toBe(document.querySelector('main')!.lastElementChild as HTMLElement | null)
   expect(screen.queryByText(/^Zeitraum/)).toBeNull()
+})
+
+test('the empty text and the period buttons name the covered due dates', async () => {
+  setup()
+  const answer = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : input).pathname
+    return path.endsWith('/tasks') || path.endsWith('/occurrences') ? Response.json({ window: windowData, items: [], next_cursor: null }) : answer(input, init)
+  }) as typeof fetch
+  const range = (page: number) => { const window = taskWindow(new Date(), page); return [formatTaskDue(window.due_from), formatTaskDue(window.due_to)] as const }
+  expect(await screen.findByText(de.tasks.empty(...range(0)))).toBeTruthy()
+  const earlier = screen.getByRole('button', { name: de.tasks.previousPeriod })
+  expect(earlier.parentElement!.textContent).toContain(de.tasks.duePeriod(...range(0)))
+  fireEvent.click(earlier)
+  expect(await screen.findByText(de.tasks.empty(...range(-1)))).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.tasks.nextPeriod }).parentElement!.textContent).toContain(de.tasks.duePeriod(...range(-1)))
+})
+
+test('on phones the page heading is for screen readers only and one create action remains', async () => {
+  const oldMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  try {
+    setup()
+    expect((await screen.findByRole('heading', { level: 1, name: 'Aufgaben' })).className).toBe('le-sr')
+    expect(screen.getAllByRole('button', { name: 'Aufgabe anlegen' })).toHaveLength(1)
+  } finally { window.matchMedia = oldMatchMedia }
+})
+
+test('the segmented hover style applies only to devices that can hover', async () => {
+  const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
+  for (const selector of ['.le-btn--ghost:hover', '.le-chip:hover']) {
+    const rules = css.split('\n').filter(line => line.includes(selector))
+    expect(rules.length).toBeGreaterThan(0)
+    for (const rule of rules) expect(rule.startsWith('@media (hover: hover) {')).toBe(true)
+  }
+})
+
+test('the source label is stacked on phones and shares one line from 640 px up', async () => {
+  const css = await Bun.file(new URL('./tasks.css', import.meta.url)).text()
+  expect(css).toContain('.le-tasks-filters .le-field { align-items: flex-start;')
+  expect(css).toContain('@media (min-width: 640px) { .le-tasks-filters .le-field { flex-direction: row; align-items: center; } }')
 })
 
 const googleConnection = {

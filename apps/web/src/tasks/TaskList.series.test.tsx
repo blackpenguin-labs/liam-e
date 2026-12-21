@@ -113,7 +113,7 @@ test('a stale version on complete shows the conflict and changes nothing until t
 
 test('„Erledigt“ keeps one row per occurrence and offers no complete button', async () => {
   setup(false, '/tasks?status=completed')
-  expect(await screen.findByText('Keine erledigten Aufgaben.')).toBeTruthy()
+  expect(await screen.findByText(/^Keine erledigten Aufgaben mit Fälligkeit zwischen /u)).toBeTruthy()
   expect(screen.queryByRole('button', { name: /als erledigt markieren$/u })).toBeNull()
 })
 
