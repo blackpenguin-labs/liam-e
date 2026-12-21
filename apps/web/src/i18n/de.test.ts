@@ -1,4 +1,7 @@
 import { expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { settingsViews, source } from '../test/settingsViews'
 import { de } from './de'
 import { en } from './en'
 
@@ -70,11 +73,17 @@ const otherNamespaces = [
   'offline', 'mailShortcuts', 'taskChat', 'tasks', 'skillProposal', 'mailHtml', 'rootScreens', 'shell', 'audio', 'chat',
   'status', 'errors', 'accountCard', 'proposal', 'proposalErrors', 'assistant', 'inbox', 'mail', 'accounts', 'quickActions', 'date',
 ] as const
-// Settings pages take only some keys from these shared namespaces.
+// Settings pages take only some keys from these shared namespaces: list every key a settings view renders,
+// also one it reaches through a helper or an alias. Direct `texts.<namespace>.<key>` uses are checked below.
 const settingsKeys = [
-  ['chat', /^model/],
+  ['accounts', /^connect$/],
   ['audio', /^checkedLanguages$/],
+  ['chat', /^(?:model|noMailModels$|retry$)/],
+  ['date', /^(?:today|yesterday)$/],
   ['errors', /^(?:audio_|caller_identity|calendar_|chat_settings|google_|mcp_|model_unknown|model_catalog|preference|prompt|provider_p|request_failed|settings_unavailable|skill|ui_settings)/],
+  ['shell', /^close$/],
+  ['taskChat', /^accountLoading$/],
+  ['tasks', /^(?:allSources|loading|retry|unlinked)$/],
 ] as const
 
 function settingsTexts(catalogue: typeof de | typeof en): [string, string][] {
@@ -97,6 +106,14 @@ test.each([['de', de], ['en', en]] as const)('the %s settings text holds no deve
     .filter(([, text]) => !settingsExceptions.has(text))
     .flatMap(([path, text]) => broken(text).map((reason) => `${path}: ${reason} in „${text}“`))
   expect(found).toEqual([])
+})
+
+test('every shared key a settings view names is linted', () => {
+  const shared = new RegExp(`\\btexts\\.(${otherNamespaces.join('|')})\\.(\\w+)`, 'g')
+  const missing = settingsViews().flatMap((file) => [...readFileSync(join(source, file), 'utf8').matchAll(shared)]
+    .filter(([, name, key]) => !settingsKeys.some(([listed, keys]) => listed === name && keys.test(key!)))
+    .map(([use]) => `${file}: ${use}`))
+  expect(missing).toEqual([])
 })
 
 test('the settings rules reject developer wording', () => {
