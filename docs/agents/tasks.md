@@ -84,9 +84,11 @@ day. A new series revision can explicitly set the timezone.
 ## Tasks in chat
 
 `task_source=none|all|unlinked|account|account_and_unlinked` and, where applicable,
-`task_source_account_id` form a separate visible scope in the composer. With mail account X
-selected, the options are “Keine Aufgaben”, “Aufgaben dieses Kontos” and “Alle Aufgaben” (UI
-text). The last explicitly stores `{"source":"account_and_unlinked","account_id":X}` and permits
+`task_source_account_id` form a separate scope of a turn. The composer has no control for it:
+a new conversation takes it from the owner's saved default, see
+[the default for new conversations](#default-task-access-of-new-conversations). With mail account X
+selected, the default “Alle Aufgaben” (UI text) becomes
+`{"source":"account_and_unlinked","account_id":X}`, which permits
 only tasks of X plus personal tasks without account or mail association, never other accounts
 (including their tasks without source mail). Reading, proposing and confirming enforce the same
 boundary. Without a mail account selection, `none|all|unlinked|account` remain unchanged;
@@ -108,9 +110,33 @@ A removed source mail is not replaced. “Weitere Aktionen → Aufgabe vorschlag
 starts a new conversation with explicit mail and task account scope; mail text is not copied as a
 task description. After confirm the card invalidates the `tasks` query group.
 
+### Default task access of new conversations
+
+`chat_task_settings` holds one row for the owner: `task_source` (`none|all|unlinked|account`),
+`task_source_account_id`, `google_tasks_enabled` and `version`; it starts as no tasks and Google
+Tasks off. `GET`/`PATCH /api/v1/settings/chat/tasks` (`chat_task_settings_get`,
+`chat_task_settings_update`) are browser-only: an agent caller can neither read nor change the
+default. The update needs the expected version (409 `version_conflict`), refuses an account outside
+the chat's mail grant or one that is not active (422 `chat_task_settings_invalid`) and, to switch
+Google Tasks on, needs the bound owner like a Google-enabled turn. „Einstellungen → Aufgaben“
+(`settings/ChatTaskSettings.tsx`) edits it with the shared save bar.
+
+The default is only a starting value and widens nothing on its own. The browser reads it for a
+conversation without history and sends it with the first turn (`defaultTaskScope` in
+`chat/session.tsx`); the server checks that turn like any other. With a mail account X in focus,
+`all` is sent as `account_and_unlinked` for X, `account` counts only when it names X, and
+`unlinked` or another account sends `none`. An account the chat may no longer use, or a default
+that did not load, sends `none`. `account_and_unlinked` is never stored as a default. A
+conversation with history sends the scope of its last turn context, and a conversation started in
+this browser session the scope of its first request, so a later change of the default never
+changes an existing conversation; the server would refuse it with
+`conversation_scope_change_requires_new` anyway. Paths that name their own scope keep it: the
+mail reader's turns send `none`, and “Aufgabe vorschlagen” sends the mail's account.
+
 ## Google Tasks in chat
 
-The composer has a separate Google Tasks control. Both chat requests default to
+Whether a new conversation may use Google Tasks comes from the same saved default
+(`google_tasks_enabled`); the composer has no control for it. Both chat requests default to
 `google_tasks_enabled=false`. A turn stores `{}` (off) or the connection binding, revision and
 sorted selected list IDs in `chat_context.google_tasks_scope_json`. A changed scope requires a
 new conversation. Google-enabled turns, their history and Google task cards require the bound

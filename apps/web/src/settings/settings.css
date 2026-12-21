@@ -62,7 +62,10 @@
 .le-skill-description, .le-skill-row small { color: var(--ink-muted); }
 .le-skill-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .le-skill-outcome { border-radius: var(--radius-md); scroll-margin-block: var(--space-2); }
+.le-fav-toggle[aria-pressed='true'] { color: var(--accent); }
+.le-fav-toggle[aria-pressed='true'] svg { fill: currentColor; }
 @media (pointer: coarse) { .le-skill-row-actions .le-btn { min-height: var(--control-height-lg); } }
+@media (pointer: coarse) { .le-skill-row-actions .le-icon-btn { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
 
 /* Outside access switch: status and single immediate action wrap cleanly on narrow screens. */
 .le-access { display: grid; gap: var(--space-4); margin-top: var(--space-5); min-width: 0; }

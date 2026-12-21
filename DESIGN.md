@@ -339,7 +339,7 @@ Quoted German labels and the German icon names in this section are UI text.
   `sun-moon` Darstellung · `settings` Einstellungen · `chevron-right` öffnet einen Bereich; `check` also marks the
   selected row in a menu.
 - **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
-  `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
+  `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Aufgaben ·
   `sliders-horizontal` Modelle und Stimme · `file-text` Vorlagen · `puzzle` Skills · `user-round-cog`
   Präferenzen · `mail` Mailkonten für den Chat · `shield` Zugriff von außen.
 - **Brand mark:** the name „liam-e“ reads „e-mail“ backwards, and the mark is its „-e“: one
@@ -804,9 +804,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   its own turn. Older streams or messages without this information omit the model label.
 - **Composer:** the text field grows to 200 px high. Enter sends, Shift+Enter starts a new line.
   Skills and saved personal templates live directly inside the composer rather than as a separate header
-  template button: a clearly labeled `+ Favoriten` chip opens device-local favorite skills, and
-  typing `/` searches active skills alongside personal templates and their stored revisions in a
-  floating menu (`body` portal). Picking an entry attaches it visibly in the composer without sending;
+  template button: typing `/` searches active skills alongside personal templates and their stored
+  revisions in a floating menu (`body` portal), favorite skills first with the tag „Favorit“.
+  Favorites are chosen under Einstellungen → Skills, never in the composer. Picking an entry attaches it visibly in the composer without sending;
   sending stays explicit. Skills default to a single message („Nur für diese Nachricht“) and can
   optionally be kept across clarifying follow-ups until explicitly ended.
   An attached skill takes **one row**: the tag „Skill: Name“, a duration chip („Nur für diese
@@ -832,14 +832,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   bestätigst.“ and `x`. The field reads „Beschreib, was der Skill erledigen soll …“, on the compact
   phone row „Skill beschreiben …“.
   Settings → Chat controls which mail accounts the assistant can use. Each active account has a
-  checkbox. The initial selection is empty and Save applies it across devices. The composer’s
-  task chip determines which tasks the assistant may read
-  (default „Keine Aufgaben“). Its menu shows single selection with explanatory lines; in a
-  conversation with history the other entries say „Braucht eine neue Unterhaltung.“ The separate
-  „Google Aufgaben aus“ / „Google Aufgaben an“ chip next to it starts off. It controls access to
-  the saved copy of the selected Google lists and follows the same conversation rule. On desktop the
-  bar wraps when needed and send stays at the end. On phones the text field, audio controls and
-  send share a compact row; a labeled plus opens the favorite and task controls above it. Audio
+  checkbox. The initial selection is empty and Save applies it across devices. Which tasks the
+  assistant may read is set once under Einstellungen → Aufgaben („Aufgaben im Chat“, §9.7) and
+  applies to new conversations; a conversation with history keeps the task access of its turns.
+  The composer carries no favorite, task or Google Tasks control: it holds the text field, the
+  audio controls and send. On desktop the bar wraps when needed and send stays at the end. On
+  phones the text field, audio controls and send share a compact row. Audio
   status text may use a separate row. The phone safe area remains clear of controls.
 - **Mail context:** „Im Chat fragen“ opens the home page with the mail as context. Above the composer
   its mail card appears with the icon button „Bezug entfernen“ (`x`). The composer starts in the
@@ -928,7 +926,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
-  Mailregeln, Kalender, Google Aufgaben), **Assistent** (Modelle und Stimme, Audio, Vorlagen,
+  Mailregeln, Kalender, Aufgaben), **Assistent** (Modelle und Stimme, Audio, Vorlagen,
   Skills, Präferenzen) and **Zugriff und Datenschutz** (Mailkonten für den Chat, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
@@ -992,7 +990,22 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   conversations keep their history, their open proposals can then only be discarded, and the stored
   versions are removed. Escape or „Abbrechen“ returns to „Löschen“; after deleting, the focus moves
   to the result. Changes send the listed version: a conflict or a vanished skill reloads the list
-  and says so without retrying. Favorites and the `/` menu follow through the shared skills query.
+  and says so without retrying. The `/` menu follows through the shared skills query.
+  A star before the switch marks a favorite („Name favorisieren“ / „Name aus Favoriten
+  entfernen“, `aria-pressed`, filled in the accent color when set). It acts at once, needs no save
+  and stays in this browser; the `/` menu lists favorites first. A disabled skill can leave the
+  favorites but not join them, and „Skill erstellen“ has no star.
+- `/settings/tasks` („Aufgaben“) starts with **„Aufgaben im Chat“**, the task access of new
+  conversations, above the Google Tasks connection. „Aufgaben aus liam-e“ is a single choice:
+  „Keine Aufgaben“ (the start value), „Alle Aufgaben“, „Ohne Mailbezug“ or „Aufgaben: Konto“
+  for each mail account the chat may use. The switch „Google Aufgaben im Chat“ starts off. Both
+  are saved with the shared save bar and apply across devices. A line under the choice says what
+  happens in a conversation limited to one mail account: „Alle Aufgaben“ then means that account's
+  tasks and personal ones, and a choice that does not fit starts the conversation without tasks.
+  A saved account the chat may no longer use reads „Aufgaben: Gespeichertes Konto nicht verfügbar“
+  with a notice;
+  new conversations start without tasks until another choice is saved. Conversations that already
+  exist keep their task access, whatever is saved here.
 - Name and instructions use TextField with counters (80 and 8,000 characters respectively). Saving
   is explicit; errors preserve inputs. A version conflict offers the current version without itself
   overwriting. Deletion requires a dialog with focus management and names consequences including

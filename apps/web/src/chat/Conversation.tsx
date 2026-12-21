@@ -15,14 +15,12 @@ import { useFollowScroll } from './useFollowScroll'
 import { SafeMarkdown } from './SafeMarkdown'
 import { CalendarReference, calendarScopeAvailable, readableCalendar } from './CalendarContext'
 import { composerDraftKey, retryHelps, useChatSession, useConversationScope, useRestartConversation, useTaskScope, type ComposerMail } from './session'
-import { TaskScopeSelector } from './TaskContext'
 import { PreferenceContext } from './PreferenceContext'
 import { AudioRecorder, supportedAudioFormat } from './AudioRecorder'
 import { LiveVoice } from './LiveVoice'
 import { coversLocale, useAudioCapabilities } from './audio-capabilities'
 import { SpeechControls, useSpeechPlayback } from './SpeechPlayback'
 import { ActiveSkillBanner } from './ActiveSkillBanner'
-import { SkillFavoritesMenu } from './SkillFavoritesMenu'
 import { SlashPicker } from './SlashPicker'
 import { useFavoriteSkills } from './skill-favorites'
 import { buildSlashOptions, detectSlashQuery, isSkillCreator, skillName, stripSlashToken, toActiveSkillSelection, type SlashOption } from './skill-selection'
@@ -39,7 +37,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const { state, send, stop, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked } = useChatSession()
   const contextMessageId = contextMail?.id
   const { scope, ready, saved } = useConversationScope(conversationId, contextMail)
-  const tasks = useTaskScope(conversationId, contextMessageId)
+  const tasks = useTaskScope(conversationId, scope)
   const stt = useAudioCapabilities()?.stt
   const format = supportedAudioFormat(stt)
   // The server refuses a language the device check did not cover, so no new recording starts in it;
@@ -57,7 +55,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const appendTranscript = (text: string) => setComposerText(draftKey, previous =>
     previous ? previous + (previous.endsWith('\n\n') ? '' : previous.endsWith('\n') ? '\n' : '\n\n') + text : text)
   const activeSkillEntry = selectedSkills[draftKey] ?? null
-  const { favoriteIds, toggleFavorite } = useFavoriteSkills()
+  const { favoriteIds } = useFavoriteSkills()
   const skills = useQuery(skillsQuery())
   const templateSelection = useTemplateSelection({ conversationId, revision: promptRevisionId, onChange: onPromptRevisionChange })
   const restartConversation = useRestartConversation(conversationId)
@@ -66,7 +64,6 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const slashListId = useId()
   const [cursorPos, setCursorPos] = useState(0)
-  const [manualSlashOpen, setManualSlashOpen] = useState(false)
   const [dismissedToken, setDismissedToken] = useState<string | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
 
@@ -80,14 +77,13 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const safeCursor = Math.min(cursorPos, value.length)
   const slashMatch = detectSlashQuery(value, safeCursor)
   const tokenKey = slashMatch ? `${slashMatch.start}:${slashMatch.query}` : null
-  const slashOpen = !audioDraftLocked && !busy && (manualSlashOpen || (slashMatch !== null && dismissedToken !== tokenKey))
+  const slashOpen = !audioDraftLocked && !busy && slashMatch !== null && dismissedToken !== tokenKey
 
   useEffect(() => {
     if (tokenKey === null && dismissedToken !== null) setDismissedToken(null)
   }, [tokenKey, dismissedToken])
 
   useEffect(() => {
-    setManualSlashOpen(false)
     setDismissedToken(null)
     setActiveIndex(0)
   }, [draftKey])
@@ -109,7 +105,6 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   const optionId = (option: SlashOption) => `${slashListId}-${option.key}`
 
   const closeSlash = useCallback(() => {
-    setManualSlashOpen(false)
     if (tokenKey !== null) setDismissedToken(tokenKey)
   }, [tokenKey])
 
@@ -127,7 +122,6 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
 
   const handleSelectSlashOption = (option: SlashOption) => {
     if (option.disabled) return
-    setManualSlashOpen(false)
     setDismissedToken(null)
     let nextText = value
     if (slashMatch) {
@@ -262,33 +256,11 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
         'aria-controls': slashOpen ? slashListId : undefined,
         'aria-activedescendant': slashOpen && activeOption ? optionId(activeOption) : undefined,
       }}
-      controls={<>
-        <SkillFavoritesMenu
-          disabled={busy || audioDraftLocked}
-          favoriteIds={favoriteIds}
-          selectedSkillId={activeSkillEntry?.skill.id ?? null}
-          onSelectSkill={skill => {
-            stopLiveVoice.current?.()
-            setSelectedSkill(
-              draftKey,
-              toActiveSkillSelection(skill),
-              activeSkillEntry?.skill.id === skill.id ? activeSkillEntry.persistence : 'turn',
-            )
-            requestAnimationFrame(() => textareaRef.current?.focus())
-          }}
-          onToggleFavorite={toggleFavorite}
-          onOpenSlash={() => {
-            setDismissedToken(null)
-            setManualSlashOpen(true)
-            setActiveIndex(0)
-            requestAnimationFrame(() => textareaRef.current?.focus())
-          }}
-        />
-        <TaskScopeSelector conversationId={conversationId} contextMail={contextMail} disabled={busy || audioDraftLocked} />
-      </>}
       audioControls={<><LiveVoice conversationId={conversationId} contextKey={liveVoiceContext} disabled={busy || !ready || !tasks.ready || audioDraftLocked} registerStop={registerVoiceStop} onStart={onRecordingStart} onActiveChange={onVoiceActiveChange}
         stopChat={stop} send={(text, voiceAudio, sttElapsedMs, targetConversationId, onConversationId, onError) => {
           const currentConversationId = targetConversationId ?? conversationId
+          // A conversation this composer started keeps the scope of its first turn, whatever the default is by now.
+          const ownTasks = currentConversationId === conversationId
           const skillEntry = (currentConversationId ? selectedSkills[currentConversationId] : undefined) ?? activeSkillEntry
           if (!currentConversationId) onSend?.()
           return send({
@@ -299,9 +271,7 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
             conversation_id: currentConversationId,
             context_message_id: contextMessageId,
             context_occurrence_id: contextOccurrenceId,
-            google_tasks_enabled: !!tasks.scope.google,
-            task_source: tasks.scope.source,
-            task_source_account_id: tasks.scope.account_id,
+            ...(ownTasks ? { google_tasks_enabled: !!tasks.scope.google, task_source: tasks.scope.source, task_source_account_id: tasks.scope.account_id } : {}),
             ...(!currentConversationId ? { model, prompt_revision_id: promptRevisionId } : {}),
             ...(skillEntry ? { skill_id: skillEntry.skill.id, skill_revision_id: skillEntry.skill.revision_id } : {}),
           }, { preserveDraft: true, voiceAudio, onConversationCreated: onConversationId, onError })

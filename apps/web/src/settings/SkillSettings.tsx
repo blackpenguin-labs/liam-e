@@ -5,8 +5,9 @@ import { skillDelete, skillUpdate } from '../api/generated/sdk.gen'
 import type { SkillOut } from '../api/generated/types.gen'
 import { skillsQuery } from '../api/queries'
 import { errorCode, unwrap } from '../api/unwrap'
-import { skillDescription, skillName } from '../chat/skill-selection'
-import { Button, Notice, Switch } from '../ds'
+import { useFavoriteSkills } from '../chat/skill-favorites'
+import { isSkillCreator, skillDescription, skillName } from '../chat/skill-selection'
+import { Button, IconButton, Notice, Switch } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from './Preferences'
 import './settings.css'
@@ -17,12 +18,15 @@ type Outcome = { tone: 'success' | 'danger'; text: string; focus?: boolean }
  * Built-in and custom skills with their status (#156). Changes go straight to the server with the
  * listed version: a stale version or a vanished skill reloads the list and says so, never retries.
  * Built-in skills can only be switched on or off; the server refuses anything else for them.
+ * The star marks a favorite, which the / menu lists first. Favorites stay in this browser
+ * (`chat/skill-favorites.ts`) and apply at once; the skill creator is an action and never one.
  */
 export function SkillSettings() {
   const { texts, locale } = useI18n()
   const t = texts.skillSettings
   const client = useQueryClient()
   const query = useQuery(skillsQuery())
+  const { isFavorite, toggleFavorite } = useFavoriteSkills()
   const [busy, setBusy] = useState(false), [deleting, setDeleting] = useState<SkillOut>(), [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false), outcomeRef = useRef<HTMLDivElement>(null)
   // A deleted row takes its button with it: continue at the result, which also announces it once.
@@ -69,7 +73,7 @@ export function SkillSettings() {
     {query.data?.length === 0 && <p>{t.empty}</p>}
     {skills.length > 0 && <ul className="le-skill-list" aria-label={t.title}>
       {skills.map(skill => {
-        const name = skillName(skill, texts), active = skill.status === 'active'
+        const name = skillName(skill, texts), active = skill.status === 'active', favorite = isFavorite(skill.id)
         return <li className="le-prompt-row le-skill-row" key={skill.id}>
           <div className="le-skill-row-info">
             <strong>{name}</strong>
@@ -78,6 +82,9 @@ export function SkillSettings() {
             <small>{t.version(skill.version)} · {t.origins[skill.origin]} · {t.statuses[skill.status]}</small>
           </div>
           <div className="le-skill-row-actions">
+            {/* A disabled skill can still leave the favorites, but not join them. */}
+            {!isSkillCreator(skill) && <IconButton icon="star" className="le-fav-toggle" aria-pressed={favorite} disabled={!active && !favorite}
+              label={favorite ? texts.skills.favoriteRemove(name) : texts.skills.favoriteAdd(name)} onClick={() => toggleFavorite(skill.id)} />}
             <Switch checked={active} label={t.use} name={t.useName(name)} disabled={busy} busy={busy} onChange={() => { void toggle(skill) }} />
             {skill.origin === 'custom' && <Button variant="secondary" aria-label={t.removeName(name)} disabled={busy} onClick={() => setDeleting(skill)}>{t.remove}</Button>}
           </div>

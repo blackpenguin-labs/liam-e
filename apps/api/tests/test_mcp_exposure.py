@@ -83,6 +83,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "settings_ui_browser_locale_confirm",
         "chat_settings_update",
         "chat_model_settings_update",
+        "chat_task_settings_update",  # The default task access of new conversations stays the owner's.
         "calendar_settings_update",
         "mcp_settings_update",
         "agent_access_disable",  # The owner's switch for outside agent access (#197).
