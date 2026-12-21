@@ -1,12 +1,11 @@
 import { expect, test } from 'bun:test'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import ts from 'typescript'
+import { reachableViews, settingsViews, source } from '../test/settingsViews'
 
 // Settings pages link to the app or to the web, and carry no test or debug controls (DESIGN §9.7).
-const source = fileURLToPath(new URL('..', import.meta.url))
-const roots = ['settings', 'routes/_app/settings']
 
 // The one link to a check: the owner's device check for speech (#228), required before speech can be switched on.
 const exceptions: Record<string, string[]> = { 'settings/AudioSettings.tsx': ['deviceTest', 'deviceTestIntro', 'openDeviceTest', '/audio-device-test'] }
@@ -39,39 +38,32 @@ function problems(code: string, file: string): string[] {
   return [...new Set(found)]
 }
 
-const own = [
-  'routes/_app/settings.tsx',
-  ...roots.flatMap((root) => readdirSync(join(source, root), { recursive: true, encoding: 'utf8' })
-    .filter((name) => /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name))
-    .map((name) => relative(source, join(source, root, name)))),
-]
-
-/** The component files `file` imports, without the design system, and what those import in turn. */
-function views(file: string, seen: Set<string>): Set<string> {
-  if (seen.has(file)) return seen
-  seen.add(file)
-  for (const { fileName } of ts.preProcessFile(readFileSync(join(source, file), 'utf8')).importedFiles) {
-    // Relative imports and the `@/` alias of tsconfig.json; anything else is a package.
-    const alias = fileName.startsWith('@/')
-    if (!alias && !fileName.startsWith('.')) continue
-    const target = alias ? join(source, fileName.slice(2)) : join(source, dirname(file), fileName)
-    const candidates = fileName.endsWith('.tsx') ? [target] : [`${target}.tsx`, join(target, 'index.tsx')]
-    const found = candidates.find((candidate) => existsSync(candidate))
-    if (!found) continue
-    const view = relative(source, found)
-    if (!view.startsWith('ds/')) views(view, seen)
-  }
-  return seen
-}
-
-// A settings view may live anywhere: the scan follows what the settings files import.
-const files = [...own.reduce((seen, file) => views(file, seen), new Set<string>())]
+const files = settingsViews()
 
 test('settings pages hold no other link schemes and no test or debug controls', () => {
   expect(files).toContain('settings/AudioSettings.tsx')
   expect(files).toContain('routes/_app/settings/controls/index.tsx')
   for (const view of ['prompts/Settings.tsx', 'prompts/Library.tsx', 'prompts/Editor.tsx', 'calendar/CalendarSources.tsx']) expect(files).toContain(view)
   expect(files.flatMap((file) => problems(readFileSync(join(source, file), 'utf8'), file))).toEqual([])
+})
+
+test('the scan follows re-exports through index.ts barrels', () => {
+  const root = mkdtempSync(join(tmpdir(), 'settings-views-'))
+  try {
+    for (const [file, code] of Object.entries({
+      'settings/Page.tsx': "import { View, Other } from '../parts'",
+      'parts/index.ts': "export * from './nested'\nimport Other from './Other'\nexport { Other }",
+      'parts/nested/index.ts': "export { View } from '../View'",
+      'parts/View.tsx': 'export const View = () => null',
+      'parts/Other.tsx': 'export default () => null',
+    })) {
+      mkdirSync(dirname(join(root, file)), { recursive: true })
+      writeFileSync(join(root, file), code)
+    }
+    expect(reachableViews(root, ['settings/Page.tsx']).sort()).toEqual(['parts/Other.tsx', 'parts/View.tsx', 'settings/Page.tsx'])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('the settings source rules reject app links and test controls', () => {
