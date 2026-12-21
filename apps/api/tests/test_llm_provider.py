@@ -3356,6 +3356,18 @@ async def test_a_call_addressed_by_its_own_id_after_a_late_index_keeps_its_argum
     assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
 
 
+async def test_a_call_addressed_by_its_own_id_with_first_index_and_arguments_together_keeps_them(store, server, monkeypatch):  # noqa: F811
+    """One fragment carries the call's id, its first explicit index and its arguments: the id is the
+    call's own, so the arguments are attributed and the next call may open."""
+    forbid_mistral(monkeypatch)
+    events, ran = await dispatched(monkeypatch, server, stream_answer(
+        [{'id': 'a', 'function': {'name': 'list_accounts'}}],
+        [{'id': 'a', 'index': 0, 'function': {'arguments': '{}'}}],
+        [{'id': 'b', 'index': 1, 'function': {'name': 'search_messages', 'arguments': '{"query": "invoice"}'}}]))
+    assert events[-1].event == 'done'
+    assert ran == [('list_accounts', {}), ('search_messages', {'query': 'invoice'})]
+
+
 async def test_arguments_through_a_late_index_alone_still_count_as_inferred(store, server, monkeypatch):  # noqa: F811
     """The late index itself stays inferred: arguments matched only through it never let a new call open."""
     forbid_mistral(monkeypatch)
@@ -3374,8 +3386,8 @@ async def test_arguments_through_a_late_index_alone_still_count_as_inferred(stor
     # #269: a new id reuses the closed call's index, then a query arrives at that index.
     [[{'index': 0, 'id': 'call_c', 'function': {'name': 'search_messages'}}],
      [{'index': 0, 'function': {'arguments': '{"query": "invoice"}'}}]],
-    # The closed call's own id brings arguments.
-    [[{'id': 'call_a', 'function': {'arguments': '{"query": "invoice"}'}}]],
+    # The closed call's own id alone continues it (no arguments, so only the id guard refuses it).
+    [[{'id': 'call_a'}]],
 ])
 async def test_a_closed_empty_call_takes_nothing_more(store, server, monkeypatch, later):  # noqa: F811
     forbid_mistral(monkeypatch)

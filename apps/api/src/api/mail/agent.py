@@ -782,8 +782,11 @@ def merge_tool_call_fragments(calls: list[dict], calls_by_index: dict, fragments
         # A fragment joined to an existing call by inference (a late id or index, no id or index at
         # all, or an id or index that itself joined by inference) proves nothing about whose
         # arguments it brings.
+        # A fragment carrying the call's own id (sent with the call, not inferred) is attributed even
+        # when it also brings the call's first explicit index and arguments.
+        owned_by_id = by_id is item and not _inferred(calls_by_index, item, 'id')
         guessed = item is not None and (
-            (explicit and index_of(item) is None) or (call_id and not item['id'])
+            (explicit and index_of(item) is None and not owned_by_id) or (call_id and not item['id'])
             or (by_id is None and by_index is None)
             # matched only through an id or index that joined it by inference earlier
             or not ((by_id is item and not _inferred(calls_by_index, item, 'id'))
