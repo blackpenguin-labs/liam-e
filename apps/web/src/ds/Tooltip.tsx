@@ -63,9 +63,11 @@ const PLACEMENT: Record<Pos, [Side, Align]> = { top: ['top', 'center'], 'top-end
 // The bubble hangs in <body> with fixed coordinates from floating.ts; `pos` is only the preferred side.
 // `clearOf`: a box around the trigger the bubble keeps clear of above or below (floating.ts).
 // `describes={false}`: the trigger already carries the same text as a lasting description, so the bubble is not announced again.
-export function Tooltip({ content, children, pos = 'top', clearOf, describes = true }: { content: string; children: ReactElement<TriggerProps>; pos?: Pos; clearOf?: RefObject<HTMLElement | null>; describes?: boolean }) {
+// Without `content` only the anchor renders: a control with an optional tip keeps one layout.
+export function Tooltip({ content = '', children, pos = 'top', clearOf, describes = true }: { content?: string; children: ReactElement<TriggerProps>; pos?: Pos; clearOf?: RefObject<HTMLElement | null>; describes?: boolean }) {
   ensureModalityListeners()
-  const [visible, setVisible] = useState(false)
+  const [requested, setVisible] = useState(false)
+  const visible = requested && content !== ''
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const anchor = useRef<HTMLSpanElement>(null)
   const bubble = useRef<HTMLSpanElement>(null)

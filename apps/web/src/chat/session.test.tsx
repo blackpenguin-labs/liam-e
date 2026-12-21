@@ -80,7 +80,7 @@ function restartHarness(id?: string, seed = true) {
   function Chat() {
     const session = useChatSession()
     const restart = useRestartConversation(id)
-    return <><button onClick={() => void session.send({ text: 'Test', conversation_id: id })}>send-calendar</button><span>{session.state.errorCode}</span><button onClick={restart}>restart</button><button onClick={() => session.setComposerText(id ?? 'new', 'Noch offen')}>type</button>{id && <MobileHeader title="Chat" conversationId={id} onMenu={() => {}} />}</>
+    return <><button onClick={() => void session.send({ text: 'Test', conversation_id: id })}>send-calendar</button><span>{session.state.errorCode}</span><button onClick={restart}>restart</button><button onClick={() => session.setComposerText(id ?? 'new', 'Noch offen')}>type</button>{id && <MobileHeader title="Chat" chat conversationId={id}onMenu={() => {}} />}</>
   }
   function Away() { return <div data-testid="away" /> }
   const root = createRootRoute({ component: () => <QueryClientProvider client={client}><ChatSessionProvider><Outlet /></ChatSessionProvider></QueryClientProvider> })

@@ -41,7 +41,7 @@ export function CalendarReference({ occurrenceId, sourceId }: { occurrenceId: st
   return <article className="le-calendar-status">
     <Link className="le-link" to="/calendar/$occurrenceId" params={{ occurrenceId: row.id }}>{row.title}</Link>
     <span>{calendarDate(occurrenceDay(row), undefined, locale)} · {row.start_date ? texts.calendar.allDay : calendarTime(row.start_at!, undefined, locale)}</span>
-    <SourceStatus source={source} />
+    <SourceStatus source={source} time={false} />
   </article>
 }
 

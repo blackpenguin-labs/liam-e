@@ -155,7 +155,7 @@ The first two columns contain German UI terms and alternatives.
 - **Confirmations:** question with count and object („5 Newsletter abbestellen?“), one sentence
   of justification, explicitly state irreversible consequences.
 - **Greeting:** brief and without time of day („Hallo, was kann ich für dich tun?“), followed by
-  one status line („47 ungelesene Mails in 4 Konten · Stand 08:57“).
+  one status line („47 ungelesene Mails in 4 Konten“).
 - **Placeholders:** an invitation or example („Frag etwas zu deinen Mails …“), not instructions.
 - **Assistant answers:** start with the result, without introduction or closing formula. Rules from
   §2.2 to §2.5 apply here too; the system prompt in `apps/api/src/api/mail/agent_prompt.py` contains them.
@@ -336,7 +336,7 @@ Quoted German labels and the German icon names in this section are UI text.
   Frist · `paperclip` Anhang · `check`, `circle-alert`, `info` in notices · `menu` Menü
   öffnen · `x` Schließen · `arrow-left` Zurück · `plus` Neue Unterhaltung · `search` Suchen
   · `chevron-down` Auswahl · `list-checks` Auswählen · `link` Connector · `key-round` Anmeldung beim Anbieter ·
-  `sun-moon` Darstellung · `settings` Einstellungen · `chevron-right` öffnet einen Bereich; `check` also marks the
+  `keyboard` Tastenkürzel · `sun-moon` Darstellung · `settings` Einstellungen · `chevron-right` öffnet einen Bereich; `check` also marks the
   selected row in a menu.
 - **Settings areas** (§9.7): `languages` Sprache · `arrow-left-right` Wischgesten · `at-sign` Konten ·
   `folder` Ordner und Labels · `list-filter` Mailregeln · `calendar` Kalender · `list-todo` Google Aufgaben ·
@@ -467,9 +467,14 @@ Quoted German labels in this section are UI text.
   „Unterhaltungen“ opens a drawer over the content. The unread mail count sits as a badge on the
   inbox's upper-right corner (from 1,000 „999+“); the accessible name states it
   („Posteingang, 47 ungelesen“).
+- „Stand“ (time of the last fetch) appears at most once per screen: in the sidebar footer on
+  `desktop` and `wide`; where there is no such footer, the inbox shows it in its own header or
+  status row. Chat start, accounts and calendar name a source only when something is wrong with it
+  (failed, old, incomplete).
 - `mobile`: the main surface fills the screen without frame, rounding or shadow. Header with menu
-  button left, title and „Neue Unterhaltung“ right; in an open mail (`/mail/<id>`) it replaces
-  the mail bar with „Zurück“. In a settings area „Zurück“ (`arrow-left`) takes the menu button's
+  button left and title; „Neue Unterhaltung“ sits right only on the chat start page and in a
+  conversation, other pages leave that place empty so the title stays centred. In an open mail
+  (`/mail/<id>`) the header replaces the mail bar with „Zurück“. In a settings area „Zurück“ (`arrow-left`) takes the menu button's
   place and the title names the area; it leads to the settings list, from an editor to its area
   (§9.7). The menu opens a drawer with navigation and conversations, with
   dimmed background. No bottom navigation bar: the composer belongs at the bottom edge.
@@ -479,8 +484,8 @@ Quoted German labels in this section are UI text.
 
 ### 7.4 Inbox by breakpoint
 
-- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“ with the status below it
-  and, on the same line, select (`list-checks`), search (`search`) and fetch (`refresh-cw`); on
+- List layout: on `desktop` and `tablet` a top bar contains „Posteingang“ (on `tablet` with „Stand“
+  below it) and, on the same line, select (`list-checks`), search (`search`) and fetch (`refresh-cw`); on
   `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
   long folder name ends with „…“.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
@@ -541,12 +546,13 @@ Quoted German labels in this section are UI text.
   with a writable calendar), the view switch „Monat | Woche | Tag | Liste“ as a segmented control
   with `aria-pressed`, and „Abrufen“. The toolbar wraps; the title never runs under the buttons.
   Below it the calendars as toggles with a coloured dot and the name. Colours repeat from the fifth
-  calendar, so the name identifies it. Calendar notices collapse into one closed line „Kalenderstand
-  anzeigen“. In „Liste“ the toolbar keeps only „Neuer Termin“ and the view switch: the list has its
+  calendar, so the name identifies it. Only an active calendar with something wrong (failed, old,
+  incomplete or not covering the period) is named, in one short notice with „Kalender verwalten“;
+  a paused calendar is not. In „Liste“ the toolbar keeps only „Neuer Termin“ and the view switch: the list has its
   own range with „Heute“, „Von“, „Bis“ and „Abrufen“, and scrolls inside the page. „Bis“ names the
-  last day shown. The appointments come first; „Kalenderstand anzeigen“ follows them, closed, and a
-  refresh result names its calendar. With an invalid range the line stays and counts only each
-  calendar's own state (paused, error, incomplete, old), never coverage of the invalid dates.
+  last day shown. The appointments come first; that notice follows them, and a refresh result names
+  its calendar. With an invalid range the notice counts only each calendar's own state (error,
+  incomplete, old), never coverage of the invalid dates.
 - On `mobile` the header names the page, so the calendar shows no title of its own. The toolbar has
   two rows: the short period („Mi., 18. Nov.“; the month keeps its year) with previous, next and
   „Heute“; then the view switch, „Neuer Termin“ as `calendar-plus` (only with a writable calendar)
@@ -614,19 +620,19 @@ Quoted German labels in this section are UI text.
 ### 7.8 Accounts
 
 - „Konten“ holds mail accounts only; calendars live in Settings › Kalender, and „Kalender
-  verwalten“ in the calendar leads there. The bar carries „Alle abrufen“ (ghost) and the one primary
-  button „Konto verbinden“, which moves the focus to the provider choice: beside the list from
-  1024 px, below it otherwise.
-- A row shows the avatar in the account colour, name and address, the provider tag, a state line
-  („Stand 08:57“, the mail count, the connection) and „Weitere Aktionen“ with „Abrufen“ (disabled
+  verwalten“ in the calendar leads there. The bar carries only „Alle abrufen“ (ghost). The one way
+  to connect is the „Konto verbinden“ panel: beside the list from 1024 px, below it otherwise.
+- A row shows the avatar in the account colour, name and address, then the provider tag (its text
+  aligned with the address), a state only when there is one to report (error, new sign-in needed,
+  fetching, never fetched, not fetched for over a day) and the mail count, in this order at every
+  width. It names no connection type. „Weitere Aktionen“ holds „Abrufen“ (disabled
   with „Wird gerade abgerufen“ while it runs), „Umbenennen“, „Erneut anmelden“ and „Entfernen“
   (with its dialog). An account that needs a new sign-in shows „Erneut anmelden“ as a secondary
   button beside the menu and leaves it out of the menu; its „Abrufen“ stays disabled with „Erst nach
   einer neuen Anmeldung möglich“. Below 640 px „Weitere Aktionen“ stays top
   right; only a row with that button moves its actions below the content.
-- Provider limits wait in a closed disclosure inside the affected row („Was über den
-  Gmail-Connector geht“); a paused permission stays an open notice with „Mail-Aktionen erneut
-  erlauben“, because it asks for action.
+- Provider limits are stated before connecting, not on the account row; a paused permission is an
+  open notice with „Mail-Aktionen erneut erlauben“, because it asks for action.
 
 ## 8. Accessibility
 
@@ -642,7 +648,8 @@ The quoted key label is UI text.
   while a dialog is open (even if focus is not currently inside it): j and k next and previous
   mail, Enter open, e archive, u read/unread, Entf or # trash, x select, Esc end selection,
   v choose a folder, l add a label and ? show the overview. The overview is also available from a
-  visible touch-sized button and names the context of every action. The shared binding definition
+  visible button (`keyboard` icon, same breakpoints, not with a coarse pointer) and names the
+  context of every action. The shared binding definition
   supplies handlers, overview, filing-menu header hints and tooltips; destination names have no key
   suffix. An already assigned label is not removed
   through the add-label shortcut. Composition and conflicting modifiers also block shortcuts.
@@ -763,12 +770,11 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 ### 9.5 States
 
 - **Empty:** greeting, status and quick actions (home page). Danger notices stay visible with their
-  action: unreachable accounts, disconnected calendars and load errors. Info-level source states
-  (mail still being fetched, incomplete calendars, paused or unreadable calendars, a failed refresh,
-  excluded tasks) collapse into one closed line „Stand der Quellen anzeigen (3)“ that opens to the
-  list. „Einige Kalender sind derzeit nicht lesbar.“ appears only when no named line explains it.
-  Opening the line scrolls the whole list into view above the composer (instantly with reduced
-  motion), with a `space-2` margin. With a coarse pointer the line is 44 px tall. „Heute fällig“ keeps the caveats in its tooltip.
+  action: unreachable accounts, disconnected calendars and load errors. Other faults get a short
+  info notice with an action: mail not fetched for over a day, and unreadable, failed, old or
+  incomplete calendars (one notice for all calendars). „Einige Kalender sind derzeit nicht lesbar.“
+  appears only when no named line explains it. Paused calendars, mail still being fetched and
+  excluded tasks are not faults and get no notice; „Heute fällig“ keeps the caveats in its tooltip.
 - **Revoked context:** one notice per conversation at its first revoked answer, with
   „Neue Unterhaltung“; different causes share the general text. When a restart notice replaces the
   composer (changed grant or calendars), the revoked notice only names its cause.
