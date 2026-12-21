@@ -8,8 +8,10 @@ from db.engine import get_session_maker
 from db.models.mail_action import MailAction
 
 
-async def record(*, message_id: str, account_id: str, kind: str, previous_json: str) -> MailAction:
-    row = MailAction(message_id=message_id, account_id=account_id, kind=kind, previous_json=previous_json)
+async def record(*, message_id: str, account_id: str, kind: str, previous_json: str,
+                 inbox_source_uid: str | None = None, imap_source_uidvalidity: str | None = None) -> MailAction:
+    row = MailAction(message_id=message_id, account_id=account_id, kind=kind, previous_json=previous_json,
+                     inbox_source_uid=inbox_source_uid, imap_source_uidvalidity=imap_source_uidvalidity)
     async with get_session_maker()() as session:
         session.add(row)
         await session.commit()

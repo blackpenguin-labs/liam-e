@@ -2,7 +2,7 @@
 
 import json
 import logging
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -155,9 +155,23 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
             or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    previous = {"folder": message.folder, "moved_to": folder.key,
+                "moved_uid": updates.get("provider_uid", message.provider_uid)}
+    if "imap_uidvalidity" in updates:
+        previous["imap_uidvalidity"] = updates["imap_uidvalidity"]
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
-                        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}))
-    await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
+                        previous_json=json.dumps(previous))
+    try:
+        await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
+    except Exception:
+        # The provider move stands; keep its evidence so the next sync can reconcile the index.
+        with suppress(Exception):
+            await action_access.record(
+                message_id=message.id, account_id=message.account_id, kind="move", previous_json=action.previous_json,
+                inbox_source_uid=message.provider_uid if message.folder == "INBOX" else None,
+                imap_source_uidvalidity=updates.get("imap_source_uidvalidity"),
+            )
+        raise
     return action
 
 
@@ -329,6 +343,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
+        previous.pop("moved_uid", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
             status = previous.get("flag_status")

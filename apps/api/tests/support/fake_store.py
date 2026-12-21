@@ -93,6 +93,8 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "get_message", self.get_message)
         monkeypatch.setattr(mail_message, "known_uids", self.known_uids)
         monkeypatch.setattr(mail_message, "legacy_imap_uidvalidity", self.legacy_imap_uidvalidity)
+        monkeypatch.setattr(mail_message, "pending_move_origins", self.pending_move_origins)
+        monkeypatch.setattr(mail_message, "apply_pending_move", self.apply_pending_move)
         async def imap_generation_reset(session, account_id, generation):
             state = self.states.get(account_id)
             return bool(state and state.cursor) and state.cursor.partition(':')[0] != generation
@@ -164,6 +166,34 @@ class FakeStore:
             return None
         validity, _, position = state.cursor.partition(":")
         return validity if validity.isdigit() and position.partition(":")[0].isdigit() else None
+
+    async def pending_move_origins(self, session, account_id, uids, *, imap_validity=None):
+        found = {}
+        for action in list(self.actions.values()):
+            if action.account_id != account_id or action.kind != "move" or not action.inbox_source_uid:
+                continue
+            if action.inbox_source_uid not in set(uids):
+                continue
+            row = self.messages.get(action.message_id)
+            if row is None or row.account_id != account_id or row.folder != "INBOX" or row.provider_uid != action.inbox_source_uid:
+                continue
+            if imap_validity is not None and action.imap_source_uidvalidity not in (None, imap_validity):
+                continue
+            found[action.inbox_source_uid] = (row.id, json.loads(action.previous_json))
+        return found
+
+    async def apply_pending_move(self, session, local_id, previous):
+        row = self.messages.get(local_id)
+        folder, uid = previous.get("moved_to"), previous.get("moved_uid")
+        if row is None or not folder or not uid or row.folder != "INBOX":
+            return False
+        if any(other.id != row.id and (other.account_id, other.folder, other.provider_uid) == (row.account_id, folder, uid)
+               for other in self.messages.values()):
+            return False
+        row.folder, row.provider_uid = folder, uid
+        if "imap_uidvalidity" in previous:
+            row.imap_uidvalidity = previous["imap_uidvalidity"]
+        return True
 
     @asynccontextmanager
     async def sync_transaction(self, account_id, previous, *, verified, connector=True):

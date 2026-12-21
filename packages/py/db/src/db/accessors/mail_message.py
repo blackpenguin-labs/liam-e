@@ -638,6 +638,44 @@ async def imap_inbox_moves_in_generation(session: AsyncSession, account_id: str,
     return dict(rows.all())
 
 
+async def pending_move_origins(session: AsyncSession, account_id: str, uids: Collection[str], *, imap_validity: str | None = None) -> dict[str, tuple[str, dict]]:
+    """Move actions whose provider write landed but whose index commit did not: the row still sits at the source."""
+    if not uids:
+        return {}
+    stmt = select(MailAction.inbox_source_uid, MailMessage.id, MailAction.previous_json).join_from(
+        MailAction, MailMessage, MailAction.message_id == MailMessage.id).where(
+        MailAction.account_id == account_id, MailAction.kind == "move",
+        MailAction.inbox_source_uid.is_not(None), MailAction.inbox_source_uid.in_(list(uids)),
+        MailMessage.folder == "INBOX", MailMessage.provider_uid == MailAction.inbox_source_uid)
+    if imap_validity is not None:
+        stmt = stmt.where(or_(MailAction.imap_source_uidvalidity.is_(None), MailAction.imap_source_uidvalidity == imap_validity))
+    found = {}
+    for uid, message_id, previous_json in await session.execute(stmt):
+        if uid:
+            found[uid] = (message_id, json.loads(previous_json))
+    return found
+
+
+async def apply_pending_move(session: AsyncSession, local_id: str, previous: dict) -> bool:
+    """Publish a provider move whose index commit failed, unless another row already holds the destination."""
+    folder, uid = previous.get("moved_to"), previous.get("moved_uid")
+    if not folder or not uid:
+        return False
+    row = await session.get(MailMessage, local_id, with_for_update=True)
+    if row is None or row.folder != "INBOX":
+        return False
+    conflict = await session.scalar(select(MailMessage.id).where(
+        MailMessage.account_id == row.account_id, MailMessage.folder == folder,
+        MailMessage.provider_uid == uid, MailMessage.id != local_id))
+    if conflict:
+        return False
+    row.folder, row.provider_uid = folder, uid
+    if "imap_uidvalidity" in previous:
+        row.imap_uidvalidity = previous["imap_uidvalidity"]
+    await session.flush()
+    return True
+
+
 async def reconcile_native_trash(session: AsyncSession, account_id: str, uid: str, original: str,
                                  *, in_inbox: bool, graph: bool, imap_validity: str | None) -> bool:
     keep = await session.get(MailMessage, original)

@@ -64,7 +64,12 @@ Moves and Undo publish the new message ID under the same sync fence as trash. Un
 read status alone. IMAP checks UIDVALIDITY and Message-ID, prefers UID MOVE, then UID COPY
 with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty deleted set
 before copying and only the selected UID flagged afterwards. Another client can still flag
-mail between the last check and EXPUNGE.
+mail between the last check and EXPUNGE. A COPY move that fails after the copy rolls back
+best effort (clears `\Deleted` on the source and removes the identified copy), and a retry
+reuses a copy an earlier attempt left in the target instead of copying again; when the
+source is already gone, the retry indexes the target copy. A provider move whose index
+commit fails keeps its action record, and the next sync reconciles the row to the
+confirmed destination.
 
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored

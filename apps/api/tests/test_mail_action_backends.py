@@ -27,7 +27,9 @@ def imap(monkeypatch):
     connection.login.return_value = ("OK", [])
     connection.select.return_value = ("OK", [])
     connection.list.return_value = ("OK", [b'(\\HasNoChildren \\Archive) "/" "Archiv"', b'(\\Trash) "/" "Bin"'])
-    connection.uid.side_effect = lambda command, *args: ("OK", [b"91"] if command.upper() == "SEARCH" else [])
+    connection.uid.side_effect = lambda command, *args: (
+        "OK", [b""] if command.upper() == "SEARCH" and "ALL" in args
+        else ([b"91"] if command.upper() == "SEARCH" else []))
     connection.response.side_effect = lambda name: (name, [b"1 12 91"] if name == "COPYUID" else [b"7"])
     monkeypatch.setattr(transport, "open_imap", Mock(return_value=connection))
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
@@ -123,6 +125,7 @@ async def test_imap_backend_falls_back_to_copy_and_delete_without_move(imap):
     imap.capabilities = (b"IMAP4rev1", b"UIDPLUS")
     await backends.backend_for(account()).apply(message(), "archive")
     assert [call.args for call in imap.uid.call_args_list] == [
+        ("SEARCH", None, "ALL", "HEADER", "Message-ID", '"<invented@example.test>"'),
         ("COPY", "12", '"Archiv"'), ("STORE", "12", "+FLAGS", "(\\Deleted)"), ("EXPUNGE", "12")]
 
 
