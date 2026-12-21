@@ -89,7 +89,8 @@ class Client:
     def __init__(self, user: str, password: str):
         self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
 
-    async def request(self, step, method, url, body=b"", *, discovery=False, optional=False, **headers):
+    async def request(self, step, method, url, body=b"", *, discovery=False, optional=False,
+                      status_only=False, **headers):
         require(destination(ENTRY, str(url)) == url, "unsafe_destination")
         headers.update({"Authorization": self.auth, "Accept-Encoding": "identity"})
         if body:
@@ -98,7 +99,8 @@ class Client:
             for hop in range(ics_fetch.MAX_REDIRECTS + 1):
                 started = time.monotonic()
                 host = "entry" if url.host == ENTRY.host else "partition"
-                emit(step, host=host, method=method)
+                if not status_only:
+                    emit(step, host=host, method=method)
                 addresses = await resolve_public(url.host)
                 require(addresses and all(ics_fetch._public(ip) for ip in addresses), "blocked_address")
                 async with PinnedStreamingTransport(url.host, addresses) as wire:
@@ -106,6 +108,8 @@ class Client:
                     response = await wire.handle_async_request(request)
                     try:
                         status, fields = response.status_code, response.headers
+                        if status_only:
+                            return Reply(url, status, fields, b"")
                         challenge = fields.get("www-authenticate", "")
                         retry = fields.get("retry-after", "")
                         metrics = dict(
@@ -331,10 +335,11 @@ async def check_window(client, calendar, member, uid, start):
     emit("recurrence", local_matches=local, server_matches=server)
 
 
-def strong_etag(reply):
+def strong_etag(reply, *, required=True):
     tag = reply.headers.get("etag", "")
-    require(re.fullmatch(r'"[!#-~]{1,1024}"', tag), "missing_strong_etag")
-    return tag
+    if re.fullmatch(r'"[!#-~]{1,1024}"', tag):
+        return tag
+    require(not required, "missing_strong_etag")
 
 
 async def write_trial(client, calendar, name, start):
@@ -347,13 +352,17 @@ async def write_trial(client, calendar, name, start):
     uid = uuid.uuid4().hex
     member = child(calendar, calendar.path.rstrip("/") + "/" + uid + ".ics")
     original, updated = series(uid, start, 0), series(uid, start, 1)
+    cleanup_tag = None
 
     async def put(step, payload, condition, revision):
+        nonlocal cleanup_tag
         reply = await client.request(step, "PUT", member, payload, **condition)
         require(reply.status in (200, 201, 204), "write_failed")
+        cleanup_tag = strong_etag(reply, required=False) or cleanup_tag
         read = await client.request(step + "_read", "GET", member)
         require(read.status == 200 and b"UID:" + uid.encode() in read.body.splitlines(), "unexpected_member")
         tag = strong_etag(read)
+        cleanup_tag = tag
         sent = reply.headers.get("etag")
         emit(step, rewritten=read.body != payload, etag_matches=sent == tag if sent else None)
         require(f"SUMMARY:Probe {revision}".encode() in read.body.splitlines(), "write_not_visible")
@@ -366,22 +375,36 @@ async def write_trial(client, calendar, name, start):
         require(read.status == 200 and strong_etag(read) == strong_etag(current)
                 and read.body == current.body, "member_changed")
 
-    create = {"If-None-Match": "*"}
-    first = await put("create", original, create, 0)
-    after_create = await markers(client, calendar, "after_create", before, member)
-    await reject("duplicate", "PUT", updated, create, first)
-    await check_window(client, calendar, member, uid, start)
-    stale = {"If-Match": strong_etag(first)}
-    latest = await put("update", updated, stale, 1)
-    require(strong_etag(first) != strong_etag(latest), "unchanged_etag")
-    after_update = await markers(client, calendar, "after_update", after_create, member)
-    await reject("stale_update", "PUT", original, stale, latest)
-    await reject("stale_delete", "DELETE", b"", stale, latest)
-    deleted = await client.request("delete", "DELETE", member, **{"If-Match": strong_etag(latest)})
-    require(deleted.status in (200, 204), "delete_failed")
-    missing = await client.request("verify_delete", "GET", member)
-    require(missing.status in (404, 410), "delete_not_visible")
-    await markers(client, calendar, "after_delete", after_update, member, deleted=True)
+    try:
+        create = {"If-None-Match": "*"}
+        first = await put("create", original, create, 0)
+        after_create = await markers(client, calendar, "after_create", before, member)
+        await reject("duplicate", "PUT", updated, create, first)
+        await check_window(client, calendar, member, uid, start)
+        stale = {"If-Match": strong_etag(first)}
+        latest = await put("update", updated, stale, 1)
+        require(strong_etag(first) != strong_etag(latest), "unchanged_etag")
+        after_update = await markers(client, calendar, "after_update", after_create, member)
+        await reject("stale_update", "PUT", original, stale, latest)
+        await reject("stale_delete", "DELETE", b"", stale, latest)
+        deleted = await client.request("delete", "DELETE", member, **{"If-Match": strong_etag(latest)})
+        require(deleted.status in (200, 204), "delete_failed")
+        cleanup_tag = None
+        missing = await client.request("verify_delete", "GET", member)
+        require(missing.status in (404, 410), "delete_not_visible")
+        await markers(client, calendar, "after_delete", after_update, member, deleted=True)
+    finally:
+        # The target is the generated child used for the successful conditional PUT.
+        # Report hrefs and redirect locations never become cleanup targets.
+        if cleanup_tag is not None:
+            status = None
+            try:
+                cleanup = await client.request("cleanup", "DELETE", member, status_only=True,
+                                               **{"If-Match": cleanup_tag})
+                status = cleanup.status
+            except Exception:
+                pass
+            emit("cleanup", status=status)
 
 
 async def run(mode):
