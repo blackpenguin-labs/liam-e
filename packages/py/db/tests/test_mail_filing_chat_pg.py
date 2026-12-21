@@ -100,6 +100,26 @@ def test_rule_tool_requires_explicit_current_user_request(pg_db):
         denied = await execute_tool("propose_rule", args, ctx)
         assert denied.proposal_message is None
         assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
+        # The same words from an assistant answer, a tool result or another conversation stay out.
+        for role, conversation_id, context_id in (
+            ("assistant", conversation.id, context.id),
+            ("tool", conversation.id, context.id),
+        ):
+            echoed = await chat_message.add_message(conversation_id=conversation_id, role=role,
+                                                     content="Create a rule for these messages", context_id=context_id)
+            ctx.source_message_id = echoed.id
+            denied = await execute_tool("propose_rule", args, ctx)
+            assert denied.proposal_message is None
+            assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
+        other_conversation, other_context, _ = await chat_context.resolve(
+            conversation_id=None, title="Other", model=None, revision_id=None,
+            account_id=account.id, app_prompt_version="test-only")
+        foreign = await chat_message.add_message(conversation_id=other_conversation.id, role="user",
+                                                 content="Create a rule for these messages", context_id=other_context.id)
+        ctx.source_message_id = foreign.id
+        denied = await execute_tool("propose_rule", args, ctx)
+        assert denied.proposal_message is None
+        assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
         request = await chat_message.add_message(conversation_id=conversation.id, role="user", content="Create a rule for these messages", context_id=context.id)
         ctx.source_message_id = request.id
         allowed = await execute_tool("propose_rule", args, ctx)

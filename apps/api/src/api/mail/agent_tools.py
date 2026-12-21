@@ -108,6 +108,60 @@ _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\b
 
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
+# A rule proposal needs the owner's own direct request in the current stored user message
+# (docs/agents/mail-filing-and-rules.md). Every frame below is anchored at the start of the
+# message and builds the rule object from a whitelist of indefinite determiners and
+# adjectives, so negation ("Erstelle keine Regel", "Don't create a rule") fits no slot and a
+# message that only quotes or asks about rules matches no frame. The caller checks role,
+# conversation and context of the stored message separately, which keeps mail text, tool
+# results and earlier assistant answers out of the gate. A plural rule word needs a
+# quantifier ("two rules", "zwei Regeln"); a singular one may stand alone, as before.
+_RULE_DETERMINER_EN = (r'(?:a|an|another|additional|extra|new|two|three|four|five|some|any|'
+                       r'multiple|several|various|own|personal|simple|first|further|specific|custom|certain)')
+_RULE_DETERMINER_DE = (r'(?:ein|eine|einen|einem|einer|eines|zwei|drei|vier|fünf|mehrere|mehreren|'
+                       r'einige|einigen|neu\w*|weiter\w*|zusätzlich\w*|eigen\w*|persönlich\w*|'
+                       r'einfach\w*|folgend\w*|nächst\w*|erste[nmrs]?|beid\w*|verschieden\w*)')
+_RULE_OBJECT_EN = r'(?:(?:' + _RULE_DETERMINER_EN + r'\s+){1,3}rules?\b|rule\b)'
+_RULE_OBJECT_DE = r'(?:(?:' + _RULE_DETERMINER_DE + r'\s+){1,3}regeln?\b|regel\b)'
+_RULE_FILLER_DE = r'(?:(?:bitte|mir|mich|mal|doch)\s+){0,3}'
+_RULE_FILLER_QUESTION_DE = r'(?:(?:du|dir|ihr|euch|mir|mich|bitte|mal|doch)\s+){0,4}'
+_RULE_PP_DE = r'\s*(?:(?:für|fuer|for|on|bei|mit|aus|vom|von|über|ueber)\s+(?:[\w.@-]+\s+){1,2})?'
+_RULE_VERB_EN = r'(?:create|make|add|set\s+up)\s+(?:me\s+)?'
+_RULE_WISH_TAIL_EN = r'(?=\s*(?:$|[,.;:!?)…]|(?:please|that|which|who|for|with|and|on|from|per)\b))'
+_RULE_WISH_TAIL_DE = r'(?=\s*(?:$|[,.;:!?)…]|(?:bitte|die|der|den|dem|das|für|fuer|for|mit|und|auf|pro|per|aus)\b))'
+_RULE_REQUEST_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    # "Create a rule …", "Please set up a new rule", "Create two rules",
+    # "Can you create a rule …", "Create a rule for Yahoo".
+    r'^\s*(?:(?:please\s+)?' + _RULE_VERB_EN
+    + r'|(?:can|could|would|will)\s+(?:you\s+)?(?:please\s+)?' + _RULE_VERB_EN
+    + r')' + _RULE_OBJECT_EN,
+    # "I want a rule …", "I'd like to create a rule …": a wish needs an indefinite
+    # determiner and a request-like continuation, so "I want rules explained" stays out.
+    r'^\s*i(?:\s+(?:want|need|would\s+like)|[\'’]d\s+like)\s+(?:(?:to\s+)?' + _RULE_VERB_EN + r')?'
+    + r'(?:' + _RULE_DETERMINER_EN + r'\s+){1,3}rules?\b' + _RULE_WISH_TAIL_EN,
+    # "Erstelle eine Regel …", "Erstelle eine neue Regel", "Erstelle zwei Regeln",
+    # "Erstelle für Yahoo eine Regel", "Lege bitte eine Regel an", "Leg eine Regel an".
+    r'^\s*(?:bitte\s+)?(?:erstelle|erstell|erstellt|erstellen|lege|leg|legen|legt|legst|mach|mache|machen|'
+    r'erzeuge|erzeug|erzeugt|erzeugen|richte|richtet|richten|einrichte|einrichtet|einrichten|'
+    r'anlege|anlegen|anlegt)\s+' + _RULE_FILLER_DE + _RULE_PP_DE
+    + _RULE_OBJECT_DE + r'(?:\s+(?:an|ein|auf)\b)?',
+    # "Kannst du eine Regel anlegen, die …": the question frame needs the creation verb
+    # after the object, so "Kannst du eine Regel erklären?" stays out.
+    r'^\s*(?:kannst|kann|könntest|könnte|könnten|könnt|würdest|würde|würden|wäre|wären)\s+'
+    + _RULE_FILLER_QUESTION_DE + _RULE_OBJECT_DE + _RULE_PP_DE
+    + r'\s*(?:(?:bitte|mal|doch)\s+){0,2}(?:anleg|erstell|einricht|hinzufüg)\w*\b',
+    # "Ich möchte eine Regel …", "Ich möchte eine Regel anlegen".
+    r'^\s*ich\s+(?:möchte|möchtest|möcht|will|willst|hätte\s+gerne?|brauche|brauchen|bräuchte|wünsch\w*)\s+'
+    + _RULE_FILLER_DE
+    + r'(?:' + _RULE_DETERMINER_DE + r'\s+){1,3}regeln?\b'
+    + r'(?:\s+(?:anleg|erstell|einricht|hinzufüg)\w*\b)?' + _RULE_WISH_TAIL_DE,
+))
+
+
+def _is_direct_rule_request(text: str) -> bool:
+    """Whether the stored user message directly asks the agent to create a mail rule."""
+    return any(pattern.match(text) for pattern in _RULE_REQUEST_PATTERNS)
+
 
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
@@ -515,8 +569,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from db.accessors import chat_message, mail_filing
         from api.mail.rule_schemas import RuleIn
         source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-        direct = r'(?is)^\s*(?:(?:please\s+)?(?:create|make|add|set up)\s+(?:me\s+)?(?:a\s+)?rule\b|(?:bitte\s+)?(?:erstelle?|lege|richte|mach|erzeuge)\s+(?:mir\s+)?(?:eine?\s+)?regel\b)'
-        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not re.match(direct, source.content):
+        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _is_direct_rule_request(source.content):
             return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})

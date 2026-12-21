@@ -1,0 +1,113 @@
+"""Table-driven phrases for the propose_rule direct-request gate.
+
+Rule proposals require a direct request in the current stored user message
+(docs/agents/mail-filing-and-rules.md). These tables pin which phrasings count as one, in
+German and English, and which stay out: questions and quotes about rules, negated requests,
+and text that does not start with the request. The gate itself additionally checks role,
+conversation and context of the stored message, which the live-Postgres suite
+(packages/py/db/tests/test_mail_filing_chat_pg.py) covers.
+"""
+
+import pytest
+
+from api.mail.agent_tools import _is_direct_rule_request
+
+ACCEPTED = [
+    # Phrasings the gate used to refuse.
+    "Erstelle eine neue Regel",
+    "Lege bitte eine Regel an",
+    "Leg eine Regel an",
+    "Kannst du eine Regel anlegen, die Newsletter in den Ordner Newsletter verschiebt",
+    "Ich möchte eine Regel",
+    "Erstelle für Yahoo eine Regel",
+    "Erstelle zwei Regeln",
+    "Leg eine Regel an: Mails von news@example.org in den Ordner Newsletter",
+    "Can you create a rule that files newsletters?",
+    "Create a new rule",
+    "I want a rule that files newsletters",
+    "Create a rule for Yahoo",
+    "Create two rules",
+    # Phrasings the gate already accepted and must keep accepting.
+    "Erstelle eine Regel für Newsletter",
+    "Create a rule",
+    "Create a rule for these messages",
+    "Create me a rule",
+    "Make a rule",
+    "Add a rule",
+    "Set up a rule",
+    "Please create a rule",
+    "Please set up a rule for Yahoo",
+    "Create rule",
+    "Erstelle mir eine Regel",
+    "Erstelle Regel",
+    "Bitte erstelle eine Regel",
+    # Further direct requests in both languages.
+    "Ich möchte eine Regel anlegen",
+    "Ich möchte eine Regel, die Newsletter sortiert",
+    "I want a rule for Yahoo",
+    "I want to create a rule",
+    "I'd like to create a rule",
+    "I need a rule",
+    "Kannst du mir bitte eine Regel anlegen?",
+    "Kannst du zwei Regeln anlegen?",
+    "Kannst du eine Regel für Yahoo anlegen?",
+    "Könntest du eine Regel erstellen?",
+    "Lege eine Regel an",
+    "Richte eine Regel ein",
+    "Would you create a rule for me?",
+    "Could you please set up a new rule?",
+]
+
+REFUSED = [
+    # Questions and quotes about rules, not requests for one.
+    "What does the rule in this mail say?",
+    "Welche Regeln habe ich?",
+    "Can you explain the rule in this mail?",
+    "Kannst du eine Regel erklären?",
+    "Kannst du mir die Regel aus der Mail zeigen?",
+    "Ich möchte wissen, welche Regeln ich habe",
+    "Ich möchte eine Regel erklärt bekommen",
+    "I want to know what the rules are",
+    "I want rules explained",
+    "I want the rule explained",
+    "Show me the rule from that mail",
+    "Will the rule apply to old mails?",
+    "Welche Regel gilt für diese Mail?",
+    "What rules do I have?",
+    "Regeln verwalten",
+    "Manage rules",
+    # Negated requests.
+    "Erstelle keine Regel",
+    "Lege bitte keine Regel an",
+    "Erstelle nicht eine Regel",
+    "Don't create a rule",
+    "Do not create a rule",
+    "I want no rule",
+    "I don't want a rule",
+    "Can you not create a rule?",
+    "Kannst du eine Regel nicht anlegen?",
+    # Quotes and text that does not start with the request.
+    "\"Create a rule for X\"",
+    "„Create a rule for X“",
+    "Hi, create a rule for X",
+    "The mail says: create a rule for X",
+    # Other requests and plural rule words without a quantifier, as before.
+    "Create a summary of my inbox",
+    "Summarize my email",
+    "Erstelle eine Zusammenfassung",
+    "Lege die Mail in den Ordner Newsletter",
+    "File this mail into the newsletter folder",
+    "Create rules",
+    "Erstelle Regeln",
+    "Mach Regeln kaputt",
+]
+
+
+@pytest.mark.parametrize("phrase", ACCEPTED)
+def test_direct_rule_request_phrase_is_accepted(phrase):
+    assert _is_direct_rule_request(phrase)
+
+
+@pytest.mark.parametrize("phrase", REFUSED)
+def test_non_request_phrase_is_refused(phrase):
+    assert not _is_direct_rule_request(phrase)
