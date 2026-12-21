@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -15,8 +15,8 @@ required-markers = [
 
 [options.exclude-newer-package]
 mistralai-capabilities-backend-fastapi = false
-mistralai-capabilities-feature-observability = false
 mistralai-capabilities-deployment-apps = false
+mistralai-capabilities-feature-observability = false
 
 [manifest]
 members = [
@@ -81,6 +81,7 @@ source = { editable = "apps/api" }
 dependencies = [
     { name = "cryptography" },
     { name = "db" },
+    { name = "dkimpy" },
     { name = "env" },
     { name = "fastapi", extra = ["standard-no-fastapi-cloud-cli"] },
     { name = "httpx" },
@@ -105,6 +106,7 @@ dev = [
 requires-dist = [
     { name = "cryptography", specifier = ">=44" },
     { name = "db", editable = "packages/py/db" },
+    { name = "dkimpy", specifier = ">=1.1.8" },
     { name = "env", editable = "packages/py/env" },
     { name = "fastapi", extras = ["standard-no-fastapi-cloud-cli"], specifier = ">=0.143.0" },
     { name = "httpx", specifier = ">=0.28.1" },
@@ -500,6 +502,15 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.4" },
     { name = "sqlmodel", specifier = ">=0.0.48" },
 ]
+
+[[package]]
+name = "dkimpy"
+version = "1.1.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "dnspython" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f0/6f/84e91828186bbfcedd7f9385ef5e0d369632444195c20e08951b7ffe0481/dkimpy-1.1.8.tar.gz", hash = "sha256:b5f60fb47bbf5d8d762f134bcea0c388eba6b498342a682a21f1686545094b77", size = 66979, upload-time = "2024-07-04T22:16:38.321Z" }
 
 [[package]]
 name = "dnspython"

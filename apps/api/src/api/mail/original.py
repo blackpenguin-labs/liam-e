@@ -58,7 +58,13 @@ def _imap_fetch(account, message, host, port, password):
             pass
 
 
-async def fetch(account, message):
+async def fetch_raw(account, message) -> tuple[bytes, bool]:
+    """Fetch the capped raw source bytes of the original without modifying the message.
+
+    Returns (raw, truncated); DKIM verification needs the exact bytes, so callers that
+    only display the source go through ``fetch``. Raises ActionUnsupportedError where
+    the original is not available.
+    """
     if not available(account, message):
         raise ActionUnsupportedError()
     if account.provider == providers.IMAP:
@@ -100,4 +106,9 @@ async def fetch(account, message):
                             truncated = True
                             break
                     raw = bytes(data)
+    return raw, truncated
+
+
+async def fetch(account, message):
+    raw, truncated = await fetch_raw(account, message)
     return {"headers": parse_headers(raw), "source": raw.decode("utf-8", errors="replace"), "truncated": truncated}

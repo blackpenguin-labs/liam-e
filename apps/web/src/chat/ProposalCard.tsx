@@ -95,7 +95,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'attachment_limit': return texts.proposalErrors.attachment_limit
     case 'attachment_invalid': return texts.proposalErrors.attachment_invalid
     case 'account_gone': return texts.proposalErrors.account_gone
-    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': return texts.proposalErrors.unsubscribe_failed
+    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': case 'unsubscribe_unverified': return texts.proposalErrors.unsubscribe_failed
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
     case 'proposal_context_revoked': return texts.proposalErrors.proposal_context_revoked
     case 'selection_empty': return texts.proposalErrors.selection_empty

@@ -401,6 +401,21 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
     return rows
 
 
+async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat_only: bool = False) -> MailMessage | None:
+    """The sender's newest inbox mail with the same ordering as ``newsletter_senders``' rank 1,
+    so the message whose headers produced the unsubscribe route is the one that gets checked."""
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    stmt = select(MailMessage).where(
+        MailMessage.account_id == account_id,
+        MailMessage.sender_address == sender_address.lower(),
+        MailMessage.folder == "INBOX",
+    ).order_by(date_key.desc(), MailMessage.id.desc())
+    if chat_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
+    async with get_session_maker()() as session:
+        return await session.scalar(stmt)
+
+
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:
     async with get_session_maker()() as session:
         return list((await session.execute(select(MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.sender_address == sender_address.lower(), MailMessage.folder == folder, MailMessage.unverified_connector.is_(False)))).scalars().all())

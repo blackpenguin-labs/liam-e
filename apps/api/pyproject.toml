@@ -32,6 +32,8 @@ dependencies = [
     # Pause detection for voice mode on own servers: Silero VAD on the CPU, weights included, no
     # further dependencies (MIT, both the package and Silero's model).
     "pysilero-vad>=3.4.1,<4",
+    # RFC 6376 DKIM verification for RFC 8058 one-click unsubscribe (pulls in dnspython for DNS).
+    "dkimpy>=1.1.8",
 ]
 
 [build-system]
