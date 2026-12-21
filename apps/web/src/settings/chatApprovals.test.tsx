@@ -8,7 +8,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import { ChatApprovals } from './ChatApprovals'
-import { APPROVAL_GROUPS, approvableKind, chatApprovalsQuery, type ApprovableKind } from './chatApprovalsApi'
+import { APPROVAL_GROUPS, approvableKind, chatApprovalsQuery, enableChatApproval, type ApprovableKind } from './chatApprovalsApi'
 import { settingsGroups } from './sections'
 import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
 
@@ -376,6 +376,69 @@ test('a stalled read after a lost turn-on answer closes the dialog and leaves tu
   expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
   expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'archive' } })
   expect(isOn(await kindSwitch('archive'))).toBe(false)
+  expect(openNotice('archive')).toBeNull()
+})
+
+test('after a reload a stalled first read still offers the turn-off of every unanswered turn-on', async () => {
+  setup({ respond: loseEnable() })
+  await allow('archive')
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  await allow('calendar')
+  await waitFor(() => expect(openNotice('calendar')).toBeTruthy())
+  reload({ respond: request => request.method === 'GET' ? new Promise<Response>(() => {}) : undefined })
+  expect(screen.getByText(de.chatApprovals.loading)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  // Only the kinds in question.
+  expect(turnOffButton('trash')).toBeNull()
+  fireEvent.click(turnOffButton('archive')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.archive))).toBeTruthy()
+  // The read that follows stalls too and holds up no further turn-off.
+  expect((turnOffButton('calendar') as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(turnOffButton('calendar')!)
+  expect(await screen.findByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+  expect(posts()).toEqual(['archive', 'calendar'].map(kind => ({ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind } })))
+})
+
+test('an older turn-on that fails last never replaces the newer unanswered one', async () => {
+  const fail = new Map<number, () => void>()
+  const { client } = setup({ initial: stateOf({ revision: 2 }), respond: request => request.path.endsWith('/enable')
+    ? new Promise<Response>((_, reject) => fail.set((request.body as { expected_revision: number }).expected_revision, () => reject(new TypeError('test-only'))))
+    : undefined })
+  await kindSwitch('archive')
+  // Sent from two chat cards: the first under revision 1, the second under revision 2.
+  const older = enableChatApproval(client, 'archive', 1).catch(() => {})
+  const newer = enableChatApproval(client, 'archive', 2).catch(() => {})
+  await waitFor(() => expect(fail.size).toBe(2))
+  await act(async () => { fail.get(2)!(); await newer })
+  await act(async () => { fail.get(1)!(); await older })
+  expect(openNotice('archive')).toBeTruthy()
+  expect(screen.queryByRole('switch', { name: de.chatApprovals.kinds.archive })).toBeNull()
+  expect(turnOffButton('archive')).toBeTruthy()
+  reload({ initial: stateOf({ revision: 2 }) })
+  await waitFor(() => expect(openNotice('archive')).toBeTruthy())
+  expect(turnOffButton('archive')).toBeTruthy()
+})
+
+test('a turn-on that cannot be kept in session storage is not sent and shows the save error', async () => {
+  setup()
+  await kindSwitch('archive')
+  const storage = window.sessionStorage
+  const own = Object.getOwnPropertyDescriptor(window, 'sessionStorage')
+  Object.defineProperty(window, 'sessionStorage', { configurable: true, value: {
+    getItem: (key: string) => storage.getItem(key),
+    setItem: () => { throw new DOMException('test-only', 'QuotaExceededError') },
+    clear: () => storage.clear(),
+  } })
+  try {
+    await allow('archive')
+    expect(await screen.findByText(de.settingsUi.saveError)).toBeTruthy()
+  } finally {
+    if (own) Object.defineProperty(window, 'sessionStorage', own)
+    else delete (window as { sessionStorage?: Storage }).sessionStorage
+  }
+  expect(posts()).toEqual([])
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
   expect(openNotice('archive')).toBeNull()
 })
 

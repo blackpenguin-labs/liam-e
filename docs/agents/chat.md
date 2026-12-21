@@ -290,7 +290,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   or an unchanged revision does not (`enableSettlement`). Until then the card says that it does
   not know, and the settings show the kind's turn-off button instead of its switch. A turn-on is
   written to the tab's session storage before it is sent and removed only by an answer, so it stays
-  open across a reload, also one while the request is under way. The read after a lost answer holds
+  open across a reload, also one while the request is under way; if it cannot be written, it is not
+  sent and the normal save error shows. An older turn-on that fails late never replaces a newer
+  open one. While the first read is pending, the settings already offer turn-off for the open
+  kinds. The read after a lost answer holds
   nothing: the dialog closes and turning off stays available while it is pending. A card that ran
   without a click says so and links to the setting; a failed or unresolved one only says that the
   approval applied, never that the action ran. A mail action offers „Rückgängig“ for

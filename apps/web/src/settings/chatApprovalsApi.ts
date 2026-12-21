@@ -35,6 +35,11 @@ export class ChatApprovalError extends ApiError {
   }
 }
 
+/** A turn-on that was never sent, because it could not be written down as unanswered first. */
+export class ChatApprovalNotSentError extends ChatApprovalError {
+  constructor() { super(undefined, undefined) }
+}
+
 async function call<T>(promise: Promise<{ data?: T; error?: unknown; response?: Response }>): Promise<T> {
   const result = await promise
   if (result.response?.ok && result.data !== undefined) return result.data
@@ -61,11 +66,14 @@ export function withoutApproval(cached: ChatApprovalsOut | undefined, kind: Appr
   return cached && { ...cached, kinds: cached.kinds.filter(item => item !== kind) }
 }
 
-/** Turns one kind on. A request without an answer stays open, see `useOpenEnables`. */
+/**
+ * Turns one kind on. A request without an answer stays open, see `useOpenEnables`. It is sent only
+ * once session storage holds it: a reload would otherwise forget a turn-on that can still arrive.
+ */
 export async function enableChatApproval(client: QueryClient, kind: ApprovableKind, expectedRevision: number): Promise<ChatApprovalsOut> {
   // Read what an earlier page left before storing this request: it is not open yet.
   openEnables(client)
-  storeSentEnable(kind, expectedRevision)
+  if (!storeSentEnable(kind, expectedRevision)) throw new ChatApprovalNotSentError()
   try {
     const next = await call(chatApprovalEnable({ body: { kind, expected_revision: expectedRevision } }))
     dropSentEnable(kind, expectedRevision)
@@ -102,14 +110,17 @@ function sentEnables(): SentEnable[] {
   } catch { return [] }
 }
 
-function storeSentEnables(entries: SentEnable[]) {
-  // Blocked or full storage: an unanswered turn-on then stays open only until a reload.
-  try { window.sessionStorage.setItem(SENT_ENABLES_STORAGE_KEY, JSON.stringify(entries)) } catch { /* nowhere to keep it */ }
+/** False when storage is blocked or full. */
+function storeSentEnables(entries: SentEnable[]): boolean {
+  try {
+    window.sessionStorage.setItem(SENT_ENABLES_STORAGE_KEY, JSON.stringify(entries))
+    return true
+  } catch { return false }
 }
 
-function storeSentEnable(kind: ApprovableKind, revision: number) {
+function storeSentEnable(kind: ApprovableKind, revision: number): boolean {
   // The approvals have reached `revision`: a turn-on sent under an older one can't arrive anymore.
-  storeSentEnables([...sentEnables().filter(([, sent]) => sent >= revision), [kind, revision]])
+  return storeSentEnables([...sentEnables().filter(([, sent]) => sent >= revision), [kind, revision]])
 }
 
 function dropSentEnable(kind: ApprovableKind, revision: number) {
@@ -130,7 +141,9 @@ function openEnables(client: QueryClient): Map<ApprovableKind, number> {
 }
 
 function noteUnansweredEnable(client: QueryClient, kind: ApprovableKind, revision: number) {
-  openEnables(client).set(kind, revision)
+  // An older turn-on that fails late never replaces a newer one, which can still arrive.
+  const kinds = openEnables(client)
+  kinds.set(kind, Math.max(revision, kinds.get(kind) ?? revision))
   version += 1
   for (const listener of listeners) listener()
 }
@@ -150,7 +163,7 @@ export function useOpenEnables(client: QueryClient, state: ChatApprovalsOut | un
   return [...openEnables(client)].filter(([kind, sent]) => enableSettlement(state, kind, sent) === 'open').map(([kind]) => kind)
 }
 
-export type ApprovalFailure = 'unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable'
+export type ApprovalFailure = 'unbound' | 'conflict' | 'identity' | 'owner' | 'unavailable' | 'unsaved'
 
 export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue): string {
   const t = texts.chatApprovals
@@ -158,6 +171,7 @@ export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue):
   if (failure === 'conflict') return t.errorConflict
   if (failure === 'identity') return texts.errors.caller_identity_unavailable
   if (failure === 'owner') return t.errorOwner
+  if (failure === 'unsaved') return texts.settingsUi.saveError
   return t.errorUnavailable
 }
 
@@ -169,11 +183,13 @@ export function approvalFailureText(failure: ApprovalFailure, texts: Catalogue):
 export function approvalRefused(cause: unknown): boolean {
   const status = cause instanceof ChatApprovalError ? cause.status : undefined
   // The identity check answers 503 before anything is written.
-  return (status !== undefined && status >= 400 && status < 500) || approvalFailure(cause) === 'identity'
+  const failure = approvalFailure(cause)
+  return (status !== undefined && status >= 400 && status < 500) || failure === 'identity' || failure === 'unsaved'
 }
 
 /** Why a change was refused, in the terms the UI explains. */
 export function approvalFailure(cause: unknown): ApprovalFailure {
+  if (cause instanceof ChatApprovalNotSentError) return 'unsaved'
   const status = cause instanceof ChatApprovalError ? cause.status : undefined
   const body: unknown = cause instanceof ChatApprovalError ? cause.cause : undefined
   const detail = typeof body === 'object' && body !== null ? (body as { detail?: unknown }).detail : undefined
