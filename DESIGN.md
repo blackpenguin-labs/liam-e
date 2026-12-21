@@ -595,8 +595,11 @@ Quoted German labels in this section are UI text.
   link stretches over the row and opens the detail; the button and the mail icon lie above it.
   After completing, the row moves to the series' next open due date. A version conflict shows the
   conflict notice with „Aktuellen Stand laden“ and disables every complete button until then.
-- The loaded window has no visible „Zeitraum“ line: „Weitere Fälligkeiten laden“ follows the
-  list, then „Frühere anzeigen“ and „Spätere anzeigen“ as ghost buttons at its end.
+- „Weitere Fälligkeiten laden“ follows the list, then „Frühere anzeigen“ and „Spätere anzeigen“ as
+  ghost buttons at its end, with the due dates they cover beside them („Fällig … – …“). The empty
+  text of „Offen“ and „Erledigt“ names the same dates.
+- On `mobile` the header names the page, so the heading is for screen readers only; „Aufgabe
+  anlegen“ stays in the list. The source label sits above its menu, from `tablet` beside it.
 - The detail opens with „Zurück zu Aufgaben“, the title (with an „Archiviert“ tag) and „Weitere
   Aktionen“ holding „Archivieren“ and „Endgültig löschen“ (danger; it still asks in a dialog).
   Below, labelled facts: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs

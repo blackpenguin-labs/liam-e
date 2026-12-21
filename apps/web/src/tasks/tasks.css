@@ -1,7 +1,8 @@
 .le-tasks { display: grid; align-content: start; gap: var(--space-4); min-width: 0; min-height: 0; flex: 1; overflow-y: auto; padding: var(--space-5); }
 .le-tasks-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .le-tasks-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
-.le-tasks-filters .le-field { display: flex; align-items: center; gap: var(--space-2); }
+.le-tasks-filters .le-field { align-items: flex-start; gap: var(--space-2); }
+@media (min-width: 640px) { .le-tasks-filters .le-field { flex-direction: row; align-items: center; } }
 /* A row opens its detail through the title link stretched over it (DESIGN.md §7.7); the complete
    button and the mail icon lie above that link. */
 .le-task-list { display: grid; gap: var(--space-2); margin: var(--space-2) 0 0; padding: 0; list-style: none; }

@@ -11,6 +11,11 @@ until the current state is loaded, as in the detail. The detail reads its „Nä
 its own (`taskNextQuery`: `status=open`, `limit=1`, the window of „Offen“), so a full history page
 or another period cannot hide it. Layout and wording: [DESIGN.md §7.7](../../DESIGN.md#77-tasks).
 
+The list covers one due window (`window.ts`: 335 days back to 30 days ahead; one step moves it by
+300 days). Paging stays because it keeps tasks outside that window reachable without an API change,
+and the page names the window beside the buttons and in the empty text, so an empty list does not
+claim that there are no tasks at all.
+
 `api/tasks/` contains series creation, RRULE evaluation, reconciliation and state transitions.
 The task routers create series and materialize the first bounded reconcile page in the same
 transaction. Further pages are explicitly fetched via `POST /tasks/reconcile`. PATCH supports
