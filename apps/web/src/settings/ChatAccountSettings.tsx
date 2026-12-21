@@ -8,6 +8,7 @@ import { accountsQuery, chatSettingsQuery, summaryQuery } from '../api/queries'
 import { errorCode } from '../api/unwrap'
 import { Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { ChatApprovals } from './ChatApprovals'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import './settings.css'
 
@@ -17,6 +18,11 @@ function sameAccounts(a: string[], b: string[]) {
 
 export function ChatAccountSettings() {
   return <SettingsSaveScope><ChatAccountSettingsForm /></SettingsSaveScope>
+}
+
+/** „Chat“ (`/settings/chat`): the chat's mail accounts for the save bar, then the standing approvals, which apply at once. */
+export function ChatSettings() {
+  return <SettingsSaveScope><ChatAccountSettingsForm /><ChatApprovals /></SettingsSaveScope>
 }
 
 function ChatAccountSettingsForm() {

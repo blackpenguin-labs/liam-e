@@ -1,0 +1,219 @@
+// i18n-exempt: synthetic API fixtures and test labels.
+import { afterEach, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { client as api } from '../api/generated/client.gen'
+import type { ChatApprovalsOut } from '../api/generated/types.gen'
+import { de } from '../i18n/de'
+import { en } from '../i18n/en'
+import { I18nProvider } from '../i18n/I18n'
+import { ChatApprovals } from './ChatApprovals'
+import { APPROVAL_GROUPS, approvableKind, chatApprovalsQuery, type ApprovableKind } from './chatApprovalsApi'
+import { settingsGroups } from './sections'
+import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
+
+const original = globalThis.fetch
+const config = api.getConfig()
+
+const stateOf = (over: Partial<ChatApprovalsOut> = {}): ChatApprovalsOut => ({ kinds: [], revision: 1, changed_at: null, owner_bound: true, ...over })
+
+type RecordedRequest = { method: string; path: string; body: unknown }
+let requests: RecordedRequest[]
+
+function setup({ initial = stateOf(), respond, locale = 'de' }: {
+  initial?: ChatApprovalsOut
+  respond?: (request: RecordedRequest) => Response | Promise<Response> | undefined
+  locale?: 'de' | 'en'
+} = {}) {
+  requests = []
+  let current = { ...initial }
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(req.url)
+    const rawText = req.method === 'POST' ? await req.clone().text() : ''
+    const request: RecordedRequest = { method: req.method, path: url.pathname, body: rawText ? (JSON.parse(rawText) as unknown) : undefined }
+    requests.push(request)
+    const custom = await respond?.(request)
+    if (custom) return custom
+    const body = request.body as { kind: ApprovableKind; expected_revision?: number } | undefined
+    if (req.method === 'POST' && url.pathname.endsWith('/disable')) {
+      // Like the server: every turn-off advances the revision, so a pending turn-on goes stale.
+      current = { ...current, kinds: current.kinds.filter(kind => kind !== body!.kind), revision: current.revision + 1 }
+      return Response.json(current)
+    }
+    if (req.method === 'POST' && url.pathname.endsWith('/enable')) {
+      if (body!.expected_revision !== current.revision) return refused(409, 'chat_approval_conflict')
+      current = { ...current, kinds: [...current.kinds, body!.kind], revision: current.revision + 1, changed_at: new Date().toISOString() }
+      return Response.json(current)
+    }
+    return Response.json(current)
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<I18nProvider locale={locale}>
+    <QueryClientProvider client={client}>
+      <SettingsSaveProvider><ChatApprovals /><SettingsSaveBar /></SettingsSaveProvider>
+    </QueryClientProvider>
+  </I18nProvider>)
+  return { client, setState: (next: ChatApprovalsOut) => { current = { ...next } } }
+}
+
+const refused = (status: number, code: string) => Response.json({ detail: { code, message: 'test-only' } }, { status })
+const kindSwitch = (kind: ApprovableKind, texts: typeof de | typeof en = de) => screen.findByRole('switch', { name: texts.chatApprovals.kinds[kind] })
+const isOn = (element: HTMLElement) => element.getAttribute('aria-checked') === 'true'
+const posts = () => requests.filter(request => request.method === 'POST')
+
+afterEach(() => {
+  cleanup()
+  globalThis.fetch = original
+  api.setConfig(config)
+})
+
+test('settings navigation leads to Chat, which holds the approvals, in both languages', () => {
+  for (const texts of [de, en]) {
+    const privacy = settingsGroups(texts).find(group => group.id === 'privacy')
+    expect(privacy?.items.some(item => item.to === '/settings/chat' && item.label === texts.settingsNav.items.chat.label)).toBe(true)
+  }
+  expect(de.settingsNav.items.chat.label).toBe('Chat')
+  expect(de.chatApprovals.title).toBe('Freigaben')
+})
+
+test('every kind starts without approval and the section names what always needs a click', async () => {
+  setup()
+  for (const group of APPROVAL_GROUPS) {
+    const region = await screen.findByRole('group', { name: de.chatApprovals.groups[group.id] })
+    for (const kind of group.kinds) expect(isOn(within(region).getByRole('switch', { name: de.chatApprovals.kinds[kind] }))).toBe(false)
+  }
+  expect(screen.getAllByRole('switch').length).toBe(14)
+  expect(screen.getByText(de.chatApprovals.description)).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.limits)).toBeTruthy()
+  // Filing has no undo, and the settings say so before the owner approves it.
+  expect(screen.getByText(de.chatApprovals.noUndo.filing)).toBeTruthy()
+  // Applies at once: the shared save bar never appears, and nothing was sent by rendering.
+  expect(screen.queryByText(de.settingsUi.unsaved)).toBeNull()
+  expect(posts()).toEqual([])
+})
+
+test('the excluded kinds are never offered as a switch or as an approvable card', async () => {
+  setup()
+  await kindSwitch('archive')
+  const offered = new Set<string>(APPROVAL_GROUPS.flatMap(group => group.kinds))
+  for (const kind of ['send', 'unsubscribe', 'rule', 'preference', 'skill']) {
+    expect(offered.has(kind)).toBe(false)
+    expect(approvableKind({ kind: kind as 'send', irreversible: kind === 'send' || kind === 'unsubscribe' })).toBeUndefined()
+  }
+  // A deletion that cannot be undone is never approvable, even under an approvable kind.
+  expect(approvableKind({ kind: 'calendar', irreversible: true })).toBeUndefined()
+  expect(approvableKind({ kind: 'google_task', irreversible: true })).toBeUndefined()
+  expect(approvableKind({ kind: 'calendar', irreversible: false })).toBe('calendar')
+  expect(approvableKind({ kind: 'archive' })).toBe('archive')
+})
+
+test('turning a kind on asks first, sends the revision the dialog opened with and reads on only after the answer', async () => {
+  setup({ initial: stateOf({ revision: 4 }) })
+  const toggle = await kindSwitch('archive')
+  fireEvent.click(toggle)
+  // Nothing is sent and nothing reads on while the dialog is open.
+  const dialog = await screen.findByRole('dialog', { name: de.chatApprovals.confirmTitle(de.chatApprovals.kinds.archive) })
+  expect(within(dialog).getByText(de.chatApprovals.confirmBody)).toBeTruthy()
+  expect(within(dialog).getByText(de.chatApprovals.confirmUndo)).toBeTruthy()
+  expect(posts()).toEqual([])
+  expect(isOn(toggle)).toBe(false)
+  fireEvent.click(within(dialog).getByRole('button', { name: de.chatApprovals.allow }))
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true))
+  expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/chat/approvals/enable', body: { kind: 'archive', expected_revision: 4 } }])
+  expect(screen.getByText(de.chatApprovals.turnedOn(de.chatApprovals.kinds.archive))).toBeTruthy()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  // Only the approved kind changed.
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.trash }))).toBe(false)
+})
+
+test('the dialog for a kind without undo says so, and cancelling sends nothing', async () => {
+  setup()
+  fireEvent.click(await kindSwitch('filing'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText(de.chatApprovals.noUndo.filing)).toBeTruthy()
+  expect(within(dialog).queryByText(de.chatApprovals.confirmUndo)).toBeNull()
+  fireEvent.click(within(dialog).getByRole('button', { name: de.chatApprovals.confirmCancel }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(posts()).toEqual([])
+  expect(isOn(await kindSwitch('filing'))).toBe(false)
+})
+
+test('turning a kind off acts at once without a dialog or a revision', async () => {
+  setup({ initial: stateOf({ kinds: ['archive', 'calendar'], revision: 7 }) })
+  const toggle = await kindSwitch('calendar')
+  expect(isOn(toggle)).toBe(true)
+  fireEvent.click(toggle)
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.calendar }))).toBe(false))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/chat/approvals/disable', body: { kind: 'calendar' } }])
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true)
+  expect(screen.getByText(de.chatApprovals.turnedOff(de.chatApprovals.kinds.calendar))).toBeTruthy()
+})
+
+test('a state changed elsewhere refuses the turn-on, keeps the switch off and offers a reload', async () => {
+  const { setState } = setup({ initial: stateOf({ revision: 2 }) })
+  fireEvent.click(await kindSwitch('task'))
+  const dialog = await screen.findByRole('dialog')
+  setState(stateOf({ kinds: ['archive'], revision: 3 }))
+  fireEvent.click(within(dialog).getByRole('button', { name: de.chatApprovals.allow }))
+  expect(await screen.findByText(de.chatApprovals.errorConflict)).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.task }))).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: de.settingsUi.reload }))
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(true))
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.task }))).toBe(false)
+})
+
+for (const [status, code, text] of [
+  [403, 'chat_approval_owner_required', de.chatApprovals.errorOwner],
+  [409, 'chat_approval_owner_unbound', de.chatApprovals.errorUnbound],
+  [503, 'chat_approval_unavailable', de.chatApprovals.errorUnavailable],
+] as const) test(`a refused turn-on (${code}) explains itself and leaves the kind without approval`, async () => {
+  setup({ respond: request => request.path.endsWith('/enable') ? refused(status, code) : undefined })
+  fireEvent.click(await kindSwitch('archive'))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
+  expect(await screen.findByRole('alert')).toBeTruthy()
+  expect(within(screen.getByRole('alert')).getByText(text)).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+})
+
+test('an unconfirmed sign-in refuses the turn-on with the identity message', async () => {
+  setup({ respond: request => request.path.endsWith('/enable') ? Response.json({ detail: 'caller_identity_unavailable' }, { status: 503 }) : undefined })
+  fireEvent.click(await kindSwitch('archive'))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.chatApprovals.allow }))
+  expect(await screen.findByText(de.errors.caller_identity_unavailable)).toBeTruthy()
+  expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false)
+})
+
+test('without a bound owner nothing can be turned on, but a stored approval can still be turned off', async () => {
+  setup({ initial: stateOf({ owner_bound: false, kinds: ['archive'], revision: 3 }) })
+  const off = await kindSwitch('trash')
+  expect((off as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByText(de.chatApprovals.errorUnbound)).toBeTruthy()
+  const on = await kindSwitch('archive')
+  expect((on as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(on)
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: de.chatApprovals.kinds.archive }))).toBe(false))
+  expect(posts().map(request => request.path)).toEqual(['/api/v1/settings/chat/approvals/disable'])
+})
+
+test('an unreadable state shows no switch as on and offers a retry', async () => {
+  let fail = true
+  setup({ initial: stateOf({ kinds: ['archive'] }), respond: request => request.method === 'GET' && fail ? refused(503, 'chat_approval_unavailable') : undefined })
+  expect(await screen.findByText(de.chatApprovals.errorUnavailable)).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  fail = false
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(isOn(await kindSwitch('archive'))).toBe(true)
+})
+
+test('the section reads in English and the query never trusts a remembered state', async () => {
+  setup({ locale: 'en', initial: stateOf({ kinds: ['google_task'] }) })
+  expect(isOn(await kindSwitch('google_task', en))).toBe(true)
+  expect(screen.getByRole('heading', { name: en.chatApprovals.title })).toBeTruthy()
+  expect(screen.getByText(en.chatApprovals.limits)).toBeTruthy()
+  const defaults = chatApprovalsQuery()
+  expect(defaults.refetchOnMount).toBe('always')
+  expect(defaults.refetchOnWindowFocus).toBe('always')
+})

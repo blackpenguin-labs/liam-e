@@ -1,7 +1,7 @@
 // i18n-exempt: CSS classes, query keys and protocol literals.
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { chatProposalCancel, chatProposalCheck, chatProposalConfirm } from '../api/generated/sdk.gen'
 import type { CalendarValues, ChatMessageOut, LiveEvent, SourceOut } from '../api/generated/types.gen'
 import { calendarSettingsQuery, chatCalendarSourcesQuery } from '../api/queries'
@@ -36,7 +36,8 @@ function defaultCalendarHint(defaultId: string | null, target: string, sources: 
   return source.chat_access === 'writable' ? undefined : texts.calendarSettings.defaultUnavailable(source.name, texts.calendarSettings.reason[source.chat_access ?? 'unreadable'])
 }
 
-export function CalendarProposal({ message }: { message: ChatMessageOut }) {
+/** `option` is a choice that belongs to the confirmation („Ab jetzt immer erlauben“); `onConfirmed` hears an accepted confirmation. */
+export function CalendarProposal({ message, option, onConfirmed }: { message: ChatMessageOut; option?: ReactNode; onConfirmed?: (result: ChatMessageOut) => void }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), sources = useQuery(chatCalendarSourcesQuery())
   const [updated, setUpdated] = useState<ChatMessageOut>()
@@ -67,6 +68,7 @@ export function CalendarProposal({ message }: { message: ChatMessageOut }) {
         return
       }
       setUpdated(result.data); focus.current = true
+      if (action === 'confirm') onConfirmed?.(result.data)
       client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => row.id === result.data!.id ? result.data! : row))
     } catch {
       setError(texts.calendar.writeErrors.calendar_write_unknown)
@@ -99,6 +101,7 @@ export function CalendarProposal({ message }: { message: ChatMessageOut }) {
       </>}
       {status === 'failed' && <Notice tone="danger">{failed === 'calendar_event_changed' ? texts.calendar.cardChanged : failed === 'calendar_write_not_applied' ? texts.calendar.cardNotApplied : writeError(failed, locale)}</Notice>}
       {(status === 'unknown' || status === 'running') && <p role="status">{texts.calendar.checking}</p>}
+      {status === 'pending' && option}
       <div className="le-calendar-proposal-actions">
         {status === 'pending' && <><Button variant="primary" disabled={busy || !source?.is_active || source.chat_access !== 'writable' || sources.isError} onClick={() => { void apply('confirm') }}>{texts.calendar.cardConfirm}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply('cancel') }}>{texts.controls.cancel}</Button></>}
         {/* running: a confirm may have died after claiming the card; the server answers while one is still in flight. */}

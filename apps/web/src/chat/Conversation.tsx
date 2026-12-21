@@ -406,6 +406,8 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     && (grantVersion == null || context.mail_scope_version === grantVersion)
     && (!sources.isSuccess || calendarScopeAvailable(context.calendar_scope_json, readable)),
   )
+  // Every card of the turn that just ended shares the turn's context with the card the stream delivered.
+  const endedTurnContext = state.phase === 'done' && state.conversationId === conversationId ? state.proposal?.context?.id : undefined
   const renderProposal = (message: ChatMessageOut) => {
     const context = message.context
     const revoked = !context || context.revoked || context.calendar_sources_replaced ||
@@ -422,7 +424,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
         ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice>
         : <p role="status">{texts.calendar.loading}</p>
     }
-    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} />
+    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} fresh={Boolean(endedTurnContext && context?.id === endedTurnContext)} />
   }
   const speechEnabled = grantVersion != null && !oldGrant && tts?.status === 'available' && tts.formats.includes('audio/mpeg') && coversLocale(tts, locale) &&
     typeof Audio !== 'undefined' && typeof URL.createObjectURL === 'function'

@@ -1351,6 +1351,128 @@
         "title": "CandidateProposeIn",
         "type": "object"
       },
+      "ChatApprovalDisable": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "archive",
+              "trash",
+              "mark_read",
+              "mark_unread",
+              "restore",
+              "move",
+              "label",
+              "spam",
+              "flag",
+              "unflag",
+              "filing",
+              "task",
+              "google_task",
+              "calendar"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "ChatApprovalDisable",
+        "type": "object"
+      },
+      "ChatApprovalEnable": {
+        "additionalProperties": false,
+        "description": "Approving one kind; the owner scope and identity are not part of the contract.",
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "archive",
+              "trash",
+              "mark_read",
+              "mark_unread",
+              "restore",
+              "move",
+              "label",
+              "spam",
+              "flag",
+              "unflag",
+              "filing",
+              "task",
+              "google_task",
+              "calendar"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "expected_revision"
+        ],
+        "title": "ChatApprovalEnable",
+        "type": "object"
+      },
+      "ChatApprovalsOut": {
+        "properties": {
+          "changed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Changed At"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "archive",
+                "trash",
+                "mark_read",
+                "mark_unread",
+                "restore",
+                "move",
+                "label",
+                "spam",
+                "flag",
+                "unflag",
+                "filing",
+                "task",
+                "google_task",
+                "calendar"
+              ],
+              "type": "string"
+            },
+            "title": "Kinds",
+            "type": "array"
+          },
+          "owner_bound": {
+            "title": "Owner Bound",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kinds",
+          "revision",
+          "changed_at",
+          "owner_bound"
+        ],
+        "title": "ChatApprovalsOut",
+        "type": "object"
+      },
       "ChatConversationUpdateIn": {
         "properties": {
           "expected_version": {
@@ -6468,6 +6590,11 @@
                 "type": "null"
               }
             ]
+          },
+          "standing_approval": {
+            "default": false,
+            "title": "Standing Approval",
+            "type": "boolean"
           },
           "task": {
             "anyOf": [
@@ -16423,6 +16550,111 @@
           }
         },
         "summary": "Update Chat Settings"
+      }
+    },
+    "/api/v1/settings/chat/approvals": {
+      "get": {
+        "description": "The approved kinds; none when nothing was ever approved.",
+        "operationId": "chat_approvals_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatApprovalsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "503": {
+            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+          }
+        },
+        "summary": "Get Chat Approvals"
+      }
+    },
+    "/api/v1/settings/chat/approvals/disable": {
+      "post": {
+        "description": "Withdraw one kind's approval at once. No revision or identity check; always advances the revision.",
+        "operationId": "chat_approval_disable",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatApprovalDisable"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatApprovalsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+          }
+        },
+        "summary": "Disable Chat Approval"
+      }
+    },
+    "/api/v1/settings/chat/approvals/enable": {
+      "post": {
+        "description": "Approve one kind for all later proposals, for the verified owner holding the current revision.",
+        "operationId": "chat_approval_enable",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatApprovalEnable"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatApprovalsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "Not the bound owner's own browser session"
+          },
+          "409": {
+            "description": "No owner binding, or the expected revision is stale"
+          },
+          "422": {
+            "description": "Invalid body or a kind that may never be approved; the rejected payload is not echoed"
+          },
+          "503": {
+            "description": "The approvals cannot be read or changed; every proposal still needs its confirmation"
+          }
+        },
+        "summary": "Enable Chat Approval"
       }
     },
     "/api/v1/settings/chat/model": {

@@ -1,5 +1,5 @@
 // i18n-exempt: CSS classes and protocol literals.
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { Proposal, TaskCreateCommand } from '../api/generated/types.gen'
 import { Button } from '../ds'
 import { useI18n } from '../i18n/I18n'
@@ -9,14 +9,15 @@ import { formatTaskDue } from '../tasks/format'
 import { TaskRule } from '../tasks/TaskRule'
 import './task-proposal.css'
 
-export function TaskProposal({ proposal, busy, confirm, cancel, draft, grantVersion, contextId }: { grantVersion?: number; contextId?: string; proposal: Proposal; busy: boolean; confirm: (edit?: TaskCreateCommand) => void; cancel: () => void; draft?: TaskFormDraft }) {
+/** `option`: a choice that belongs to the confirmation, such as „Ab jetzt immer erlauben“. */
+export function TaskProposal({ proposal, busy, confirm, cancel, draft, grantVersion, contextId, option }: { grantVersion?: number; contextId?: string; proposal: Proposal; busy: boolean; confirm: (edit?: TaskCreateCommand) => void; cancel: () => void; draft?: TaskFormDraft; option?: ReactNode }) {
   const { texts, locale } = useI18n()
   const [previewValid, setPreviewValid] = useState(false)
   const task = proposal.task
   if (!task) return null
   const source = task.source_message_id ? <ChatSourceMail id={task.source_message_id} version={grantVersion} contextId={contextId} /> : <p>{texts.tasks.unlinked}</p>
   if (task.action === 'create') return <section className="le-confirm le-task-proposal">
-    <p>{proposal.reason}</p>{source}
+    <p>{proposal.reason}</p>{source}{option}
     <TaskForm proposal busy={busy} draft={draft} initial={{ ...task, creation_key: 'proposal' }} save={body => confirm({
       action: 'create', title: body.title, start: body.start, timezone: body.timezone!, rrule: body.rrule,
       source_account_id: task.source_account_id, source_message_id: task.source_message_id,
@@ -41,6 +42,7 @@ export function TaskProposal({ proposal, busy, confirm, cancel, draft, grantVers
     {task.action === 'patch' && <p>{task.scope === 'occurrence' ? texts.tasks.onlyThis : texts.tasks.following}</p>}
     {task.occurrence_key && <p>{task.action === 'patch' && task.scope === 'this_and_following' ? texts.taskChat.boundary : texts.taskChat.originalDue}: {formatTaskDue(task.occurrence_key, locale)}</p>}
     {task.action === 'patch' && start && through ? <SchedulePreview input={{ start, through, timezone: zone ?? 'UTC', rrule: task.scope === 'occurrence' ? null : rule, limit: 5 }} onValid={setPreviewValid} /> : <section aria-label={texts.tasks.preview}><h3>{texts.tasks.preview}</h3><ol>{task.next_due?.map((due, index) => <li key={`${due}-${index}`}>{formatTaskDue(due, locale)}</li>)}</ol><p>{texts.tasks.previewIncomplete}</p></section>}
+    {option}
     <Button variant="primary" disabled={busy || (task.action === 'patch' && !previewValid)} onClick={() => confirm()}>{texts.taskChat.confirm}</Button>
     <Button variant="ghost" disabled={busy} onClick={cancel}>{texts.controls.cancel}</Button>
   </section>

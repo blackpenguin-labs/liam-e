@@ -126,6 +126,24 @@ def default_agent_access_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def standing_approvals(monkeypatch):
+    """API unit tests start without standing approvals and without touching a database.
+
+    Request the fixture by name and add kinds to the returned list to approve them.
+    """
+    from db.accessors import chat_approval
+    from db.models.chat_approval import ChatApproval
+
+    kinds: list[str] = []
+
+    async def state() -> ChatApproval:
+        return ChatApproval(kinds=list(kinds))
+
+    monkeypatch.setattr(chat_approval, "state", state)
+    return kinds
+
+
+@pytest.fixture(autouse=True)
 def audio_store(monkeypatch):
     """API unit tests start with every audio switch off and no device check, without a database.
 

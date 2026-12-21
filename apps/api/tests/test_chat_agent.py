@@ -540,6 +540,49 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
     assert store.mail.messages[mail.id].is_flagged is not flagged
 
 
+@pytest.mark.parametrize('approved', [False, True])
+async def test_turn_with_a_standing_approval_executes_the_card_and_tells_the_model(store, standing_approvals, monkeypatch, approved):
+    """An approved kind runs in the same turn; the card arrives settled with its undo, the answer after it."""
+    from api.mail import proposals
+
+    async def claim(id, **options):
+        row = next(r for r in store.rows if r.id == id)
+        if row.proposal_status != 'pending' or options.get('standing_kind') not in (None, *standing_approvals):
+            return None
+        row.proposal_status = 'running'
+        return row
+
+    async def set_proposal(id, **fields):
+        row = next(r for r in store.rows if r.id == id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        return row
+
+    archive = AsyncMock(return_value=NS(id='undo-test'))
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.actions, 'apply_action', archive)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    if approved:
+        standing_approvals.append('archive')
+    call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Aufräumen'})
+    events, fake = await run(store, monkeypatch, [[call], ['Antwort']])
+
+    assert events[-1].event == 'done'
+    card, = [event.message for event in events if event.event == 'proposal']
+    told = json.loads(next(m for m in fake.requests[-1]['messages'] if m['role'] == 'tool')['content'])
+    if approved:
+        archive.assert_awaited_once_with(mail.id, 'archive')
+        assert card.proposal_status == told['status'] == 'done'
+        assert card.proposal.standing_approval is True and card.proposal.result.undo_action_ids == ['undo-test']
+    else:
+        archive.assert_not_awaited()
+        assert card.proposal_status == told['status'] == 'pending'
+        assert card.proposal.standing_approval is False and card.proposal.result is None
+
+
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])
 @pytest.mark.parametrize('folder', ['PROVIDER:Projects', 'ARCHIVE', 'TRASH'])
 @pytest.mark.parametrize('cached', [True, False])

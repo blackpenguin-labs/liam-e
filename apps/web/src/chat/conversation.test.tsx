@@ -37,6 +37,8 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatHistory').mockImplementation((async () => { if (historyGone) throw { detail: { code: 'conversation_not_found' } }; return { data: history } }) as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => { await summaryGate; return { data: summary } }) as never)
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
+  // No owner is bound, so open cards offer no standing approval and look as they always did.
+  spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
@@ -285,6 +287,38 @@ test('history replaces the live turn when the answer is persisted', async () => 
   act(() => { client.setQueryData(['history', 'c'], history) })
   await waitFor(() => expect(screen.queryByText('Meine Frage')).toBeNull())
   expect(screen.getAllByText('Gespeichert', { selector: 'p' })).toHaveLength(1)
+})
+
+test('cards a standing approval carried out arrive settled with undo, keep it in history and reload what they changed', async () => {
+  const executed = (id: string): ChatMessageOut => ({ id, conversation_id: 'c', role: 'proposal', content: '', created_at: '', extras: {}, proposal_status: 'done', stopped: false, context: currentContext, tool_name: '', proposal: { kind: 'archive', reason: 'Erledigt.', standing_approval: true, items: [{ id: 'm', kind: 'mail', title: 'Rechnung', subtitle: 'Anna' }], result: { done: 1, undo_action_ids: [`undo-${id}`] } } })
+  // An earlier turn's card, carried out long ago: the same kind, but not part of the turn that just ended.
+  const old: ChatMessageOut = { ...executed('old'), context: { ...currentContext, id: 'earlier-turn' } }
+  const answer: ChatMessageOut = { id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '', extras: {}, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' }
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  const undo = spyOn(sdk, 'mailActionsUndo').mockImplementation((async () => ({ data: { restored: ['undo-first'], skipped: [], expired: [], failed: [] } })) as never)
+  const { client } = setup('/chat/c')
+  await waitFor(() => expect(client.getQueryData(['history', 'c'])).toEqual([]))
+  const invalidate = spyOn(client, 'invalidateQueries')
+  let resolveHistory!: (value: { data: ChatMessageOut[] }) => void
+  spyOn(sdk, 'chatHistory').mockImplementation((() => new Promise(resolve => { resolveHistory = resolve })) as never)
+  await send()
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'proposal', message: executed('last') }); frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+  // The stream's card: done, explained, undoable, and never a confirm button or a confirm request.
+  expect(await screen.findByText('1 Mail archiviert.')).toBeTruthy()
+  expect(screen.getByText(de.chatApprovals.cardExecuted)).toBeTruthy()
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(1)
+  expect(screen.queryByRole('button', { name: '1 archivieren' })).toBeNull()
+  for (const key of ['summary', 'messages', 'message']) expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] })
+  // History brings the turn's earlier card and an old one: only this turn's cards offer undo.
+  await waitFor(() => expect(resolveHistory).toBeDefined())
+  await act(async () => { resolveHistory({ data: [old, executed('first'), answer, executed('last')] }) })
+  await waitFor(() => expect(screen.getAllByText('1 Mail archiviert.')).toHaveLength(3))
+  expect(screen.getAllByText(de.chatApprovals.cardExecuted)).toHaveLength(3)
+  expect(screen.getAllByRole('button', { name: 'Rückgängig' })).toHaveLength(2)
+  fireEvent.click(screen.getAllByRole('button', { name: 'Rückgängig' })[0]!)
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-first'] }, throwOnError: true }))
+  expect(await screen.findByText(de.proposal.undone)).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
 })
 
 test('selection survives the live proposal being replaced by history', async () => {

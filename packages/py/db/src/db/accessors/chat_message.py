@@ -9,7 +9,7 @@ import json
 from sqlalchemy import select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import calendar_proposal_queue, calendar_source, chat_context, chat_settings, mail_message, user_preference
+from db.accessors import calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
 from db.engine import get_session_maker
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
@@ -53,9 +53,10 @@ async def add_message(
 
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
-                         mail_ids: Collection[str] = (), label_write: str | None = None) -> ChatMessage | None:
+                         mail_ids: Collection[str] = (), label_write: str | None = None,
+                         standing_kind: str | None = None) -> ChatMessage | None:
     async with get_session_maker()() as session:
-        message = await claim_proposal_in_session(session, message_id)
+        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind)
         if message is not None and (required_accounts or mail_ids):
             context = await session.get(ChatContext, message.context_id)
             permitted = set(json.loads(context.account_scope_json)['account_ids'])
@@ -82,12 +83,17 @@ async def claim_proposal(message_id: str, *, required_accounts: Collection[str] 
         return message
 
 
-async def claim_proposal_in_session(session: AsyncSession, message_id: str) -> ChatMessage | None:
+async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
+                                    standing_kind: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
     The caller must keep claim, domain mutation and finish in one transaction.
     A rollback restores pending. Provider actions must keep using claim_proposal.
     The context predicate deliberately matches the existing claim boundary.
+
+    ``standing_kind`` marks a claim made without the owner's click: it succeeds only while that
+    kind still has a standing approval, read under a shared row lock in this transaction, so a
+    turn-off committed before the claim leaves the card pending.
     """
     await user_preference.lock(session)
     context = (await session.execute(select(ChatContext).join(ChatMessage,
@@ -98,6 +104,8 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str) -> C
     if not await chat_context.permits_skill_in_session(session, context):
         return None
     if not await calendar_source.permits_context(session, context):
+        return None
+    if standing_kind is not None and not await chat_approval.permits_in_session(session, standing_kind):
         return None
     result = await session.execute(
         update(ChatMessage).where(

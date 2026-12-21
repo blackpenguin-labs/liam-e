@@ -15,7 +15,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `/settings/prompts/new` and `/settings/prompts/$promptId` — create or edit a template in a separate view at all screen sizes.
 - `/settings/skills` — built-in and custom skills with command, version, origin and status; switch them on or off and delete custom skills after a confirmation dialog, through `skills_list`, `skill_update` and `skill_delete` with `expected_version`.
 - `/settings/preferences`, `/settings/preferences/new` and `/settings/preferences/$preferenceId` — preferences, usage toggle and separate create/edit views, including on mobile.
-- `/settings/chat` — the mail accounts the chat may use ([chat.md](chat.md#chat-mail-access-80)).
+- `/settings/chat` — "Chat": the mail accounts the chat may use ([chat.md](chat.md#chat-mail-access-80)) and below them "Freigaben", one switch per action kind the chat may carry out without a click, stored in `chat_approval` ([chat.md](chat.md#standing-approvals)).
 - `/settings/models` — „Modelle und Stimme“: default model for new conversations, voice-mode model, voices and speech pace; the last three share the `ui_settings` revision with `/settings/language`.
 - `/settings/audio` — „Audio“ (#228): switches for voice mode, dictation and read-aloud that apply at once without the save bar, each with what its device check says for the configured model, and a link to `/audio-device-test`; stored in `audio_settings` ([audio.md](audio.md#audio-switches-228)).
 - `/settings/tasks` — „Google Aufgaben“ manages the connection, the lists shown in Tasks and the export list ([tasks.md](tasks.md#google-tasks-connection-and-selected-lists)).

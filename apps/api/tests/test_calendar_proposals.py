@@ -128,6 +128,68 @@ async def test_unknown_card_cannot_be_confirmed_and_check_resolves_to_done(card)
     assert (await proposals.recheck_calendar_card(card.message.id)).proposal_status == "done"
 
 
+@pytest.fixture
+def approved_calendar(card, standing_approvals, monkeypatch):
+    """The calendar kind is approved; like the real claim, one without a click rechecks that."""
+    from db.accessors import chat_message
+    standing_approvals.append("calendar")
+    stored_claim, options = chat_message.claim_proposal, []
+    async def claim(proposal_id, **claim_options):
+        options.append(claim_options)
+        if claim_options.get("standing_kind") not in (None, *standing_approvals): return None
+        return await stored_claim(proposal_id)
+    monkeypatch.setattr(chat_message, "claim_proposal", claim)
+    return options
+
+
+async def test_standing_approval_runs_one_write_and_records_it(card, approved_calendar):
+    result = await proposals.confirm_by_standing_approval(card.message)
+    assert result.proposal_status == "done" and card.calls[0][1] == card.message.id
+    assert proposals.proposal_view(result).standing_approval is True
+    assert approved_calendar == [{"standing_kind": "calendar"}]
+    assert (await proposals.confirm_by_standing_approval(result)).proposal_status == "done" and len(card.calls) == 1
+
+
+async def test_standing_approval_keeps_the_scope_check(card, approved_calendar):
+    card.scope = []
+    result = await proposals.confirm_by_standing_approval(card.message)
+    assert result.proposal_status == "failed" and not card.calls
+
+
+async def test_standing_approval_respects_a_revoked_context(card, approved_calendar):
+    card.revoked = True
+    result = await proposals.confirm_by_standing_approval(card.message)
+    assert result.proposal_status == "pending" and not card.calls
+
+
+async def test_standing_approval_withdrawn_before_the_claim_writes_nothing(card, approved_calendar, standing_approvals, monkeypatch):
+    from db.accessors import chat_approval
+    from db.models.chat_approval import ChatApproval
+    # The turn still reads the approval; the owner withdraws it before the claim.
+    async def read(): return ChatApproval(kinds=["calendar"])
+    monkeypatch.setattr(chat_approval, "state", read)
+    standing_approvals.clear()
+    result = await proposals.confirm_by_standing_approval(card.message)
+    assert result.proposal_status == "pending" and not card.calls
+    assert approved_calendar == [{"standing_kind": "calendar"}]
+
+
+async def test_standing_approval_never_deletes_an_appointment(card, approved_calendar):
+    before = writes.LiveEvent(occurrence_id="synthetic-occurrence", source_id="synthetic-source", title="Before",
+        start_date=date(2026, 12, 5), end_date=date(2026, 12, 6), revision="old", editable=True)
+    command = commands.CalendarCommand(action="delete", source_id="synthetic-source", connection_ref="synthetic-private-ref",
+        timezone="Europe/Berlin", occurrence_id="synthetic-occurrence", expected_revision="old", before=before)
+    deletion = proposals.Proposal(kind="calendar", reason="Example", items=[], calendar=command)
+    assert deletion.irreversible
+    card.message.proposal_json = deletion.model_dump_json(context={"storage": True})
+    result = await proposals.confirm_by_standing_approval(card.message)
+    assert result.proposal_status == "pending" and not card.calls and not approved_calendar
+    with pytest.raises(proposals.StandingApprovalRefused):
+        await proposals.confirm(card.message.id, selected_ids=[], standing=True)
+    # The owner's click still deletes it.
+    assert (await proposals.confirm(card.message.id, selected_ids=[])).proposal_status == "done"
+
+
 def test_card_output_has_no_connection_ref(card):
     from api.mail.chat_schemas import to_message_out
     output = to_message_out(card.message).model_dump_json()
@@ -138,7 +200,7 @@ def test_card_output_has_no_connection_ref(card):
 def test_prompt_version_and_calendar_rules_present():
     from api.mail.agent_prompt import APP_PROMPT_VERSION, system_prompt
     text = system_prompt(today=date(2026, 12, 5), account_scope=None)
-    assert APP_PROMPT_VERSION == "27" and "propose_calendar_change" in text
+    assert APP_PROMPT_VERSION == "28" and "propose_calendar_change" in text
     assert "ICS bleibt nur lesbar" in text
 
 

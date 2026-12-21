@@ -65,6 +65,13 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     void client.invalidateQueries({ queryKey: ['conversations'] })
     if (id) void client.invalidateQueries({ queryKey: ['history', id] })
   }, [client])
+  // A standing approval carried the turn's card out without a click, so nothing on screen has
+  // reloaded what it changed yet: the same data a confirmation click refreshes.
+  const refreshAfterApproval = useCallback((card: ChatMessageOut | null) => {
+    if (!card?.proposal?.standing_approval || card.proposal_status === 'pending') return
+    for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
+    void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
+  }, [client])
   const stop = useCallback(() => {
     const turn = active.current
     if (!turn) return
@@ -138,7 +145,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
             writer.flushNow()
             turn.complete = true
             setState(s => ({ ...s, phase: 'done', status: undefined, mails, calendars, proposal, suggestions, conversationId: event.conversation_id, messageId: event.message_id }))
-            invalidate(event.conversation_id)
+            invalidate(event.conversation_id); refreshAfterApproval(proposal)
             break
           case 'done':
             // Voice playback waits for the saved reply, not for the text animation.
@@ -147,7 +154,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
             if (active.current !== turn) return
             active.current = null
             setState(s => ({ ...s, phase: event.stopped ? 'stopped' : 'done', status: undefined, mails: event.stopped ? [] : mails, calendars: event.stopped ? [] : calendars, proposal: event.stopped ? null : proposal, suggestions: event.stopped ? [] : suggestions, conversationId: event.conversation_id, messageId: event.message_id }))
-            invalidate(event.conversation_id)
+            invalidate(event.conversation_id); refreshAfterApproval(proposal)
             return event.stopped ? undefined : { conversationId: event.conversation_id, messageId: event.message_id }
           case 'error':
             writer.flushNow(); writer.cancel(); active.current = null
@@ -181,7 +188,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       options?.onError?.(code)
       invalidate(turn.conversationId)
     }
-  }, [client, invalidate, taskScopes, browserLocale])
+  }, [client, invalidate, refreshAfterApproval, taskScopes, browserLocale])
   const retry = useCallback(async () => { if (last.current) await send({ ...last.current, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
   const retryWithoutPreferences = useCallback(async () => { if (last.current) await send({ ...last.current, without_preferences: true, ...(conversation.current ? { conversation_id: conversation.current } : {}) }) }, [send])
   return <Context.Provider value={{ state, taskScopes, setTaskScope, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked, send, stop, retry, retryWithoutPreferences }}>{children}</Context.Provider>
