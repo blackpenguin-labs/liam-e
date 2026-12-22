@@ -18,7 +18,7 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
+from api.mail.provider_folders import _IMAP_SPECIAL_USE, GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -527,8 +527,10 @@ def _folder(folder: str, listing: list) -> str:
     raise ActionUnsupportedError()
 
 
-# Special-use roles that contradict the trash; flags arrive lowercased from imap_mailboxes.
-_TRASH_CONTRADICTING_ROLES = {"\\archive", "\\sent", "\\drafts", "\\junk", "\\all", "\\flagged", "\\inbox"}
+# Every special-use role except \\trash contradicts a destructive trash command, plus \\inbox.
+# Derived from the complete set in provider_folders so no role can be missed; flags arrive
+# lowercased from imap_mailboxes.
+_TRASH_CONTRADICTING_ROLES = (_IMAP_SPECIAL_USE - {"\\trash"}) | {"\\inbox"}
 
 
 def _trash_mailbox(listing: list) -> str:

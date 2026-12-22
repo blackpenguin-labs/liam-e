@@ -20,7 +20,7 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from api.mail import action_backends as backends, connectors, proposals, service, transport
+from api.mail import action_backends as backends, connectors, proposals, provider_folders, service, transport
 from api.mail.actions import ActionFailedError, ActionUnsupportedError, apply_delete
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.chat.proposals import router
@@ -225,6 +225,29 @@ async def test_imap_delete_permanently_refuses_a_trash_role_that_changed_after_t
         await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
     imap.select.assert_not_called()
     imap.uid.assert_not_called()
+    imap.expunge.assert_not_called()
+
+
+@pytest.mark.parametrize("role", sorted((provider_folders._IMAP_SPECIAL_USE - {"\\trash"}) | {"\\inbox"}))
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_refuse_every_contradicting_trash_role(imap, fake_store, role, via_empty_trash):
+    # A mailbox named "Trash" carrying any special-use role other than \\Trash must never be
+    # selected, STOREd or EXPUNGEd — neither by a permanent delete nor by empty trash, whose
+    # confirmation runs apply_delete per trash mail.
+    imap.list.return_value = ("OK", [f'(\\HasNoChildren {role}) "/" "Trash"'.encode()])
+    imap.uid.side_effect = _trash_search()
+    if via_empty_trash:
+        account_ = account()
+        fake_store.accounts[account_.id] = account_
+        fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+        with pytest.raises(ActionUnsupportedError):
+            await apply_delete("m")
+        assert "m" in fake_store.messages
+    else:
+        with pytest.raises(ActionUnsupportedError):
+            await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
+    imap.select.assert_not_called()
+    assert not any(invocation.args[0] in ("STORE", "EXPUNGE") for invocation in imap.uid.call_args_list)
     imap.expunge.assert_not_called()
 
 
