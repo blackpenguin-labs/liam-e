@@ -1,9 +1,9 @@
 import asyncio
 import base64
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import dkim
 import nacl.encoding
@@ -15,7 +15,8 @@ from db.accessors.mail_message import NewsletterRow
 from db.models.mail_account import MailAccount
 from nacl.signing import SigningKey
 
-from api.mail import dkimcheck, newsletters
+from api.mail import dkimcheck, newsletters, proposals
+from api.mail.agent_tools import TurnContext, execute_tool
 
 
 def run(coro):
@@ -782,3 +783,188 @@ def test_verification_failure_logs_no_mail_values(monkeypatch, caplog):
     assert 'RuntimeError' in caplog.text
     for secret in (ONE_CLICK_URL, 'beispiel-shop.test', 'ab@beispiel-shop.test', 'Angebotstext', ONE_CLICK_POST):
         assert secret not in caplog.text
+
+
+# --- Review round: operational verifier failures stay errors; the stored card binds the offered
+# --- message; an IMAP inbox row without a mailbox generation is never fetched by its UID. ---
+
+
+def test_dkimcheck_public_suffix_lookup_failure_is_an_error_not_a_verdict(monkeypatch):
+    # A failing suffix lookup is operational: the check could not run, it is not a negative verdict.
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    broken_psl = Mock()
+    broken_psl.privatesuffix.side_effect = OSError('psl down')
+    monkeypatch.setattr(dkimcheck, '_PSL', broken_psl)
+    with pytest.raises(dkimcheck.VerificationError):
+        dkimcheck.check_one_click(signed, SENDER_ADDRESS, dnsfunc=dns)
+
+
+def test_dkimcheck_signed_header_parse_failure_is_an_error_not_a_verdict(monkeypatch):
+    # The signature verified, but parsing the signed headers failed operationally: an error,
+    # not a negative verdict.
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+
+    class BrokenParser:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def parsebytes(self, *args, **kwargs):
+            raise ValueError('parser backend down')
+
+    monkeypatch.setattr(dkimcheck, 'BytesParser', BrokenParser)
+    with pytest.raises(dkimcheck.VerificationError):
+        dkimcheck.check_one_click(signed, SENDER_ADDRESS, dnsfunc=dns)
+
+
+def test_sender_by_id_keeps_error_state_when_the_suffix_lookup_fails(monkeypatch):
+    # The PSL lookup failed while verifying: an error state, not a negative verdict — no route
+    # at all, and in particular no mailto fallback that would send and archive without a check.
+    pem, dns = _key_and_dns()
+    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
+    broken_psl = Mock()
+    broken_psl.privatesuffix.side_effect = OSError('psl down')
+    monkeypatch.setattr(dkimcheck, '_PSL', broken_psl)
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.error_code) == ('none', None, 'unsubscribe_unverified')
+    assert not newsletters.route_usable(found.method, found.link)
+    post = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    send = AsyncMock()
+    monkeypatch.setattr(newsletters.send, 'send_message', send)
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    ids = AsyncMock(return_value=['1'])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', ids)
+    outcome = run(newsletters.unsubscribe(found, SimpleNamespace(id='a')))
+    assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_unverified')
+    post.assert_not_called()
+    send.assert_not_called()
+    archive.assert_not_called()
+    ids.assert_not_called()
+
+
+def _proposal_store(monkeypatch):
+    """In-memory card store so a test can go through the stored proposal and its confirmation."""
+    cards = {}
+
+    async def add_message(**fields):
+        card = SimpleNamespace(id=f'card-{len(cards) + 1}', **fields)
+        cards[card.id] = card
+        return card
+
+    async def get_message(message_id, *args, **kwargs):
+        return cards.get(message_id)
+
+    async def claim(proposal_id, **options):
+        card = cards[proposal_id]
+        card.proposal_status = 'running'
+        return card
+
+    async def set_proposal(proposal_id, **fields):
+        card = cards[proposal_id]
+        for key, value in fields.items():
+            setattr(card, key, value)
+        return card
+
+    monkeypatch.setattr(proposals.message_access, 'add_message', add_message)
+    monkeypatch.setattr(proposals.message_access, 'get_message', get_message)
+    monkeypatch.setattr(proposals.message_access, 'cancel_open_proposals', AsyncMock())
+    monkeypatch.setattr(proposals.message_access, 'claim_proposal', claim)
+    monkeypatch.setattr(proposals.message_access, 'set_proposal', set_proposal)
+    monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
+    monkeypatch.setattr(proposals.account_access, 'get_account', AsyncMock(return_value=SimpleNamespace(id='a')))
+    return cards
+
+
+def _unsubscribe_card(monkeypatch, originals, *, dns):
+    """Store an unsubscribe card through the agent tool: the stored item keeps the offered message."""
+    _dkim_env(monkeypatch, originals=originals, dns=dns)
+    _proposal_store(monkeypatch)
+    sender_id = f'a|{SENDER_ADDRESS}'
+    ctx = TurnContext('conv-1', None, date(2026, 12, 22), account_ids=['a'], context_id='ctx-1')
+    outcome = run(execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'Alt'}, ctx))
+    return sender_id, outcome.proposal_message
+
+
+def test_confirmed_unsubscribe_card_posts_the_offered_message(monkeypatch):
+    # The stored card keeps the offered message; unchanged at confirmation, the verified POST
+    # goes to exactly that message's signed URL.
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    sender_id, card = _unsubscribe_card(monkeypatch, {'m1': [signed], 'm2': [signed]}, dns=dns)
+    stored = proposals.proposal_view(card)
+    assert stored.kind == 'unsubscribe' and stored.items[0].message_id == 'm1'
+    post = AsyncMock(return_value=204)
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1']))
+    archive = AsyncMock(return_value=SimpleNamespace(id='x'))
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    result = run(proposals.confirm(card.id, selected_ids=[sender_id]))
+    assert result.proposal_status == 'done'
+    post.assert_awaited_once_with(ONE_CLICK_URL, data=ONE_CLICK_POST, max_redirects=0)
+    archive.assert_awaited_once_with('1', 'archive')
+
+
+def test_confirmed_unsubscribe_card_rejects_a_changed_message_selection(monkeypatch):
+    # The card stored the message that supplied the route; at confirmation another mail carries
+    # the same URL. The changed selection is rejected before any POST or archive.
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    sender_id, card = _unsubscribe_card(monkeypatch, {'m1': [signed], 'm2': [signed]}, dns=dns)
+    assert proposals.proposal_view(card).items[0].message_id == 'm1'
+    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender',
+                        AsyncMock(return_value=SimpleNamespace(id='m2', account_id='a', folder='INBOX', provider_uid='2')))
+    post = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    ids = AsyncMock(return_value=['1'])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', ids)
+    result = run(proposals.confirm(card.id, selected_ids=[sender_id]))
+    settled = proposals.proposal_view(result)
+    assert result.proposal_status == 'failed'
+    assert [(problem.id, problem.code) for problem in settled.result.failed] == [(sender_id, 'item_changed')]
+    post.assert_not_called()
+    archive.assert_not_called()
+    ids.assert_not_called()
+
+
+def test_sender_by_id_keeps_error_state_for_an_imap_row_without_mailbox_generation(monkeypatch):
+    # An IMAP inbox row without a mailbox generation (and no resolvable sync cursor): its UID is
+    # a reusable message number, so the original is never fetched by it — error state, no route,
+    # and nothing is sent or archived.
+    pem, dns = _key_and_dns()
+    monkeypatch.setattr(dkimcheck, '_dns_txt', dns)
+    row = NewsletterRow('a', SENDER_ADDRESS, f'Shop <{SENDER_ADDRESS}>', 2, 1, None,
+                        f'<{ONE_CLICK_URL}>, <mailto:ab@beispiel-shop.test>', 'List-Unsubscribe=One-Click', '[]')
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[row]))
+    imap_account = SimpleNamespace(id='a', auth_type='imap_password', provider='imap')
+    monkeypatch.setattr(newsletters.mail_account, 'list_accounts', AsyncMock(return_value=[imap_account]))
+    newest = SimpleNamespace(id='m1', account_id='a', folder='INBOX', provider_uid='9', imap_uidvalidity=None)
+    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', AsyncMock(return_value=newest))
+    monkeypatch.setattr(mail_message, 'get_message', AsyncMock(return_value=newest))
+    open_imap = Mock()
+    monkeypatch.setattr(newsletters.original.transport, 'open_imap', open_imap)
+    monkeypatch.setattr(newsletters.original.service, 'load_credentials', AsyncMock(return_value={'imap_host': 'imap.example.test'}))
+    monkeypatch.setattr(newsletters.original.transport, 'check_mail_host', AsyncMock())
+    monkeypatch.setattr(newsletters.original.service, 'imap_password', AsyncMock(return_value='test-only'))
+    monkeypatch.setattr(newsletters.original.message_access, 'legacy_imap_uidvalidity', AsyncMock(return_value=None))
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.error_code) == ('none', None, 'unsubscribe_unverified')
+    open_imap.assert_not_called()
+    post = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    send = AsyncMock()
+    monkeypatch.setattr(newsletters.send, 'send_message', send)
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    ids = AsyncMock(return_value=['1'])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', ids)
+    outcome = run(newsletters.unsubscribe(found, imap_account))
+    assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_unverified')
+    post.assert_not_called()
+    send.assert_not_called()
+    archive.assert_not_called()
+    ids.assert_not_called()

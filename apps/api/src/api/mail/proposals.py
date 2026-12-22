@@ -75,6 +75,9 @@ class ProposalItem(BaseModel):
     last_read_at: datetime | None = None
     method: str | None = None
     target: str | None = None
+    # For an unsubscribe item: the message whose verified original supplied the one-click route.
+    # Confirmation re-checks exactly this message and rejects a changed selection.
+    message_id: str | None = None
     selected: bool = True
     source_folder: str | None = None
 
@@ -606,7 +609,10 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                 fail("item_gone")
                 return
             if (sender.method != item.method or (sender.link or None) != (item.target or None)
-                    or (item.method != "none" and not item.target)):
+                    or (item.method != "none" and not item.target)
+                    or (getattr(sender, "message_id", None) or None) != (item.message_id or None)):
+                # The offered route must still come from the same verified message: another mail
+                # carrying the same URL is a changed selection, rejected before anything is sent.
                 fail("item_changed")
                 return
             if not newsletters.route_usable(sender.method, sender.link):

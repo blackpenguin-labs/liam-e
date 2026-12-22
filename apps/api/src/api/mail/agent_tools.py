@@ -709,7 +709,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
                                             sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
             items.append(proposals.ProposalItem(id=id, kind='sender', title=sender.display_name, subtitle=subtitle,
-                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link))
+                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link,
+                message_id=getattr(sender, 'message_id', None)))
         if not items:
             return result({'error': 'no_valid_items'})
         return await _proposal(ctx, proposals.Proposal(kind='unsubscribe', reason=arguments.get('reason', ''), items=items))

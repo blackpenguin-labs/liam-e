@@ -9,6 +9,7 @@ from email.parser import BytesParser
 from urllib.parse import quote
 
 import httpx
+from db.accessors import mail_message as message_access
 
 from api.mail import connectors, providers, service, transport
 from api.mail.action_backends import _folder, _headers, _message_uid, _ok, _quoted, imap_locatable
@@ -35,14 +36,14 @@ def parse_headers(raw: bytes) -> list[dict[str, str]]:
         return []
 
 
-def _imap_fetch(account, message, host, port, password, max_bytes):
+def _imap_fetch(account, message, host, port, password, max_bytes, expected=None):
     connection = transport.open_imap(host, port)
     try:
         _ok(connection.login(account.email_address, password))
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
         folder = _folder(message.folder, listing)
         _ok(connection.select(_quoted(folder), readonly=True))
-        uid = _message_uid(connection, message)
+        uid = _message_uid(connection, message, expected=expected)
         if not uid.isdigit():
             raise ActionUnsupportedError()
         data = _ok(connection.uid("FETCH", uid, f"(RFC822.SIZE BODY.PEEK[]<0.{max_bytes}>)"))
@@ -73,7 +74,10 @@ async def fetch_raw(account, message, *, max_bytes: int = MAX_SOURCE_BYTES, exac
     Returns (raw, truncated). With ``exact=True`` the bytes are never reconstructed from
     metadata (Gmail always answers ``format=raw``), because DKIM verification only accepts
     the complete original; a mail larger than ``max_bytes`` comes back truncated and must
-    not be verified. Callers that only display the source go through ``fetch``. Raises
+    not be verified. Callers that only display the source go through ``fetch``. For an IMAP
+    inbox row the mailbox generation (UIDVALIDITY) is resolved first — from the row or the
+    committed sync cursor — and an unknown or changed generation is rejected before anything
+    is fetched, because a bare UID is a reusable message number. Raises
     ActionUnsupportedError where the original is not available.
     """
     if not available(account, message):
@@ -83,7 +87,16 @@ async def fetch_raw(account, message, *, max_bytes: int = MAX_SOURCE_BYTES, exac
         host = credentials["imap_host"]
         await transport.check_mail_host(host)
         password = await service.imap_password(credentials)
-        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes)
+        expected = None
+        if message.folder == "INBOX":
+            # An older inbox row may carry no mailbox generation of its own: resolve it from the
+            # committed sync cursor. Without a known generation the provider UID is a reusable
+            # message number, not an identity, so the original is never fetched by it; a changed
+            # generation is rejected inside the fetch, before anything is read.
+            expected = getattr(message, "imap_uidvalidity", None) or await message_access.legacy_imap_uidvalidity(message)
+            if not expected:
+                raise ActionUnsupportedError()
+        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes, expected)
     else:
         headers = await _headers(account)
         uid = quote(message.provider_uid, safe='')

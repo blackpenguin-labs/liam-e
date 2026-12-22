@@ -9,10 +9,11 @@ reads the first occurrence, so an ambiguous pair can never authorize a URL.
 
 Verification fails closed: a malformed message, a missing or wrong key, duplicate
 headers or a failing signature mean "not verified" (``None``), while an operational
-failure while setting up or running the verifier (DNS, crypto or any other backend
-error) raises :class:`VerificationError` — the check could not run, which is not a
-verdict on the message. Nothing about the message (header values, addresses,
-content) is ever logged or put into an exception.
+failure while setting up or running the verifier (DNS, the public suffix lookup,
+signed-header parsing, crypto or any other backend error) raises
+:class:`VerificationError` — the check could not run, which is not a verdict on the
+message. Nothing about the message (header values, addresses, content) is ever
+logged or put into an exception.
 """
 
 import logging
@@ -83,14 +84,15 @@ def _normalized_domain(domain: str) -> str:
 
 def organizational_domain(domain: str) -> str | None:
     """The registrable (organizational) domain per the Public Suffix List, or None when the
-    name is itself a public suffix (``co.uk``) or has none (a bare TLD)."""
+    name is itself a public suffix (``co.uk``) or has none (a bare TLD). A failing suffix
+    lookup is not an answer: it raises :class:`VerificationError`."""
     normalized = _normalized_domain(domain)
     if not normalized:
         return None
     try:
         return _PSL.privatesuffix(normalized)
-    except Exception:
-        return None
+    except Exception as error:
+        raise VerificationError() from error
 
 
 def aligned(signing_domain: bytes, sender_domain: str) -> bool:
@@ -122,11 +124,12 @@ def _header_instances(raw: bytes) -> dict[bytes, int]:
 
 
 def _single_header_value(raw: bytes, name: str) -> str | None:
-    """The value of the one instance of header ``name``, unfolded; None if there is not exactly one."""
+    """The value of the one instance of header ``name``, unfolded; None if there is not exactly one.
+    A parser backend failure is operational and raises :class:`VerificationError`."""
     try:
         parsed = BytesParser(policy=policy.default).parsebytes(_header_block(raw) + b'\r\n\r\n', headersonly=True)
-    except Exception:
-        return None
+    except Exception as error:
+        raise VerificationError() from error
     values = parsed.get_all(name)
     if len(values) != 1:
         return None
@@ -156,9 +159,9 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
     covers both List-Unsubscribe headers (each present exactly once) and its ``d=`` domain
     aligns with ``sender_address``'s organizational domain. Returns None when the message
     definitively has no such signature (malformed input is a negative verdict). Raises
-    VerificationError when the check itself could not run (verifier setup, DNS or crypto
-    backend failure). ``dnsfunc`` overrides the DNS lookup (tests pass the generated key).
-    Never logs message content.
+    VerificationError when the check itself could not run (verifier setup, DNS, public-suffix
+    lookup, signed-header parsing or crypto backend failure). ``dnsfunc`` overrides the DNS
+    lookup (tests pass the generated key). Never logs message content.
     """
     sender_domain = sender_address.rsplit('@', 1)[1] if '@' in sender_address else ''
     if not sender_domain:
@@ -185,11 +188,18 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
             raise VerificationError() from error
         if not prep:
             continue
-        signature, include_headers, _sigheaders = prep
-        if not REQUIRED_SIGNED_HEADERS.issubset(include_headers):
+        try:
+            signature, include_headers, _sigheaders = prep
+            if not REQUIRED_SIGNED_HEADERS.issubset(include_headers):
+                continue
+            if not aligned(signature.get(b'd', b''), sender_domain):
+                continue
+        except dkim.DKIMException:
             continue
-        if not aligned(signature.get(b'd', b''), sender_domain):
-            continue
+        except VerificationError:
+            raise
+        except Exception as error:
+            raise VerificationError() from error
         try:
             valid = verifier.verify(idx=index, dnsfunc=lookup)
         except (_DnsUnavailable, dkim.NaClNotFoundError) as error:
@@ -200,7 +210,12 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
             raise VerificationError() from error
         if not valid:
             continue
-        proof = _proof_from_signed_headers(raw)
+        try:
+            proof = _proof_from_signed_headers(raw)
+        except VerificationError:
+            raise
+        except Exception as error:
+            raise VerificationError() from error
         if proof is not None:
             return proof
     return None

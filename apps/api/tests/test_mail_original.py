@@ -11,6 +11,7 @@ from db.models.mail_message import MailMessage
 from fastapi import HTTPException
 
 from api.mail import connectors, original, service, transport
+from api.mail.actions import ActionUnsupportedError
 from api.mail.seed_ids import SEED_ACCOUNT_IDS
 from api.routers.api.v1.mail import messages
 
@@ -239,7 +240,7 @@ def test_unavailable_accounts_never_contact_provider(client, monkeypatch, acc):
 @pytest.mark.parametrize('failure', ['http', 'timeout', 'imap', 'expired'])
 def test_provider_failure_returns_502(client, monkeypatch, http_transport, imap_connection, failure):
     acc = account('google', 'oauth2') if failure != 'imap' else account()
-    mock_route(monkeypatch, message(), acc)
+    mock_route(monkeypatch, message(imap_uidvalidity='9'), acc)
     if failure == 'imap':
         imap_connection.login.side_effect = imaplib.IMAP4.error('failed')
     else:
@@ -340,11 +341,51 @@ def test_imap_host_outside_the_allowlist_is_never_opened(client, monkeypatch, im
 
 @pytest.mark.parametrize('uid', ['id/with space', '12 (FLAGS)', '1:*', ''])
 def test_imap_inbox_uid_that_is_not_a_number_is_never_fetched(client, monkeypatch, imap_connection, uid):
-    row = message(folder='INBOX')
+    row = message(folder='INBOX', imap_uidvalidity='9')
     row.provider_uid = uid
+    imap_connection.response.return_value = ('UIDVALIDITY', [b'9'])
     mock_route(monkeypatch, row, account())
     response = client.get('/api/v1/mail/messages/m/original')
     assert response.status_code == 409 and response.json()['detail']['code'] == 'original_unavailable'
     imap_connection.select.assert_called_once_with('"INBOX"', readonly=True)
     imap_connection.uid.assert_not_called()
     imap_connection.logout.assert_called_once()
+
+
+async def test_imap_inbox_without_known_generation_is_never_fetched(monkeypatch, imap_connection):
+    # An older inbox row without a mailbox generation: its UID is a reusable message number,
+    # so the original is never fetched by it — an unknown generation is rejected up front.
+    row = message(folder='INBOX')
+    row.provider_uid = '12'
+    monkeypatch.setattr(original.message_access, 'legacy_imap_uidvalidity', AsyncMock(return_value=None))
+    with pytest.raises(ActionUnsupportedError):
+        await original.fetch_raw(account(), row, max_bytes=original.MAX_EXACT_BYTES, exact=True)
+    transport.open_imap.assert_not_called()
+    imap_connection.select.assert_not_called()
+    imap_connection.uid.assert_not_called()
+
+
+async def test_imap_inbox_with_changed_generation_is_rejected_before_fetch(monkeypatch, imap_connection):
+    # The resolved generation no longer matches the live mailbox: reject before any FETCH.
+    row = message(folder='INBOX')
+    row.provider_uid = '12'
+    monkeypatch.setattr(original.message_access, 'legacy_imap_uidvalidity', AsyncMock(return_value='9'))
+    imap_connection.response.return_value = ('UIDVALIDITY', [b'10'])
+    with pytest.raises(RuntimeError):
+        await original.fetch_raw(account(), row, max_bytes=original.MAX_EXACT_BYTES, exact=True)
+    imap_connection.select.assert_called_once_with('"INBOX"', readonly=True)
+    assert [call.args[0] for call in imap_connection.uid.call_args_list] == []
+    imap_connection.logout.assert_called_once()
+
+
+async def test_imap_inbox_with_resolved_generation_is_fetched_by_uid(monkeypatch, imap_connection):
+    # A row whose generation resolves from the committed sync cursor is fetched by its UID.
+    row = message(folder='INBOX')
+    row.provider_uid = '12'
+    monkeypatch.setattr(original.message_access, 'legacy_imap_uidvalidity', AsyncMock(return_value='9'))
+    imap_connection.response.return_value = ('UIDVALIDITY', [b'9'])
+    imap_connection.uid.side_effect = lambda command, *args: (
+        'OK', [(b'1 (RFC822.SIZE 3 BODY[]<0> {3}', b'abc')] if command == 'FETCH' else [])
+    raw, truncated = await original.fetch_raw(account(), row, max_bytes=original.MAX_EXACT_BYTES, exact=True)
+    assert (raw, truncated) == (b'abc', False)
+    assert imap_connection.uid.call_args_list[0].args == ('FETCH', '12', f'(RFC822.SIZE BODY.PEEK[]<0.{original.MAX_EXACT_BYTES}>)')

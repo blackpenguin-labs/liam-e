@@ -3795,6 +3795,10 @@ export type ProposalItem = {
      */
     last_read_at?: string | null;
     /**
+     * Message Id
+     */
+    message_id?: string | null;
+    /**
      * Method
      */
     method?: string | null;
