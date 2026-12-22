@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
+from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, PROVIDER_FOLDER, folder_key_within_limit
 
 
 class NewFilingDestination(BaseModel):
@@ -32,7 +32,9 @@ class RuleFields(BaseModel):
     # A named provider folder (Outlook, IMAP) as its key, and one Gmail label by id; each binds the
     # rule to exactly one account.
     provider_folder: str | None = Field(default=None, max_length=2100)
-    provider_folder_name: str = Field(default="", max_length=255)
+    # Every folder the discovery lists fits this bound (MAX_PROVIDER_DESTINATION_NAME_CHARS), so a
+    # listed Outlook folder path can be saved no matter how long the path is.
+    provider_folder_name: str = Field(default="", max_length=MAX_PROVIDER_DESTINATION_NAME_CHARS)
     provider_label_id: str | None = Field(default=None, max_length=100)
     provider_label_name: str = Field(default="", max_length=255)
     position: int = 0

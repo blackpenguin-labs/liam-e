@@ -124,7 +124,9 @@ match of the same kind or creates the destination, then files the selected mail 
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
 delete commits the unassigned-mail count and the disabled rules with the card.
 
-The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data.
+The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data;
+provider destinations appear by name only, never as a folder key or label id. The proposal tool
+identifies rules by id and version and names the destination it wants to set, change or clear.
 Account-specific rules require that account in the turn. Global rules require every active account
 in the turn and at least one active account. These checks cover both sides of an account change.
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
@@ -134,9 +136,14 @@ exact folder path from `list_provider_folders` (Outlook, IMAP) and `provider_lab
 exact label name from `list_provider_labels` (own-OAuth Gmail), both resolved by the server
 against the rule account's live inventory — the stored key or id is taken from that inventory
 together with its name, an unknown or ambiguous name is refused and a chat-supplied key is
-refused outright, because the list tools return names only. A null name field clears the
-destination. For update, pause, resume and delete, the model supplies the ID and version from
+refused outright, because the list tools return names only. A null or empty name field clears the
+destination, and choosing another moving action (archive, trash or a provider folder) in an
+update replaces the stored move instead of surviving next to it. For update, pause, resume and
+delete, the model supplies the ID and version from
 the listing.
+Every destination the discovery lists is usable on a rule: a listed folder path or label name
+fits the shared name bound (`MAX_PROVIDER_DESTINATION_NAME_CHARS`), and a longer path is not
+offered, the same way a folder key above the shared byte limit is not offered.
 The server saves the matching rule on the card, merges only the requested edits for an update
 and rechecks the locked row's scope and version on confirmation. A version conflict returns
 `409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.

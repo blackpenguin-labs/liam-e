@@ -8125,7 +8125,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },
@@ -8268,7 +8268,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },
@@ -8425,7 +8425,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },
@@ -8585,7 +8585,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },
@@ -8771,7 +8771,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },
@@ -8926,7 +8926,7 @@
           },
           "provider_folder_name": {
             "default": "",
-            "maxLength": 255,
+            "maxLength": 2048,
             "title": "Provider Folder Name",
             "type": "string"
           },

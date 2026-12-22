@@ -72,3 +72,16 @@ def test_existing_rule_proposal_keeps_its_label():
         "name": "Legacy", "sender_domain": "example.org", "label_id": "legacy"}}
     card = ChatMessage(conversation_id="synthetic", role="proposal", proposal_json=json.dumps(proposal))
     assert proposal_view(card).rule.label_ids == ["legacy"]
+
+
+def test_a_listed_folder_path_longer_than_255_chars_fits_a_rule_but_the_bound_stays():
+    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS
+    long_path = "Archive/" + "p" * 300
+    assert len(long_path) > 255
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name=long_path)
+    assert rule.provider_folder_name == long_path
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", account_id="a",
+               provider_folder="PROVIDER:abc",
+               provider_folder_name="x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1))
