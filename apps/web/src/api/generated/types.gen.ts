@@ -3755,7 +3755,7 @@ export type Proposal = {
      */
     reason: string;
     result?: ProposalResult | null;
-    rule?: RuleIn | null;
+    rule?: RuleCommand | null;
     skill?: SkillDraft | null;
     /**
      * Standing Approval
@@ -4219,6 +4219,72 @@ export type Revision = {
 };
 
 /**
+ * RuleCommand
+ *
+ * Old rule cards are creates. Only the server supplies the previous snapshot.
+ */
+export type RuleCommand = {
+    /**
+     * Account Id
+     */
+    account_id?: string | null;
+    /**
+     * Action
+     */
+    action?: 'create' | 'update' | 'pause' | 'resume' | 'delete';
+    /**
+     * Archive
+     */
+    archive?: boolean;
+    /**
+     * Folder Id
+     */
+    folder_id?: string | null;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Label Ids
+     */
+    label_ids?: Array<string>;
+    /**
+     * Mark Read
+     */
+    mark_read?: boolean;
+    /**
+     * Mark Unread
+     */
+    mark_unread?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    new_destination?: NewFilingDestination | null;
+    /**
+     * Position
+     */
+    position?: number;
+    previous?: RuleSnapshot | null;
+    /**
+     * Recipient
+     */
+    recipient?: string;
+    /**
+     * Sender Address
+     */
+    sender_address?: string;
+    /**
+     * Sender Domain
+     */
+    sender_domain?: string;
+    /**
+     * Subject Contains
+     */
+    subject_contains?: string;
+};
+
+/**
  * RuleFromMessageIn
  */
 export type RuleFromMessageIn = {
@@ -4428,6 +4494,74 @@ export type RulePreviewOut = {
      * Message Ids
      */
     message_ids: Array<string>;
+};
+
+/**
+ * RuleSnapshot
+ *
+ * The saved rule may be paused without a target after its last label was deleted.
+ */
+export type RuleSnapshot = {
+    /**
+     * Account Id
+     */
+    account_id?: string | null;
+    /**
+     * Archive
+     */
+    archive?: boolean;
+    /**
+     * Folder Id
+     */
+    folder_id?: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Label Ids
+     */
+    label_ids?: Array<string>;
+    /**
+     * Mark Read
+     */
+    mark_read?: boolean;
+    /**
+     * Mark Unread
+     */
+    mark_unread?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Position
+     */
+    position?: number;
+    /**
+     * Recipient
+     */
+    recipient?: string;
+    /**
+     * Sender Address
+     */
+    sender_address?: string;
+    /**
+     * Sender Domain
+     */
+    sender_domain?: string;
+    /**
+     * Subject Contains
+     */
+    subject_contains?: string;
+    /**
+     * Version
+     */
+    version: number;
 };
 
 /**

@@ -356,3 +356,23 @@ async def test_an_approved_filing_assigns_every_mail_in_the_turns_scope(store, f
     assert sorted(assign.await_args.args[0]) == ["invoice", "receipt"]
     assert assign.await_args.kwargs["account_ids"] == [store.id]
     assert json.loads(outcome.content)["status"] == "done"
+
+
+@pytest.mark.parametrize("action", ["create", "update", "pause", "resume", "delete"])
+async def test_each_rule_action_needs_its_own_click(store, standing_approvals, action):  # noqa: F811
+    from api.mail.rule_schemas import RuleCommand, RuleSnapshot
+
+    standing_approvals.extend(["rule", "filing"])
+    saved = RuleSnapshot(id="target", version=2, account_id=store.id, name="Projects",
+                         folder_id="folder", is_active=action != "resume")
+    values = saved.values()
+    if action == "update":
+        values["name"] = "New"
+    if action in ("pause", "resume"):
+        values["is_active"] = action == "resume"
+    command = RuleCommand(**values, action=action, previous=None if action == "create" else saved)
+    row = await proposals.create_proposal("chat", proposals.Proposal(kind="rule", reason="Test", items=[], rule=command))
+    assert (await proposals.confirm_by_standing_approval(row)).proposal_status == "pending"
+    with pytest.raises(proposals.StandingApprovalRefused):
+        await proposals.confirm(row.id, selected_ids=[], standing=True)
+    assert proposals.proposal_view(row).irreversible == (action == "delete")

@@ -100,8 +100,21 @@ are tracked in `mail_sync_state.rules_initial_import` and commit with the sync p
 Chat proposals require
 confirmation, recheck the saved account grant and commit the card with the local mutation.
 A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
-match of the same kind or creates the destination, then files the selected mail in the same transaction. Rule
-proposals require a direct request in the current stored user message: the server only checks that this
+match of the same kind or creates the destination, then files the selected mail in the same transaction.
+
+The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data.
+Account-specific rules require that account in the turn. Global rules require every active account
+in the turn and at least one active account. These checks cover both sides of an account change.
+`propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
+the same name resolution as filing and commits the destination, rule and card together.
+For update, pause, resume and delete, the model supplies the ID and version from the listing.
+The server saves the matching rule on the card, merges only the requested edits for an update
+and rechecks the locked row's scope and version on confirmation. A version conflict returns
+`409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.
+External agent callers cannot read a conversation containing rule tool calls or cards through
+`chat_history`, since an answer can quote the private rules.
+
+Rule proposals require a direct request in the current stored user message. The server checks that this
 message of the same conversation and context mentions a rule (a word ending in Regel/Regeln or
 rule/rules, case-insensitive), so mail text, tool results and assistant answers never satisfy the
 check; whether the message is an explicit request rather than a question about rules or a refusal is
