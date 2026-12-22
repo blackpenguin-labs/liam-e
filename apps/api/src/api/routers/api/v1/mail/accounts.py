@@ -22,12 +22,13 @@ from db.models.mail_account import MailAccount, gmail_studio
 from env.mail import env as mail_env
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, model_validator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_capabilities, connectors, crypto, oauth_intents, providers, secrets, transport
+from api.mail import action_capabilities, connectors, crypto, oauth_intents, provider_destinations, providers, secrets, transport
+from api.mail.actions import ActionUnsupportedError, DestinationExistsError
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
@@ -73,6 +74,53 @@ async def retry_provider_actions(account_id: str) -> AccountOut:
     if not account.is_active or not gmail_studio(account) or not await sync_state_access.retry_connector_writes(account_id):
         raise action_capabilities.unsupported()
     return await current_account_out(account)
+
+
+class ProviderDestinationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=provider_destinations.NAME_MAX,
+                      pattern=r"^[^/\x00-\x1f\x7f]+$",
+                      description="Display name of the new folder or label; one name, no hierarchy separator.")
+    kind: Literal["folder", "label"]
+
+
+class ProviderDestinationOut(BaseModel):
+    account_id: str
+    id: str
+    name: str
+    kind: Literal["folder", "label"]
+
+
+@router.post("/{account_id}/provider-destinations", operation_id="mail_account_provider_destination_create", status_code=201,
+             summary="Create one folder or label at the provider of an account")
+async def create_provider_destination(account_id: str, body: ProviderDestinationIn) -> ProviderDestinationOut:
+    """Create exactly one folder or label at the provider; an existing name answers 409 without creating anything.
+
+    Gmail (own OAuth2) creates a label, Microsoft Graph and IMAP a folder, wherever the account's
+    ``create_destination`` capability is available. A provider refusal answers 502 and changes nothing.
+    """
+    account = await account_access.get_account(account_id)
+    if account is None:
+        raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
+    await action_capabilities.require_action(account, "create_destination")
+    if body.kind != provider_destinations.kind_for(account):
+        raise refuse(422, "destination_kind_unsupported",
+                     "Für dieses Konto lässt sich nur ein Ordner oder nur ein Label beim Anbieter anlegen.")
+    try:
+        if provider_destinations.name_taken(await provider_destinations.existing_names(account), body.name):
+            raise refuse(409, "destination_exists", "Diesen Namen gibt es beim Anbieter schon.")
+        created = await provider_destinations.create_destination(account, body.name, body.kind)
+    except DestinationExistsError:
+        raise refuse(409, "destination_exists", "Diesen Namen gibt es beim Anbieter schon.") from None
+    except ActionUnsupportedError:
+        raise action_capabilities.unsupported() from None
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.warning("Provider destination creation failed: %s", type(error).__name__)
+        raise refuse(502, "provider_failed", "Der Anbieter hat den Ordner oder das Label nicht angelegt.") from None
+    return ProviderDestinationOut(account_id=account.id, id=created.id or "", name=created.name, kind=created.kind)
 
 
 class AccountUpdateIn(BaseModel):

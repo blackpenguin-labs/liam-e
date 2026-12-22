@@ -104,3 +104,28 @@ def imap_display_name(wire: str) -> str:
         return base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"+,", validate=True).decode("utf-16-be")
 
     return re.sub(r"&([A-Za-z0-9+,]*)-", decode, wire)
+
+
+def imap_wire_name(display: str) -> str:
+    """Encode a display name as IMAP4rev1 modified UTF-7, the inverse of :func:`imap_display_name`."""
+    parts: list[str] = []
+    buffer = ""
+
+    def flush() -> None:
+        nonlocal buffer
+        if buffer:
+            parts.append("&" + base64.b64encode(buffer.encode("utf-16-be"), altchars=b"+,").decode("ascii").rstrip("=") + "-")
+            buffer = ""
+
+    for character in display:
+        code = ord(character)
+        if character == "&":
+            flush()
+            parts.append("&-")
+        elif 32 <= code < 127:
+            flush()
+            parts.append(character)
+        else:
+            buffer += character
+    flush()
+    return "".join(parts)

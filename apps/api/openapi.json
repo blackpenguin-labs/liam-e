@@ -4748,6 +4748,10 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "create_destination": {
+            "title": "Create Destination",
+            "type": "boolean"
+          },
           "flag": {
             "title": "Flag",
             "type": "boolean"
@@ -4795,7 +4799,8 @@
           "flag",
           "unflag",
           "move",
-          "label"
+          "label",
+          "create_destination"
         ],
         "title": "MailActionCapabilities",
         "type": "object"
@@ -6649,7 +6654,8 @@
               "rule",
               "skill",
               "flag",
-              "unflag"
+              "unflag",
+              "provider_destination"
             ],
             "title": "Kind",
             "type": "string"
@@ -6670,6 +6676,16 @@
             },
             "title": "Provider Changes",
             "type": "object"
+          },
+          "provider_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderDestination"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider_folders": {
             "additionalProperties": {
@@ -7103,6 +7119,107 @@
           }
         },
         "title": "ProposalSaveDraftIn",
+        "type": "object"
+      },
+      "ProviderDestination": {
+        "description": "A folder or label to create at one account's provider.",
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^/\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "name",
+          "kind"
+        ],
+        "title": "ProviderDestination",
+        "type": "object"
+      },
+      "ProviderDestinationIn": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name of the new folder or label; one name, no hierarchy separator.",
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^/\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "title": "ProviderDestinationIn",
+        "type": "object"
+      },
+      "ProviderDestinationOut": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "id",
+          "name",
+          "kind"
+        ],
+        "title": "ProviderDestinationOut",
         "type": "object"
       },
       "ProviderFolder": {
@@ -14472,6 +14589,56 @@
           }
         },
         "summary": "Update Account"
+      }
+    },
+    "/api/v1/mail/accounts/{account_id}/provider-destinations": {
+      "post": {
+        "description": "Create exactly one folder or label at the provider; an existing name answers 409 without creating anything.\n\nGmail (own OAuth2) creates a label, Microsoft Graph and IMAP a folder, wherever the account's\n``create_destination`` capability is available. A provider refusal answers 502 and changes nothing.",
+        "operationId": "mail_account_provider_destination_create",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderDestinationIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderDestinationOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create one folder or label at the provider of an account"
       }
     },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {

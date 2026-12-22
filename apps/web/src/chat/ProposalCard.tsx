@@ -53,7 +53,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination'] satisfies Proposal['kind'][])
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null
@@ -80,6 +80,8 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
     case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
+    case 'destination_exists': return texts.proposalErrors.destination_exists
+    case 'provider_failed': return texts.errors.provider_failed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
@@ -137,6 +139,14 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
   if (proposal.kind === 'filing' || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone}</Notice>
+  if (proposal.kind === 'provider_destination') {
+    const destination = proposal.provider_destination
+    const failed = result?.failed ?? []
+    if (message.proposal_status === 'failed' || failed.length) return <Notice tone="danger">{failureText(failed[0]?.code, proposal.kind, texts)}</Notice>
+    if (!destination) return null
+    const t = texts.proposal.providerDestination
+    return <Notice tone="success">{destination.kind === 'label' ? t.doneLabel(destination.name) : t.doneFolder(destination.name)}</Notice>
+  }
   if (undone) return <Notice tone="info">{texts.proposal.undone}</Notice>
   const failed = result?.failed ?? []
   const entirelyFailed = message.proposal_status === 'failed'
@@ -215,7 +225,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   }, [client, current.id, ranUnasked])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
-  const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' })
+  const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || proposal?.kind === 'provider_destination' })
   useEffect(() => {
     if (current.proposal_status !== 'running') return
     let count = 0
@@ -356,6 +366,19 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       {folder && <p>{texts.mailFiling.folder}: {folder.name}</p>}{labels.map(label => label && <p key={label.id}>{texts.mailFiling.label}: {label.name}</p>)}{rule.mark_read && <p>{texts.mailFiling.markRead}</p>}{rule.mark_unread && <p>{texts.mailFiling.markUnread}</p>}{rule.archive && <p>{texts.mailFiling.archive}</p>}
       {loadError && <Notice tone="danger">{texts.mailFiling.error}</Notice>}{missingDestination && <Notice tone="info">{texts.mailFiling.missingDestination}</Notice>}{missingAccount && <Notice tone="info">{texts.mailFiling.missingAccount}</Notice>}{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
       <div className="le-confirm-foot"><Button variant="primary" disabled={busy || unavailable} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{texts.mailFiling.addRule}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
+    </section>
+  }
+  if (proposal.kind === 'provider_destination') {
+    const destination = proposal.provider_destination
+    if (!destination) return null
+    const account = accounts.data?.find(row => row.id === destination.account_id)
+    const t = texts.proposal.providerDestination
+    const isLabel = destination.kind === 'label'
+    return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleLabel(destination.name) : t.titleFolder(destination.name)}</h3><span>{proposal.reason}</span></div>
+      <p>{t.account}: {account ? account.display_name || account.email_address : destination.account_id}</p>
+      <p>{isLabel ? t.label : t.folder}: {destination.name}</p>
+      {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+      <div className="le-confirm-foot"><Button variant="primary" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{isLabel ? t.confirmLabel : t.confirmFolder}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
     </section>
   }
   if (proposal.kind === 'filing') {

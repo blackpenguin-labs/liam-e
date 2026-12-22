@@ -987,6 +987,14 @@ export const en = {
     addProviderLabel: name => `Add Gmail label “${name}”`,
     removeProviderLabel: name => `Remove Gmail label “${name}”`,
     accountsExcluded: names => `Action unavailable for these accounts: ${names}.`,
+    providerDestination: {
+      titleFolder: name => `Create the folder “${name}” at the mail provider?`,
+      titleLabel: name => `Create the label “${name}” at the mail provider?`,
+      confirmFolder: 'Create folder', confirmLabel: 'Create label',
+      doneFolder: name => `Folder “${name}” created at the mail provider.`,
+      doneLabel: name => `Label “${name}” created at the mail provider.`,
+      account: 'Account', folder: 'Folder', label: 'Label',
+    },
     partialMailAction: n => ` Couldn’t change ${emails(n)}.`,
     irreversibleUnsubscribe: 'Unsubscribing can’t be undone.',
     irreversibleSend: 'You can’t recall a sent email.',
@@ -1027,6 +1035,7 @@ export const en = {
   proposalErrors: {
     provider_folder_changed: 'The email moved or the destination folder changed. Ask for a new proposal.',
     provider_label_changed: 'A Gmail label changed or was removed. Ask for a new proposal.',
+    destination_exists: 'That name already exists at the provider. Nothing was created.',
     item_gone: 'The email is gone.', sender_gone: 'This sender is no longer in your email.', action_unsupported: 'This action isn’t available for this email.',
     item_changed: 'The sender changed how to unsubscribe. Ask for a new proposal.',
     send_failed: 'The provider didn’t accept the email. Try sending it again in a moment.',

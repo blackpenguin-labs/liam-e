@@ -33,6 +33,14 @@ def gmail_studio(account: "MailAccount") -> bool:
 
 
 def provider_action_state(account: "MailAccount", state: MailSyncState | None, action: str) -> str:
+    if action == "create_destination":
+        # Creating a folder or label at the provider: own-OAuth Gmail (label), Graph and IMAP.
+        # The Studio Gmail connector has no label-creation tool, so it stays unsupported.
+        if not getattr(account, "is_active", False):
+            return "unsupported"
+        return "available" if (account.provider, account.auth_type) in {
+            ("google", "oauth2"), ("microsoft", "oauth2"), ("imap", "imap_password"),
+        } else "unsupported"
     if action in {"move", "label"}:
         if not getattr(account, "is_active", False):
             return "unsupported"

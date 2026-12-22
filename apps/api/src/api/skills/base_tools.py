@@ -192,6 +192,19 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         parameters=_params({"account_id": _S}, ["account_id"]),
     ),
     RegisteredTool(
+        name="propose_provider_destination",
+        authorable=True,
+        kind="propose",
+        status_code="preparing_proposal",
+        description=(
+            "Propose creating one new folder or label at the provider of one chat account, for confirmation on its own card. "
+            "Offer it only where action_capabilities from list_accounts say create_destination. Gmail creates a label, "
+            "Outlook and IMAP a folder. The name must not exist yet at the provider. Never confirm it yourself. "
+            "After the card is confirmed, propose_action with move or label can use the new name."
+        ),
+        parameters=_params({"account_id": _S, "name": _S, "reason": _S}, ["account_id", "name", "reason"]),
+    ),
+    RegisteredTool(
         name="search_messages",
         authorable=True,
         kind="read",
@@ -260,7 +273,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "Propose a mail action for confirmation. Use message_ids for mail and sender_ids for unsubscribe. "
             "Check action_capabilities from list_accounts. For Outlook or IMAP moves, first call list_provider_folders "
             "for each account this turn and use the exact path. For Gmail move (from Inbox) or label, use exact names from "
-            "list_provider_labels on each applicable account. Move adds the destination label and removes Inbox. "
+            "list_provider_labels on each applicable account. A destination name that does not exist yet is created with "
+            "propose_provider_destination first. Move adds the destination label and removes Inbox. "
             "Use destination for move, and add_labels or remove_labels for label. "
             "flag marks mail as important (star or flag at the provider); unflag removes that mark."
         ),

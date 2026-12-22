@@ -977,6 +977,14 @@ export const de = {
     addProviderLabel: (name: string) => `Gmail-Label „${name}“ zuweisen`,
     removeProviderLabel: (name: string) => `Gmail-Label „${name}“ entfernen`,
     accountsExcluded: (names: string) => `Aktion für diese Konten nicht verfügbar: ${names}.`,
+    providerDestination: {
+      titleFolder: (name: string) => `Ordner „${name}“ beim Mailanbieter anlegen?`,
+      titleLabel: (name: string) => `Label „${name}“ beim Mailanbieter anlegen?`,
+      confirmFolder: 'Ordner anlegen', confirmLabel: 'Label anlegen',
+      doneFolder: (name: string) => `Ordner „${name}“ beim Mailanbieter angelegt.`,
+      doneLabel: (name: string) => `Label „${name}“ beim Mailanbieter angelegt.`,
+      account: 'Konto', folder: 'Ordner', label: 'Label',
+    },
     partialMailAction: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht ändern.', other: '# Mails ließen sich nicht ändern.' })}`,
     irreversibleUnsubscribe: 'Abbestellen lässt sich nicht rückgängig machen.',
     irreversibleSend: 'Gesendete Mails lassen sich nicht zurückholen.',
@@ -1017,6 +1025,7 @@ export const de = {
   proposalErrors: {
     provider_folder_changed: 'Die Mail liegt inzwischen woanders oder der Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen.',
     provider_label_changed: 'Ein Gmail-Label wurde geändert oder entfernt. Lass dir einen neuen Vorschlag machen.',
+    destination_exists: 'Diesen Namen gibt es beim Anbieter schon. Es wurde nichts angelegt.',
     item_gone: 'Die Mail ist nicht mehr da.', sender_gone: 'Diesen Absender gibt es in deinen Mails nicht mehr.', action_unsupported: 'Das geht bei dieser Mail nicht.',
     item_changed: 'Der Absender hat seinen Abmeldeweg geändert. Lass dir einen neuen Vorschlag machen.',
     send_failed: 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.',

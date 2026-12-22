@@ -52,6 +52,20 @@ Confirmation checks the same names and IDs again. A move adds the target label a
 `INBOX`; Undo reverses only the labels changed by the action. Unavailable accounts are named
 on mixed cards and have no selectable items. App folders and labels use `propose_filing`.
 
+A new folder or label at the provider itself is a separate confirmed action with its own
+capability flag, `create_destination`, and its own card kind, `provider_destination`. The chat
+tool `propose_provider_destination` offers it only where the flag is true: own-OAuth Gmail
+creates a label (`users.labels.create`), Microsoft Graph a mail folder (`POST /me/mailFolders`)
+and IMAP a mailbox (`CREATE`); the Studio Gmail connector has no such tool and never offers it.
+The name is a single name (no hierarchy separator) of at most 120 characters; a name that exists
+at the provider already is reported (`provider_destination_exists`, or `destination_exists` when
+it appears between proposal and confirmation), never duplicated. Confirming creates exactly one
+destination; a provider refusal settles the card as failed with `provider_failed` and changes
+nothing locally, and the kind is never covered by a standing approval. After the card is
+confirmed, a following `move` or `label` proposal can use the new name, because the live lists
+see it. The same creation is exposed as `POST /api/v1/mail/accounts/{id}/provider-destinations`
+(`mail_account_provider_destination_create`), which is in the MCP mutating inventory.
+
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.

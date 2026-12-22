@@ -2571,6 +2571,10 @@ export type MailActionCapabilities = {
      */
     archive: boolean;
     /**
+     * Create Destination
+     */
+    create_destination: boolean;
+    /**
      * Flag
      */
     flag: boolean;
@@ -3703,7 +3707,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -3711,6 +3715,7 @@ export type Proposal = {
     provider_changes?: {
         [key: string]: ProviderLabelChange;
     };
+    provider_destination?: ProviderDestination | null;
     /**
      * Provider Folders
      */
@@ -3891,6 +3896,68 @@ export type ProposalSaveDraftIn = {
      * Body
      */
     body?: string | null;
+};
+
+/**
+ * ProviderDestination
+ *
+ * A folder or label to create at one account's provider.
+ */
+export type ProviderDestination = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Id
+     */
+    id?: string | null;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * ProviderDestinationIn
+ */
+export type ProviderDestinationIn = {
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     *
+     * Display name of the new folder or label; one name, no hierarchy separator.
+     */
+    name: string;
+};
+
+/**
+ * ProviderDestinationOut
+ */
+export type ProviderDestinationOut = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -8190,6 +8257,36 @@ export type MailAccountUpdateResponses = {
 };
 
 export type MailAccountUpdateResponse = MailAccountUpdateResponses[keyof MailAccountUpdateResponses];
+
+export type MailAccountProviderDestinationCreateData = {
+    body: ProviderDestinationIn;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/accounts/{account_id}/provider-destinations';
+};
+
+export type MailAccountProviderDestinationCreateErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailAccountProviderDestinationCreateError = MailAccountProviderDestinationCreateErrors[keyof MailAccountProviderDestinationCreateErrors];
+
+export type MailAccountProviderDestinationCreateResponses = {
+    /**
+     * Successful Response
+     */
+    201: ProviderDestinationOut;
+};
+
+export type MailAccountProviderDestinationCreateResponse = MailAccountProviderDestinationCreateResponses[keyof MailAccountProviderDestinationCreateResponses];
 
 export type MailAccountRetryProviderActionsData = {
     body?: never;
