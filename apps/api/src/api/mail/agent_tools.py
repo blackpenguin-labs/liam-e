@@ -108,173 +108,19 @@ _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\b
 
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
-# A rule proposal needs the owner's own direct request in the current stored user message
-# (docs/agents/mail-filing-and-rules.md). Every frame below is anchored at the start of the
-# first clause and builds the rule object from a whitelist of indefinite determiners and
-# adjectives, so negation ("Erstelle keine Regel", "Don't create a rule") fits no slot and a
-# message that only quotes or asks about rules matches no frame. The caller checks role,
-# conversation and context of the stored message separately, which keeps mail text, tool
-# results and earlier assistant answers out of the gate. A plural rule word needs a
-# quantifier ("two rules", "zwei Regeln"); a singular one may stand alone, as before.
-_RULE_DETERMINER_EN = (r'(?:a|an|another|additional|extra|new|two|three|four|five|some|any|'
-                       r'multiple|several|various|own|personal|simple|first|further|specific|custom|certain)')
-_RULE_DETERMINER_DE = (r'(?:ein|eine|einen|einem|einer|eines|zwei|drei|vier|fünf|mehrere|mehreren|'
-                       r'einige|einigen|neu\w*|weiter\w*|zusätzlich\w*|eigen\w*|persönlich\w*|'
-                       r'einfach\w*|folgend\w*|nächst\w*|erste[nmrs]?|beid\w*|verschieden\w*)')
-_RULE_OBJECT_EN = r'(?:(?:' + _RULE_DETERMINER_EN + r'\s+){1,3}rules?\b|rule\b)'
-_RULE_OBJECT_DE = r'(?:(?:' + _RULE_DETERMINER_DE + r'\s+){1,3}regeln?\b|regel\b)'
-_RULE_FILLER_DE = r'(?:(?:bitte|mir|mich|mal|doch)\s+){0,3}'
-_RULE_FILLER_QUESTION_DE = r'(?:(?:du|dir|ihr|euch|mir|mich|bitte|mal|doch)\s+){0,4}'
-_RULE_PP_DE = r'\s*(?:(?:für|fuer|for|on|bei|mit|aus|vom|von|über|ueber)\s+(?:[\w.@-]+\s+){1,2})?'
-_RULE_VERB_EN = r'(?:create|make|add|set\s+up)\s+(?:me\s+)?'
-_RULE_WISH_TAIL_EN = r'(?=\s*(?:$|[,.;:!?)…]|(?:please|that|which|who|for|with|and|on|from|per)\b))'
-_RULE_WISH_TAIL_DE = r'(?=\s*(?:$|[,.;:!?)…]|(?:bitte|die|der|den|dem|das|für|fuer|for|mit|und|auf|pro|per|aus)\b))'
-_RULE_REQUEST_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    # "Create a rule …", "Please set up a new rule", "Create two rules",
-    # "Can you create a rule …", "Create a rule for Yahoo".
-    r'^\s*(?:(?:please\s+)?' + _RULE_VERB_EN
-    + r'|(?:can|could|would|will)\s+(?:you\s+)?(?:please\s+)?' + _RULE_VERB_EN
-    + r')' + _RULE_OBJECT_EN,
-    # "I want a rule …", "I'd like to create a rule …": a wish needs an indefinite
-    # determiner and a request-like continuation, so "I want rules explained" stays out.
-    r'^\s*i(?:\s+(?:want|need|would\s+like)|[\'’]d\s+like)\s+(?:(?:to\s+)?' + _RULE_VERB_EN + r')?'
-    + r'(?:' + _RULE_DETERMINER_EN + r'\s+){1,3}rules?\b' + _RULE_WISH_TAIL_EN,
-    # "Erstelle eine Regel …", "Erstelle eine neue Regel", "Erstelle zwei Regeln",
-    # "Erstelle für Yahoo eine Regel", "Lege bitte eine Regel an", "Leg eine Regel an".
-    r'^\s*(?:bitte\s+)?(?:erstelle|erstell|erstellt|erstellen|lege|leg|legen|legt|legst|mach|mache|machen|'
-    r'erzeuge|erzeug|erzeugt|erzeugen|richte|richtet|richten|einrichte|einrichtet|einrichten|'
-    r'anlege|anlegen|anlegt)\s+' + _RULE_FILLER_DE + _RULE_PP_DE
-    + _RULE_OBJECT_DE + r'(?:\s+(?:an|ein|auf)\b)?',
-    # "Kannst du eine Regel anlegen, die …": the question frame needs the creation verb
-    # after the object, so "Kannst du eine Regel erklären?" stays out.
-    r'^\s*(?:kannst|kann|könntest|könnte|könnten|könnt|würdest|würde|würden|wäre|wären)\s+'
-    + _RULE_FILLER_QUESTION_DE + _RULE_OBJECT_DE + _RULE_PP_DE
-    + r'\s*(?:(?:bitte|mal|doch)\s+){0,2}(?:anleg|erstell|einricht|hinzufüg)\w*\b',
-    # "Ich möchte eine Regel …", "Ich möchte eine Regel anlegen".
-    r'^\s*ich\s+(?:möchte|möchtest|möcht|will|willst|hätte\s+gerne?|brauche|brauchen|bräuchte|wünsch\w*)\s+'
-    + _RULE_FILLER_DE
-    + r'(?:' + _RULE_DETERMINER_DE + r'\s+){1,3}regeln?\b'
-    + r'(?:\s+(?:anleg|erstell|einricht|hinzufüg)\w*\b)?' + _RULE_WISH_TAIL_DE,
-))
+# A rule proposal needs the owner's own mention of a rule in the current stored user message
+# (docs/agents/mail-filing-and-rules.md): a word ending in "Regel"/"Regeln" or "rule"/"rules",
+# case-insensitive. The server does not parse sentences — whether the message asks for a rule,
+# only asks about one or refuses one is the model's decision; the system prompt tells it to call
+# propose_rule only for an explicit request in the current user message. The caller checks role,
+# conversation and context of the stored message separately, which keeps mail text, tool results
+# and earlier assistant answers out of the gate.
+_RULE_WORD = re.compile(r"\w*(?:regeln?|rules?)\b", re.IGNORECASE)
 
 
-# Negation words that refuse a rule request when they appear outside a relative clause of the
-# first sentence (see _has_refusal). Contractions count like their long form, with a straight or
-# a typographic apostrophe.
-_NEGATION_WORDS = re.compile(
-    r"\b(?:nicht|kein|keine|keinen|keinem|keiner|keines|niemals|nie|"
-    r"not|no|never|n['’]t|cannot|can['’]t|don['’]t|doesn['’]t|didn['’]t|"
-    r"won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|mustn['’]t)\b",
-    re.IGNORECASE)
-# An English relative word that directly introduces a negation ("that does not ...", "that
-# doesn't ...") also starts a relative clause without a comma, so that negation belongs to the
-# relative clause and stays accepted. German die/der/das/den without a preceding comma are
-# articles, and English that/which/who before other words hide nothing, so "Lege eine Regel für
-# die Newsletter bitte nicht an" stays refused.
-_INLINE_RELATIVE_CLAUSE = re.compile(
-    r"\b(?:that|which|who|whom|whose|what)\s+"
-    r"(?:(?:do|does|did|is|are|was|were|am|can|could|will|would|shall|should|"
-    r"have|has|had|may|might|must)\s+)?"
-    r"(?:not|(?:do|does|did|is|are|was|were|am|can|could|will|would|shall|should|"
-    r"have|has|had|may|might|must)?n['’]t)\b",
-    re.IGNORECASE)
-# A question that offers an alternative (", or ..." / ", oder ...") asks about the app instead of
-# requesting a rule: "Can you create a rule in this app, or do I have to do it in Settings?" is
-# refused, while the plain request question "Can you create a rule for newsletters?" stays
-# accepted.
-_ALTERNATIVE_OFFER = re.compile(r",\s*(?:or|oder)\b", re.IGNORECASE)
-# Punctuation that ends a sentence or a clause only when whitespace or the end of the message
-# follows it, so a dot inside an address such as example.org never ends one.
-_SENTENCE_END_CHARS = ".!?"
-_CLAUSE_END_CHARS = ",.:;!?…"
-# Dashes that end a relative clause when whitespace or the end of the message follows them.
-_DASH_CHARS = "-–—"
-# Verbs that open an imperative request. An imperative whose first sentence ends in a question
-# mark with more text after it ("Create a rule? What does that option do?", "Create a rule that
-# moves newsletters? What does that option do?") asks about the option instead of requesting it,
-# whatever the verb form; the question forms ("Can you create a rule?") start with an auxiliary
-# and are not caught here.
-_IMPERATIVE_START = re.compile(
-    r"^\s*(?:(?:please|bitte)\s+)?(?:create|make|add|set\s+up|erstelle|erstell|erstellt|erstellen|"
-    r"lege|leg|legen|legt|legst|mach|mache|machen|erzeuge|erzeug|erzeugt|erzeugen|"
-    r"richte|richtet|richten|einrichte|einrichtet|einrichten|anlege|anlegen|anlegt)\b",
-    re.IGNORECASE)
-
-
-def _normalize_ws(text: str) -> str:
-    """Collapse whitespace runs so the sentence pass and the frame expressions stay linear."""
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _first_sentence(text: str) -> tuple[str, str, bool]:
-    """The first sentence, the punctuation that ended it and whether more text follows it, in one
-    linear pass. The first '.', '!' or '?' followed by whitespace or the end of the message ends
-    the sentence, so a dot inside example.org never ends one; relative words never end one."""
-    n = len(text)
-    for i, ch in enumerate(text):
-        if ch in _SENTENCE_END_CHARS and (i + 1 >= n or text[i + 1].isspace()):
-            return text[:i], ch, any(not c.isspace() for c in text[i + 1:])
-    return text, "", False
-
-
-def _main_clause(text: str) -> str:
-    """The request's main clause: everything up to the first clause boundary, in one linear pass.
-    A relative clause starts only at a comma, so a negation after an article or a bare relative
-    word stays inside the main clause."""
-    n = len(text)
-    for i, ch in enumerate(text):
-        if ch in _CLAUSE_END_CHARS and (i + 1 >= n or text[i + 1].isspace()):
-            return text[:i]
-    return text
-
-
-def _has_refusal(sentence: str) -> bool:
-    """Whether the first sentence refuses the request, in one linear pass: a negation word
-    outside every relative clause. A relative clause starts at a comma or at an English relative
-    word that directly introduces a negation, and ends at a dash, a semicolon or the end of the
-    sentence, so a refusal after it counts again ("Create a rule that does not touch invoices —
-    actually don't create anything yet."). Outside a relative clause the main clause ends at the
-    first comma, colon, semicolon or sentence end, and text after it no longer refuses."""
-    n = len(sentence)
-    in_relative = False
-    trailing = False
-    main_open = True
-    i = 0
-    while i < n:
-        ch = sentence[i]
-        at_boundary = i + 1 >= n or sentence[i + 1].isspace()
-        if in_relative:
-            if at_boundary and (ch in _DASH_CHARS or ch == ";"):
-                in_relative = False
-                trailing = True
-        elif ch == "," and at_boundary:
-            in_relative = True
-            main_open = False
-        elif ch in _CLAUSE_END_CHARS and at_boundary:
-            main_open = False
-        elif _INLINE_RELATIVE_CLAUSE.match(sentence, i):
-            in_relative = True
-        elif (main_open or trailing) and _NEGATION_WORDS.match(sentence, i):
-            return True
-        i += 1
-    return False
-
-
-def _is_direct_rule_request(text: str) -> bool:
-    """Whether the stored user message directly asks the agent to create a mail rule: the first
-    sentence carries the request — no imperative that is itself a question followed by more text,
-    no question that offers an alternative, no negation outside a relative clause, and a request
-    frame."""
-    text = _normalize_ws(text)
-    sentence, ender, more = _first_sentence(text)
-    if ender == "?" and more and _IMPERATIVE_START.match(text):
-        return False
-    if ender == "?" and _ALTERNATIVE_OFFER.search(sentence):
-        return False
-    if _has_refusal(sentence):
-        return False
-    main = _main_clause(sentence)
-    return any(pattern.match(main) for pattern in _RULE_REQUEST_PATTERNS)
+def _mentions_rule(text: str) -> bool:
+    """Whether the stored user message mentions a rule at all, in one linear search."""
+    return bool(_RULE_WORD.search(text))
 
 
 def _step_fits_tool(text: str, tool: str) -> bool:
@@ -683,7 +529,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from db.accessors import chat_message, mail_filing
         from api.mail.rule_schemas import RuleIn
         source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _is_direct_rule_request(source.content):
+        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
             return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
