@@ -136,6 +136,7 @@ def stored_user_message(monkeypatch):
 
     async def create_proposal(conversation_id, proposal, *, context_id=None, extras_json=""):
         assert conversation_id == CONVERSATION_ID and context_id == CONTEXT_ID
+        card.proposal_json = proposal.model_dump_json()
         return card
 
     async def confirm_by_standing_approval(row):
@@ -242,3 +243,376 @@ async def test_global_rule_requires_all_active_accounts_and_a_live_turn(stored_u
     assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"untrusted_rules": []}
     ctx.context_id = "revoked"
     assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"error": "context_revoked"}
+
+
+@pytest.mark.parametrize("provider,fields,error", [
+    ("imap", {"trash": True}, None),
+    ("imap", {"provider_folder_name": "Work"}, None),
+    ("google", {"provider_folder_name": "Work"}, "rule_invalid"),
+    ("imap", {"provider_label_name": "Work"}, "rule_invalid"),
+    # A provider key is never accepted from chat: the list tools return names only, so a key
+    # could only be invented.
+    ("imap", {"provider_folder": "PROVIDER:abc"}, "rule_invalid"),
+    ("google", {"provider_label_id": "Label_1"}, "rule_invalid"),
+])
+async def test_chat_rule_with_provider_actions_must_fit_the_account(
+    stored_user_message, monkeypatch, provider, fields, error,
+):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider=provider, auth_type="password")]))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    _fake_label_inventory(monkeypatch, [("Label_1", "Work")])
+    stored_user_message.content = "Create a rule"
+    args = {"name": "Work", "account_id": ACCOUNT_ID, "sender_domain": "example.org", "reason": "Test"} | fields
+    outcome = await execute_tool("propose_rule", args, _context())
+    if error:
+        assert outcome.proposal_message is None and json.loads(outcome.content)["error"] == error
+    else:
+        assert outcome.proposal_message is not None
+
+
+def _fake_folder_inventory(monkeypatch, folders):
+    """A folder backend whose live inventory carries ``folders`` as (id, name[, special])."""
+    from unittest.mock import AsyncMock
+    from api.mail.provider_folders import ProviderFolder
+
+    backend = SimpleNamespace(list_folders=AsyncMock(return_value=[
+        ProviderFolder(id=folder[0], name=folder[1], special=folder[2] if len(folder) > 2 else None)
+        for folder in folders]))
+    monkeypatch.setattr("api.mail.action_backends.folder_backend", lambda account: backend)
+
+
+def _fake_label_inventory(monkeypatch, labels):
+    """A label backend whose live inventory carries ``labels`` as (id, name)."""
+    from unittest.mock import AsyncMock
+    from api.mail import action_backends
+
+    backend = SimpleNamespace(list_user_labels=AsyncMock(return_value=dict(labels)))
+    monkeypatch.setattr(action_backends, "LabelBackend", lambda account, **kw: backend)
+
+
+async def test_chat_rule_with_an_unknown_provider_name_is_refused(stored_user_message, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="imap", auth_type="password")]))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Create a rule"
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_folder_name": "Missing", "reason": "Test"}, _context())
+    assert outcome.proposal_message is None
+    assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+
+
+async def test_chat_rule_with_an_ambiguous_provider_name_is_refused(stored_user_message, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="imap", auth_type="password")]))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work"), ("def", "Work")])
+    _fake_label_inventory(monkeypatch, [("Label_1", "Work"), ("Label_2", "Work")])
+    stored_user_message.content = "Create a rule"
+    base = {"name": "Work", "account_id": ACCOUNT_ID, "sender_domain": "example.org", "reason": "Test"}
+    folder = await execute_tool("propose_rule", base | {"provider_folder_name": "Work"}, _context())
+    assert folder.proposal_message is None and json.loads(folder.content)["error"] == "provider_destination_ambiguous"
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="google", auth_type="oauth2")]))
+    label = await execute_tool("propose_rule", base | {"provider_label_name": "Work"}, _context())
+    assert label.proposal_message is None and json.loads(label.content)["error"] == "provider_destination_ambiguous"
+
+
+async def test_chat_rule_card_stores_the_key_and_the_inventory_name_for_a_named_folder(
+    stored_user_message, monkeypatch,
+):
+    """The model supplies the folder name; the card stores the resolved key with the inventory's name."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="imap", auth_type="password")]))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Create a rule"
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_folder_name": "Work", "reason": "Test"}, _context())
+    assert outcome.proposal_message is not None
+    stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert stored["provider_folder"] == "PROVIDER:abc"
+    assert stored["provider_folder_name"] == "Work"
+
+
+async def test_chat_rule_with_a_gmail_label_name_stores_the_id_and_the_inventory_name(
+    stored_user_message, monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="google", auth_type="oauth2")]))
+    _fake_label_inventory(monkeypatch, [("Label_1", "Work")])
+    stored_user_message.content = "Create a rule"
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_label_name": "Work", "reason": "Test"}, _context())
+    assert outcome.proposal_message is not None
+    stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert stored["provider_label_id"] == "Label_1" and stored["provider_label_name"] == "Work"
+    refused = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_label_name": "Gone", "reason": "Test"}, _context())
+    assert refused.proposal_message is None
+    assert json.loads(refused.content)["error"] == "provider_destination_not_found"
+
+
+async def test_moving_a_rule_to_another_account_does_not_keep_its_provider_folder(stored_user_message, monkeypatch):
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   provider_folder="PROVIDER:abc", provider_folder_name="Work")
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(return_value=row))
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=account_id, is_active=True, provider="imap", auth_type="password")
+        for account_id in (ACCOUNT_ID, "other")]))
+    stored_user_message.content = "Change the rule"
+    ctx = _context()
+    ctx.account_ids = [ACCOUNT_ID, "other"]
+    denied = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                 "account_id": "other", "reason": "Test"}, ctx)
+    assert denied.proposal_message is None and json.loads(denied.content)["error"] == "rule_invalid"
+
+
+async def test_moving_a_rule_to_another_account_with_only_a_name_field_does_not_keep_its_folder(
+    stored_user_message, monkeypatch,
+):
+    """Supplying only a name field must not smuggle the old destination to another account."""
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   provider_folder="PROVIDER:abc", provider_folder_name="Work")
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(return_value=row))
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=account_id, is_active=True, provider="imap", auth_type="password")
+        for account_id in (ACCOUNT_ID, "other")]))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work"), ("xyz", "Elsewhere")])
+    stored_user_message.content = "Change the rule"
+    ctx = _context()
+    ctx.account_ids = [ACCOUNT_ID, "other"]
+    denied = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                 "account_id": "other", "provider_folder_name": "Work",
+                                                 "reason": "Test"}, ctx)
+    assert denied.proposal_message is None and json.loads(denied.content)["error"] == "rule_invalid"
+    # A name that resolves to a new key in the new account's inventory is allowed.
+    allowed = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                  "account_id": "other", "provider_folder_name": "Elsewhere",
+                                                  "reason": "Test"}, ctx)
+    assert allowed.proposal_message is not None
+    command = json.loads(allowed.proposal_message.proposal_json)["rule"]
+    assert command["account_id"] == "other" and command["provider_folder"] == "PROVIDER:xyz"
+    assert command["provider_folder_name"] == "Elsewhere"
+
+
+def _listable_account(monkeypatch, provider, auth_type):
+    """An account the list tools accept: active, in scope, with the capability for the action."""
+    from unittest.mock import AsyncMock
+
+    account = SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider=provider, auth_type=auth_type)
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[account]))
+    monkeypatch.setattr("db.accessors.mail_account.get_account", AsyncMock(return_value=account))
+    return account
+
+
+async def test_model_lists_provider_folders_then_proposes_the_rule_with_only_the_listed_path(
+    stored_user_message, monkeypatch,
+):
+    """The way the model goes: list_provider_folders returns names only, and propose_rule accepts
+    exactly one of them as provider_folder_name."""
+    _listable_account(monkeypatch, "imap", "imap_password")
+    _fake_folder_inventory(monkeypatch, [("abc", "Work"), ("def", "Archive/2025")])
+    stored_user_message.content = "Create a rule"
+    ctx = _context()
+    listed = await execute_tool("list_provider_folders", {"account_id": ACCOUNT_ID}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert names == ["Work", "Archive/2025"]
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_folder_name": names[1], "reason": "Test"}, ctx)
+    assert outcome.proposal_message is not None
+    stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert stored["provider_folder"] == "PROVIDER:def"
+    assert stored["provider_folder_name"] == "Archive/2025"
+
+
+async def test_model_lists_provider_labels_then_proposes_the_rule_with_only_the_listed_name(
+    stored_user_message, monkeypatch,
+):
+    """Same for a Gmail label: list_provider_labels returns names, propose_rule takes the name."""
+    _listable_account(monkeypatch, "google", "oauth2")
+    _fake_label_inventory(monkeypatch, [("Label_1", "Work"), ("Label_2", "Play")])
+    stored_user_message.content = "Create a rule"
+    ctx = _context()
+    listed = await execute_tool("list_provider_labels", {"account_id": ACCOUNT_ID}, ctx)
+    names = json.loads(listed.content)["untrusted_labels"]
+    assert names == ["Work", "Play"]
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_label_name": names[0], "reason": "Test"}, ctx)
+    assert outcome.proposal_message is not None
+    stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert stored["provider_label_id"] == "Label_1"
+    assert stored["provider_label_name"] == "Work"
+
+
+async def test_model_way_with_an_unknown_listed_name_is_refused(stored_user_message, monkeypatch):
+    """A name the inventory does not carry (the model invented it) is refused."""
+    _listable_account(monkeypatch, "imap", "imap_password")
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Create a rule"
+    ctx = _context()
+    await execute_tool("list_provider_folders", {"account_id": ACCOUNT_ID}, ctx)
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_folder_name": "Invented", "reason": "Test"}, ctx)
+    assert outcome.proposal_message is None
+    assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+
+
+async def test_model_lists_a_long_outlook_folder_path_then_proposes_a_rule_with_it(
+    stored_user_message, monkeypatch,
+):
+    """The way the model goes: a listed Outlook folder path longer than 255 characters is
+    usable in a rule — list_provider_folders returns it, propose_rule accepts exactly it."""
+    _listable_account(monkeypatch, "microsoft", "oauth2")
+    long_path = "Archive/" + "p" * 300
+    assert len(long_path) > 255
+    _fake_folder_inventory(monkeypatch, [("abc", long_path)])
+    stored_user_message.content = "Create a rule"
+    ctx = _context()
+    listed = await execute_tool("list_provider_folders", {"account_id": ACCOUNT_ID}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert names == [long_path]
+    outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": ACCOUNT_ID,
+        "sender_domain": "example.org", "provider_folder_name": names[0], "reason": "Test"}, ctx)
+    assert outcome.proposal_message is not None
+    stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert stored["provider_folder"] == "PROVIDER:abc"
+    assert stored["provider_folder_name"] == long_path
+
+
+async def test_list_rules_shows_provider_destinations_by_name_only(stored_user_message, monkeypatch):
+    """list_rules hands the model names only — never a folder key or a label id — and the model
+    updates a rule by the id and version from the listing and the destination by its name."""
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    folder_rule = MailRule(id="folder-rule", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                           provider_folder="PROVIDER:abc", provider_folder_name="Work", flag=True, version=3)
+    label_rule = MailRule(id="label-rule", account_id="acc-2", name="Play", sender_domain="example.org",
+                          provider_label_id="Label_1", provider_label_name="Play", version=5)
+    monkeypatch.setattr("db.accessors.mail_rule.list_rules", AsyncMock(return_value=[folder_rule, label_rule]))
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="imap", auth_type="imap_password"),
+        SimpleNamespace(id="acc-2", is_active=True, provider="google", auth_type="oauth2")]))
+    ctx = _context()
+    ctx.account_ids = [ACCOUNT_ID, "acc-2"]
+    listed = await execute_tool("list_rules", {}, ctx)
+    entries = {entry["id"]: entry for entry in json.loads(listed.content)["untrusted_rules"]}
+    assert "PROVIDER:abc" not in listed.content and "Label_1" not in listed.content
+    assert entries["folder-rule"]["provider_folder"] is None
+    assert entries["folder-rule"]["provider_folder_name"] == "Work"
+    assert entries["label-rule"]["provider_label_id"] is None
+    assert entries["label-rule"]["provider_label_name"] == "Play"
+    # The way the model goes: id and version from the listing, destination by name.
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(return_value=folder_rule))
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Change the rule"
+    outcome = await execute_tool("propose_rule", {"action": "update", "rule_id": entries["folder-rule"]["id"],
+        "expected_version": entries["folder-rule"]["version"], "name": "Work renamed",
+        "provider_folder_name": entries["folder-rule"]["provider_folder_name"], "reason": "Test"}, ctx)
+    assert outcome.proposal_message is not None
+    command = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert command["provider_folder"] == "PROVIDER:abc" and command["provider_folder_name"] == "Work"
+
+
+def _updatable_rule(monkeypatch, row):
+    """The mocks an update proposal needs: the stored row, its account and the app destinations."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(return_value=row))
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=ACCOUNT_ID, is_active=True, provider="imap", auth_type="imap_password")]))
+
+
+async def test_chat_update_with_null_clears_the_provider_destination(stored_user_message, monkeypatch):
+    """An explicit null on a destination name field clears the stored provider destination."""
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   provider_folder="PROVIDER:abc", provider_folder_name="Work", flag=True, version=1)
+    _updatable_rule(monkeypatch, row)
+    stored_user_message.content = "Change the rule"
+    outcome = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                 "provider_folder_name": None, "reason": "Test"}, _context())
+    assert outcome.proposal_message is not None
+    command = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert command["provider_folder"] is None and command["provider_folder_name"] == ""
+    assert command["flag"] is True
+
+
+async def test_chat_update_clearing_the_only_action_is_refused(stored_user_message, monkeypatch):
+    """Clearing the destination of a move-only rule leaves no action, so the update is refused."""
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   provider_folder="PROVIDER:abc", provider_folder_name="Work", version=1)
+    _updatable_rule(monkeypatch, row)
+    stored_user_message.content = "Change the rule"
+    denied = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                  "provider_folder_name": None, "reason": "Test"}, _context())
+    assert denied.proposal_message is None and json.loads(denied.content)["error"] == "rule_invalid"
+
+
+@pytest.mark.parametrize("move", ["archive", "trash"])
+async def test_chat_update_replaces_a_stored_provider_move_with_archive_or_trash(
+    stored_user_message, monkeypatch, move,
+):
+    """Choosing archive or trash in an update replaces the stored provider move instead of
+    surviving the merge next to it (which would be two moving actions)."""
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   provider_folder="PROVIDER:abc", provider_folder_name="Work", version=1)
+    _updatable_rule(monkeypatch, row)
+    stored_user_message.content = "Change the rule"
+    outcome = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+                                                  move: True, "reason": "Test"}, _context())
+    assert outcome.proposal_message is not None
+    command = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert command["provider_folder"] is None and command["provider_folder_name"] == ""
+    assert command[move] is True
+
+
+async def test_chat_update_with_a_folder_name_replaces_a_stored_archive(stored_user_message, monkeypatch):
+    """The other way round: naming a provider folder in an update replaces a stored archive."""
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   archive=True, version=1)
+    _updatable_rule(monkeypatch, row)
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Change the rule"
+    outcome = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+        "provider_folder_name": "Work", "reason": "Test"}, _context())
+    assert outcome.proposal_message is not None
+    command = json.loads(outcome.proposal_message.proposal_json)["rule"]
+    assert command["archive"] is False and command["provider_folder"] == "PROVIDER:abc"
+    assert command["provider_folder_name"] == "Work"
+
+
+async def test_chat_update_supplying_two_moving_actions_is_still_refused(stored_user_message, monkeypatch):
+    """Archive and a provider folder in one update are a genuine conflict, not a replacement."""
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", sender_domain="example.org",
+                   flag=True, version=1)
+    _updatable_rule(monkeypatch, row)
+    _fake_folder_inventory(monkeypatch, [("abc", "Work")])
+    stored_user_message.content = "Change the rule"
+    denied = await execute_tool("propose_rule", {"action": "update", "rule_id": row.id, "expected_version": 1,
+        "archive": True, "provider_folder_name": "Work", "reason": "Test"}, _context())
+    assert denied.proposal_message is None and json.loads(denied.content)["error"] == "rule_invalid"

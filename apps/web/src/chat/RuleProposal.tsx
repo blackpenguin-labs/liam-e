@@ -4,6 +4,7 @@ import type { RuleCommand } from '../api/generated/types.gen'
 import { accountsQuery } from '../api/queries'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { describeConditions } from '../mail/ruleConditions'
 import { foldersQuery } from '../settings/mailQueries'
 import './rule-proposal.css'
 
@@ -38,15 +39,14 @@ export function RuleProposal({ rule, reason, busy, error, stale, confirm, cancel
   const details = (value: RuleCommand, heading?: string) => {
     const owner = value.account_id && account(value.account_id)
     const named = value.new_destination
+    const { conditions, exceptions } = describeConditions(value, t, localeTag)
     return <section>
       {heading && <h4>{heading}</h4>}
       <strong>{value.name}</strong>
       <p>{value.is_active === false ? t.disabled : t.enabled} · {t.priority}: {(value.position ?? 0).toLocaleString(localeTag)}</p>
       <p>{t.account}: {owner ? owner.display_name || owner.email_address : value.account_id ? t.none : t.allAccounts}</p>
-      {value.sender_address && <p>{t.sender}: {value.sender_address}</p>}
-      {value.sender_domain && <p>{t.domain}: {value.sender_domain}</p>}
-      {value.subject_contains && <p>{t.subject}: {value.subject_contains}</p>}
-      {value.recipient && <p>{t.recipient}: {value.recipient}</p>}
+      {conditions.map(line => <p key={line}>{line}</p>)}
+      {exceptions.map(line => <p key={line}>{t.exceptionField(line)}</p>)}
       {value.folder_id && <p>{t.folder}: {target(value.folder_id, 'folder')?.name}</p>}
       {value.label_ids?.map(id => <p key={id}>{t.label}: {target(id, 'label')?.name}</p>)}
       {named && <><p>{named.kind === 'folder' ? t.folder : t.label}: {named.name}</p>
@@ -54,6 +54,10 @@ export function RuleProposal({ rule, reason, busy, error, stale, confirm, cancel
       {value.mark_read && <p>{t.markRead}</p>}
       {value.mark_unread && <p>{t.markUnread}</p>}
       {value.archive && <p>{t.archive}</p>}
+      {value.trash && <p>{t.trash}</p>}
+      {value.flag && <p>{t.flag}</p>}
+      {value.provider_folder && <p>{t.providerFolder}: {value.provider_folder_name || value.provider_folder}</p>}
+      {value.provider_label_id && <p>{t.providerLabel}: {value.provider_label_name || value.provider_label_id}</p>}
     </section>
   }
   return <section className="le-confirm le-rule-proposal">

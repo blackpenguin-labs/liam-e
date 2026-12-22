@@ -155,7 +155,9 @@ The first two columns contain German UI terms and alternatives.
 - **Confirmations:** question with count and object („5 Newsletter abbestellen?“), one sentence
   of justification, explicitly state irreversible consequences.
 - **Greeting:** brief and without time of day („Hallo, was kann ich für dich tun?“), followed by
-  one status line („47 ungelesene Mails in 4 Konten“).
+  one status line („47 ungelesene Mails in 4 Konten“). The line and the mail quick actions count only
+  the chat's accounts; if other accounts could be added, it ends with a link to Settings → Chat
+  („2 Konten nicht freigegeben“).
 - **Placeholders:** an invitation or example („Frag etwas zu deinen Mails …“), not instructions.
 - **Assistant answers:** start with the result, without introduction or closing formula. Rules from
   §2.2 to §2.5 apply here too; the system prompt in `apps/api/src/api/mail/agent_prompt.py` contains them.
@@ -931,7 +933,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   previous and next controls appear only with more than one page. Changing a search or filter returns to the first page; deletion cannot leave
   the user on an invalid page. Empty inventories and searches with no matches have distinct text.
 - `/settings/rules` manages ordered, versioned rules with account, sender, domain, subject and
-  recipient conditions. The list comes first: the heading with the primary „Regel anlegen“, the note
+  recipient conditions and a newsletter switch. Enter one value per line. Any value in a field
+  can match and all selected conditions must match. The exceptions group skips mail on any
+  matching value. The list and the chat card show the alternatives and exceptions separately.
+  The list starts with the heading and the primary „Regel anlegen“, the note
   on execution delay, then one `surface-soft` row per rule with its name, an „Aktiv“ or „Pausiert“
   tag, the conditions, targets and stored order. The whole row opens the rule's editor (the name's
   link stretches over it and names the tag and summary as its description); the row's „Weitere
@@ -944,8 +949,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels (the hint does not state the number) using clearly labelled checkboxes;
   label-group hint is linked as its accessible description; long names wrap without horizontal
   overflow, focus rings have space and label prefixes stay with names. Empty action summaries are
-  omitted, and the required-target hint distinguishes creating from editing. Rule summaries and
-  chat confirmation cards show every selected label. Preview counts current actionable provider-inbox
+  omitted, and the required-action hint distinguishes creating from editing. A rule needs at least
+  one action of any kind: an app folder or label, a read mark, archive, trash, flag, a named
+  provider folder or a Gmail label. Rule summaries and
+  chat confirmation cards show every selected label and every provider action with its destination. Preview counts current actionable provider-inbox
   matches and identifies already-filed mail whose folder stays while selected labels are added. A
   saved rule's editor preview evaluates its current draft in place of its saved copy. Applying to
   existing mail needs a separate dialog with a saved-rule preview: show counts separately, omit the
@@ -957,7 +964,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   draft without saving it. For a paused rule the apply entry in „Weitere Aktionen“ is disabled and carries
   the reason as its visible hint, which is part of its accessible name; the same reason is shown if a
   stale tab tries to apply a rule that has since been paused. Open run outcomes refresh while visible and identify skipped provider actions
-  and folder assignments overridden by a higher-priority rule.
+  and moving actions (archive, trash, move to a provider folder) overridden by a higher-priority
+  matching rule. The editor offers a named provider folder picker („Ordner beim Anbieter“) for a
+  selected Outlook or IMAP account with the move capability, and a Gmail label picker
+  („Gmail-Label“) for a selected Gmail OAuth account with the label capability; both list the
+  account's live provider inventory. A provider destination binds the rule to exactly that
+  account, so switching the account clears it. At most one moving action runs per rule: archive,
+  trash and a named provider folder exclude each other in the editor.
   Filing menus show shared assignments and identify partially assigned labels.
   Show unsupported provider actions as skipped and uncertain provider outcomes as unknown. Explain
   that rules wait for the next fetch while the app is idle. After an IMAP mailbox
@@ -991,7 +1004,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   prefill. The menu opens `/settings/rules/new?source_mail=<id>`; the older `/settings/rules?source_mail=`
   forwards there. The sender
   suggests a name and the form has one Save
-  action. A folder or label is required, with a visible explanation until chosen. Leaving with edits
+  action. At least one action is required, with a visible explanation until chosen. Leaving with edits
   asks for confirmation. A missing source
   or duplicate name is explained, and unsaved rule edits use the settings leave guard.
   Destination choices and tags use locale-aware name order within each kind, ignoring case and
@@ -1147,8 +1160,10 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |
+| rules | `/settings/rules/new` | Ausnahmen | Exceptions |
 | rules | `/settings/rules/new` | Labels | Labels |
 | rules | `/settings/rules/$ruleId` | Regel bearbeiten | Edit rule |
+| rules | `/settings/rules/$ruleId` | Ausnahmen | Exceptions |
 | rules | `/settings/rules/$ruleId` | Labels | Labels |
 | calendar | `/settings/calendar` | Standardkalender | Default calendar |
 | calendar | `/settings/calendar` | Google-Konto für Kalender | Google account for calendars |

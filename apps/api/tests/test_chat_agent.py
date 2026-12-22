@@ -1958,19 +1958,20 @@ async def test_chat_rule_update_shows_the_saved_version_and_keeps_unedited_field
     from db.models.mail_rule import MailRule
 
     rule = MailRule(name='Projects', account_id=store.account.id, folder_id='folder', mark_read=True,
-                    sender_domain='example.org', version=4, is_active=False)
+                    sender_domain=['example.org'], except_subject_contains=['Invoice'], newsletter=True, version=4, is_active=False)
     monkeypatch.setattr(mail_rule, 'list_rules', AsyncMock(return_value=[rule]))
     monkeypatch.setattr(mail_rule, 'get', AsyncMock(return_value=rule))
     monkeypatch.setattr(mail_filing, 'list_destinations', AsyncMock(return_value=[NS(kind='folder', id='folder')]))
     change = chunk('propose_rule', {'action': 'update', 'rule_id': rule.id, 'expected_version': 4,
-                                    'sender_domain': 'example.net', 'reason': 'Neue Domain'}, id='call2')
+                                    'sender_domain': ['example.net', 'example.test'], 'reason': 'Neue Domains'}, id='call2')
     fake = FakeMistral(streams=[[chunk('list_rules', {})], [change], ['Bitte bestätige die Änderung.']])
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
     events = [event async for event in agent.run_turn_events(
-        conversation_id=None, text='Ändere die Domain der Regel Projects auf example.net')]
+        conversation_id=None, text='Ändere die Domains der Regel Projects auf example.net und example.test')]
     assert events[-1].event == 'done'
     card, = [row for row in store.rows if row.role == 'proposal']
     command = proposal_view(card).rule
     assert card.proposal_status == 'pending' and command.action == 'update'
-    assert (command.previous.id, command.previous.version, command.previous.sender_domain) == (rule.id, 4, 'example.org')
-    assert command.values() == command.previous.values() | {'sender_domain': 'example.net'}
+    assert (command.previous.id, command.previous.version, command.previous.sender_domain) == (rule.id, 4, ['example.org'])
+    assert command.values() == command.previous.values() | {'sender_domain': ['example.net', 'example.test']}
+    assert command.newsletter and command.except_subject_contains == ['Invoice']

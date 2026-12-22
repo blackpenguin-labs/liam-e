@@ -13,11 +13,11 @@ from db.accessors import mail_message as message_access
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount, gmail_studio
 from fastapi import HTTPException
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit, stored_provider_destination_name
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
+from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, providers
 from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
@@ -50,6 +50,18 @@ class ActionPartialError(ActionFailedError):
 
 class ActionUnsupportedError(RuntimeError):
     """The action is not supported for this message or provider."""
+
+
+class DestinationAmbiguousError(LookupError):
+    """Several live destinations of the account carry the supplied name."""
+
+
+class DestinationNotMovableError(RuntimeError):
+    """A built-in folder from the list tool (inbox, spam) that no rule can move mail to."""
+
+    def __init__(self, special: str):
+        self.special = special
+        super().__init__(special)
 
 
 class DestinationExistsError(RuntimeError):
@@ -221,6 +233,130 @@ async def apply_provider_labels(
                         previous_json=json.dumps({"label_inverse": inverse}))
     await message_access.commit_trash_move(message, updates, action=action)
     return action
+
+
+async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
+    """Resolve a rule's stored provider destination against the account's live inventory.
+
+    Returns the named provider folder, or the Gmail label id. Raises
+    :class:`ActionUnsupportedError` when the account has no such destination type or the
+    destination no longer exists at the provider; nothing has been sent in that case.
+    """
+    from api.mail import action_backends
+
+    if getattr(rule, "provider_folder", None):
+        backend = action_backends.folder_backend(account)
+        folder = next((item for item in await backend.list_folders() if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return folder
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return label_id
+    raise ActionUnsupportedError()
+
+
+def destination_fits_account(rule, account) -> bool:
+    """A named folder fits Outlook and IMAP accounts, a Gmail label own-OAuth Gmail only."""
+    if getattr(rule, "provider_folder", None):
+        return account.provider in (providers.MICROSOFT, providers.IMAP)
+    if getattr(rule, "provider_label_id", None):
+        return (account.provider, account.auth_type) == (providers.GOOGLE, "oauth2")
+    return True
+
+
+async def resolve_rule_destination_names(rule, account) -> dict[str, str]:
+    """Resolve the rule's stored provider key against the account's live inventory for saving.
+
+    Returns the canonical name fields (``provider_folder_name`` or ``provider_label_name``) taken
+    from that inventory; the stored key decides, a caller-supplied name is never trusted. Raises
+    :class:`ActionUnsupportedError` when the destination does not fit the account or its key is
+    not in the live inventory.
+    """
+    from api.mail import action_backends
+
+    if not destination_fits_account(rule, account):
+        raise ActionUnsupportedError()
+    if getattr(rule, "provider_folder", None):
+        folder = next((item for item in await action_backends.folder_backend(account).list_folders()
+                       if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return {"provider_folder": folder.key, "provider_folder_name": stored_provider_destination_name(folder.name)}
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return {"provider_label_id": label_id, "provider_label_name": stored_provider_destination_name(live[label_id])}
+    raise ActionUnsupportedError()
+
+
+async def resolve_named_rule_destination(account, *, folder_name: str = "", label_name: str = "") -> dict[str, str | None | bool]:
+    """Resolve a chat-supplied destination *name* against the account's live inventory.
+
+    The list tools return names only, so the model names the destination and the server resolves
+    it here: the returned fields carry the stored key or id together with the inventory's name
+    (shortened to the shared bound a rule stores), and clear the other destination kind. A
+    built-in folder from the list tool means its own action — the archive folder means the
+    archive action, the trash folder the trash action — while inbox and spam raise
+    :class:`DestinationNotMovableError`, because no rule moves mail into them. Raises
+    :class:`ActionUnsupportedError` when the destination kind does not fit the account,
+    :class:`DestinationAmbiguousError` when several live destinations carry the name and
+    :class:`LookupError` when none does.
+    """
+    from api.mail import action_backends
+
+    if folder_name:
+        if account.provider not in (providers.MICROSOFT, providers.IMAP):
+            raise ActionUnsupportedError()
+        matches = [folder for folder in await action_backends.folder_backend(account).list_folders()
+                   if folder.name == folder_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(folder_name)
+        if not matches:
+            raise LookupError(folder_name)
+        folder = matches[0]
+        cleared = {"provider_folder": None, "provider_folder_name": "",
+                   "provider_label_id": None, "provider_label_name": ""}
+        if folder.special == "ARCHIVE":
+            # The archive folder from the list tool means the archive action, not a named move.
+            return {**cleared, "archive": True}
+        if folder.special == "TRASH":
+            return {**cleared, "trash": True}
+        if folder.special:
+            # Inbox and spam are no destination a rule moves mail to.
+            raise DestinationNotMovableError(folder.special)
+        return {"provider_folder": folder.key,
+                "provider_folder_name": stored_provider_destination_name(folder.name),
+                "provider_label_id": None, "provider_label_name": ""}
+    if label_name:
+        if (account.provider, account.auth_type) != (providers.GOOGLE, "oauth2"):
+            raise ActionUnsupportedError()
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        matches = [(label_id, name) for label_id, name in live.items() if name == label_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(label_name)
+        if not matches:
+            raise LookupError(label_name)
+        label_id, name = matches[0]
+        return {"provider_label_id": label_id, "provider_label_name": stored_provider_destination_name(name),
+                "provider_folder": None, "provider_folder_name": ""}
+    raise ActionUnsupportedError()
+
+
+async def apply_rule_destination(message_id: str, rule, account, kind: str) -> MailAction:
+    """Dispatch one destination action of a rule: move to its provider folder or set its Gmail label."""
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    destination = await resolve_rule_destination(rule, account)
+    if kind == "move":
+        return await apply_provider_move(message, account, destination)
+    return await apply_provider_labels(message, "label", add={destination}, remove=set())
 
 
 async def _apply_action(message: MailMessage, account: MailAccount, kind: ActionKind) -> MailAction:

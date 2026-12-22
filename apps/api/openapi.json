@@ -5116,6 +5116,39 @@
             "title": "Created At",
             "type": "string"
           },
+          "except_recipient": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -5157,30 +5190,80 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           },
           "updated_at": {
             "format": "date-time",
@@ -5942,6 +6025,25 @@
           "name"
         ],
         "title": "NamedProviderFolderOut",
+        "type": "object"
+      },
+      "NamedProviderLabelOut": {
+        "description": "One user label at the provider; ``id`` is the provider's own label id.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "NamedProviderLabelOut",
         "type": "object"
       },
       "NewFilingDestination": {
@@ -7996,6 +8098,47 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8048,6 +8191,11 @@
               }
             ]
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8063,29 +8211,80 @@
               }
             ]
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8111,6 +8310,47 @@
           "archive": {
             "default": false,
             "title": "Archive",
+            "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
             "type": "boolean"
           },
           "folder_id": {
@@ -8155,28 +8395,76 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "source_account_id": {
             "maxLength": 100,
@@ -8191,10 +8479,18 @@
             "type": "string"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8224,6 +8520,47 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8266,34 +8603,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8321,6 +8714,42 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "expected_version": {
             "anyOf": [
               {
@@ -8332,6 +8761,11 @@
               }
             ],
             "title": "Expected Version"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
           },
           "folder_id": {
             "anyOf": [
@@ -8375,6 +8809,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8385,11 +8824,48 @@
             "title": "Preview Draft",
             "type": "boolean"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "saved_rule_id": {
             "anyOf": [
@@ -8403,22 +8879,36 @@
             "title": "Saved Rule Id"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8473,6 +8963,47 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8520,34 +9051,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           },
           "version": {
             "minimum": 1.0,
@@ -8582,10 +9169,51 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "expected_version": {
             "minimum": 1.0,
             "title": "Expected Version",
             "type": "integer"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
           },
           "folder_id": {
             "anyOf": [
@@ -8629,34 +9257,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -15198,6 +15882,50 @@
           }
         },
         "summary": "List the named provider folders of one account"
+      }
+    },
+    "/api/v1/mail/accounts/{account_id}/provider-labels": {
+      "get": {
+        "description": "Read the account's user labels live from Gmail, for the rule editor's label choice.\n\nAnswers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only\nown-OAuth Gmail can), so the web shows no label list for it.",
+        "operationId": "mail_account_provider_labels_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamedProviderLabelOut"
+                  },
+                  "title": "Response Mail Account Provider Labels List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List the user labels of one Gmail account"
       }
     },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {

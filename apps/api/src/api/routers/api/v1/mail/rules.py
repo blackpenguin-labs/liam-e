@@ -1,16 +1,48 @@
 """Owner-managed classification rules and confirmed application."""
 
-from db.accessors import mail_filing, mail_message, mail_rule, mail_rule_run
+from db.accessors import mail_account, mail_filing, mail_message, mail_rule, mail_rule_run
 from db.models.mail_rule import MailRule
 from db.models.mail_rule_run import MailRuleRun
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.errors import refuse
-from api.mail import rules as rule_engine
-from api.mail.rule_schemas import RuleIn, RuleUpdate
+from api.mail import actions, rules as rule_engine
+from api.mail.rule_schemas import RuleFields, RuleIn, RuleUpdate
 
 router = APIRouter()
+
+
+async def _resolve_destination_names(body: RuleFields, previous: MailRule | None = None) -> None:
+    """Resolve a provider destination against the rule account's live inventory before saving.
+
+    The stored key decides the displayed name: the name is taken from the inventory, a
+    caller-supplied name never reaches storage, and a key that is not in the inventory is
+    refused.
+    """
+    if not (body.provider_folder or body.provider_label_id) or not body.account_id:
+        # Without a destination there is nothing to resolve; without an account or with a
+        # destination that does not fit it, the accessor refuses the rule.
+        return
+    if previous is not None and body.account_id != previous.account_id and (
+            (body.provider_folder and body.provider_folder == previous.provider_folder)
+            or (body.provider_label_id and body.provider_label_id == previous.provider_label_id)):
+        # Re-scoping the rule to another account while keeping the stored destination key is
+        # refused by the accessor; there is nothing to resolve against the new account.
+        return
+    account = await mail_account.get_account(body.account_id)
+    if account is None or not actions.destination_fits_account(body, account):
+        return
+    try:
+        names = await actions.resolve_rule_destination_names(body, account)
+    except actions.ActionUnsupportedError:
+        raise refuse(422, "provider_destination_not_found", "Der Ordner oder das Label ist nicht mehr verfügbar.") from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise refuse(503, "provider_destination_unavailable", "Der Ordner oder das Label ist gerade nicht erreichbar.") from None
+    body.provider_folder_name = names.get("provider_folder_name", "")
+    body.provider_label_name = names.get("provider_label_name", "")
 
 
 
@@ -55,6 +87,7 @@ async def list_rules() -> list[MailRule]:
 @router.post("", operation_id="mail_rule_create")
 async def create_rule(body: RuleIn) -> MailRule:
     try:
+        await _resolve_destination_names(body)
         return await mail_rule.create(**body.model_dump())
     except ValueError:
         raise refuse(422, "rule_invalid", "Diese Regel ist nicht gültig.") from None
@@ -63,6 +96,7 @@ async def create_rule(body: RuleIn) -> MailRule:
 @router.post('/from-message', operation_id='mail_rule_create_from_message')
 async def create_rule_from_message(body: RuleFromMessageIn) -> MailRule:
     try:
+        await _resolve_destination_names(body)
         return await mail_rule.create_from_message(body.source_message_id, body.source_account_id,
             **body.model_dump(exclude={'source_message_id', 'source_account_id'}))
     except LookupError:
@@ -73,7 +107,11 @@ async def create_rule_from_message(body: RuleFromMessageIn) -> MailRule:
 
 @router.patch("/{rule_id}", operation_id="mail_rule_update")
 async def update_rule(rule_id: str, body: RuleUpdate) -> MailRule:
+    previous = await mail_rule.get(rule_id)
+    if previous is None:
+        raise refuse(404, "rule_not_found", "Die Regel ist nicht mehr da.")
     try:
+        await _resolve_destination_names(body, previous)
         return await mail_rule.update(rule_id, body.expected_version, **body.model_dump(exclude={"expected_version"}))
     except LookupError:
         raise refuse(404, "rule_not_found", "Die Regel ist nicht mehr da.") from None

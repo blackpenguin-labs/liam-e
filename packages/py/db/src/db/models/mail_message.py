@@ -35,6 +35,19 @@ MAX_FOLDER_KEY_BYTES = 2048
 def folder_key_within_limit(key: str) -> bool:
     """Whether the index can store this folder key (one shared byte limit, UTF-8 encoded)."""
     return len(key.encode("utf-8")) <= MAX_FOLDER_KEY_BYTES
+
+
+# One shared character bound for a provider destination's display name (an Outlook folder path,
+# an IMAP mailbox name, a Gmail label name). A rule stores that name next to the key, so the stored
+# name is shortened to this bound on save — a longer name never makes a destination unsaveable, and
+# discovery never hides a destination because of its name (only because of its key). 2048
+# characters match the scale of MAX_FOLDER_KEY_BYTES and sit far above any realistic mailbox path.
+MAX_PROVIDER_DESTINATION_NAME_CHARS = 2048
+
+
+def stored_provider_destination_name(name: str) -> str:
+    """The display name a rule stores for a provider destination: shortened to the shared bound."""
+    return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS]
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 
 

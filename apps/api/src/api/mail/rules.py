@@ -1,6 +1,7 @@
 """Deterministic classification of indexed mail."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import getaddresses
 
@@ -14,19 +15,28 @@ class Assignments:
     label_ids: list[str]
 
 
+def _accepts(choices: list[str], exceptions: list[str], test: Callable[[str], bool]) -> bool:
+    return (not choices or any(map(test, choices))) and not any(map(test, exceptions))
+
+
 def matches(rule: MailRule, message: MailMessage) -> bool:
     if not rule.is_active or message.folder != "INBOX":
         return False
     if rule.account_id and rule.account_id != message.account_id:
         return False
+    if rule.newsletter and not (message.list_unsubscribe or "").strip():
+        return False
     sender = message.sender_address.strip().casefold()
-    if rule.sender_address and sender != rule.sender_address.strip().casefold():
+    if not _accepts(rule.sender_address, rule.except_sender_address, lambda value: sender == value.strip().casefold()):
         return False
-    if rule.sender_domain and sender.rpartition("@")[2] != rule.sender_domain.strip().lstrip("@").casefold():
+    domain = sender.rpartition("@")[2]
+    if not _accepts(rule.sender_domain, rule.except_sender_domain, lambda value: domain == value.strip().lstrip("@").casefold()):
         return False
-    if rule.subject_contains and rule.subject_contains.strip().casefold() not in message.subject.casefold():
-        return False
-    if rule.recipient:
+    if rule.subject_contains or rule.except_subject_contains:
+        subject = message.subject.casefold()
+        if not _accepts(rule.subject_contains, rule.except_subject_contains, lambda value: value.strip().casefold() in subject):
+            return False
+    if rule.recipient or rule.except_recipient:
         values = []
         for raw in (message.recipients_json, message.cc_json):
             try:
@@ -36,8 +46,7 @@ def matches(rule: MailRule, message: MailMessage) -> bool:
             except (TypeError, ValueError):
                 pass
         addresses = {address.casefold() for _, address in getaddresses(values)}
-        if rule.recipient.strip().casefold() not in addresses:
-            return False
+        return _accepts(rule.recipient, rule.except_recipient, lambda value: value.strip().casefold() in addresses)
     return True
 
 
@@ -69,12 +78,13 @@ async def prepare_rule_run(rule_id: str, expected_version: int, message_id: str,
 async def dispatch_rule_run(run, *, recover: bool = False):
     """Dispatch supported provider actions at most once for a prepared run."""
     from fastapi import HTTPException
-    from db.accessors import mail_account, mail_rule_run
+    from db.accessors import mail_account, mail_rule, mail_rule_run
     from api.mail import action_capabilities, actions, connector_write_results
 
     if run.status not in {"local_done", "unknown"}:
         return run
     states = json.loads(run.provider_results_json)
+    rule = await mail_rule.get(run.rule_id)
     for kind, state in states.items():
         if state == "dispatching":
             if recover:
@@ -94,11 +104,24 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             outcome = "skipped_permission" if error.status_code == 403 else "skipped_unsupported"
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result=outcome)
             continue
+        if kind in ("move", "label"):
+            # Resolve the stored destination against the live inventory before anything is sent:
+            # a missing folder or label is a proven skip, never an uncertain result.
+            try:
+                await actions.resolve_rule_destination(rule, account)
+            except Exception:
+                run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result="skipped_unsupported")
+                continue
         run, claimed = await mail_rule_run.record_action(run.id, kind, expected="pending", result="dispatching")
         if not claimed:
             continue
         try:
-            await actions.apply_action(run.message_id, kind)
+            if kind in ("move", "label"):
+                await actions.apply_rule_destination(run.message_id, rule, account, kind)
+            else:
+                await actions.apply_action(run.message_id, kind)
+        except actions.ActionUnsupportedError:
+            run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="skipped_unsupported")
         except actions.ActionPartialError as error:
             outcome = error.outcome + ("_permission" if error.error_code == connector_write_results.PERMISSION_MISSING else "")
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result=outcome)

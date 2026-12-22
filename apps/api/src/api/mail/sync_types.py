@@ -22,6 +22,8 @@ class SyncChanges:
     read_updates: dict[str, bool] = field(default_factory=dict)
     flag_updates: dict[str, bool] = field(default_factory=dict)
     moved_out: list[str] = field(default_factory=list)
+    # The part of moved_out the provider reports as gone for good.
+    deleted: set[str] = field(default_factory=set)
     cursor: str = ""
     full_rebuild: bool = False
     initial_pending: bool = False

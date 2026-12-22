@@ -8,9 +8,29 @@ from pydantic import ValidationError
 import pytest
 
 
-def test_rule_requires_app_side_destination_even_with_provider_action():
+def test_rule_needs_one_action_of_any_kind_and_archive_alone_is_valid():
+    from pydantic import ValidationError
+    # No action at all is still refused.
     with pytest.raises(ValidationError):
-        RuleIn(name="Read", sender_domain="example.test", mark_read=True)
+        RuleIn(name="Empty", sender_domain="example.test")
+    # A rule whose only action is archive can be saved and runs (#212).
+    rule = RuleIn(name="Archive", sender_domain="example.test", archive=True)
+    assert rule.archive is True
+    with pytest.raises(ValidationError):
+        RuleIn(name="Read", sender_domain="example.test", archive=True, trash=True)
+
+
+def test_provider_destination_needs_one_account_and_one_move():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", provider_folder="PROVIDER:abc", provider_folder_name="Projects")
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", account_id="a", provider_folder="ARCHIVE")
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", account_id="a", archive=True, provider_folder="PROVIDER:abc")
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name="Projects")
+    assert rule.provider_folder == "PROVIDER:abc"
 
 
 def test_first_folder_wins_but_labels_accumulate_across_all_matches():
@@ -52,3 +72,87 @@ def test_existing_rule_proposal_keeps_its_label():
         "name": "Legacy", "sender_domain": "example.org", "label_id": "legacy"}}
     card = ChatMessage(conversation_id="synthetic", role="proposal", proposal_json=json.dumps(proposal))
     assert proposal_view(card).rule.label_ids == ["legacy"]
+    assert proposal_view(card).rule.sender_domain == ["example.org"]
+
+
+def test_a_listed_folder_path_of_any_length_is_stored_shortened_to_the_shared_bound():
+    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, stored_provider_destination_name
+    long_path = "Archive/" + "p" * 300
+    assert len(long_path) > 255
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name=long_path)
+    assert rule.provider_folder_name == long_path
+    # A name above the shared bound is shortened when stored, never refused: no listed destination
+    # is unsaveable because of its name length.
+    too_long = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name=too_long)
+    assert rule.provider_folder_name == stored_provider_destination_name(too_long)
+    assert len(rule.provider_folder_name) == MAX_PROVIDER_DESTINATION_NAME_CHARS
+    rule = RuleIn(name="Label", sender_domain="example.test", account_id="a",
+                  provider_label_id="Label_1", provider_label_name=too_long)
+    assert rule.provider_label_name == stored_provider_destination_name(too_long)
+
+
+@pytest.mark.parametrize("provider", ["gmail", "outlook", "imap"])
+@pytest.mark.parametrize("value", ["<mailto:leave@example.org>", ""])
+def test_sync_indexes_list_unsubscribe(provider, value):
+    from api.mail import sync_gmail, sync_graph, sync_imap
+
+    headers = [{"name": "LiSt-Unsubscribe", "value": value}] if value else []
+    if provider == "gmail":
+        row = sync_gmail.parse_message({"id": "m", "payload": {"headers": headers}}, max_body_chars=100)
+    elif provider == "outlook":
+        row = sync_graph.parse_message({"id": "m", "internetMessageHeaders": headers}, folder="INBOX", max_body_chars=100)
+    else:
+        raw = "".join(f"{h['name']}: {h['value']}\r\n" for h in headers) + "\r\nHello"
+        row = sync_imap.parse_rfc822(raw.encode(), max_body_chars=100)
+    assert row["list_unsubscribe"] == value
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"sender_address": ["other@example.org", " ADA@EXAMPLE.TEST "]}, True),
+    ({"sender_address": ["ada@example.test", "other@example.org"]}, True),
+    ({"sender_address": ["other@example.org", "team@example.test"]}, False),
+    ({"sender_domain": ["example.org", "@Example.test"], "subject_contains": ["Hello", "report"],
+      "recipient": ["other@example.org", "team@example.test"]}, True),
+    ({"sender_domain": ["example.test"], "subject_contains": ["invoice", "order"]}, False),
+    ({"newsletter": True, "except_sender_address": ["other@example.org", "ada@example.test"]}, False),
+    ({"newsletter": True, "except_sender_domain": ["@EXAMPLE.TEST"], "except_recipient": ["other@example.org"]}, False),
+    ({"newsletter": True, "except_subject_contains": ["Invoice", "REPORT"]}, False),
+    ({"newsletter": True, "except_recipient": ["other@example.org", "Team@example.test"]}, False),
+    ({"newsletter": True, "except_recipient": ["to@example.test"]}, False),
+    ({"newsletter": True, "except_sender_domain": ["test"], "except_subject_contains": ["invoice"]}, True),
+    ({"newsletter": True, "account_id": "other"}, False),
+])
+def test_rule_conditions(fields, expected):
+    from api.mail.rules import matches
+
+    message = MailMessage(account_id="a", provider_uid="m", sender_address="Ada@example.test",
+                          subject="Status report", recipients_json='["to@example.test"]',
+                          cc_json='["Team <team@example.test>"]', list_unsubscribe="<mailto:leave@example.org>")
+    rule = MailRule(**RuleIn(name="Mail", archive=True, **fields).values())
+    assert matches(rule, message) is expected
+
+
+@pytest.mark.parametrize("header", ["", "  "])
+def test_newsletter_requires_header_on_this_message(header):
+    from api.mail.rules import matches
+
+    message = MailMessage(account_id="a", provider_uid="m", subject="Newsletter", list_unsubscribe=header)
+    assert not matches(MailRule(name="Mail", newsletter=True, flag=True), message)
+
+
+@pytest.mark.parametrize("fields", [
+    {"except_subject_contains": ["invoice"]},
+    {"sender_domain": [], "except_sender_address": ["ada@example.test"]},
+    {"sender_address": ["ada@example.org", "bad"]},
+    {"newsletter": True, "except_sender_domain": ["bad domain"]},
+    {"newsletter": True, "except_recipient": ["bad"]},
+    {"subject_contains": ["   "]},
+    {"subject_contains": ["x" * 201]},
+    {"sender_domain": ["example.test"] * 21},
+])
+def test_invalid_conditions(fields):
+    with pytest.raises(ValidationError):
+        RuleIn(name="Mail", archive=True, **fields)
