@@ -101,13 +101,19 @@ REFUSED = [
     "Erstelle bitte für Yahoo keine neue Regel",
     "Lege eine Regel nicht an",
     "Leg die Regel nicht an",
-    # Imperatives that are themselves questions.
+    # Imperatives that are themselves questions: the first sentence ends with '?' and more
+    # text follows, whatever follows the rule object.
     "Create a rule? What does that option do?",
     "Regel erstellen? Was macht das?",
     "Richte eine Regel ein? Was macht das?",
     "Create a rule for example.org? What does that option do?",
-    # A dot inside an address never ends a clause, so the negation stays in the first clause.
+    "Create a rule that moves newsletters? What does that option do?",
+    # A dot inside an address never ends a clause, so the negation stays in the main clause.
     "Erstelle für example.org keine Regel.",
+    # A relative clause starts only at a comma: German die without one is an article, so the
+    # later negation stays in the main clause.
+    "Lege eine Regel für die Newsletter bitte nicht an.",
+    "Erstelle eine Regel die nicht gelesene Mails archiviert",
     # Quotes and text that does not start with the request.
     "\"Create a rule for X\"",
     "„Create a rule for X“",

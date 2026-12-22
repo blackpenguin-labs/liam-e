@@ -158,27 +158,34 @@ _RULE_REQUEST_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in
 ))
 
 
-# Negation words that refuse a rule request when they appear in the request's first clause.
-# The first clause ends at the first clause boundary (see _split_clauses), so "Erstelle eine
-# Regel, die nicht gelesene Mails archiviert" and "Create a rule that does not touch invoices"
-# keep their negation inside the relative clause and stay accepted.
+# Negation words that refuse a rule request when they appear in the request's main clause.
+# The main clause ends at the first comma, colon or sentence end (see _main_clause), so
+# "Erstelle eine Regel, die nicht gelesene Mails archiviert" keeps its negation inside the
+# relative clause after the comma and stays accepted.
 _NEGATION_WORDS = re.compile(
     r"\b(?:nicht|kein|keine|keinen|keinem|keiner|keines|niemals|nie|"
     r"not|no|never|n't|cannot|can't|don't|doesn't|didn't|won't|wouldn't|shouldn't|couldn't|mustn't)\b",
     re.IGNORECASE)
-# Words that introduce a relative clause. They end a clause only after the rule object, so the
-# article in "Leg die Regel nicht an" does not hide the negation that follows it.
-_RELATIVE_WORDS = re.compile(
-    r"(?:die|der|den|dem|das|welche|welcher|welches|was|that|which|who|whom|whose|what)",
+# An English relative word that directly introduces a negation ("that does not ...") also starts
+# a relative clause without a comma, so that negation belongs to the relative clause and stays
+# accepted. German die/der/das/den without a preceding comma are articles, and English
+# that/which/who before other words hide nothing, so "Lege eine Regel für die Newsletter bitte
+# nicht an" stays refused.
+_INLINE_RELATIVE_CLAUSE = re.compile(
+    r"\b(?:that|which|who|whom|whose|what)\s+"
+    r"(?:(?:do|does|did|is|are|was|were|am|can|could|will|would|shall|should|"
+    r"have|has|had|may|might|must)\s+)?"
+    r"(?:not|n['’]t)\b",
     re.IGNORECASE)
-_RULE_OBJECT_WORD = re.compile(r"(?:regel|regeln|rule|rules)", re.IGNORECASE)
-# Punctuation that ends a clause only when whitespace or the end of the message follows it, so a
-# dot inside an address such as example.org never ends one.
+# Punctuation that ends a sentence or a clause only when whitespace or the end of the message
+# follows it, so a dot inside an address such as example.org never ends one.
+_SENTENCE_END_CHARS = ".!?"
 _CLAUSE_END_CHARS = ",.:;!?…"
-# Verbs that open an imperative request. A first clause that is an imperative and ends in a
-# question mark with more text after it ("Create a rule? What does that option do?") asks about
-# the option instead of requesting it, whatever the verb form; the question forms ("Can you
-# create a rule?") start with an auxiliary and are not caught here.
+# Verbs that open an imperative request. An imperative whose first sentence ends in a question
+# mark with more text after it ("Create a rule? What does that option do?", "Create a rule that
+# moves newsletters? What does that option do?") asks about the option instead of requesting it,
+# whatever the verb form; the question forms ("Can you create a rule?") start with an auxiliary
+# and are not caught here.
 _IMPERATIVE_START = re.compile(
     r"^\s*(?:(?:please|bitte)\s+)?(?:create|make|add|set\s+up|erstelle|erstell|erstellt|erstellen|"
     r"lege|leg|legen|legt|legst|mach|mache|machen|erzeuge|erzeug|erzeugt|erzeugen|"
@@ -187,59 +194,45 @@ _IMPERATIVE_START = re.compile(
 
 
 def _normalize_ws(text: str) -> str:
-    """Collapse whitespace runs so the clause pass and the frame expressions stay linear."""
-    return re.sub(r"\s+", " ", text)
+    """Collapse whitespace runs so the sentence pass and the frame expressions stay linear."""
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def _split_clauses(text: str) -> list[tuple[str, str]]:
-    """Split the message into clauses in one linear pass, each paired with the punctuation that
-    ended it ('' for the last one). Punctuation ends a clause only when whitespace or the end of
-    the message follows it, so a dot inside example.org never ends one. A relative word ends a
-    clause once the rule object has been seen, so a negation inside a relative clause stays out
-    of the first clause."""
-    clauses: list[tuple[str, str]] = []
+def _first_sentence(text: str) -> tuple[str, str, bool]:
+    """The first sentence, the punctuation that ended it and whether more text follows it, in one
+    linear pass. The first '.', '!' or '?' followed by whitespace or the end of the message ends
+    the sentence, so a dot inside example.org never ends one; relative words never end one."""
     n = len(text)
-    start = 0
-    i = 0
-    seen_rule_object = False
-    while i < n:
-        ch = text[i]
+    for i, ch in enumerate(text):
+        if ch in _SENTENCE_END_CHARS and (i + 1 >= n or text[i + 1].isspace()):
+            return text[:i], ch, any(not c.isspace() for c in text[i + 1:])
+    return text, "", False
+
+
+def _main_clause(text: str) -> str:
+    """The request's main clause: everything up to the first clause boundary, in one linear pass.
+    A relative clause starts only at a comma, so a negation after an article or a bare relative
+    word stays inside the main clause."""
+    n = len(text)
+    for i, ch in enumerate(text):
         if ch in _CLAUSE_END_CHARS and (i + 1 >= n or text[i + 1].isspace()):
-            clauses.append((text[start:i], ch))
-            i += 1
-            while i < n and text[i].isspace():
-                i += 1
-            start = i
-            continue
-        if ch.isalpha():
-            j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in "_’'"):
-                j += 1
-            word = text[i:j]
-            if _RULE_OBJECT_WORD.fullmatch(word):
-                seen_rule_object = True
-            elif seen_rule_object and _RELATIVE_WORDS.fullmatch(word):
-                clauses.append((text[start:i], ""))
-                start = i
-            i = j
-        else:
-            i += 1
-    if start < n:
-        clauses.append((text[start:], ""))
-    return clauses
+            return text[:i]
+    return text
 
 
 def _is_direct_rule_request(text: str) -> bool:
-    """Whether the stored user message directly asks the agent to create a mail rule: one pass
-    splits the message into clauses and the first clause carries the request — no negation, not
-    an imperative that is itself a question followed by more text, and a request frame."""
-    clauses = _split_clauses(_normalize_ws(text))
-    first, ender = clauses[0] if clauses else ("", "")
-    if ender == "?" and len(clauses) > 1 and _IMPERATIVE_START.match(first):
+    """Whether the stored user message directly asks the agent to create a mail rule: the first
+    sentence carries the request — no imperative that is itself a question followed by more text,
+    no negation in the main clause, and a request frame."""
+    text = _normalize_ws(text)
+    sentence, ender, more = _first_sentence(text)
+    if ender == "?" and more and _IMPERATIVE_START.match(text):
         return False
-    if _NEGATION_WORDS.search(first):
+    main = _main_clause(sentence)
+    relative = _INLINE_RELATIVE_CLAUSE.search(main)
+    if _NEGATION_WORDS.search(main[:relative.start()] if relative else main):
         return False
-    return any(pattern.match(first) for pattern in _RULE_REQUEST_PATTERNS)
+    return any(pattern.match(main) for pattern in _RULE_REQUEST_PATTERNS)
 
 
 def _step_fits_tool(text: str, tool: str) -> bool:
