@@ -2,6 +2,7 @@ import { offline } from './offline'
 import { plural as formatPlural } from './numbers'
 
 const plural = (n: number, forms: Parameters<typeof formatPlural>[1]) => formatPlural(n, forms, 'de')
+const numberFormat = new Intl.NumberFormat('de-DE')
 
 const subjectText = (subject: string) => String(subject).trim() ? String(subject) : de.mail.noSubject
 const noticeSubject = (subject: string) => {
@@ -959,6 +960,21 @@ export const de = {
     messages: (n: number) => plural(n, { zero: 'keine Mails', one: '# Mail', other: '# Mails' }),
   },
   proposal: {
+    search: {
+      count: (n: number) => plural(n, { one: '# Treffer beim Vorschlag', other: '# Treffer beim Vorschlag' }),
+      scope: (folder: string, accounts: string) => `In „${folder}“ für ${accounts}`,
+      query: (query: string) => `Suchtext „${query}“`,
+      sender: (address: string) => `Von ${address}`,
+      folders: { INBOX: 'Posteingang', ARCHIVE: 'Archiv', TRASH: 'Papierkorb', SPAM: 'Spam' },
+      recheck: 'Beim Bestätigen gilt die aktuelle Trefferliste. Die Anzahl kann sich ändern.',
+      sample: 'Beispiele aus der Suche',
+      confirm: 'Auf alle Treffer anwenden',
+      progress: (processed: number, total: number) => `${numberFormat.format(processed)} von ${numberFormat.format(total)} bearbeitet …`,
+      empty: 'Bei der Bestätigung gab es keine Treffer mehr.',
+      skipped: (n: number) => plural(n, { one: '# Mail passte inzwischen nicht mehr zur Suche.', other: '# Mails passten inzwischen nicht mehr zur Suche.' }),
+      filed: (n: number) => plural(n, { one: '# Mail zugeordnet.', other: '# Mails zugeordnet.' }),
+      failed: 'Die Suche konnte nicht ausgeführt werden.',
+    },
     titles: {
       unsubscribe: (n: number) => `${plural(n, { one: '# Newsletter', other: '# Newsletter' })} abbestellen?`,
       archive: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} archivieren?`,

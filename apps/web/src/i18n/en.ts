@@ -969,6 +969,21 @@ export const en = {
     messages: n => n === 0 ? 'no emails' : emails(n),
   },
   proposal: {
+    search: {
+      count: n => numberFormat.format(n) + (n === 1 ? ' match when proposed' : ' matches when proposed'),
+      scope: (folder, accounts) => `In “${folder}” for ${accounts}`,
+      query: query => `Search text “${query}”`,
+      sender: address => `From ${address}`,
+      folders: { INBOX: 'Inbox', ARCHIVE: 'Archive', TRASH: 'Trash', SPAM: 'Spam' },
+      recheck: 'Confirming applies the action to the current matches. The count may change.',
+      sample: 'Examples from the search',
+      confirm: 'Apply to all matches',
+      progress: (processed, total) => `Processed ${numberFormat.format(processed)} of ${numberFormat.format(total)} …`,
+      empty: 'No emails matched at confirmation.',
+      skipped: n => emails(n) + ' no longer matched the search.',
+      filed: n => 'Filed ' + emails(n) + '.',
+      failed: 'The search couldn’t be run.',
+    },
     titles: {
       unsubscribe: n => 'Unsubscribe from ' + newsletters(n) + '?',
       archive: n => 'Archive ' + emails(n) + '?',

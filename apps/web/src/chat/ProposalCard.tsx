@@ -119,9 +119,43 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
     case 'proposal_context_revoked': return texts.proposalErrors.proposal_context_revoked
     case 'selection_empty': return texts.proposalErrors.selection_empty
+    case 'search_failed': return texts.proposal.search.failed
     case 'host_not_allowed': return texts.errors.host_not_allowed
     default: return texts.proposal.requestError
   }
+}
+
+function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm, onCancel }: {
+  proposal: Proposal; title: string; reason: string; busy: boolean; disabled?: boolean;
+  onConfirm: () => void; onCancel: () => void;
+}) {
+  const { texts } = useI18n()
+  const search = proposal.search
+  if (!search) return null
+  const t = texts.proposal.search
+  const folder = search.provider_folder ?? t.folders[search.folder as keyof typeof t.folders] ?? search.folder
+  return <section className="le-confirm le-rise">
+    <div className="le-confirm-head">
+      <h3 className="le-confirm-title">{title}</h3>
+      <span className="le-hint">{reason}</span>
+    </div>
+    <div className="le-confirm-option">
+      {proposal.kind === 'filing' && <p>{t.count(search.match_count)}</p>}
+      <p>{t.scope(folder, Object.values(search.accounts).join(', '))}</p>
+      {search.query && <p>{t.query(search.query)}</p>}
+      {search.sender_address && <p>{t.sender(search.sender_address)}</p>}
+      <p className="le-hint">{t.recheck}</p>
+    </div>
+    <ul className="le-confirm-list" aria-label={t.sample}>
+      {proposal.items.map(item => <li key={item.id} className="le-confirm-item flex-wrap wrap-anywhere">
+        <strong>{texts.mail.subjectText(item.title)}</strong><span className="le-hint">{item.subtitle}</span>
+      </li>)}
+    </ul>
+    <div className="le-confirm-foot">
+      <Button variant="primary" disabled={busy || disabled} onClick={onConfirm}>{t.confirm}</Button>
+      <Button variant="ghost" disabled={busy} onClick={onCancel}>{texts.controls.cancel}</Button>
+    </div>
+  </section>
 }
 
 function Result({ message, proposal, clock, onUndone, composer, completeLink, confirming }: { completeLink?: (id: string) => void; confirming: boolean; message: ChatMessageOut; proposal: Proposal; clock: Clock; onUndone: () => void; composer: boolean }) {
@@ -139,8 +173,16 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     if (pending.current || !beforeDeadline()) return
     pending.current = true; setBusy(true); setError(undefined)
     try {
-      const outcome = await unwrap(mailActionsUndo({ body: { action_ids: ids }, throwOnError: true }))
-      if (outcome.expired.length || outcome.failed.length || outcome.skipped.length) setError(failureText(outcome.error_code ?? (outcome.unsupported?.length ? 'provider_action_unsupported' : undefined), proposal.kind, texts))
+      let problem: string | undefined
+      // The undo endpoint accepts 200 IDs and sorts each request newest first.
+      for (let end = ids.length; end > 0; end -= 200) {
+        const action_ids = ids.slice(Math.max(0, end - 200), end)
+        const outcome = await unwrap(mailActionsUndo({ body: { action_ids }, throwOnError: true }))
+        if (outcome.expired.length || outcome.failed.length || outcome.skipped.length) {
+          problem ??= failureText(outcome.error_code ?? (outcome.unsupported?.length ? 'provider_action_unsupported' : undefined), proposal.kind, texts)
+        }
+      }
+      if (problem) setError(problem)
       else { expire(); setUndone(true); onUndone() }
     } catch (failure) {
       setError(failureText(errorCode(failure instanceof Error ? failure.cause : failure), proposal.kind, texts))
@@ -157,7 +199,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (proposal.kind === 'skill') return <SkillSaved conversationId={message.conversation_id} skillId={result?.skill_id} name={proposal.skill?.name ?? ''} composer={composer} />
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
-  if (proposal.kind === 'filing' || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
+  if ((proposal.kind === 'filing' && !proposal.search) || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
   if (proposal.kind === 'destination_rename') {
     const command = proposal.destination_rename
     const failed = result?.failed ?? []
@@ -214,6 +256,9 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   }
   if (undone && !result?.manual?.length) return <Notice tone="info">{texts.proposal.undone}</Notice>
   const failed = result?.failed ?? []
+  const searchProgress = result?.search_progress
+  const skipped = searchProgress?.skipped ?? 0
+  if (searchProgress?.total === 0 && message.proposal_status === 'done') return <Notice tone="info">{texts.proposal.search.empty}</Notice>
   const entirelyFailed = message.proposal_status === 'failed'
   const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
   const text = entirelyFailed
@@ -222,6 +267,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     : proposal.kind === 'unsubscribe' ? !result?.done && result?.manual?.some(entry => entry.attempt_id)
       ? texts.proposal.manualPending : texts.proposal.results.unsubscribe(result?.done ?? 0, archived.length)
       : proposal.kind === 'send' && result?.draft_saved ? texts.proposal.draftSaved
+      : proposal.kind === 'filing' ? texts.proposal.search.filed(result?.done ?? 0)
       : proposal.kind === 'move' && Object.keys(proposal.provider_folders ?? {}).length
         ? texts.proposal.folderMoveDone(result?.done ?? 0)
         : texts.proposal.results[proposal.kind](result?.done ?? 0)
@@ -236,7 +282,8 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   return <><Notice tone={entirelyFailed ? 'danger' : message.proposal_status === 'done' && !result?.manual?.length ? 'success' : 'info'} action={!entirelyFailed && ids.length && visible && !busy && !confirming ? { label: texts.proposal.undo, onClick: () => { void undo() } } : undefined}>
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
-      {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}</span>
+      {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
+      {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
   </Notice>{result?.manual?.map(entry => {
     const href = safeLink(entry.link)
     const item = proposal.items.find(candidate => candidate.id === entry.id)
@@ -300,18 +347,20 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
   const accounts = useQuery({ ...accountsQuery(), enabled: (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
+  const searchCard = Boolean(proposal?.search)
+  const pullingProgress = current.proposal_status === 'running' || (searchCard && busy && current.proposal_status === 'pending')
   useEffect(() => {
-    if (current.proposal_status !== 'running') return
+    if (!pullingProgress) return
     let count = 0
     let timer: ReturnType<typeof setTimeout>
     const poll = () => {
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       count += 1
-      if (count < 20) timer = clock.setTimeout(poll, 3_000)
+      if (searchCard || count < 20) timer = clock.setTimeout(poll, 3_000)
     }
     timer = clock.setTimeout(poll, 3_000)
     return () => clock.clearTimeout(timer)
-  }, [client, clock, current.conversation_id, current.id, current.proposal_status])
+  }, [client, clock, current.conversation_id, current.id, pullingProgress, searchCard])
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false) => {
     if (pending.current) return
     pending.current = true; setBusy(true); setError(undefined)
@@ -350,6 +399,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     } catch (failure) {
       const code = errorCode(failure instanceof Error ? failure.cause : failure) ?? 'action_failed'
       setError(code)
+      if (searchCard && confirm) void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       if (code === 'provider_permission_missing') {
         void client.invalidateQueries({ queryKey: ['accounts'] })
         void client.invalidateQueries({ queryKey: ['summary'] })
@@ -405,7 +455,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     />{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
     return current.proposal_status === 'pending' ? card : settled(card)
   }
-  if (current.proposal_status === 'running') return settled(<p className="le-hint">{texts.proposal.running}</p>)
+  if (current.proposal_status === 'running') {
+    const progress = proposal.result?.search_progress
+    return settled(<p className="le-hint" role={searchCard ? 'status' : undefined}>
+      {progress ? texts.proposal.search.progress(progress.processed ?? 0, progress.total) : texts.proposal.running}
+    </p>)
+  }
   if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
   if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
     const failures = proposal.result?.failed ?? []
@@ -417,9 +472,15 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       confirming={busy} completeLink={oldGrant ? undefined : manual_attempt_id => {
         void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [], manual_attempt_id }, throwOnError: true })), true)
       }} />
-    {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+    {error && !searchCard && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
   </>)
   if (current.proposal_status !== 'pending') return null
+  const searchActions = {
+    onConfirm: () => { void apply(() => unwrap(chatProposalConfirm({
+      path: { proposal_id: current.id }, body: { selected_ids: [], acknowledge: 'search' }, throwOnError: true,
+    })), true) },
+    onCancel: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) },
+  }
   if (proposal.kind === 'skill') {
     if (!proposal.skill) return null
     const saved = cardState(client, current.id)
@@ -524,6 +585,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         ...sortNamed(added.filter(row => row !== undefined), locale).map(row => t.addLabel(row.name)),
         ...sortNamed(removed.filter(row => row !== undefined), locale).map(row => t.removeLabel(row.name))]
     const details = [t.filingPending, ...destinationDetails, proposal.reason].filter(Boolean).join(' · ')
+    if (searchCard) return <>
+      <SearchConfirmation proposal={proposal} title={title} reason={details} busy={busy} disabled={unavailable} {...searchActions} />
+      {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+      {loadError && <Notice tone="danger">{t.error}</Notice>}
+      {missingDestination && <Notice tone="info">{t.missingDestination}</Notice>}
+    </>
     return <><ConfirmCard option={approval.option} title={title} reason={details} items={proposal.items} confirmLabel={() => t.file} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} busy={busy} confirmDisabled={unavailable} onConfirm={selected_ids => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{(error || loadError) && <Notice tone="danger">{t.error}</Notice>}{missingDestination && <Notice tone="info">{t.missingDestination}</Notice>}</>
   }
   const saved = cardState(client, current.id)
@@ -541,6 +608,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const confirmLabel = hasLinks ? () => list.manualConfirm : folders.size ? list.folderMoveConfirm : list.confirm[proposal.kind]
   const excluded = proposal.excluded_accounts ?? []
   const reason = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+  if (proposal.search) return <>
+    <SearchConfirmation proposal={proposal} title={title(proposal.search.match_count)} reason={reason} busy={busy} {...searchActions} />
+    {error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>
+      {failureText(error, proposal.kind, texts)}
+    </Notice>}
+  </>
   const irreversibleNote = proposal.irreversible ? proposal.kind === 'unsubscribe' ? texts.proposal.irreversibleUnsubscribe : proposal.kind === 'send' ? texts.proposal.irreversibleSend : proposal.kind === 'delete' || proposal.kind === 'empty_trash' ? texts.proposal.irreversibleDelete : undefined : undefined
   const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
   // Browser uploads onto an open send card; the answer is the updated card.

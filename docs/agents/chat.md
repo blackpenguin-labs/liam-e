@@ -205,6 +205,17 @@ summary (or the settings API) with every chat request. History shows the restart
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
 
+## Actions on search matches
+
+`propose_action` and `propose_filing` accept a `search` target in place of IDs. The card stores
+the scoped accounts, source folder, text query and optional exact sender address with a count and
+up to five examples. Seed accounts and unverified connector mail are excluded. Confirmation uses
+`selected_ids: []` and `acknowledge: "search"`, claims the card under the saved grant, and takes the
+current set of matching IDs. It rechecks each batch of up to 50 against the stored search, records
+progress on the card, and reports failed batches alongside successful changes. New matches during
+execution are left for a later proposal. Search cards always require an explicit click and cannot
+permanently delete mail, empty the trash or unsubscribe.
+
 ## Standing approvals
 
 The owner may approve an action kind once, for all later proposals of that kind in their own

@@ -21,8 +21,8 @@ export const APPROVAL_GROUPS = [
 const APPROVABLE: ReadonlySet<string> = new Set(APPROVAL_GROUPS.flatMap(group => group.kinds))
 
 /** The kind a card could be approved under, or nothing: excluded kinds and deletions that cannot be undone. */
-export function approvableKind(proposal: Pick<Proposal, 'kind' | 'irreversible'> | null | undefined): ApprovableKind | undefined {
-  if (!proposal || proposal.irreversible || !APPROVABLE.has(proposal.kind)) return undefined
+export function approvableKind(proposal: Pick<Proposal, 'kind' | 'irreversible' | 'search'> | null | undefined): ApprovableKind | undefined {
+  if (!proposal || proposal.irreversible || proposal.search || !APPROVABLE.has(proposal.kind)) return undefined
   return proposal.kind as ApprovableKind
 }
 
