@@ -17,7 +17,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
+from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, providers
 from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
@@ -208,6 +208,42 @@ async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
         if label_id not in live:
             raise ActionUnsupportedError()
         return label_id
+    raise ActionUnsupportedError()
+
+
+def destination_fits_account(rule, account) -> bool:
+    """A named folder fits Outlook and IMAP accounts, a Gmail label own-OAuth Gmail only."""
+    if getattr(rule, "provider_folder", None):
+        return account.provider in (providers.MICROSOFT, providers.IMAP)
+    if getattr(rule, "provider_label_id", None):
+        return (account.provider, account.auth_type) == (providers.GOOGLE, "oauth2")
+    return True
+
+
+async def resolve_rule_destination_names(rule, account) -> dict[str, str]:
+    """Resolve the rule's stored provider key against the account's live inventory for saving.
+
+    Returns the canonical name fields (``provider_folder_name`` or ``provider_label_name``) taken
+    from that inventory; the stored key decides, a caller-supplied name is never trusted. Raises
+    :class:`ActionUnsupportedError` when the destination does not fit the account or its key is
+    not in the live inventory.
+    """
+    from api.mail import action_backends
+
+    if not destination_fits_account(rule, account):
+        raise ActionUnsupportedError()
+    if getattr(rule, "provider_folder", None):
+        folder = next((item for item in await action_backends.folder_backend(account).list_folders()
+                       if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return {"provider_folder": folder.key, "provider_folder_name": folder.name}
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return {"provider_label_id": label_id, "provider_label_name": live[label_id]}
     raise ActionUnsupportedError()
 
 

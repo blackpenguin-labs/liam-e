@@ -59,7 +59,13 @@ Gmail label. Besides read marks, the provider actions are `archive`, `trash`, `f
 named provider folder key `PROVIDER:<id>`, offered for Outlook and IMAP accounts) and `label` (one
 Gmail user label by id, for own-OAuth Gmail accounts). A provider destination belongs to exactly one
 account: it requires the rule's `account_id`, fits only its provider, and re-scoping the rule to
-another account while keeping the destination is refused. At most one moving action (`archive`,
+another account while keeping the stored destination key is refused — the comparison is against
+the saved rule, no matter which fields an update supplies, so a name field alone cannot carry the
+destination to the other account. The stored key is resolved against the account's live inventory
+at every boundary where a destination is shown or saved: when a chat proposal is prepared and when
+a rule is saved (browser and chat). The displayed name (`provider_folder_name` /
+`provider_label_name`) is taken from that inventory — a caller-supplied name never reaches a card
+or the settings list — and a key that is not in the inventory is refused. At most one moving action (`archive`,
 `trash`, `move`) runs per rule, and when several rules match one mail the first matching rule in
 priority order decides where it moves; the lower-priority matches record `overridden` in their run
 results without a claim and never dispatch. The claim identity is the action kind, not the

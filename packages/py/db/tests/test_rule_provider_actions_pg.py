@@ -406,10 +406,11 @@ def test_uncertain_provider_result_is_never_resent(pg_db, monkeypatch):
     asyncio.run(run())
 
 
-def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_db):
+def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_db, monkeypatch):
     async def run():
         import json
         from datetime import date
+        from fastapi import HTTPException
         from api.mail import proposals
         from api.mail.agent_tools import TurnContext, execute_tool
         from db.accessors import chat_context, chat_message, chat_settings, mail_rule
@@ -420,6 +421,8 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
         account = MailAccount(id="ms-proposal", provider="microsoft", auth_type="oauth2", email_address="ms-proposal@example.test")
         async with get_session_maker().begin() as session:
             session.add(account)
+        folders = [("proj-1", "Projects")]
+        _fake_graph(monkeypatch, folders, [])
         await chat_settings.update(1, [account.id])
         conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None, revision_id=None,
             account_id=account.id, app_prompt_version="test-only")
@@ -427,13 +430,15 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
                                                 content="Create a rule for these messages", context_id=context.id)
         ctx = TurnContext(conversation.id, account.id, date.today(), account_ids=[account.id], context_id=context.id,
                           source_message_id=source.id)
+        # The model supplies key and name; the card must show the inventory's name, never the supplied one.
         args = {"name": "Projects", "account_id": account.id, "sender_domain": "example.test",
-                "provider_folder": PROVIDER_FOLDER + "proj-1", "provider_folder_name": "Projects", "flag": True,
+                "provider_folder": PROVIDER_FOLDER + "proj-1", "provider_folder_name": "Forged", "flag": True,
                 "reason": "Example"}
         allowed = await execute_tool("propose_rule", args, ctx)
         assert allowed.proposal_message is not None and allowed.proposal_message.proposal_status == "pending"
         stored = json.loads(allowed.proposal_message.proposal_json)["rule"]
         assert stored["provider_folder"] == PROVIDER_FOLDER + "proj-1" and stored["flag"] is True
+        assert stored["provider_folder_name"] == "Projects" and stored["provider_folder_name"] != "Forged"
         done = await proposals.confirm(allowed.proposal_message.id, selected_ids=[])
         assert done.proposal_status == "done"
         created = await mail_rule.list_rules()
@@ -444,6 +449,53 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
         bad = await execute_tool("propose_rule", {**args, "provider_folder": None, "provider_folder_name": "",
                                                   "provider_label_id": "Label_1", "provider_label_name": "Work"}, ctx)
         assert json.loads(bad.content)["error"] == "rule_invalid"
+        # A key that is not in the account's live inventory is refused at the proposal boundary.
+        unknown = await execute_tool("propose_rule", {**args, "provider_folder": PROVIDER_FOLDER + "missing",
+                                                      "provider_folder_name": "Whatever"}, ctx)
+        assert unknown.proposal_message is None
+        assert json.loads(unknown.content)["error"] == "provider_destination_not_found"
+        # And again when the rule is saved: a folder that disappeared since the card was prepared.
+        pending = await execute_tool("propose_rule", args, ctx)
+        assert pending.proposal_message is not None
+        folders.clear()
+        with pytest.raises(HTTPException) as error:
+            await proposals.confirm(pending.proposal_message.id, selected_ids=[])
+        assert error.value.status_code == 422 and error.value.detail["code"] == "provider_destination_not_found"
+        assert await mail_rule.list_rules() == [created[0]]
+    asyncio.run(run())
+
+
+def test_browser_save_resolves_the_destination_name_against_the_live_inventory(pg_db, monkeypatch):
+    async def run():
+        from fastapi import HTTPException
+        from api.routers.api.v1.mail.rules import RuleIn, RuleUpdate, create_rule, update_rule
+        from db.accessors import mail_rule
+        from db.models.mail_message import PROVIDER_FOLDER
+        await _account("microsoft", "oauth2", "ms")
+        await _account("imap", "password", "im")
+        _fake_graph(monkeypatch, [("proj-1", "Projects")], [])
+        _grant(monkeypatch)
+        base = {"name": "Move", "account_id": "ms", "sender_domain": "example.org"}
+        # The stored name comes from the inventory, not from the request.
+        rule = await create_rule(RuleIn(**base, provider_folder=PROVIDER_FOLDER + "proj-1", provider_folder_name="Forged"))
+        assert rule.provider_folder == PROVIDER_FOLDER + "proj-1" and rule.provider_folder_name == "Projects"
+        # A key that is not in the live inventory is refused on create and on update.
+        with pytest.raises(HTTPException) as error:
+            await create_rule(RuleIn(**base, provider_folder=PROVIDER_FOLDER + "missing", provider_folder_name="X"))
+        assert error.value.status_code == 422 and error.value.detail["code"] == "provider_destination_not_found"
+        with pytest.raises(HTTPException) as error:
+            await update_rule(rule.id, RuleUpdate(**base, expected_version=rule.version,
+                                                  provider_folder=PROVIDER_FOLDER + "missing", provider_folder_name="X"))
+        assert error.value.status_code == 422 and error.value.detail["code"] == "provider_destination_not_found"
+        # Re-scoping to another account while keeping the stored key is refused, also when only a
+        # name field is supplied; the accessor compares with the saved rule.
+        with pytest.raises(ValueError):
+            await mail_rule.update(rule.id, rule.version, account_id="im", provider_folder_name="Projects")
+        with pytest.raises(HTTPException) as error:
+            await update_rule(rule.id, RuleUpdate(**{**base, "account_id": "im"}, expected_version=rule.version,
+                                                  provider_folder=PROVIDER_FOLDER + "proj-1",
+                                                  provider_folder_name="Projects"))
+        assert error.value.status_code == 422 and error.value.detail["code"] == "rule_invalid"
     asyncio.run(run())
 
 

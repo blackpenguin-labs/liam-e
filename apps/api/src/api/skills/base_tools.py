@@ -33,6 +33,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         description=(
             "Only on an explicit request in the current user message. Check list_rules first. "
             "For create (default), provide name, conditions and at least one action. Use new_destination to create a missing app folder or label. "
+            "For a provider destination, pass the exact key from list_provider_folders (Outlook, IMAP) or the label id from list_provider_labels (own-OAuth Gmail) of the rule's account; "
+            "the server resolves the key against that account's live inventory, shows the inventory's name and refuses an unknown key. "
             "For update, pause, resume or delete, pass rule_id and expected_version from list_rules. "
             "For update include only changed fields (null clears account or folder, empty text clears a condition, label_ids replaces all labels). "
             "Pause, resume and delete take no edits. Each card needs a click."

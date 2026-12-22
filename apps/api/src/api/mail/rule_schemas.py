@@ -54,6 +54,12 @@ class RuleFields(BaseModel):
             raise ValueError("Choose one read action")
         if self.provider_folder and self.provider_label_id:
             raise ValueError("Choose one provider destination")
+        # A display name without its key is meaningless; the server takes the name from the
+        # account's live inventory when it saves, so a caller-supplied name never stays stored.
+        if not self.provider_folder:
+            self.provider_folder_name = ""
+        if not self.provider_label_id:
+            self.provider_label_name = ""
         if sum(bool(value) for value in (self.archive, self.trash, self.provider_folder)) > 1:
             raise ValueError("Choose one moving action")
         if self.provider_folder and not (self.provider_folder.startswith(PROVIDER_FOLDER)

@@ -15,11 +15,6 @@ class VersionConflict(Exception):
     pass
 
 
-# Fields that carry a provider destination; changing the account while keeping one is refused,
-# because the destination belongs to the account the rule was saved with.
-DESTINATION_FIELDS = ("provider_folder", "provider_folder_name", "provider_label_id", "provider_label_name")
-
-
 def moving_kinds(rule) -> list[str]:
     """The moving actions of a rule: archive, trash and a move to a named provider folder."""
     return [kind for kind, enabled in (("archive", rule.archive), ("trash", rule.trash),
@@ -139,10 +134,12 @@ async def update(rule_id: str, expected_version: int, *, session=None, permitted
             raise ValueError("Invalid rule fields")
         # Preview without mutating the attached row: autoflush would lock the rule too early.
         draft = MailRule.model_validate(previous.model_dump() | values)
-        if (draft.provider_folder or draft.provider_label_id) and "account_id" in values \
-                and values["account_id"] != previous.account_id and not (values.keys() & set(DESTINATION_FIELDS)):
+        if "account_id" in values and values["account_id"] != previous.account_id and (
+                (draft.provider_folder and draft.provider_folder == previous.provider_folder)
+                or (draft.provider_label_id and draft.provider_label_id == previous.provider_label_id)):
             # The destination belongs to the account the rule was saved with; re-scoping the rule
-            # to another account without a new destination is refused.
+            # to another account while keeping the stored destination key is refused, no matter
+            # which fields the update supplies (the confirm path passes all of them).
             raise ValueError("Invalid destination")
         destinations = await _lock_targets(session, draft)
         rule = (await session.scalars(select(MailRule).where(MailRule.id == rule_id)
