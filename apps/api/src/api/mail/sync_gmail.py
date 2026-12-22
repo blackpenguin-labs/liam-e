@@ -21,6 +21,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     changes = SyncChanges(cursor=cursor)
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
         ids: set[str] = set()
+        deleted: set[str] = set()
         rebuild = not cursor
         if cursor:
             page_token = ""
@@ -40,6 +41,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                         for entry in event.get(kind, []):
                             if entry.get("message", {}).get("id"):
                                 ids.add(entry["message"]["id"])
+                                if kind == "messagesDeleted":
+                                    deleted.add(entry["message"]["id"])
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
@@ -49,6 +52,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                     break
         if rebuild:
             ids.clear()
+            deleted.clear()
             changes = SyncChanges(full_rebuild=True)
             profile = await client.get("/profile", headers=headers)
             profile.raise_for_status()
@@ -65,7 +69,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-        for uid in ids:
+        # A deletion is final: asking for those mails would only spend the per-minute quota.
+        changes.moved_out.extend(deleted)
+        changes.deleted = deleted
+        for uid in ids - deleted:
             response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
             if response.status_code == 404:
                 changes.moved_out.append(uid)
