@@ -13,7 +13,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount, gmail_studio
 from fastapi import HTTPException
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
@@ -154,6 +154,10 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
     """Keep the original row and bind Undo to the confirmed destination."""
     from api.mail.action_backends import folder_backend
 
+    if not folder_key_within_limit(folder.key):
+        # Refused before anything happens at the provider: the database cannot index a longer
+        # key, so no move may store it and discovery does not offer it.
+        raise refuse(422, "folder_key_too_long", "Dieser Ordnername ist zu lang zum Speichern.")
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
             or message.folder == folder.key):

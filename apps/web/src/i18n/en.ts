@@ -1036,6 +1036,7 @@ export const en = {
   },
   proposalErrors: {
     provider_folder_changed: 'The email moved or the destination folder changed. Ask for a new proposal.',
+    folder_key_too_long: 'The destination folder name is too long to store. Choose a shorter folder.',
     provider_label_changed: 'A Gmail label changed or was removed. Ask for a new proposal.',
     destination_exists: 'That name already exists at the provider. Nothing was created.',
     item_gone: 'The email is gone.', sender_gone: 'This sender is no longer in your email.', action_unsupported: 'This action isn’t available for this email.',
@@ -1097,6 +1098,7 @@ export const en = {
     },
     bulkUndoFailed: n => plural(n, { one: 'Couldn’t undo # action.', other: 'Couldn’t undo # actions.' }),
     title: 'Inbox', groups: { today: 'Today', yesterday: 'Yesterday', week: 'This week', older: 'Older' },
+    providerFolders: 'Provider folders',
     done: {
       archive: subject => 'Archived “' + noticeSubject(subject) + '”.',
       trash: subject => 'Moved “' + noticeSubject(subject) + '” to trash.',

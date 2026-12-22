@@ -1079,7 +1079,8 @@ test('provider move names the folder, waits for confirmation and offers undo', a
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({
     data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: ['undo'] } } },
   } as never)
-  setup(initial)
+  const client = setup(initial)
+  const invalidate = spyOn(client, 'invalidateQueries')
   expect(await screen.findByRole('heading', { name: '1 Mail neu einsortieren?' })).toBeTruthy()
   expect(screen.getByText('Beim Mailanbieter in den Ordner „Projekte/Planung“ legen')).toBeTruthy()
   expect(screen.queryByText(/Gmail/)).toBeNull()
@@ -1087,6 +1088,8 @@ test('provider move names the folder, waits for confirmation and offers undo', a
   fireEvent.click(screen.getByRole('button', { name: '1 Mail neu einsortieren' }))
   expect(await screen.findByText('1 Mail neu einsortiert.')).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+  // A confirmed move refreshes the provider folder list, so a folder shows up without waiting for the cache.
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['provider-folders'] })
 })
 
 test('a stale provider move suggests requesting another proposal', async () => {

@@ -4,6 +4,7 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Router
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
 import { useChatSession } from '../chat/session'
+import { inboxSearchSchema } from '../mail/filters'
 import { Shell, resetShellSyncForTest } from '../routes/_app'
 
 let width = 375
@@ -93,4 +94,28 @@ test('in a settings area the phone header goes back to the settings list', async
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings'))
   expect(await screen.findByRole('button', { name: 'Menü öffnen' })).toBeTruthy()
   expect(screen.getByText('Einstellungen')).toBeTruthy()
+})
+
+// The phone header on /mail carries the same heading as the desktop list (mail/heading.ts): a
+// selected named provider folder — matched by account and key together — shows its name, not
+// "Posteingang".
+test.each([
+  ['/mail', 'Posteingang'],
+  // The account filter serializes as a JSON array in the URL, like a browser reload sees it.
+  [`/mail?account=${encodeURIComponent('["a"]')}&provider_folder=${encodeURIComponent('PROVIDER:child')}`, 'April'],
+  [`/mail?provider_folder=${encodeURIComponent('PROVIDER:child')}`, 'Posteingang'],
+])('the phone header on %s shows "%s"', async (path, title) => {
+  width = 375
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
+  spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: summary })) as never)
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockImplementation((async () => ({ data: [{ key: 'PROVIDER:child', name: 'April' }], response: { ok: true, status: 200 } })) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(['summary'], summary)
+  const root = createRootRoute({ component: Shell })
+  const mail = createRoute({ getParentRoute: () => root, path: '/mail', validateSearch: inboxSearchSchema, component: () => <p>Liste</p> })
+  const router = createRouter({ routeTree: root.addChildren([mail]), history: createMemoryHistory({ initialEntries: [path] }) })
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
+  expect(await screen.findByText('Liste')).toBeTruthy()
+  const header = document.querySelector('.le-crumb--center')
+  await waitFor(() => expect(header?.textContent).toBe(title))
 })

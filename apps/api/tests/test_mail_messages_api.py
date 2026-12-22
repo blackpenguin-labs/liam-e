@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from db.models.mail_message import MailMessage
+from db.accessors import agent_access
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 
 from api.routers.api.v1.mail import messages
 
@@ -47,6 +48,68 @@ def test_messages_list_maps_filters_to_accessor(client, access):
     response = client.get("/api/v1/mail/messages", params=[("account_id", "a1"), ("account_id", "a2"), ("unread", "true"), ("important", "true"), ("attachments", "true"), ("q", "Rechnung"), ("folder", "ARCHIVE")])
     assert response.status_code == 200
     access.page.assert_awaited_once_with(folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
+
+
+def test_messages_list_accepts_named_provider_folder(client, access):
+    response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")])
+    assert response.status_code == 200
+    access.page.assert_awaited_once_with(folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
+
+
+def test_messages_list_accepts_folder_key_just_below_the_shared_limit(client, access):
+    # One shared byte limit (MAX_FOLDER_KEY_BYTES) below the Postgres B-tree row limit applies to
+    # moves and discovery: every key just below it stays filterable, however long an IMAP wire
+    # name is.
+    folder = "PROVIDER:" + "x" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
+    assert len(folder.encode()) == MAX_FOLDER_KEY_BYTES
+    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["folder"] == folder
+
+
+@pytest.mark.parametrize("suffix", ["x" * MAX_FOLDER_KEY_BYTES, "ä" * 1025])
+def test_messages_list_filter_returns_mail_indexed_under_a_key_above_the_limit(client, access, suffix):
+    # The byte limit applies to new moves and to discovery, not to reading: the filter also
+    # accepts a key above MAX_FOLDER_KEY_BYTES (whether in bytes or in characters) and returns
+    # the mail already indexed under it.
+    folder = "PROVIDER:" + suffix
+    assert len(folder.encode()) > MAX_FOLDER_KEY_BYTES
+    access.page.return_value = [message(folder=folder)]
+    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["folder"] == folder
+    assert response.json()["items"][0]["folder"] == folder
+
+
+@pytest.mark.parametrize("account_ids", [[], ["a1", "a2"]])
+def test_messages_list_named_folder_needs_exactly_one_account(client, access, account_ids):
+    params = [("folder", "PROVIDER:child"), *(("account_id", account) for account in account_ids)]
+    response = client.get("/api/v1/mail/messages", params=params)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_account_required"
+    access.page.assert_not_awaited()
+
+
+def test_messages_list_named_folder_stays_browser_only(client, access, monkeypatch):
+    # An agent caller (workspace key, outside access on) keeps the built-in folders but is
+    # refused the named folder keys, which hold private per-account names.
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    headers = {"x-api-key": "workspace-key-test-only"}
+    response = client.get("/api/v1/mail/messages", params={"folder": "INBOX"}, headers=headers)
+    assert response.status_code == 200
+    response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")], headers=headers)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "agent_operation_refused"}
+    assert response.headers["cache-control"] == "no-store"
+    access.page.assert_awaited_once()
+
+
+@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX "])
+def test_messages_list_rejects_unknown_folder(client, access, folder):
+    response = client.get("/api/v1/mail/messages", params={"folder": folder})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_invalid"
+    access.page.assert_not_awaited()
 
 
 def test_messages_list_sets_next_cursor_only_when_page_full(client, access):
@@ -108,6 +171,32 @@ def test_unsubscribe_follows_the_sender_the_chat_resolves(client, access, sender
 def test_unverified_connector_mail_is_no_chat_reference(client, access):
     access.get.return_value = message(unverified_connector=True)
     assert client.get("/api/v1/mail/messages/m1").json()["chat_reference"] is False
+
+
+@pytest.mark.parametrize("folder,category", [
+    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("TRASH", "trash"), ("SPAM", "spam"),
+    ("IMAP_DELETED", "inbox"), ("IMAP_RETIRED", "archive"), ("PROVIDER:child", "named"),
+])
+def test_message_detail_returns_folder_category_not_the_raw_key(client, access, folder, category):
+    # The detail never carries a raw PROVIDER: key, which names a private per-account mailbox.
+    access.get.return_value = message(folder=folder)
+    response = client.get("/api/v1/mail/messages/m1")
+    assert response.status_code == 200
+    assert response.json()["folder"] == category
+    assert "PROVIDER:" not in response.text
+
+
+def test_message_detail_hides_named_folder_key_from_agent_callers(client, access, monkeypatch):
+    # An agent caller (workspace key, outside access on) reads the mail by ID and gets the
+    # category only, never the raw key.
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    access.get.return_value = message(folder="PROVIDER:Projects")
+    response = client.get("/api/v1/mail/messages/m1", headers={"x-api-key": "workspace-key-test-only"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["folder"] == "named"
+    assert "PROVIDER:Projects" not in response.text
+    assert "Projects" not in response.text
 
 
 def test_missing_message_and_invalid_limits(client, access):

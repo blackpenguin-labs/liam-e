@@ -20,7 +20,7 @@ from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
-from db.models.mail_message import PROVIDER_FOLDER
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from db.engine import get_session_maker
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -653,6 +653,10 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
             fail("item_gone")
             return
         if folder is not None:
+            if not folder_key_within_limit(folder.key):
+                # Refused before any provider request: the database cannot index a longer key.
+                fail("folder_key_too_long")
+                return
             account = await account_access.get_account(mail.account_id)
             if account is None:
                 fail("item_gone")
@@ -695,7 +699,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         if error.status_code != 404:
             logger.warning("%s", type(error).__name__)
         code = error.detail.get("code") if isinstance(error.detail, dict) else None
-        fail(code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING) else "item_gone" if error.status_code == 404 else "action_failed")
+        fail(code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING, "folder_key_too_long") else "item_gone" if error.status_code == 404 else "action_failed")
     except Exception as error:
         logger.warning("%s", type(error).__name__)
         fail("action_failed")

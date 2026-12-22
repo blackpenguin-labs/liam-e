@@ -66,13 +66,49 @@ nothing locally, and the kind is never covered by a standing approval. There is 
 REST route for it: creation happens only through the confirmed proposal card. After the card is
 confirmed, a following `move` or `label` proposal can use the new name, because the live lists
 see it. The duplicate check reads all live label names on Gmail, system labels (`INBOX`, ...)
-included, while the move and label inventory keeps its user-only list; an IMAP name containing
+included, while the move and label inventory keeps its user-only list; on Graph and IMAP the
+check reads the complete live folder inventory, including folders whose key is above the
+shared byte limit — the limit applies only to the choices offered for moving and viewing, not
+to whether a name is taken — so such a name is still reported as taken, also when Graph
+answers a refused create (400/409) for it; an IMAP name containing
 the server's hierarchy delimiter from `LIST` is refused before `CREATE`, and a Graph name
 conflict found after a refused create is matched case-insensitively.
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
+The browser reads the same live list per account through `mail_account_provider_folders_list`
+(browser-only, named folders only) and filters the message list by the folder key
+(`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
+a named folder stays reachable without the chat. An account without folder support answers
+409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
+per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
+`folder_account_required`), and the named-folder filter stays browser-only: agent callers of
+`mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
+the built-in folders keep working for them. Folder keys share one byte limit
+(`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
+refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
+2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to
+reading: a move to a longer key is refused before anything happens at the provider (422
+`folder_key_too_long`), and such a folder is not offered in discovery (a Graph folder with an
+over-long key is hidden, but its child folders are still traversed and listed when their keys
+fit); the list filter accepts every key however long — also above the limit — so mail already
+indexed under a longer key stays reachable, and every key just below the limit stays
+filterable, however long an IMAP wire name is. The browser-only folder endpoint merges the
+live list with the stored keys that already hold indexed mail, so a folder whose key exceeds
+the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
+not offering it. When live discovery fails for an account that supports folders (timeout or
+provider error), the answer still lists the folders that hold indexed mail, so that mail stays
+reachable from the picker; an account without folder support keeps its 409.
+The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
+callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
+`named`), which is enough for the reader to hide the actions the backend refuses in a named
+folder. The web compares account and folder key together for the folder menu's checked
+state and the heading, which the desktop list's top bar and the phone header share (on
+`mobile` the header shows the selected named folder, not „Posteingang“), offers no archive,
+trash or spam for mail in a named folder
+(the backend refuses them there), and reloads the folder list after a confirmed move and on
+the inbox refresh; read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation

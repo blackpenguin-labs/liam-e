@@ -7,7 +7,7 @@ import { MailRow } from '../ds/MailRow'
 import { useSwipeSettings } from '../settings/useSwipeSettings'
 import { useMailActions } from './useMailActions'
 
-const row = { id: 'm1', account_id: 'a', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.org', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
+const row = { id: 'm1', account_id: 'a', folder: 'INBOX', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.org', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
 const key = ['messages', {}]
 const assignment = { swipe_left: 'archive', swipe_right: 'toggle_read', revision: 1 }
 function setup(settings = assignment, count = 1) {
