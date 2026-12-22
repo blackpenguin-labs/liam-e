@@ -4913,6 +4913,10 @@
             "title": "Create Destination",
             "type": "boolean"
           },
+          "delete": {
+            "title": "Delete",
+            "type": "boolean"
+          },
           "delete_destination": {
             "title": "Delete Destination",
             "type": "boolean"
@@ -4971,7 +4975,8 @@
           "label",
           "create_destination",
           "rename_destination",
-          "delete_destination"
+          "delete_destination",
+          "delete"
         ],
         "title": "MailActionCapabilities",
         "type": "object"
@@ -7060,7 +7065,9 @@
               "provider_destination_rename",
               "provider_destination_delete",
               "destination_rename",
-              "destination_delete"
+              "destination_delete",
+              "delete",
+              "empty_trash"
             ],
             "title": "Kind",
             "type": "string"
@@ -7185,6 +7192,17 @@
       "ProposalConfirmIn": {
         "additionalProperties": false,
         "properties": {
+          "acknowledge": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledge"
+          },
           "attachment_ids": {
             "default": [],
             "items": {

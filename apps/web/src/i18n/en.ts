@@ -982,6 +982,8 @@ export const en = {
       send: () => 'Send email?',
       flag: n => `Mark ${emails(n)} as important?`,
       unflag: n => `Remove the important mark from ${emails(n)}?`,
+      delete: n => `Permanently delete ${emails(n)}?`,
+      empty_trash: n => `Empty the trash with ${emails(n)}?`,
     },
     confirm: {
       unsubscribe: n => 'Unsubscribe and archive (' + numberFormat.format(n) + ')',
@@ -996,6 +998,8 @@ export const en = {
       send: () => 'Send',
       flag: n => `Mark ${numberFormat.format(n)} as important`,
       unflag: n => `Unmark ${numberFormat.format(n)}`,
+      delete: n => `Permanently delete ${numberFormat.format(n)}`,
+      empty_trash: () => 'Empty trash permanently',
     },
     folderMoveTitle: n => `Move ${emails(n)}?`,
     folderMoveConfirm: n => `Move ${emails(n)}`,
@@ -1051,6 +1055,7 @@ export const en = {
     partialMailAction: n => ` Couldn’t change ${emails(n)}.`,
     irreversibleUnsubscribe: 'Unsubscribing can’t be undone.',
     irreversibleSend: 'You can’t recall a sent email.',
+    irreversibleDelete: 'Permanent deletion can’t be undone.',
     manualConfirm: 'Confirm selection',
     manualHint: 'For links, I’ll archive emails only after you mark the unsubscribe step as done.',
     manualPending: 'Unsubscribe on the linked page, then mark the step as done.',
@@ -1077,6 +1082,8 @@ export const en = {
       send: () => 'Email sent.',
       flag: n => `Marked ${emails(n)} as important.`,
       unflag: n => `Removed the important mark from ${emails(n)}.`,
+      delete: n => `Permanently deleted ${emails(n)}.`,
+      empty_trash: n => `Trash emptied, permanently deleted ${emails(n)}.`,
     },
     partial: {
       archive: n => ' Couldn’t archive ' + numberFormat.format(n) + '.',
@@ -1084,6 +1091,8 @@ export const en = {
       mark_read: n => ' Couldn’t mark ' + numberFormat.format(n) + ' as read.',
       unsubscribe: n => ' Couldn’t unsubscribe from ' + numberFormat.format(n) + '.',
       send: n => ' Couldn’t change ' + numberFormat.format(n) + '.',
+      delete: n => ' Couldn’t permanently delete ' + numberFormat.format(n) + '.',
+      empty_trash: n => ' Couldn’t permanently delete ' + numberFormat.format(n) + '.',
     },
     partialGone: {
       mail: n => ' ' + plural(n, { one: '# email is gone.', other: '# emails are gone.' }),

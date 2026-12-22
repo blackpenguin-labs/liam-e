@@ -142,6 +142,64 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
+# A LIST attribute must be one flag atom: an optional backslash followed by atom characters
+# (RFC 3501 atom-specials, controls and non-ASCII excluded). Two flags merged into a single
+# token, as in ``\Trash\HasNoChildren``, fail this and mark the entry as malformed.
+_FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
+
+
+def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
+    """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
+
+    Unlike :func:`imap_mailboxes` this also keeps non-selectable mailboxes, NIL delimiters
+    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
+    ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
+    special-use designation (a destructive command) needs the complete picture: a dropped
+    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
+
+    ``well_formed`` is false when the line does not parse as a LIST answer at all or its
+    attribute list carries a token that is not a single flag atom — for example
+    ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
+    ``\\Trash`` designation would be missed. A destructive caller refuses such a listing
+    instead of falling back to another mailbox. Blank fragments that imaplib appends after
+    a literal, and ``None`` when no untagged answer arrived, are not entries and are skipped.
+    """
+    entries = []
+    for line in listing:
+        literal = None
+        if isinstance(line, tuple):
+            line, literal = line
+        if not isinstance(line, bytes) or not line:
+            # None (no untagged answer) or the blank trailer imaplib appends after a
+            # literal: not a LIST entry.
+            continue
+        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        flags_match = re.match(rb"\(([^)]*)\)", line)
+        raw_flags = flags_match[1] if flags_match else None
+        flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
+        well_formed = raw_flags is not None and all(
+            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split())
+        if not head:
+            entries.append((flags, None, None, False))
+            continue
+        raw_delimiter = head[2]
+        if raw_delimiter == b"NIL":
+            delimiter = None
+        elif raw_delimiter.startswith(b'"') and raw_delimiter.endswith(b'"'):
+            delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
+        else:
+            delimiter = None
+        raw = literal if literal is not None else head[3]
+        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb"\\(.)", rb"\1", raw[1:-1])
+        try:
+            name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
+        except UnicodeDecodeError:
+            name = None
+        entries.append((flags, delimiter, name, well_formed))
+    return entries
+
+
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []

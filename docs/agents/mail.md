@@ -174,6 +174,49 @@ providers compare the exact message ID, Graph uses the recorded pre-move ID, and
 the current INBOX UID flags. An ambiguous Studio thread keeps its existing rows until the
 provider supplies message-specific evidence.
 
+Permanent deletion is a separate, irreversible step that only a confirmed proposal card may run —
+there is deliberately no REST route for it, and it is never covered by a standing approval. The
+chat tools `propose_action` with `kind=delete` (trash mail only) and `propose_empty_trash` (one
+account's whole trash) create cards of their own kinds, `delete` and `empty_trash`, which older
+clients cannot confirm: the confirmation payload must additionally acknowledge the kind
+(`acknowledge`), so the payload of an older client is refused with `422 acknowledge_required`.
+The card marks the step as irreversible and offers no undo. Only mail
+indexed in `TRASH` can be deleted — anything else is refused at proposal time and again at
+confirmation (`item_gone` when the mail left the trash meanwhile) — and right before deleting,
+the provider is asked again that the message is still in the trash (Gmail: the current `TRASH`
+label, Graph: membership in Deleted Items); a local index that still says trash does not make a
+message deletable. At confirmation
+`actions.apply_delete` asks the provider (Gmail own-OAuth `DELETE users.messages/{id}`, Graph
+`permanentDelete`, IMAP `\Deleted` plus `UID EXPUNGE`) and only after the provider confirms
+does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
+rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+
+Gmail accounts (own OAuth and the Studio connector) report `delete` as unsupported in
+`action_capabilities`: permanent deletion needs the full mail OAuth scope, which the app does not
+request, so no card is offered and a confirmation is refused with
+`409 provider_action_unsupported`. IMAP refuses permanent deletion without UIDPLUS — a
+mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
+identity without UIDVALIDITY, where a Message-ID alone is not enough to delete irreversibly.
+Before any destructive command IMAP refreshes the capabilities explicitly with `CAPABILITY`
+after the login (password and OAuth alike; older imaplib versions keep the pre-login set) and
+refuses when that refresh fails or answers nothing. The capabilities the login response cached
+in imaplib's `untagged_responses` are dropped first — `capability()` would otherwise pop that
+stale entry and answer from it — so only the fresh answer counts: a refresh without UIDPLUS, or
+with only a tagged OK and no untagged line, refuses. It then asks for the special-use roles
+explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XLIST` on legacy
+servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
+failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
+mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
+delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed
+refuses the whole listing (two flags merged into one atom, as in `\Trash\HasNoChildren`, would
+otherwise hide the `\Trash` designation and send the deletion to another mailbox; the blank
+trailers imaplib appends after a literal are not entries) — and when the server marks none, the
+known trash name is used only on a plain LIST server and only if that mailbox carries nothing
+but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
+`\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
+`\Trash`, the designation may have been removed, and the deletion is refused; any other flag
+refuses too. The move paths keep their own, weaker name fallback.
+
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
 records the exact departing inbox ID, including an undo that moves a restored message back

@@ -12,10 +12,12 @@ from api.errors import refuse
 from api.mail.connector_write_results import PERMISSION_MISSING
 from api.mail.seed_ids import is_seed_account
 
-WriteAction = Literal["archive", "trash", "restore", "spam", "mark_read", "mark_unread", "flag", "unflag", "move", "label", "create_destination", "rename_destination", "delete_destination"]
+WriteAction = Literal["archive", "trash", "restore", "spam", "mark_read", "mark_unread", "flag", "unflag", "move", "label", "create_destination", "rename_destination", "delete_destination", "delete"]
 DESTINATION_ACTIONS = frozenset({"move", "label"})
 # Actions that only a real provider connection can carry out; sample accounts never reach one.
 PROVIDER_ONLY_ACTIONS = DESTINATION_ACTIONS | {"create_destination", "rename_destination", "delete_destination"}
+# Permanent deletion of trash mail: irreversible, so only a confirmed proposal may run it.
+DELETE_ACTION = "delete"
 ERROR_CODE = "provider_action_unsupported"
 AGENT_NOTE = "This action is unavailable for this Gmail account in Mistral Studio. App-side filing is still available."
 REAUTH_NOTE = "Reconnect Gmail in Mistral Studio under Context > Connectors > Gmail, then allow another attempt in liam-e."
@@ -35,6 +37,7 @@ class MailActionCapabilities(BaseModel):
     create_destination: bool
     rename_destination: bool
     delete_destination: bool
+    delete: bool
 
 
 def for_account(account: mail_account.MailAccount, state: MailSyncState | None = None) -> MailActionCapabilities:

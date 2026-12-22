@@ -734,6 +734,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   the destination and the new name or, for a delete, that its mail becomes unassigned and that the
   rules referencing it are disabled and named in the card result. Deleting a label reports the
   removed label, never mail without a folder. A rename keeps all assignments and rules.
+- A card for permanently deleting trash mail (`delete`) or emptying one account's trash
+  (`empty_trash`) is its own card kind, so an older client cannot render it as another action. Only
+  mail already in the trash can be deleted; anything else is refused. The card states in a sentence
+  that the step cannot be undone, its confirm button is danger-toned, and it has no „Rückgängig“,
+  no standing-approval checkbox and no REST route — it runs only through a confirmed proposal, and
+  the index rows of the deleted mail are removed after the provider confirms.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt

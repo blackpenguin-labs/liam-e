@@ -82,7 +82,7 @@ _ACTION_STEPS = (
      frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
     (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel|umbenenn|rename', re.IGNORECASE),
-     frozenset({'propose_action', 'propose_filing', 'propose_provider_destination', 'propose_provider_destination_rename',
+     frozenset({'propose_action', 'propose_empty_trash', 'propose_filing', 'propose_provider_destination', 'propose_provider_destination_rename',
                 'propose_provider_destination_delete', 'propose_destination_rename', 'propose_destination_delete',
                 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
 )
@@ -102,6 +102,7 @@ _ACTION_KIND_WORDS = (
     (re.compile(r'wiederherstell|restore', re.IGNORECASE), 'restore'),
     (re.compile(r'als wichtig|wichtig markier|mark(ed)? as important|\bflag|\bstar\b|\bstern|flagge', re.IGNORECASE), 'flag'),
     (re.compile(r'wichtig-markierung|markierung .*(entfern|aufheb)|(entfern|aufheb)\w* .*(markierung|flagge|stern)|unflag|unstar|remove .*(flag|star|important)', re.IGNORECASE), 'unflag'),
+    (re.compile(r'endgültig|dauerhaft|permanent|unwiderruflich|papierkorb leeren|empty trash|forever', re.IGNORECASE), 'delete'),
 )
 _TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
 _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
@@ -171,7 +172,7 @@ _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
                               'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages', 'get_message', 'get_insights',
-                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders',
+                              'find_newsletters', 'propose_action', 'propose_empty_trash', 'create_draft', 'propose_filing', 'list_folders',
                               'propose_destination_rename', 'propose_destination_delete', 'list_rules'})
 
 
@@ -234,6 +235,8 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         if name == 'propose_provider_destination_rename' and 'rename_destination' not in available_actions:
             continue
         if name == 'propose_provider_destination_delete' and 'delete_destination' not in available_actions:
+            continue
+        if name == 'propose_empty_trash' and 'delete' not in available_actions:
             continue
         if name == 'search_messages' and 'provider_folders' not in available_actions:
             schema = deepcopy(schema)
@@ -381,7 +384,7 @@ def _strings(values, limit: int) -> bool:
 
 def _valid_action(arguments: dict) -> bool:
     kind = arguments.get('kind')
-    if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.MAIL_ACTION_FOLDERS):
+    if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.PROPOSE_ACTION_KINDS):
         return False
     target = 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
     allowed = {'kind', 'reason', target}
@@ -573,6 +576,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if (set(arguments) - {'account_id', 'name', 'reason'} or not isinstance(account_id, str) or not account_id
                 or not isinstance(destination_name, str) or not isinstance(arguments.get('reason', ''), str)):
             return result({'error': 'invalid_arguments'})
+    if name == 'propose_empty_trash':
+        account_id = arguments.get('account_id')
+        if (set(arguments) - {'account_id', 'reason'} or not isinstance(account_id, str) or not account_id
+                or not isinstance(arguments.get('reason', ''), str)):
+            return result({'error': 'invalid_arguments'})
     if name in ('propose_provider_destination_rename', 'propose_provider_destination_delete'):
         account_id = arguments.get('account_id')
         destination_name = arguments.get('name')
@@ -650,6 +658,22 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except Exception:
             return result({'error': 'provider_labels_unavailable'})
         return result({'untrusted_labels': list(live.values())})
+    if name == 'propose_empty_trash':
+        account = await mail_account.get_account(arguments['account_id'])
+        if account is None:
+            return result({'error': 'account_not_found'})
+        try:
+            await action_capabilities.require_action(account, 'delete')
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
+        rows = await mail_message.list_page(chat_only=True, folder='TRASH', account_ids=[account.id], limit=10_000)
+        items = [proposals.ProposalItem(
+            id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
+            subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}') for mail in rows]
+        if not items:
+            return result({'error': 'no_valid_items'})
+        return await _proposal(ctx, proposals.Proposal(
+            kind='empty_trash', reason=str(arguments.get('reason', ''))[:500], items=items))
     if name == 'propose_provider_destination':
         account = await mail_account.get_account(arguments['account_id'])
         if account is None:

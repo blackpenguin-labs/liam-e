@@ -2669,6 +2669,10 @@ export type MailActionCapabilities = {
      */
     create_destination: boolean;
     /**
+     * Delete
+     */
+    delete: boolean;
+    /**
      * Delete Destination
      */
     delete_destination: boolean;
@@ -3935,7 +3939,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete' | 'delete' | 'empty_trash';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -3979,6 +3983,10 @@ export type Proposal = {
  * ProposalConfirmIn
  */
 export type ProposalConfirmIn = {
+    /**
+     * Acknowledge
+     */
+    acknowledge?: string | null;
     /**
      * Attachment Ids
      */

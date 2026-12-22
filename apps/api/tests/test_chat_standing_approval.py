@@ -260,8 +260,19 @@ def _calendar_delete():
         occurrence_id="synthetic-occurrence", expected_revision="old", before=before))
 
 
-@pytest.mark.parametrize("build", [draft, lambda account: _unsubscribe(), lambda account: _calendar_delete()],
-                         ids=["send", "unsubscribe", "calendar_delete"])
+def _empty_trash():
+    return proposals.Proposal(kind="empty_trash", reason="Papierkorb leeren", items=[proposals.ProposalItem(
+        id="trash-mail", kind="mail", title="Mail", subtitle="")])
+
+
+def _trash_delete():
+    return proposals.Proposal(kind="delete", reason="Endgültig löschen", items=[proposals.ProposalItem(
+        id="trash-mail", kind="mail", title="Mail", subtitle="")])
+
+
+@pytest.mark.parametrize("build", [draft, lambda account: _unsubscribe(), lambda account: _calendar_delete(),
+                                   lambda account: _trash_delete(), lambda account: _empty_trash()],
+                         ids=["send", "unsubscribe", "calendar_delete", "delete", "empty_trash"])
 async def test_an_excluded_card_never_runs_even_with_a_stored_approval(store, claims, standing_approvals, monkeypatch, build):  # noqa: F811
     """Negative case: a stored approval for an excluded kind, or for the kind of a permanent deletion, has no effect."""
     standing_approvals.extend(get_args(proposals.ProposalKind))
@@ -281,7 +292,7 @@ async def test_an_excluded_card_never_runs_even_with_a_stored_approval(store, cl
     unsubscribe.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["send", "unsubscribe", "rule", "preference", "skill"])
+@pytest.mark.parametrize("kind", ["send", "unsubscribe", "rule", "preference", "skill", "delete", "empty_trash"])
 def test_the_kinds_that_change_what_the_agent_does_or_cannot_be_undone_are_never_allowed(kind):
     assert not proposals.standing_approval_allowed(proposals.Proposal.model_construct(kind=kind, irreversible=False))
 

@@ -139,6 +139,38 @@ async def require_bulk_support(message_ids: list[str], kind: ActionKind) -> None
                 raise
 
 
+async def apply_delete(message_id: str) -> None:
+    """Permanently delete one trash message at the provider, then remove its index row.
+
+    Only mail in the trash can be deleted permanently; anything else is refused. The step is
+    irreversible: it records no undo action and runs only through a confirmed proposal, never a
+    direct route.
+    """
+    from api.mail import action_backends
+
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    account = await account_access.get_account(message.account_id)
+    if account is None:
+        raise ActionUnsupportedError()
+    await action_capabilities.require_action(account, action_capabilities.DELETE_ACTION)
+    if message.folder != "TRASH":
+        raise ActionUnsupportedError()
+    backend = action_backends.backend_for(account)
+    try:
+        await backend.delete_permanently(message)
+    except LookupError:
+        # The provider no longer knows the message id: it is gone there, not deleted by this call.
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
+    except (ActionUnsupportedError, HTTPException):
+        raise
+    except Exception as error:
+        _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
+        raise ActionFailedError() from None
+    await message_access.delete_message(message.id)
+
+
 def _log_action_failure(account: MailAccount, kind: ActionKind, code: str) -> None:
     provider = "connector" if account.auth_type == connectors.CONNECTOR else account.provider
     if provider not in {"connector", "google", "microsoft", "imap"}:

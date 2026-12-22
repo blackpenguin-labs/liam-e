@@ -972,6 +972,8 @@ export const de = {
       send: () => 'Mail senden?',
       flag: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} als wichtig markieren?`,
       unflag: (n: number) => `Wichtig-Markierung von ${plural(n, { one: '# Mail', other: '# Mails' })} entfernen?`,
+      delete: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} endgültig löschen?`,
+      empty_trash: (n: number) => `Papierkorb mit ${plural(n, { one: '# Mail', other: '# Mails' })} leeren?`,
     },
     confirm: {
       unsubscribe: (n: number) => plural(n, { one: '# abbestellen und archivieren', other: '# abbestellen und archivieren' }),
@@ -986,6 +988,8 @@ export const de = {
       send: () => 'Senden',
       flag: (n: number) => `${plural(n, { one: '#', other: '#' })} als wichtig markieren`,
       unflag: (n: number) => `Markierung von ${plural(n, { one: '#', other: '#' })} entfernen`,
+      delete: (n: number) => plural(n, { one: '# endgültig löschen', other: '# endgültig löschen' }),
+      empty_trash: () => 'Papierkorb endgültig leeren',
     },
     folderMoveTitle: (n: number) => plural(n, { one: '# Mail neu einsortieren?', other: '# Mails neu einsortieren?' }),
     folderMoveConfirm: (n: number) => plural(n, { one: '# Mail neu einsortieren', other: '# Mails neu einsortieren' }),
@@ -1041,6 +1045,7 @@ export const de = {
     partialMailAction: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht ändern.', other: '# Mails ließen sich nicht ändern.' })}`,
     irreversibleUnsubscribe: 'Abbestellen lässt sich nicht rückgängig machen.',
     irreversibleSend: 'Gesendete Mails lassen sich nicht zurückholen.',
+    irreversibleDelete: 'Endgültiges Löschen lässt sich nicht rückgängig machen.',
     manualConfirm: 'Auswahl bestätigen',
     manualHint: 'Bei einem Link archiviere ich die Mails erst, wenn du die Abmeldung auf der verlinkten Seite erledigt und hier bestätigt hast.',
     manualPending: 'Bestelle den Newsletter über den Link ab. Bestätige danach hier, dass du fertig bist. Dann archiviere ich die Mails dieses Absenders.',
@@ -1067,6 +1072,8 @@ export const de = {
       send: () => 'Mail gesendet.',
       flag: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} als wichtig markiert.`,
       unflag: (n: number) => `Wichtig-Markierung von ${plural(n, { one: '# Mail', other: '# Mails' })} entfernt.`,
+      delete: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} endgültig gelöscht.`,
+      empty_trash: (n: number) => `Papierkorb geleert, ${plural(n, { one: '# Mail', other: '# Mails' })} endgültig gelöscht.`,
     },
     partial: {
       archive: (n: number) => ` ${plural(n, { one: '# ließ sich nicht archivieren.', other: '# ließen sich nicht archivieren.' })}`,
@@ -1074,6 +1081,8 @@ export const de = {
       mark_read: (n: number) => ` ${plural(n, { one: '# ließ sich nicht als gelesen markieren.', other: '# ließen sich nicht als gelesen markieren.' })}`,
       unsubscribe: (n: number) => ` ${plural(n, { one: '# ließ sich nicht abbestellen.', other: '# ließen sich nicht abbestellen.' })}`,
       send: (n: number) => ` ${plural(n, { one: '# ließ sich nicht ändern.', other: '# ließen sich nicht ändern.' })}`,
+      delete: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht endgültig löschen.', other: '# Mails ließen sich nicht endgültig löschen.' })}`,
+      empty_trash: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht endgültig löschen.', other: '# Mails ließen sich nicht endgültig löschen.' })}`,
     },
     partialGone: {
       mail: (n: number) => ` ${plural(n, { one: '# Mail ist nicht mehr da.', other: '# Mails sind nicht mehr da.' })}`,

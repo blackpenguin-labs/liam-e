@@ -18,7 +18,7 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -34,6 +34,7 @@ class ProviderBackend(Protocol):
     async def is_flagged(self, message: MailMessage) -> bool: ...
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict: ...
     async def revert(self, message: MailMessage, previous: dict) -> dict: ...
+    async def delete_permanently(self, message: MailMessage) -> None: ...
 
 
 def backend_for(account: MailAccount) -> ProviderBackend:
@@ -59,6 +60,10 @@ class IndexBackend:
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return {}
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        # Sample accounts never reach a provider: the caller removes the index row alone.
+        return None
 
 
 async def _headers(account: MailAccount) -> dict[str, str]:
@@ -147,6 +152,29 @@ class LabelBackend:
             response = await client.delete(f"/labels/{quote(label_id, safe='')}")
             if response.status_code == 404:
                 raise LookupError("Gmail label not found")
+            response.raise_for_status()
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``users.messages.delete`` (``DELETE /messages/{id}``): permanent, no undo; only trash mail.
+
+        The Studio connector offers no delete tool, so its accounts stay unsupported. The TRASH
+        label is read at the provider right before deleting: a local index that still says trash
+        does not make a message deletable.
+        """
+        if self.connector:
+            raise ActionUnsupportedError()
+        headers = await _headers(self.account)
+        path = f"/messages/{quote(message.provider_uid, safe='')}"
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get(path, params={"format": "minimal"})
+            if response.status_code == 404:
+                raise LookupError("Gmail message not found")
+            response.raise_for_status()
+            if "TRASH" not in response.json().get("labelIds", []):
+                raise ActionUnsupportedError()
+            response = await client.delete(path)
+            if response.status_code == 404:
+                raise LookupError("Gmail message not found")
             response.raise_for_status()
 
     async def change_user_labels(
@@ -429,6 +457,34 @@ class GraphBackend:
     async def restore_flag(self, message: MailMessage, status: str) -> dict:
         return await self._change(message, flag_status=status)
 
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``POST /me/messages/{id}/permanentDelete``: irreversible at the provider; only trash mail.
+
+        Deleted Items membership is read at the provider right before deleting: a local index that
+        still says trash does not make a message deletable.
+        """
+        headers = await _headers(self.account)
+        uid = quote(message.provider_uid, safe='')
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.get(f"/me/messages/{uid}", params={"$select": "parentFolderId"})
+            if response.status_code == 404:
+                raise LookupError("Graph message not found")
+            response.raise_for_status()
+            parent = response.json().get("parentFolderId")
+            trash_alias = GRAPH_FOLDERS["TRASH"]
+            if not (isinstance(parent, str) and parent and parent.casefold() == trash_alias):
+                # The well-known alias is the common answer; tenants may instead return the
+                # folder's real id, which this resolves once before comparing.
+                response = await client.get(f"/me/mailFolders/{trash_alias}", params={"$select": "id"})
+                response.raise_for_status()
+                trash_id = response.json().get("id")
+                if not isinstance(parent, str) or not parent or not isinstance(trash_id, str) or parent != trash_id:
+                    raise ActionUnsupportedError()
+            response = await client.post(f"/me/messages/{uid}/permanentDelete")
+            if response.status_code == 404:
+                raise LookupError("Graph message not found")
+            response.raise_for_status()
+
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         updates = await self._change(message, folder=previous["folder"], is_read=previous["is_read"])
         # An earlier move's snapshot ID is no longer valid, even for read-only undo.
@@ -448,6 +504,16 @@ def _ok(result):
     return data
 
 
+# Well-known mailbox names used as a fallback when the server assigns no special-use flag.
+# "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
+_FOLDER_NAME_FALLBACKS = {
+    "ARCHIVE": ("Archive", "Archiv"),
+    "TRASH": ("Trash", "Papierkorb", "Deleted Items"),
+    "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
+    "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts"),
+}
+
+
 def _folder(folder: str, listing: list) -> str:
     if folder == "INBOX":
         return "INBOX"
@@ -463,12 +529,131 @@ def _folder(folder: str, listing: list) -> str:
     for flags, name in parsed:
         if special in flags:
             return name
-    for fallback in {"ARCHIVE": ("Archive", "Archiv"), "TRASH": ("Trash", "Papierkorb", "Deleted Items"), "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
-                     # "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
-                     "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts")}[folder]:
+    for fallback in _FOLDER_NAME_FALLBACKS[folder]:
         if any(name == fallback for _, name in parsed):
             return fallback
     raise ActionUnsupportedError()
+
+
+# Non-role attributes a LIST answer may carry on a mailbox. The trash-name fallback for a
+# destructive command is allowed only when the mailbox carries nothing else: any other flag
+# refuses, even one no list in the code knows.
+_TRASH_NAME_PLAIN_FLAGS = frozenset({
+    "\\haschildren", "\\hasnochildren", "\\marked", "\\unmarked", "\\noinferiors", "\\subscribed",
+})
+
+
+def _trash_mailbox(listing: list, capabilities: set[str]) -> str:
+    """Resolve the trash mailbox for a destructive command as a positive rule.
+
+    Permanent delete and empty trash run only in the mailbox the server marks ``\\Trash``.
+    The listing is parsed without dropping entries, so a ``\\Trash`` entry that is not
+    selectable, has a NIL delimiter or cannot be parsed leads to a refusal, never to the
+    name fallback; a line whose attribute list is malformed (two flags merged into one
+    atom, for example) refuses the whole listing, because a missed ``\\Trash`` designation
+    must never send the deletion to another mailbox. When the server marks none, the known
+    trash name is used only on a plain LIST server — when the server offers SPECIAL-USE or
+    XLIST and marks no ``\\Trash``, the designation may have been removed, and the deletion
+    is refused — and only if that mailbox carries nothing but non-role attributes. The move
+    paths keep their own, weaker name fallback.
+    """
+    entries = imap_listing_entries(listing)
+    if any(not well_formed for _, _, _, well_formed in entries):
+        raise ActionUnsupportedError()
+    designated = [entry for entry in entries if "\\trash" in entry[0]]
+    for flags, delimiter, name, _well_formed in designated:
+        if delimiter is None or not name or {"\\noselect", "\\nonexistent"}.intersection(flags):
+            raise ActionUnsupportedError()
+    if designated:
+        return designated[0][2]
+    if {"SPECIAL-USE", "XLIST"}.intersection(capabilities):
+        # Role discovery answered but marks no \\Trash: the designation may have been removed
+        # since the proposal. The name fallback exists only for plain LIST servers.
+        raise ActionUnsupportedError()
+    for fallback in _FOLDER_NAME_FALLBACKS["TRASH"]:
+        for flags, _delimiter, name, _well_formed in entries:
+            if name == fallback:
+                if not set(flags).issubset(_TRASH_NAME_PLAIN_FLAGS):
+                    raise ActionUnsupportedError()
+                return name
+    raise ActionUnsupportedError()
+
+
+def _capabilities_after_login(connection) -> set[str]:
+    """CAPABILITY asked again explicitly after authentication; refuses when the refresh fails.
+
+    Older imaplib versions keep the pre-login capability set in ``connection.capabilities``,
+    and every imaplib caches the login response's bracketed CAPABILITY in
+    ``untagged_responses`` — ``capability()`` would pop that stale entry and answer from
+    it. The cache is dropped first, so only the fresh answer counts: a refresh without
+    UIDPLUS, or with only a tagged OK and no untagged line, refuses. Both login kinds
+    (password and OAuth) authenticate in ``_connection`` before this runs, so the refresh
+    sees the post-authentication set for either.
+    """
+    cached = getattr(connection, "untagged_responses", None)
+    if isinstance(cached, dict):
+        # The login response's CAPABILITY is cached here and would be popped by
+        # capability() as if it were the answer to the explicit request.
+        cached.pop("CAPABILITY", None)
+    try:
+        status, data = connection.capability()
+    except Exception as error:
+        raise ActionUnsupportedError() from error
+    if status != "OK" or not isinstance(data, list):
+        raise ActionUnsupportedError()
+    words = [part for item in data if isinstance(item, bytes) for part in item.split()]
+    capabilities = {word.decode("ascii", "replace").upper() for word in words if word}
+    if not capabilities:
+        raise ActionUnsupportedError()
+    return capabilities
+
+
+def _send_command(connection, name: str, *args) -> tuple[str, list]:
+    """Send one command line directly and return its tagged ``(status, data)`` response.
+
+    ``imaplib`` only sends commands listed in its ``Commands`` table, which omits ``XLIST``,
+    so a legacy server's ``XLIST`` is sent through this raw interface and its response read
+    with ``_command_complete``.
+    """
+    tag = connection._new_tag()
+    line = tag + b" " + name.encode("ascii")
+    for arg in args:
+        if arg is None:
+            continue
+        line += b" " + (arg.encode("ascii") if isinstance(arg, str) else arg)
+    connection.send(line + b"\r\n")
+    return connection._command_complete(name, tag)
+
+
+def _role_aware_list(connection, capabilities: set[str]) -> list:
+    """LIST with the special-use roles asked for explicitly where the server offers it.
+
+    A plain LIST may omit roles, so before a destructive command the roles are requested with
+    ``LIST ... RETURN (SPECIAL-USE)`` (SPECIAL-USE capability) or ``XLIST`` on legacy servers,
+    which ``imaplib`` cannot send through ``_simple_command``. A role discovery that fails or
+    is rejected refuses the deletion.
+    """
+    if "SPECIAL-USE" in capabilities:
+        command, arguments = "LIST", ('""', '"*"', "RETURN", "(SPECIAL-USE)")
+    elif "XLIST" in capabilities:
+        command, arguments = "XLIST", ('""', '"*"')
+    else:
+        return _ok(connection.list('""', '"*"'))
+    try:
+        if command == "XLIST":
+            status, data = _send_command(connection, command, *arguments)
+        else:
+            status, data = connection._simple_command(command, *arguments)
+        # _untagged_response answers (status, data); the tuple's second half holds the
+        # untagged lines of this command.
+        typ, listing = connection._untagged_response(status, data, command)
+        if status != "OK" or typ != "OK" or not isinstance(listing, list):
+            raise ActionUnsupportedError()
+        return listing
+    except ActionUnsupportedError:
+        raise
+    except Exception as error:
+        raise ActionUnsupportedError() from error
 
 
 def _search(connection, message: MailMessage, uid: str | None = None) -> str:
@@ -703,6 +888,39 @@ class ImapBackend:
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return await self._run(message, previous["folder"], previous["is_read"])
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``\\Deleted`` plus ``UID EXPUNGE`` in the trash mailbox; UIDPLUS is required."""
+        if not imap_locatable(message):
+            raise ActionUnsupportedError()
+        return await asyncio.to_thread(self._delete_permanently, *await self._credentials(), message)
+
+    def _delete_permanently(self, host: str, port: int, password: str, message: MailMessage) -> None:
+        with self._connection(host, port, password) as connection:
+            # The capabilities are refreshed explicitly after the login above, because older
+            # imaplib versions keep the pre-login set; a failed refresh refuses the deletion.
+            capabilities = _capabilities_after_login(connection)
+            # The listing is read fresh here with the roles asked for explicitly, so a
+            # special-use role that changed after the proposal is caught before any
+            # destructive command; a rejected role discovery refuses the deletion.
+            listing = _role_aware_list(connection, capabilities)
+            trash = _trash_mailbox(listing, capabilities)
+            if "UIDPLUS" not in capabilities:
+                # Without UIDPLUS there is no UID EXPUNGE, and a mailbox-wide EXPUNGE could also
+                # remove another client's deletions, so permanent deletion is refused.
+                raise ActionUnsupportedError()
+            _ok(connection.select(_quoted(trash)))
+            if ":" not in message.provider_uid:
+                # A Message-ID alone is not enough to delete irreversibly: the stored identity
+                # must carry the trash mailbox's UIDVALIDITY generation.
+                raise ActionUnsupportedError()
+            uid = _message_uid(connection, message)
+            if not uid.isdigit():
+                raise ActionUnsupportedError()
+            _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+            _ok(connection.uid("EXPUNGE", uid))
+            if _ok(connection.uid("SEARCH", None, "UID", uid)) != [b""]:
+                raise RuntimeError("IMAP permanent delete unconfirmed")
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,
                    *, named: bool = False) -> dict:

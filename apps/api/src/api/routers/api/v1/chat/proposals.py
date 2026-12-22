@@ -55,6 +55,9 @@ class ProposalConfirmIn(BaseModel):
     task_edit: TaskCreateCommand | None = None
     skill_edit: SkillEdit | None = None
     attachment_ids: list[str] = []
+    # Required for the irreversible delete kinds: the payload must acknowledge the kind explicitly,
+    # so a confirmation payload of an older client that does not know the kind is refused.
+    acknowledge: str | None = None
 
 
 class ProposalSaveDraftIn(BaseModel):
@@ -84,7 +87,12 @@ def _refuse(error: Exception):
     if isinstance(error, proposals.ProposalContextRevokedError):
         raise refuse(409, "proposal_context_revoked", "Dieser Vorschlag stammt aus einem widerrufenen Kontext. Starte eine neue Unterhaltung.")
     if isinstance(error, proposals.ProposalSelectionError):
-        text = "Wähle mindestens einen Eintrag aus." if error.code == "selection_empty" else "Die Auswahl passt nicht zum Vorschlag. Lade die Unterhaltung neu."
+        if error.code == "selection_empty":
+            text = "Wähle mindestens einen Eintrag aus."
+        elif error.code == "acknowledge_required":
+            text = "Dieser Schritt lässt sich nicht rückgängig machen. Bestätige das ausdrücklich, indem du die Aktion erneut anklickst."
+        else:
+            text = "Die Auswahl passt nicht zum Vorschlag. Lade die Unterhaltung neu."
         raise refuse(422, error.code, text)
     raise error
 
@@ -94,7 +102,8 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
     try:
         return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
                                                       preference_decision=body.preference_decision, skill_edit=body.skill_edit,
-                                                      attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id))
+                                                      attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id,
+                                                      acknowledge=body.acknowledge))
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
 
