@@ -34,8 +34,9 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
 async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
-    Only keys the index can store are returned: a key above the shared byte limit
-    (MAX_FOLDER_KEY_BYTES) cannot be indexed, so such a folder is not offered.
+    Only keys the index can store are returned: a folder whose own key is above the shared
+    byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered — but its child
+    folders are still traversed and listed when their keys fit.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -66,11 +67,11 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
                     uid = item["id"]
                     if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
-                    if not folder_key_within_limit(PROVIDER_FOLDER + uid):
-                        # The index cannot store this key; moves refuse it and discovery hides it.
-                        continue
                     path = prefix + item["displayName"]
-                    folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
+                    if folder_key_within_limit(PROVIDER_FOLDER + uid):
+                        # The index cannot store a key above the shared byte limit; moves refuse
+                        # it and discovery hides the folder — but its children may still fit.
+                        folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if item.get("childFolderCount"):
                         pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))
                 url = page.get("@odata.nextLink")

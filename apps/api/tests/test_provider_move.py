@@ -254,6 +254,38 @@ async def test_graph_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones
     assert "Long but storable" in names and "Too long to index" not in names
 
 
+async def test_graph_discovery_traverses_children_of_a_folder_with_an_over_long_key(store, fake_store, monkeypatch):
+    # A Graph folder whose own key exceeds the shared byte limit is left out of discovery, but its
+    # child folders are still traversed and listed when their keys fit.
+    account, mail, ctx = await setup_mail(fake_store, "microsoft")
+    above = "a" * MAX_FOLDER_KEY_BYTES
+    assert not folder_key_within_limit("PROVIDER:" + above)
+    calls = []
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        calls.append(path)
+        if path == "mailFolders":
+            return httpx.Response(200, json={"value": [
+                {"id": "inbox-id", "displayName": "Inbox"},
+                {"id": above, "displayName": "Too long to index", "childFolderCount": 1},
+            ]})
+        if path == f"mailFolders/{above}/childFolders":
+            return httpx.Response(200, json={"value": [
+                {"id": "child-ok", "displayName": "Child"},
+            ]})
+        return httpx.Response(200, json={"id": path.split("/")[-1] + "-id"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert "Too long to index" not in names
+    assert "Too long to index/Child" in names
+    assert f"mailFolders/{above}/childFolders" in calls
+
+
 async def test_imap_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones(store, fake_store, monkeypatch):
     # Long synthetic LIST entries go through the real IMAP parser: the mailbox whose wire name
     # makes the key exactly MAX_FOLDER_KEY_BYTES long stays listed, a longer one does not.

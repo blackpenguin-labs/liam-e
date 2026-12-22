@@ -66,10 +66,13 @@ per account, a `PROVIDER:` filter needs exactly one `account_id` (none or severa
 the built-in folders keep working for them. Folder keys share one byte limit
 (`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
 refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
-2048 is well above 1024 characters. A move to a longer key is refused before anything happens
-at the provider (422 `folder_key_too_long`), and such a folder is not offered in discovery;
-the list filter and discovery accept every key just below the limit, however long an IMAP
-wire name is.
+2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to
+reading: a move to a longer key is refused before anything happens at the provider (422
+`folder_key_too_long`), and such a folder is not offered in discovery (a Graph folder with an
+over-long key is hidden, but its child folders are still traversed and listed when their keys
+fit); the list filter accepts every key however long — also above the limit — so mail already
+indexed under a longer key stays reachable, and every key just below the limit stays
+filterable, however long an IMAP wire name is.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named

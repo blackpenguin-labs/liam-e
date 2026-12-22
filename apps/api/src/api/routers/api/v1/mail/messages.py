@@ -15,7 +15,7 @@ from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from api.errors import refuse
@@ -37,12 +37,10 @@ def valid_folder(folder: str) -> bool:
     if folder in BUILTIN_FOLDERS:
         return True
     # A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name
-    # (#361). Keys above the shared byte limit (MAX_FOLDER_KEY_BYTES) can never be stored —
-    # the database cannot index them and moves refuse them before the provider — so the
-    # filter rejects them; every key just below the limit stays filterable, however long an
-    # IMAP wire name is.
-    return (folder.startswith(PROVIDER_FOLDER) and len(folder) > len(PROVIDER_FOLDER)
-            and folder_key_within_limit(folder))
+    # (#361). The shared byte limit (MAX_FOLDER_KEY_BYTES) applies to new moves and to
+    # discovery, not to reading: the filter accepts every key, however long, so mail already
+    # indexed under a longer key stays reachable.
+    return folder.startswith(PROVIDER_FOLDER) and len(folder) > len(PROVIDER_FOLDER)
 
 
 # The message detail reduces the indexed folder to a category: a raw PROVIDER: key is a private

@@ -57,8 +57,9 @@ def test_messages_list_accepts_named_provider_folder(client, access):
 
 
 def test_messages_list_accepts_folder_key_just_below_the_shared_limit(client, access):
-    # One shared byte limit (MAX_FOLDER_KEY_BYTES) below the Postgres B-tree row limit: every key
-    # just below it stays filterable, however long an IMAP wire name is.
+    # One shared byte limit (MAX_FOLDER_KEY_BYTES) below the Postgres B-tree row limit applies to
+    # moves and discovery: every key just below it stays filterable, however long an IMAP wire
+    # name is.
     folder = "PROVIDER:" + "x" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
     assert len(folder.encode()) == MAX_FOLDER_KEY_BYTES
     response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
@@ -66,26 +67,18 @@ def test_messages_list_accepts_folder_key_just_below_the_shared_limit(client, ac
     assert access.page.await_args.kwargs["folder"] == folder
 
 
-def test_messages_list_limit_counts_bytes_not_characters(client, access):
-    # The limit is a byte limit: 1025 two-byte characters exceed it although they are fewer
-    # than MAX_FOLDER_KEY_BYTES characters.
-    folder = "PROVIDER:" + "ä" * 1025
-    assert len(folder) < MAX_FOLDER_KEY_BYTES < len(folder.encode())
-    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "folder_invalid"
-    access.page.assert_not_awaited()
-
-
-def test_messages_list_rejects_folder_key_above_the_shared_limit(client, access):
-    # A key above the shared byte limit can never be stored (moves refuse it before the
-    # provider), so the filter rejects it instead of hiding storable mail.
-    folder = "PROVIDER:" + "x" * MAX_FOLDER_KEY_BYTES
+@pytest.mark.parametrize("suffix", ["x" * MAX_FOLDER_KEY_BYTES, "ä" * 1025])
+def test_messages_list_filter_returns_mail_indexed_under_a_key_above_the_limit(client, access, suffix):
+    # The byte limit applies to new moves and to discovery, not to reading: the filter also
+    # accepts a key above MAX_FOLDER_KEY_BYTES (whether in bytes or in characters) and returns
+    # the mail already indexed under it.
+    folder = "PROVIDER:" + suffix
     assert len(folder.encode()) > MAX_FOLDER_KEY_BYTES
+    access.page.return_value = [message(folder=folder)]
     response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
-    assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "folder_invalid"
-    access.page.assert_not_awaited()
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["folder"] == folder
+    assert response.json()["items"][0]["folder"] == folder
 
 
 @pytest.mark.parametrize("account_ids", [[], ["a1", "a2"]])

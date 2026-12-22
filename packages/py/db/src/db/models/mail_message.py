@@ -26,8 +26,9 @@ PROVIDER_FOLDER = "PROVIDER:"
 # ix_mail_message_folder_date), and Postgres refuses a B-tree index row above roughly 2704 bytes
 # (a third of an 8 KiB page), so a key must stay safely below that, with room left for the other
 # indexed columns of the same row. 2048 bytes is well above 1024 characters and above any
-# realistic mailbox name; a longer key can never be stored, so moves refuse it before the
-# provider and discovery does not offer it.
+# realistic mailbox name. The limit applies to new moves and to discovery — a longer key is
+# refused before the provider and not offered — but not to reading: the list filter accepts
+# every key, so mail already indexed under a longer key stays reachable.
 MAX_FOLDER_KEY_BYTES = 2048
 
 
