@@ -1427,6 +1427,7 @@ async def test_gmail_history_deletions_are_not_fetched(monkeypatch):
     result = await sync_gmail.fetch_changes(account("google", "oauth2"), cursor="7", folders=["INBOX"], limit=10, max_body_chars=100)
     assert sorted(result.moved_out) == ["gone", "older"] and result.cursor == "9"
     assert fetched == []
+    assert result.deleted == {"gone", "older"}
 
 
 def _status_error(status, reason):
@@ -1442,6 +1443,17 @@ def _status_error(status, reason):
     (403, "insufficientPermissions", "auth_expired"),
     (403, "", "auth_expired"),
     (401, "authError", "auth_expired"),
+    (401, "rateLimitExceeded", "auth_expired"),
 ])
 def test_a_quota_refusal_is_not_an_expired_login(status, reason, code):
     assert sync._error_code(_status_error(status, reason)) == code
+
+
+@pytest.mark.anyio
+async def test_gmail_return_check_skips_mail_the_history_deleted(monkeypatch):
+    monkeypatch.setattr(sync.message_access, "trash_conflicts", AsyncMock(return_value={"gone": "", "back": ""}))
+    labels = AsyncMock(return_value={})
+    monkeypatch.setattr(sync_gmail, "current_labels", labels)
+    changes = sync_types.SyncChanges(moved_out=["gone", "back"], deleted={"gone"})
+    await sync._check_native_returns(account("google", "oauth2"), changes)
+    assert labels.await_args.args[1] == {"back"}

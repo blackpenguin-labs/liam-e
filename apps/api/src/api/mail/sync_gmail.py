@@ -71,6 +71,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                     break
         # A deletion is final: asking for those mails would only spend the per-minute quota.
         changes.moved_out.extend(deleted)
+        changes.deleted = deleted
         for uid in ids - deleted:
             response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
             if response.status_code == 404:
