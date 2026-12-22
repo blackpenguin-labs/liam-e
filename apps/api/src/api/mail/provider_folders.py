@@ -14,6 +14,28 @@ from pydantic import BaseModel
 from api.mail import providers
 
 GRAPH_FOLDERS = {"INBOX": "inbox", "ARCHIVE": "archive", "TRASH": "deleteditems", "SPAM": "junkemail"}
+# These well-known folders have ordinary PROVIDER: keys for reading and moving mail.
+_GRAPH_OTHER_SYSTEM_FOLDERS = (
+    "clutter", "conflicts", "conversationhistory", "drafts", "localfailures", "msgfolderroot",
+    "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "sentitems", "serverfailures", "syncissues",
+)
+
+_IMAP_SPECIAL_USE = {
+    r"\all", r"\archive", r"\drafts", r"\flagged", r"\important", r"\junk", r"\sent", r"\trash",
+    # Older servers may use XLIST attributes.
+    r"\inbox", r"\allmail", r"\spam", r"\starred",
+}
+_IMAP_SYSTEM_NAMES = {
+    "inbox", "posteingang", "archive", "archiv", "outbox", "postausgang",
+    "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
+    "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
+    "draft", "drafts", "entwurf", "entwürfe", "entwuerfe",
+    "trash", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
+    "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
+    "junk", "junk mail", "junk email", "junk e-mail", "junk-e-mail", "junk-e-mails", "spam", "bulk", "bulk mail",
+    "all", "all mail", "all messages", "alle nachrichten", "alle e-mails", "alle mails",
+    "flagged", "starred", "markiert", "mit stern markiert", "gekennzeichnet", "important", "wichtig",
+}
 
 
 class ProviderFolder(BaseModel):
@@ -31,7 +53,7 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     return matches[0] if len(matches) == 1 else None
 
 
-async def graph_folders(headers: dict[str, str], *, all_keys: bool = False) -> list[ProviderFolder]:
+async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
     Only keys the index can store are returned: a folder whose own key is above the shared
@@ -42,16 +64,25 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False) -> l
     """
     from api.mail.sync_graph import _safe_delta_url
 
-    async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
+                                 limits=httpx.Limits(max_connections=4)) as client:
         async def special_id(alias: str) -> str | None:
             response = await client.get(f"/me/mailFolders/{alias}", params={"$select": "id"})
             if response.status_code == 404 and alias != "inbox":
                 return None
             response.raise_for_status()
-            return response.json()["id"]
+            uid = response.json().get("id")
+            if not isinstance(uid, str) or not uid:
+                raise ValueError("Invalid Graph system folder")
+            return uid
 
-        ids = await asyncio.gather(*(special_id(alias) for alias in GRAPH_FOLDERS.values()))
-        special = dict(zip(ids, GRAPH_FOLDERS))
+        # Only rename/delete need the extra lookups. A system folder can have user-created children.
+        aliases = list(GRAPH_FOLDERS.values())
+        if mutable_only:
+            aliases.extend(_GRAPH_OTHER_SYSTEM_FOLDERS)
+        ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
+        by_alias = dict(zip(aliases, ids, strict=True))
+        special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
         pending = deque([("/me/mailFolders", "")])
         folders = {}
         pages = set()
@@ -80,6 +111,8 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False) -> l
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
+        if mutable_only:
+            return [folder for uid, folder in folders.items() if uid not in ids]
         return list(folders.values())
 
 
@@ -105,7 +138,7 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
-def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:
+def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []
     for line in listing:
@@ -123,7 +156,14 @@ def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
         if not raw or any(c < 32 or c >= 127 for c in raw) or {"\\noselect", "\\nonexistent"}.intersection(flags):
             continue
-        parsed.append((flags, raw.decode("ascii")))
+        wire = raw.decode("ascii")
+        if mutable_only:
+            # Match decoded names only at the root or in common provider namespaces.
+            # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
+            name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
+            if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
+                continue
+        parsed.append((flags, wire))
     return parsed
 
 

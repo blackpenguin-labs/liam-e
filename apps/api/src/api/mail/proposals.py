@@ -1028,7 +1028,6 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
             destination.id = renamed.id  # name stays the original, new_name carries the new one
         else:
             await action_capabilities.require_action(account, "delete_destination")
-            await provider_destinations.check_delete_allowed(account, destination)
             await provider_destinations.delete_destination(account, destination)
             destination.id = None
         result.done = 1

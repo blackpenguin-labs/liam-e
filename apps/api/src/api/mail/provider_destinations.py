@@ -105,7 +105,7 @@ async def live_destinations(account: MailAccount) -> list[ProviderFolder] | dict
     backend = _backend(account)
     if isinstance(backend, action_backends.LabelBackend):
         return await backend.list_user_labels()
-    return [folder for folder in await backend.list_folders() if folder.special is None]
+    return await backend.list_folders(mutable_only=True)
 
 
 def resolve_destination(live, name: str) -> ProviderDestination | None:
@@ -214,22 +214,23 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
-    """Refuse a folder deletion that would delete mail unless the card states it.
+    """Check emptiness for the folder just resolved by the proposal tool.
 
-    Emptiness must be positively established: an unknown message count refuses as well.
+    Confirmation resolves the live folder again and the backend checks the count before DELETE.
     """
     if destination.kind == "label" or destination.deletes_mail:
         return
-    backend = _backend(account)
-    folder = await _resolve_folder(backend, destination)
+    if not destination.id:
+        raise LookupError("Provider folder not found")
+    backend = action_backends.folder_backend(account)
     if isinstance(backend, action_backends.GraphBackend):
-        messages, children = await backend.folder_item_count(folder.id)
+        messages, children = await backend.folder_item_count(destination.id)
         if messages is None or children is None or messages or children:
-            raise FolderNotEmptyError(folder.name)
+            raise FolderNotEmptyError(destination.name)
     else:
-        count = await backend.mailbox_message_count(folder.id)
+        count = await backend.mailbox_message_count(destination.id)
         if count is None or count:
-            raise FolderNotEmptyError(folder.name)
+            raise FolderNotEmptyError(destination.name)
 
 
 async def _resolve_folder(backend: action_backends.GraphBackend | action_backends.ImapBackend, destination: ProviderDestination) -> ProviderFolder:
@@ -238,14 +239,8 @@ async def _resolve_folder(backend: action_backends.GraphBackend | action_backend
     A confirmed id that no longer carries the stored name is gone (renamed meanwhile); falling
     back to another folder that happens to carry the name would act on the wrong one.
     """
-    folders = await backend.list_folders()
-    if destination.id:
-        for folder in folders:
-            if folder.id == destination.id and folder.name == destination.name:
-                return folder
-        raise LookupError("Provider folder not found")
-    for folder in folders:
-        if folder.name == destination.name:
+    for folder in await backend.list_folders(mutable_only=True):
+        if folder.id == destination.id and folder.name == destination.name:
             return folder
     raise LookupError("Provider folder not found")
 
