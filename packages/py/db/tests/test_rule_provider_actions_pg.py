@@ -430,15 +430,17 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
                                                 content="Create a rule for these messages", context_id=context.id)
         ctx = TurnContext(conversation.id, account.id, date.today(), account_ids=[account.id], context_id=context.id,
                           source_message_id=source.id)
-        # The model supplies key and name; the card must show the inventory's name, never the supplied one.
+        # The way the model goes: list_provider_folders returns names only, and propose_rule takes
+        # exactly the listed name; the card stores the resolved key with the inventory's name.
+        listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+        assert json.loads(listed.content)["untrusted_folders"] == ["Projects"]
         args = {"name": "Projects", "account_id": account.id, "sender_domain": "example.test",
-                "provider_folder": PROVIDER_FOLDER + "proj-1", "provider_folder_name": "Forged", "flag": True,
-                "reason": "Example"}
+                "provider_folder_name": "Projects", "flag": True, "reason": "Example"}
         allowed = await execute_tool("propose_rule", args, ctx)
         assert allowed.proposal_message is not None and allowed.proposal_message.proposal_status == "pending"
         stored = json.loads(allowed.proposal_message.proposal_json)["rule"]
         assert stored["provider_folder"] == PROVIDER_FOLDER + "proj-1" and stored["flag"] is True
-        assert stored["provider_folder_name"] == "Projects" and stored["provider_folder_name"] != "Forged"
+        assert stored["provider_folder_name"] == "Projects"
         done = await proposals.confirm(allowed.proposal_message.id, selected_ids=[])
         assert done.proposal_status == "done"
         created = await mail_rule.list_rules()
@@ -446,14 +448,18 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
         assert created[0].account_id == account.id and created[0].provider_folder == PROVIDER_FOLDER + "proj-1"
         assert created[0].provider_folder_name == "Projects" and created[0].flag is True
         # A Gmail label on a non-Gmail account is refused at the proposal boundary.
-        bad = await execute_tool("propose_rule", {**args, "provider_folder": None, "provider_folder_name": "",
-                                                  "provider_label_id": "Label_1", "provider_label_name": "Work"}, ctx)
+        bad = await execute_tool("propose_rule", {**args, "provider_folder_name": None, "provider_label_name": "Work"}, ctx)
         assert json.loads(bad.content)["error"] == "rule_invalid"
-        # A key that is not in the account's live inventory is refused at the proposal boundary.
-        unknown = await execute_tool("propose_rule", {**args, "provider_folder": PROVIDER_FOLDER + "missing",
-                                                      "provider_folder_name": "Whatever"}, ctx)
+        # A name that is not in the account's live inventory is refused at the proposal boundary.
+        unknown = await execute_tool("propose_rule", {**args, "provider_folder_name": "Whatever"}, ctx)
         assert unknown.proposal_message is None
         assert json.loads(unknown.content)["error"] == "provider_destination_not_found"
+        # So is an ambiguous name.
+        folders.append(("proj-2", "Projects"))
+        ambiguous = await execute_tool("propose_rule", {**args, "provider_folder_name": "Projects"}, ctx)
+        assert ambiguous.proposal_message is None
+        assert json.loads(ambiguous.content)["error"] == "provider_destination_ambiguous"
+        folders.pop()
         # And again when the rule is saved: a folder that disappeared since the card was prepared.
         pending = await execute_tool("propose_rule", args, ctx)
         assert pending.proposal_message is not None
@@ -462,6 +468,47 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
             await proposals.confirm(pending.proposal_message.id, selected_ids=[])
         assert error.value.status_code == 422 and error.value.detail["code"] == "provider_destination_not_found"
         assert await mail_rule.list_rules() == [created[0]]
+    asyncio.run(run())
+
+
+def test_rule_proposal_names_a_gmail_label_from_the_label_listing(pg_db, monkeypatch):
+    async def run():
+        import json
+        from datetime import date
+        from api.mail import proposals
+        from api.mail.agent_tools import TurnContext, execute_tool
+        from db.accessors import chat_context, chat_message, chat_settings, mail_rule
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
+
+        account = MailAccount(id="gm-proposal", provider="google", auth_type="oauth2", email_address="gm-proposal@example.test")
+        async with get_session_maker().begin() as session:
+            session.add(account)
+        _fake_gmail(monkeypatch, [("Label_1", "Work"), ("Label_2", "Play")], [])
+        await chat_settings.update(1, [account.id])
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None, revision_id=None,
+            account_id=account.id, app_prompt_version="test-only")
+        source = await chat_message.add_message(conversation_id=conversation.id, role="user",
+                                                content="Create a rule for these messages", context_id=context.id)
+        ctx = TurnContext(conversation.id, account.id, date.today(), account_ids=[account.id], context_id=context.id,
+                          source_message_id=source.id)
+        # The model lists the Gmail labels and names one; the server stores its id with the name.
+        listed = await execute_tool("list_provider_labels", {"account_id": account.id}, ctx)
+        assert json.loads(listed.content)["untrusted_labels"] == ["Work", "Play"]
+        outcome = await execute_tool("propose_rule", {"name": "Work", "account_id": account.id,
+            "sender_domain": "example.test", "provider_label_name": "Work", "reason": "Example"}, ctx)
+        assert outcome.proposal_message is not None
+        stored = json.loads(outcome.proposal_message.proposal_json)["rule"]
+        assert stored["provider_label_id"] == "Label_1" and stored["provider_label_name"] == "Work"
+        done = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+        assert done.proposal_status == "done"
+        created = await mail_rule.list_rules()
+        assert len(created) == 1 and created[0].provider_label_id == "Label_1"
+        assert created[0].provider_label_name == "Work"
+        unknown = await execute_tool("propose_rule", {"name": "Work", "account_id": account.id,
+            "sender_domain": "example.test", "provider_label_name": "Invented", "reason": "Example"}, ctx)
+        assert unknown.proposal_message is None
+        assert json.loads(unknown.content)["error"] == "provider_destination_not_found"
     asyncio.run(run())
 
 

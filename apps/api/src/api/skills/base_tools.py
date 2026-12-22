@@ -40,8 +40,10 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         description=(
             "Only on an explicit request in the current user message. Check list_rules first. "
             "For create (default), provide name, conditions and at least one action. Use new_destination to create a missing app folder or label. "
-            "For a provider destination, pass the exact key from list_provider_folders (Outlook, IMAP) or the label id from list_provider_labels (own-OAuth Gmail) of the rule's account; "
-            "the server resolves the key against that account's live inventory, shows the inventory's name and refuses an unknown key. "
+            "For a provider destination, name it for the rule's account: the exact folder path from list_provider_folders (Outlook, IMAP) as provider_folder_name, "
+            "or the exact label name from list_provider_labels (own-OAuth Gmail) as provider_label_name. "
+            "The server resolves the name against that account's live inventory, stores the key or id with the inventory's name and refuses an unknown or ambiguous name; "
+            "never pass a provider key or id yourself. Pass null for a name field to clear that provider destination. "
             "For update, pause, resume or delete, pass rule_id and expected_version from list_rules. "
             "For update include only changed fields (null clears account or folder, empty text clears a condition, label_ids replaces all labels). "
             "Pause, resume and delete take no edits. Each card needs a click."
@@ -53,7 +55,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
                             "label_ids": _A, "new_destination": _DESTINATION,
                             "mark_read": {"type": "boolean"}, "mark_unread": {"type": "boolean"},
                             "archive": {"type": "boolean"}, "trash": {"type": "boolean"}, "flag": {"type": "boolean"},
-                            "provider_folder": {"type": ["string", "null"]}, "provider_folder_name": _S, "provider_label_id": {"type": ["string", "null"]}, "provider_label_name": _S,
+                            "provider_folder_name": {"type": ["string", "null"]}, "provider_label_name": {"type": ["string", "null"]},
                             "position": {"type": "integer"}, "reason": _S}, ["reason"])),
     RegisteredTool(
         name="propose_calendar_change",

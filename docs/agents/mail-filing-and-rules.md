@@ -129,7 +129,14 @@ Account-specific rules require that account in the turn. Global rules require ev
 in the turn and at least one active account. These checks cover both sides of an account change.
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
 the same name resolution as filing and commits the destination, rule and card together.
-For update, pause, resume and delete, the model supplies the ID and version from the listing.
+A provider destination is supplied by name, never by key: `provider_folder_name` carries the
+exact folder path from `list_provider_folders` (Outlook, IMAP) and `provider_label_name` the
+exact label name from `list_provider_labels` (own-OAuth Gmail), both resolved by the server
+against the rule account's live inventory — the stored key or id is taken from that inventory
+together with its name, an unknown or ambiguous name is refused and a chat-supplied key is
+refused outright, because the list tools return names only. A null name field clears the
+destination. For update, pause, resume and delete, the model supplies the ID and version from
+the listing.
 The server saves the matching rule on the card, merges only the requested edits for an update
 and rechecks the locked row's scope and version on confirmation. A version conflict returns
 `409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.

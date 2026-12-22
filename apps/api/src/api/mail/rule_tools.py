@@ -32,12 +32,63 @@ async def list_rules(account_ids: list[str]) -> list[dict]:
             for row in await mail_rule.list_rules() if row.account_id in scope]
 
 
+async def _resolve_supplied_destination(fields: dict, scope: set[str | None], folder_name, label_name) -> dict:
+    """Resolve a chat-supplied destination name against the rule account's live inventory.
+
+    The model names the destination (the list tools return names only); the server stores the
+    inventory's key or id with the inventory's name and refuses an unknown or ambiguous name.
+    An empty or null name clears that destination. Provider keys are never accepted from chat.
+    """
+    if folder_name and label_name:
+        raise RuleRefused("rule_invalid")
+    if folder_name is not None and not folder_name:
+        fields["provider_folder"] = None
+        fields["provider_folder_name"] = ""
+    if label_name is not None and not label_name:
+        fields["provider_label_id"] = None
+        fields["provider_label_name"] = ""
+    if not (folder_name or label_name):
+        return fields
+    account_id = fields.get("account_id")
+    if not account_id:
+        # A provider destination needs exactly one account; validation refuses it, too.
+        raise RuleRefused("rule_invalid")
+    if account_id not in scope:
+        raise RuleRefused("account_out_of_scope")
+    from api.mail import actions
+    account = next((item for item in await mail_account.list_accounts() if item.id == account_id), None)
+    if account is None:
+        raise RuleRefused("rule_invalid")
+    try:
+        fields.update(await actions.resolve_named_rule_destination(
+            account, folder_name=folder_name or "", label_name=label_name or ""))
+    except actions.DestinationAmbiguousError:
+        raise RuleRefused("provider_destination_ambiguous") from None
+    except actions.ActionUnsupportedError:
+        raise RuleRefused("rule_invalid") from None
+    except LookupError:
+        raise RuleRefused("provider_destination_not_found") from None
+    except HTTPException as error:
+        code = error.detail.get("code") if isinstance(error.detail, dict) else None
+        raise RuleRefused(code or "provider_destination_unavailable") from None
+    except Exception:
+        raise RuleRefused("provider_destination_unavailable") from None
+    return fields
+
+
 async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
     fields = arguments.copy()
     fields.pop("reason", None)
     action = fields.pop("action", "create")
     if "previous" in fields or "is_active" in fields:
         raise RuleRefused("rule_invalid")
+    # The model names a provider destination; a key could only be invented, because the list
+    # tools return names only, so a chat-supplied key is refused outright.
+    folder_name = fields.pop("provider_folder_name", None)
+    label_name = fields.pop("provider_label_name", None)
+    if fields.pop("provider_folder", None) is not None or fields.pop("provider_label_id", None) is not None:
+        raise RuleRefused("rule_invalid")
+    names_supplied = folder_name is not None or label_name is not None
     scope = await _scope(account_ids)
     previous = None
     if action != "create":
@@ -52,13 +103,15 @@ async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
             raise RuleRefused("rule_version_conflict")
         previous = RuleSnapshot.model_validate(row, from_attributes=True)
         if action == "update":
-            if not fields:
+            if not fields and not names_supplied:
                 raise RuleRefused("rule_invalid")
-        elif fields or action not in ("pause", "resume", "delete"):
+        elif fields or names_supplied or action not in ("pause", "resume", "delete"):
             raise RuleRefused("rule_invalid")
         if action in ("pause", "resume"):
             fields["is_active"] = action == "resume"
         fields = previous.values() | fields
+    if action in ("create", "update"):
+        fields = await _resolve_supplied_destination(fields, scope, folder_name, label_name)
     command = RuleCommand.model_validate(dict(fields, action=action, previous=previous), strict=True)
     if command.account_id not in scope:
         raise RuleRefused("account_out_of_scope")

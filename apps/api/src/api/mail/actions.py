@@ -52,6 +52,10 @@ class ActionUnsupportedError(RuntimeError):
     """The action is not supported for this message or provider."""
 
 
+class DestinationAmbiguousError(LookupError):
+    """Several live destinations of the account carry the supplied name."""
+
+
 class DestinationExistsError(RuntimeError):
     """The provider already has a folder or label with that name; nothing was created."""
 
@@ -248,6 +252,44 @@ async def resolve_rule_destination_names(rule, account) -> dict[str, str]:
         if label_id not in live:
             raise ActionUnsupportedError()
         return {"provider_label_id": label_id, "provider_label_name": live[label_id]}
+    raise ActionUnsupportedError()
+
+
+async def resolve_named_rule_destination(account, *, folder_name: str = "", label_name: str = "") -> dict[str, str | None]:
+    """Resolve a chat-supplied destination *name* against the account's live inventory.
+
+    The list tools return names only, so the model names the destination and the server resolves
+    it here: the returned fields carry the stored key or id together with the inventory's name,
+    and clear the other destination kind. Raises :class:`ActionUnsupportedError` when the
+    destination kind does not fit the account, :class:`DestinationAmbiguousError` when several
+    live destinations carry the name and :class:`LookupError` when none does.
+    """
+    from api.mail import action_backends
+
+    if folder_name:
+        if account.provider not in (providers.MICROSOFT, providers.IMAP):
+            raise ActionUnsupportedError()
+        matches = [folder for folder in await action_backends.folder_backend(account).list_folders()
+                   if folder.name == folder_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(folder_name)
+        if not matches:
+            raise LookupError(folder_name)
+        folder = matches[0]
+        return {"provider_folder": folder.key, "provider_folder_name": folder.name,
+                "provider_label_id": None, "provider_label_name": ""}
+    if label_name:
+        if (account.provider, account.auth_type) != (providers.GOOGLE, "oauth2"):
+            raise ActionUnsupportedError()
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        matches = [(label_id, name) for label_id, name in live.items() if name == label_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(label_name)
+        if not matches:
+            raise LookupError(label_name)
+        label_id, name = matches[0]
+        return {"provider_label_id": label_id, "provider_label_name": name,
+                "provider_folder": None, "provider_folder_name": ""}
     raise ActionUnsupportedError()
 
 
