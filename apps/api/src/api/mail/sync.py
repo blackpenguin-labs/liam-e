@@ -59,7 +59,7 @@ def _error_code(error: Exception) -> str:
     if isinstance(error, (service.CredentialError, connector_mailbox.MailboxUnavailable)):
         return "auth_expired"
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
-        return "provider_error" if _quota_refusal(error.response) else "auth_expired"
+        return "provider_error" if error.response.status_code == 403 and _quota_refusal(error.response) else "auth_expired"
     # A lookup that failed may pass on a retry; a host outside the allowlist or a non-public answer will not.
     if isinstance(error, netguard.ResolutionFailedError):
         return "unreachable"
@@ -222,7 +222,7 @@ async def _check_native_returns(account, changes):
     if account.provider == providers.GOOGLE:
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
         if candidates:
-            labels = await sync_gmail.current_labels(account, set(candidates))
+            labels = await sync_gmail.current_labels(account, set(candidates) - changes.deleted)
             rows = {row["provider_uid"]: row for row in changes.upserts}
             for uid in candidates:
                 changes.observe_current_labels(uid, labels.get(uid), rows.get(uid))
