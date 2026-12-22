@@ -34,6 +34,10 @@ dependencies = [
     "pysilero-vad>=3.4.1,<4",
     # RFC 6376 DKIM verification for RFC 8058 one-click unsubscribe (pulls in dnspython for DNS).
     "dkimpy>=1.1.8",
+    # Organizational-domain comparison for the DKIM d= alignment (bundles the Public Suffix List).
+    "publicsuffixlist>=1.0.5",
+    # dkimpy's ed25519-sha256 DKIM signatures need PyNaCl to verify.
+    "pynacl>=1.5",
 ]
 
 [build-system]

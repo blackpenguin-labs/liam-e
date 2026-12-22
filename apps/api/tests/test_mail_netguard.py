@@ -1,6 +1,7 @@
 """Outbound URL checks, redirect boundaries and pinned network connections."""
 
 import asyncio
+import logging
 import socket
 
 import httpcore
@@ -120,6 +121,32 @@ async def test_safe_https_post_stops_after_max_redirects(dns):
         await netguard.safe_https_post("https://news.example/u", data="x",
                                       transport=httpx.MockTransport(respond))
     assert len(calls) == 4
+
+
+@pytest.mark.anyio
+async def test_safe_https_post_with_zero_redirects_never_follows(dns):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(302, headers={"location": "https://news.example/next"})
+
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.safe_https_post("https://news.example/u", data="x", max_redirects=0,
+                                      transport=httpx.MockTransport(respond))
+    assert len(calls) == 1
+
+
+@pytest.mark.anyio
+async def test_safe_https_post_never_logs_the_request_url(dns, caplog):
+    secret = "https://news.example/u?token=secret-token-123"
+    with caplog.at_level(logging.DEBUG):
+        status = await netguard.safe_https_post(
+            secret, data="x", transport=httpx.MockTransport(lambda request: httpx.Response(204)),
+        )
+    assert status == 204
+    assert "secret-token-123" not in caplog.text
+    assert "news.example/u" not in caplog.text
 
 
 @pytest.mark.anyio

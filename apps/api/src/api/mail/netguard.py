@@ -10,10 +10,20 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import socket
 
 import httpcore
 import httpx
+
+
+# httpx logs every request line at INFO ("HTTP Request: POST <url> ..."); an unsubscribe URL
+# carries the recipient's token, so the HTTP client loggers are raised above CRITICAL for the
+# whole process and no request URL is logged at any level. Child loggers (httpx._client, ...)
+# inherit this effective level.
+for _http_logger in ("httpx", "httpcore"):
+    logging.getLogger(_http_logger).setLevel(logging.CRITICAL + 1)
+del _http_logger
 
 
 # Reject IPv4-embedding transition ranges regardless of Python's address tables.
@@ -183,8 +193,11 @@ async def safe_https_post(
 ) -> int:
     """POST over HTTPS with checked, pinned hops; return only the final status.
 
-    Redirects retain the POST and payload, including 301/302/303. ``transport`` is
-    a test seam only: it bypasses the pinned backend but not destination checks.
+    Redirects retain the POST and payload, including 301/302/303. Callers whose
+    destination is security-sensitive (the RFC 8058 one-click POST) must pass
+    ``max_redirects=0``: a redirect answer is then refused, never followed.
+    ``transport`` is a test seam only: it bypasses the pinned backend but not
+    destination checks.
     """
     if max_redirects < 0:
         raise BlockedAddressError("Invalid redirect limit")

@@ -33,6 +33,10 @@ class NewsletterSender:
     last_read_at: datetime | None
     method: UnsubscribeMethod
     link: str | None
+    # Set when the one-click check could not run (original unavailable or not fetchable complete,
+    # verification error): no route is offered then, and confirmation fails without sending
+    # or archiving anything.
+    error_code: str | None = None
 
 
 @dataclass
@@ -142,11 +146,10 @@ def parse_mailto(link: str | None) -> MailtoTarget | None:
     return MailtoTarget(recipient, _clean_mailto_text(query.get('subject')), _clean_mailto_text(query.get('body')))
 
 
-def _route_for(list_unsubscribe: str, list_unsubscribe_post: str, older_headers, *, allow_one_click: bool) -> tuple[UnsubscribeMethod, str | None]:
-    """The route of one sender: from the newest mail's headers, and only if that gives no
-    usable route from the newest older mail that does. One-click comes only from the newest
-    mail — older mails have no verified original at hand, so they never give one-click."""
-    method, link = unsubscribe_method(list_unsubscribe, list_unsubscribe_post, allow_one_click=allow_one_click)
+def _route_for_headers(list_unsubscribe: str, list_unsubscribe_post: str, older_headers) -> tuple[UnsubscribeMethod, str | None]:
+    """The header-derived route of one sender without verification: from the newest mail's
+    headers, and only if that gives no usable route from the newest older mail that does."""
+    method, link = unsubscribe_method(list_unsubscribe, list_unsubscribe_post)
     if route_usable(method, link):
         return method, link
     for older_unsubscribe, older_post in older_headers:
@@ -156,23 +159,76 @@ def _route_for(list_unsubscribe: str, list_unsubscribe_post: str, older_headers,
     return 'none', None
 
 
-async def _one_click_dkim_ok(account: MailAccount | None, account_id: str, sender_address: str, *, chat_only: bool) -> bool:
-    """Whether the sender's newest inbox mail — the one whose headers carry the one-click URL —
-    has a valid DKIM signature covering both List-Unsubscribe headers from a domain aligned
-    with the sender's. The original is fetched read-only (the path behind ``mail_message_original``);
-    without it (e.g. a connector account), on any fetch or verification error, or on a failed
-    signature the answer is False. Never logs header values or addresses, only the error type."""
-    if account is None:
-        return False
+async def _check_original_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, bool]:
+    """Fetch the exact original of ``message`` read-only (the path behind ``mail_message_original``)
+    and verify its one-click DKIM signature over both List-Unsubscribe headers.
+
+    Returns (proof, error): error=True when the original is unavailable, cannot be fetched
+    complete (only complete bytes are ever verified; a truncated or reconstructed message does
+    not pass), or the verification itself errors — that state is kept, it is not a verdict on
+    the message. Never logs header values or addresses, only the error type.
+    """
+    if account is None or message is None or not original.available(account, message):
+        return None, True
     try:
-        message = await mail_message.newest_inbox_from_sender(account_id, sender_address, chat_only=chat_only)
-        if message is None or not original.available(account, message):
-            return False
-        raw, _truncated = await original.fetch_raw(account, message)
+        raw, truncated = await original.fetch_raw(account, message, max_bytes=original.MAX_EXACT_BYTES, exact=True)
     except Exception as error:
         logger.warning('%s', type(error).__name__)
-        return False
-    return await asyncio.to_thread(dkimcheck.one_click_verified, raw, sender_address)
+        return None, True
+    if truncated:
+        return None, True
+    try:
+        proof = await asyncio.to_thread(dkimcheck.check_one_click, raw, sender_address)
+    except dkimcheck.VerificationError:
+        return None, True
+    return proof, False
+
+
+async def _verified_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, str | None]:
+    """The verified one-click route of one exact message: (proof, error_code). A proof is only
+    returned when its signed URL also passes the same netguard checks the POST will face;
+    error_code is set when the check could not run at all."""
+    proof, error = await _check_original_one_click(account, message, sender_address)
+    if error:
+        return None, 'unsubscribe_unverified'
+    if proof is None:
+        return None, None
+    if not one_click_url_usable(proof.url):
+        return None, 'unsubscribe_blocked'
+    return proof, None
+
+
+async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -> tuple[UnsubscribeMethod, str | None, str | None]:
+    """The DKIM-verified route of one sender: the newest mail first, then older mails newest
+    first. One-click comes only from a mail whose own original carries a valid signature over
+    both unsubscribe headers from an aligned domain — including an older mail, verified
+    against its own original. A verification error keeps its error state (no route at all)
+    instead of falling back, so no route is offered that was not checked."""
+    method, link = unsubscribe_method(row.list_unsubscribe, row.list_unsubscribe_post)
+    if method == 'one_click':
+        message = await mail_message.newest_inbox_from_sender(row.account_id, row.sender_address, chat_only=chat_only)
+        proof, error_code = await _verified_one_click(account, message, row.sender_address)
+        if error_code is not None:
+            return 'none', None, error_code
+        if proof is not None:
+            return 'one_click', proof.url, None
+        method, link = unsubscribe_method(row.list_unsubscribe, row.list_unsubscribe_post, allow_one_click=False)
+    if route_usable(method, link):
+        return method, link, None
+    for index, (older_unsubscribe, older_post) in enumerate(row.older_headers):
+        older_method, older_link = unsubscribe_method(older_unsubscribe, older_post)
+        if older_method == 'one_click':
+            if index < len(row.older_mails):
+                message = await mail_message.get_message(row.older_mails[index][0])
+                proof, error_code = await _verified_one_click(account, message, row.sender_address)
+                if error_code is not None:
+                    return 'none', None, error_code
+                if proof is not None:
+                    return 'one_click', proof.url, None
+            older_method, older_link = unsubscribe_method(older_unsubscribe, older_post, allow_one_click=False)
+        if route_usable(older_method, older_link):
+            return older_method, older_link, None
+    return 'none', None, None
 
 
 async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
@@ -182,14 +238,14 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
     connector_ids = {a.id for a in accounts.values() if a.auth_type == connectors.CONNECTOR}
     result = []
     for row in rows:
-        # With verify_one_click, a one-click candidate needs the newest mail's DKIM check to
-        # pass; without it (the polling summary only counts senders) the header-derived route
-        # is listed as is.
-        allow_one_click = True
-        if verify_one_click and unsubscribe_method(row.list_unsubscribe, row.list_unsubscribe_post)[0] == 'one_click':
-            allow_one_click = await _one_click_dkim_ok(
-                accounts.get(row.account_id), row.account_id, row.sender_address, chat_only=chat_only)
-        method, link = _route_for(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers, allow_one_click=allow_one_click)
+        if verify_one_click:
+            # Cards, the chat listing and confirmation all resolve through here, so they apply
+            # the same DKIM rule: a card is never offered for a one-click route confirmation refuses.
+            method, link, error_code = await _resolve_route(accounts.get(row.account_id), row, chat_only=chat_only)
+        else:
+            # The polling summary only counts senders; the header-derived route is listed as is.
+            method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
+            error_code = None
         if not row.list_unsubscribe and method == 'none':
             try:
                 labels = json.loads(row.labels_json)
@@ -199,7 +255,7 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             if row.account_id not in connector_ids or not isinstance(labels, list) or 'CATEGORY_PROMOTIONS' not in labels:
                 continue
             method, link = 'none', None
-        result.append(NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, method, link))
+        result.append(NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, method, link, error_code))
     return result
 
 
@@ -217,16 +273,24 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     if is_seed_account(account.id) or is_seed_account(sender.account_id):
         outcome.error_code = 'unsubscribe_blocked'
         return outcome
+    if sender.error_code:
+        # The one-click check could not run when the route was resolved: the error state is
+        # kept — nothing is sent (also not through a fallback route) and nothing is archived.
+        outcome.error_code = sender.error_code
+        return outcome
     if sender.method == 'one_click':
-        # RFC 8058: the one-click POST goes only to a URL whose message carries a valid DKIM
-        # signature covering both List-Unsubscribe headers from an aligned domain. Re-checked
-        # here, at the last moment before the POST; without a passing check nothing is sent
-        # and nothing is archived.
-        if not await _one_click_dkim_ok(account, sender.account_id, sender.address, chat_only=True):
-            outcome.error_code = 'unsubscribe_unverified'
+        # RFC 8058: the one-click POST goes only to the URL of the sender's newest inbox mail
+        # whose original carries a valid DKIM signature covering both List-Unsubscribe headers
+        # from an aligned domain. Re-checked here, at the last moment before the POST, and the
+        # POST goes to exactly the URL and directive that were verified, never to a redirect;
+        # without a passing check nothing is sent and nothing is archived.
+        message = await mail_message.newest_inbox_from_sender(sender.account_id, sender.address, chat_only=True)
+        proof, error_code = await _verified_one_click(account, message, sender.address)
+        if proof is None:
+            outcome.error_code = error_code or 'unsubscribe_unverified'
             return outcome
         try:
-            status = await netguard.safe_https_post(sender.link, data='List-Unsubscribe=One-Click')
+            status = await netguard.safe_https_post(proof.url, data=proof.post, max_redirects=0)
             if 200 <= status < 300:
                 outcome.status = 'done'
             else:

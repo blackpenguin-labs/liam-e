@@ -41,7 +41,7 @@ def test_imap_readonly(monkeypatch):
         def logout(self): self.closed = True
     connection = Connection()
     monkeypatch.setattr(original.transport, 'open_imap', lambda *args: connection)
-    raw, truncated = original._imap_fetch(SimpleNamespace(email_address='a'), SimpleNamespace(folder='INBOX', provider_uid='12'), 'host', 993, 'password')
+    raw, truncated = original._imap_fetch(SimpleNamespace(email_address='a'), SimpleNamespace(folder='INBOX', provider_uid='12'), 'host', 993, 'password', original.MAX_SOURCE_BYTES)
     assert raw == b'abc' and truncated and connection.closed
 
 
