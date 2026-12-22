@@ -5,7 +5,7 @@ import imaplib
 import json
 import re
 from contextlib import contextmanager, suppress
-from typing import Protocol
+from typing import NamedTuple, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -233,15 +233,17 @@ def folder_backend(account: MailAccount) -> "GraphBackend | ImapBackend":
 class MovePartialError(RuntimeError):
     """The provider write of an IMAP move started but failed; carries what is known about the copy.
 
-    `rolled_back` tells whether the pre-move state was restored at the provider; otherwise the copy
-    is kept and the pending move record carries its identity for the next sync.
+    `rolled_back` tells whether the pre-move state was proven restored at the provider.
+    `source_gone` tells that the source could not be proven to exist anymore, so the copy is kept
+    and may be the mail's only home; only then may the copy be indexed.
     """
 
-    def __init__(self, copy_uid: str | None, copy_validity: str | None, rolled_back: bool):
+    def __init__(self, copy_uid: str | None, copy_validity: str | None, rolled_back: bool, *, source_gone: bool = False):
         super().__init__("Partial IMAP move")
         self.copy_uid = copy_uid
         self.copy_validity = copy_validity
         self.rolled_back = rolled_back
+        self.source_gone = source_gone
 
 
 class GraphBackend:
@@ -396,12 +398,13 @@ def _select_checked(connection, mailbox: str, message: MailMessage, uid: str, va
         raise RuntimeError("IMAP message changed under its UID")
 
 
-def _target_precheck(connection, target: str, message: MailMessage, evidence: dict | None, folder: str) -> tuple[str, str, str | None]:
+def _target_precheck(connection, target: str, message: MailMessage, evidence: dict | None, dest_key: str) -> tuple[str, str, str | None]:
     """Scan the target by Message-ID before copying.
 
     Returns ("empty" | "reuse" | "remove", target UIDVALIDITY, matched UID). A Message-ID match in the
     target alone never counts as an earlier copy: only a copy this attempt recorded as evidence may be
-    reused, and only while it is not flagged \\Deleted. Any other match refuses the move.
+    reused, and only while it is not flagged \\Deleted. Any other match refuses the move. `dest_key`
+    compares like with like: a special-folder destination and its PROVIDER: mailbox are the same.
     """
     _ok(connection.select(_quoted(target)))
     validity = _uidvalidity(connection)
@@ -413,19 +416,19 @@ def _target_precheck(connection, target: str, message: MailMessage, evidence: di
     if len(matches) > 1:
         raise ActionUnsupportedError()
     only = matches[0]
-    if (evidence and evidence.get("moved_to") == folder and evidence.get("moved_copy_uid") == only
+    if (evidence and evidence.get("moved_to") == dest_key and evidence.get("moved_copy_uid") == only
             and (evidence.get("moved_uidvalidity") or validity) == validity):
         return ("reuse" if only not in _deleted_uids(connection) else "remove"), validity, only
     raise ActionUnsupportedError()
 
 
-def _evidence_copy(connection, target: str, message: MailMessage, evidence: dict | None, folder: str) -> tuple[str | None, str | None]:
+def _evidence_copy(connection, target: str, message: MailMessage, evidence: dict | None, dest_key: str) -> tuple[str | None, str | None]:
     """The copy a recorded earlier attempt left in the target, for when the source is already gone."""
     _ok(connection.select(_quoted(target)))
     validity = _uidvalidity(connection)
     data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
     matches = [uid.decode() for uid in (data[0].split() if data and data[0] else [])]
-    copy_uid = evidence.get("moved_copy_uid") if evidence and evidence.get("moved_to") == folder else None
+    copy_uid = evidence.get("moved_copy_uid") if evidence and evidence.get("moved_to") == dest_key else None
     if not matches:
         return None, None
     # A Message-ID match in the target alone never counts as an earlier copy.
@@ -455,10 +458,15 @@ def _remove_recorded_copy(connection, target: str, message: MailMessage, copy_ui
         raise RuntimeError("IMAP deleted set changed")
 
 
+class _Rollback(NamedTuple):
+    restored: bool      # the pre-move state was proven restored at the provider
+    source_gone: bool   # the source could not be proven to exist; the copy is kept and may be indexed
+
+
 def _rollback_partial_move(connection, source: str, target: str, message: MailMessage, uid: str,
                            source_validity: str | None, copied_uid: str | None, copy_validity: str | None,
-                           capabilities: set[str]) -> bool:
-    """Best-effort rollback of a partial COPY move; returns whether the pre-move state was restored.
+                           capabilities: set[str]) -> _Rollback:
+    """Best-effort rollback of a partial COPY move.
 
     The target copy is deleted only when it is proven to come from this attempt (its COPYUID, or
     without UIDPLUS because the target held no match directly before the COPY and holds exactly one
@@ -467,33 +475,47 @@ def _rollback_partial_move(connection, source: str, target: str, message: MailMe
     back, because UID STORE answers OK for a missing UID. If the source is gone, the copy is kept.
     """
     try:
-        _select_checked(connection, source, message, uid, source_validity)
+        _ok(connection.select(_quoted(source)))
+        if source_validity is not None and _uidvalidity(connection) != source_validity:
+            return _Rollback(False, False)  # the generation changed: nothing is proven
     except Exception:
-        return False  # the source is gone or changed: keep the copy
+        return _Rollback(False, False)
+    source_gone = False
+    try:
+        _search(connection, message, uid)
+    except _MessageGone:
+        # Expunged by another client, or a different mail under the same UID: only the first is proven.
+        source_gone = _uid_absent(connection, uid)
+        if not source_gone:
+            return _Rollback(False, False)
+    except Exception:
+        return _Rollback(False, False)
+    if source_gone:
+        return _Rollback(False, True)  # keep the copy; it may be the mail's only home
     try:
         _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
         if uid in _deleted_uids(connection):
-            return False  # \\Deleted not proven cleared
+            return _Rollback(False, False)  # \\Deleted not proven cleared
     except Exception:
-        return False
+        return _Rollback(False, False)
     if copied_uid is None:
-        return True
+        return _Rollback(True, False)
     try:
         _ok(connection.select(_quoted(target)))
         if copy_validity is not None and _uidvalidity(connection) != copy_validity:
-            return False  # the target generation changed; do not delete by UID
+            return _Rollback(False, False)  # the target generation changed; do not delete by UID
         if _search(connection, message, copied_uid) != copied_uid:
-            return False
+            return _Rollback(False, False)
         _ok(connection.uid("STORE", copied_uid, "+FLAGS", "(\\Deleted)"))
         if "UIDPLUS" in capabilities:
             _ok(connection.uid("EXPUNGE", copied_uid))
         elif _deleted_uids(connection) == {copied_uid}:
             _ok(connection.expunge())
         else:
-            return False
-        return True
+            return _Rollback(False, False)
+        return _Rollback(True, False)
     except Exception:
-        return False
+        return _Rollback(False, False)
 
 
 def imap_locatable(message: MailMessage) -> bool:
@@ -512,10 +534,35 @@ def _message_uid(connection, message: MailMessage, *, expected: str | None = Non
         return message.provider_uid
     if ":" in message.provider_uid:
         validity, uid = message.provider_uid.split(":", 1)
-        if not uid.isdigit() or _uidvalidity(connection) != validity:
-            raise RuntimeError("Indexed IMAP folder UIDVALIDITY changed")
-        return _search(connection, message, uid)
+        if uid.isdigit() and _uidvalidity(connection) == validity:
+            return _search(connection, message, uid)
+        # A legacy Archive row can carry the Inbox generation in its qualified UID while the Archive
+        # mailbox has another value; the unique Message-ID match in the selected mailbox proves it then.
+        if (message.folder == "ARCHIVE" and uid.isdigit()
+                and validity == (getattr(message, "imap_uidvalidity", None) or "")):
+            return _search(connection, message)
+        raise RuntimeError("Indexed IMAP folder UIDVALIDITY changed")
     return _search(connection, message)
+
+
+def _copyuid(connection, source_uid: str) -> tuple[str | None, str | None]:
+    """The COPYUID response code names the created copy: (target UIDVALIDITY, copy UID)."""
+    _, copy_data = connection.response("COPYUID")
+    if copy_data and isinstance(copy_data[0], bytes):
+        match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
+        if match and match[2].decode() == source_uid:
+            return match[1].decode(), match[3].decode()
+    return None, None
+
+
+def _uid_absent(connection, uid: str) -> bool:
+    """Whether the UID no longer exists at all in the selected mailbox (an expunge), as opposed
+    to naming a different mail after a generation change — which would prove nothing."""
+    try:
+        data = _ok(connection.uid("SEARCH", None, "UID", uid, "ALL"))
+    except Exception:
+        return False
+    return not (data and data[0] and uid.encode() in data[0].split())
 
 
 def _uidvalidity(connection) -> str:
@@ -624,6 +671,13 @@ class ImapBackend:
             listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" or folder != "INBOX" else []
             source = _folder(message.folder, listing)
             target = _folder(folder, listing)
+            # Compare destinations like with like: a special folder and its PROVIDER: mailbox name are
+            # the same destination (ARCHIVE and PROVIDER:Archive), so recorded evidence still matches.
+            special_wire = {}
+            for key in ("ARCHIVE", "TRASH", "SPAM"):
+                with suppress(ActionUnsupportedError):
+                    special_wire[_folder(key, listing)] = key
+            dest_key = special_wire.get(target, folder) if folder.startswith(PROVIDER_FOLDER) else folder
             capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
             moving = source != target
             if named and not moving:
@@ -635,16 +689,16 @@ class ImapBackend:
                 # Undo must be able to locate the message after its folder UID changes.
                 raise ActionUnsupportedError()
             source_validity = expected
-            if source_validity is None and message.folder != "INBOX" and ":" in message.provider_uid:
-                prefix = message.provider_uid.split(":", 1)[0]
-                if prefix.isdigit():
-                    source_validity = prefix
             if named and "MOVE" in capabilities and "UIDPLUS" not in capabilities:
                 # Without COPYUID the destination lookup must be unambiguous after the atomic move.
                 _ok(connection.select(_quoted(target)))
                 if _ok(connection.uid("SEARCH", None, "HEADER", "Message-ID", _quoted(message.rfc_message_id))) != [b""]:
                     raise ActionUnsupportedError()
             _ok(connection.select(_quoted(source)))
+            if message.folder != "INBOX":
+                # A non-INBOX source lives in its own mailbox generation, not the indexed Inbox one:
+                # legacy Archive rows carry the Inbox UIDVALIDITY while the Archive mailbox has another.
+                source_validity = _uidvalidity(connection)
             if is_flagged is not None and message.folder == "INBOX" and not expected:
                 # A mailbox reset reuses UIDs: without the generation this could flag another message.
                 raise RuntimeError("Missing indexed IMAP UIDVALIDITY")
@@ -683,7 +737,7 @@ class ImapBackend:
                     if not can_move:
                         # Any Message-ID match in the target refuses the move unless it is the
                         # recorded copy of this attempt; a match alone never proves an earlier copy.
-                        status, target_validity, recorded = _target_precheck(connection, target, message, evidence, folder)
+                        status, target_validity, recorded = _target_precheck(connection, target, message, evidence, dest_key)
                         _select_checked(connection, source, message, uid, source_validity)
                         if plain_expunge and _deleted_uids(connection):
                             # A mailbox-wide EXPUNGE would also remove another client's deletions.
@@ -702,22 +756,28 @@ class ImapBackend:
                             except (imaplib.IMAP4.abort, OSError, TimeoutError) as error:
                                 # The reply was lost; the COPY may have been applied.
                                 raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity) from error
-                            _, copy_data = connection.response("COPYUID")
-                            if copy_data and isinstance(copy_data[0], bytes):
-                                match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
-                                if match and match[2].decode() == uid:
-                                    validity, copied_uid = match[1].decode(), match[3].decode()
+                            validity, copied_uid = _copyuid(connection, uid)
                             if copied_uid is None:
+                                if "UIDPLUS" in capabilities:
+                                    # UIDPLUS but no COPYUID: the copy cannot be proven, and the
+                                    # Message-ID search is only for servers without UIDPLUS.
+                                    raise ActionUncertainError()
                                 # Without UIDPLUS there is no COPYUID: the target held no match
                                 # directly before the COPY and must hold exactly one afterwards.
-                                _ok(connection.select(_quoted(target)))
-                                if _uidvalidity(connection) != target_validity:
-                                    raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity)
-                                data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
-                                found = [found_uid.decode() for found_uid in (data[0].split() if data and data[0] else [])]
-                                if len(found) != 1:
-                                    raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity)
-                                validity, copied_uid = target_validity, found[0]
+                                try:
+                                    _ok(connection.select(_quoted(target)))
+                                    if _uidvalidity(connection) != target_validity:
+                                        raise ActionUncertainError(copy_validity=target_validity)
+                                    data = _ok(connection.uid("SEARCH", None, "ALL", "HEADER", "Message-ID", _quoted(message.rfc_message_id)))
+                                    found = [found_uid.decode() for found_uid in (data[0].split() if data and data[0] else [])]
+                                    if len(found) != 1:
+                                        raise ActionUncertainError(copy_validity=target_validity)
+                                    validity, copied_uid = target_validity, found[0]
+                                except ActionUncertainError:
+                                    raise
+                                except Exception as error:
+                                    # A failed target read after a successful COPY: the state is not proven.
+                                    raise ActionUncertainError(copy_validity=target_validity) from error
                     else:
                         if named and "UIDPLUS" not in capabilities:
                             _ok(connection.select(_quoted(target)))
@@ -729,18 +789,18 @@ class ImapBackend:
                         except (imaplib.IMAP4.abort, OSError, TimeoutError) as error:
                             # The reply was lost; the MOVE may have been applied.
                             raise ActionUncertainError() from error
-                        _, copy_data = connection.response("COPYUID")
-                        if copy_data and isinstance(copy_data[0], bytes):
-                            match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
-                            if match and match[2].decode() == uid:
-                                validity, copied_uid = match[1].decode(), match[3].decode()
+                        validity, copied_uid = _copyuid(connection, uid)
                 else:
                     # The source is gone: index the target copy only through recorded evidence of it.
-                    copied_uid, validity = _evidence_copy(connection, target, message, evidence, folder)
+                    copied_uid, validity = _evidence_copy(connection, target, message, evidence, dest_key)
                     if copied_uid is None:
                         raise _MessageGone("IMAP message not uniquely found")
                 if folder == "TRASH" or named:
                     if copied_uid is None:
+                        if "UIDPLUS" in capabilities:
+                            # UIDPLUS but no COPYUID after the native move: uncertain; the
+                            # Message-ID search is only for servers without UIDPLUS.
+                            raise ActionUncertainError()
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
                         validity = _uidvalidity(connection)
@@ -761,9 +821,9 @@ class ImapBackend:
                         # The reply was lost after the COPY: change nothing more at the provider.
                         raise ActionUncertainError(copy_uid=copied_uid, copy_validity=validity) from error
                     except Exception:
-                        rolled_back = _rollback_partial_move(connection, source, target, message, uid, source_validity,
-                                                             copied_uid, validity, capabilities)
-                        raise MovePartialError(copied_uid, validity, rolled_back) from None
+                        rollback = _rollback_partial_move(connection, source, target, message, uid, source_validity,
+                                                          copied_uid, validity, capabilities)
+                        raise MovePartialError(copied_uid, validity, rollback.restored, source_gone=rollback.source_gone) from None
                 if folder == "INBOX":
                     if copied_uid is not None:
                         stored_uid = copied_uid

@@ -295,10 +295,14 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
             moved.discard(uid)
     if not connector and account.provider in (providers.IMAP, providers.MICROSOFT):
         # A provider move whose index commit did not settle is reconciled here instead of retiring the
-        # row. Only pending records qualify, never the records of finished moves.
-        pending = await message_access.pending_move_origins(session, account_id, moved, imap_validity=imap_validity)
+        # row. Only pending records qualify, never the records of finished moves. Recovery must not
+        # depend on a removal the feed cannot supply (Graph polls the Inbox delta only, and an IMAP
+        # source outside the Inbox never appears in it either), so every pending record of the
+        # account is considered; the removal arriving first only consumes the row, not the record.
+        pending = await message_access.pending_move_origins(session, account_id, imap_validity=imap_validity)
         for uid, (action_id, local_id, previous) in pending.items():
-            if await message_access.apply_pending_move(session, action_id, local_id, previous, source_uid=uid):
+            if await message_access.apply_pending_move(session, action_id, local_id, previous, source_uid=uid,
+                                                       removed=uid in moved, imap_validity=imap_validity):
                 moved.discard(uid)
     # A verified Graph return reuses an existing row. Do not schedule it as new mail.
     known = await message_access.known_uids(account_id, "INBOX", session=session)

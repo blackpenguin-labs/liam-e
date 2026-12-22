@@ -134,7 +134,9 @@ class Imap:
         self.validity = {"INBOX": "7", self.target: "8", "Done": "9"}
         self.deleted = set()
         self.writes = []
+        self.searched = []
         self.copy = None
+        self.omit_copyuid = False
         self.fail = {}
         self.lose_reply = {}
         self.hooks = {}
@@ -175,6 +177,9 @@ class Imap:
         return "OK", [b'(\\Noselect) "/" "Projekte"', *(f'() "/" "{name}"'.encode() for name in self.boxes)]
 
     def select(self, name, readonly=False):
+        self._run_hooks("select")
+        if self._fail("select"):
+            return "NO", [b"injected failure"]
         self.current = name.strip('"')
         self.copy = None
         return "OK", []
@@ -183,11 +188,14 @@ class Imap:
         if code == "UIDVALIDITY":
             return code, [self.validity[self.current].encode()]
         assert code == "COPYUID"
-        return code, [self.copy if b"UIDPLUS" in self.capabilities else None]
+        if b"UIDPLUS" in self.capabilities and not self.omit_copyuid:
+            return code, [self.copy]
+        return code, [None]
 
     def uid(self, command, *args):
         box = self.boxes[self.current]
         if command == "SEARCH":
+            self.searched.append(self.current)
             if args[-1] == "DELETED":
                 found = sorted(self.deleted, key=int)
             elif "HEADER" in args:
@@ -338,12 +346,14 @@ async def test_imap_move_failure_between_store_and_expunge_keeps_mail_visible(st
     assert mail.folder == "PROVIDER:" + server.target
 
 
-def pending_move_record(fake_store, mail, *, moved_to, moved_uid, copy_uid=None, uidvalidity=None,
+def pending_move_record(fake_store, mail, *, moved_to, moved_uid=None, copy_uid=None, uidvalidity=None,
                         source_uid="12", source_folder="INBOX"):
     """A pending move record as the action layer writes it before the provider write."""
     from db.models.mail_action import MailAction
 
-    previous = {"folder": source_folder, "moved_to": moved_to, "moved_uid": moved_uid}
+    previous = {"folder": source_folder, "moved_to": moved_to}
+    if moved_uid is not None:
+        previous["moved_uid"] = moved_uid
     if copy_uid is not None:
         previous["moved_copy_uid"] = copy_uid
     if uidvalidity is not None:
@@ -460,12 +470,14 @@ async def test_imap_move_other_client_expunges_source_keeps_the_copy(store, fake
     server.hooks["EXPUNGE"] = [lambda: server.external_expunge("12")]
     server.fail["EXPUNGE"] = 1
     result = await confirm(await propose(ctx, "Projekte/München"))
-    assert not result.done and result.failed[0].code == "action_failed"
+    # The rollback could not restore the pre-move state (the source is gone): the result is uncertain.
+    assert not result.done and result.failed[0].code == "action_uncertain"
     # The rollback proved the source is gone and kept the only copy instead of deleting it.
     assert not server.boxes["INBOX"] and len(server.boxes[server.target]) == 1
     record = next(iter(fake_store.actions.values()))
     assert record.pending_move
     copy_uid = next(iter(server.boxes[server.target]))
+    # The source is gone, so the copy is the mail's only home and may be indexed: evidence recorded.
     assert json.loads(record.previous_json)["moved_uid"] == f"8:{copy_uid}"
     # A retry reuses the recorded copy: the source is gone, so the target copy is indexed without a write.
     result = await confirm(await propose(ctx, "Projekte/München"))
@@ -481,13 +493,17 @@ async def test_imap_move_rollback_expunge_fails_and_retry_leaves_one_copy(store,
     await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
     server.fail["EXPUNGE"] = 2  # the source expunge and the rollback's own copy expunge both fail
     result = await confirm(await propose(ctx, "Projekte/München"))
-    assert not result.done and result.failed[0].code == "action_failed"
+    # The rollback is incomplete: the state is not proven, so the result is uncertain, not a failure.
+    assert not result.done and result.failed[0].code == "action_uncertain"
     # The rollback cleared \\Deleted on the source (and read it back) but could not remove the copy.
     assert "12" in server.boxes["INBOX"] and "12" not in server.deleted
     assert len(server.boxes[server.target]) == 1 and next(iter(server.boxes[server.target])) in server.deleted
     record = next(iter(fake_store.actions.values()))
     assert record.pending_move
-    assert json.loads(record.previous_json)["moved_copy_uid"] == next(iter(server.boxes[server.target]))
+    previous = json.loads(record.previous_json)
+    assert previous["moved_copy_uid"] == next(iter(server.boxes[server.target]))
+    # The source still exists, so the \\Deleted copy is never publishable: no moved_uid is recorded.
+    assert "moved_uid" not in previous
     # The retry does not reuse the \\Deleted copy: it removes the proven copy and copies again.
     result = await confirm(await propose(ctx, "Projekte/München"))
     assert result.done == 1
@@ -626,16 +642,18 @@ async def test_move_sync_rejects_replayed_inbox_and_reuses_graph_return(fake_sto
         upsert.assert_awaited_once()
 
 
-async def test_sync_reconciles_pending_move_that_started_outside_the_inbox(fake_store, monkeypatch):
+async def test_graph_pending_move_from_named_folder_recovers_without_inbox_removal(fake_store, monkeypatch):
     from api.mail import sync, sync_types
 
     account, mail, _ = await setup_mail(fake_store, "microsoft")
     mail.folder = "PROVIDER:child"
     mail.provider_uid = "moved"
     # A move from a named folder whose provider write landed but whose index commit did not settle.
+    # Graph polls only the Inbox delta feed, so a removal of the source UID can never arrive: the
+    # test must not inject one, and the recovery must not depend on it.
     record = pending_move_record(fake_store, mail, moved_to="PROVIDER:parent", moved_uid="moved2",
                                  source_uid="moved", source_folder="PROVIDER:child")
-    changes = sync_types.SyncChanges(cursor="delta-link", moved_out=["moved"])
+    changes = sync_types.SyncChanges(cursor="delta-link")
     monkeypatch.setattr(sync.message_access, "trash_origins", AsyncMock(return_value={}))
     monkeypatch.setattr(sync.sync_graph, "confirm_inbox", AsyncMock(return_value=set()))
     session = AsyncMock()
@@ -668,3 +686,225 @@ async def test_graph_finished_move_is_not_applied_again_after_the_mail_left_agai
     assert (mail.folder, mail.provider_uid) == ("ARCHIVE", "12")
     assert not record.pending_move
     upsert.assert_not_awaited()
+
+
+async def test_sync_inbox_removal_before_evidence_keeps_pending_until_evidence_arrives(store, fake_store, monkeypatch):
+    from api.mail import sync, sync_types
+
+    account, mail, _ = await setup_mail(fake_store, "imap")
+    # The action recorded the pending move before its provider write; the destination evidence
+    # (the COPYUID of the copy) is not recorded yet.
+    record = pending_move_record(fake_store, mail, moved_to="PROVIDER:" + Imap.target)
+
+    async def fake_hidden(session, account_id, validity, hidden, retired):
+        for uid, local_id in hidden.items():
+            row = fake_store.messages.get(local_id)
+            if row is not None:
+                row.folder, row.provider_uid, row.imap_uidvalidity = "IMAP_DELETED", f"{validity}:{uid}", validity
+
+    monkeypatch.setattr(sync.message_access, "apply_imap_hidden", fake_hidden)
+    monkeypatch.setattr(sync.message_access, "trash_origins", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.sync_imap, "confirm_inbox", AsyncMock(return_value=set()))
+    session = AsyncMock()
+    # First sync: the Inbox removal arrives before the destination evidence.
+    changes = sync_types.SyncChanges(cursor="7:12", moved_out=["12"], imap_hidden={"12": mail.id})
+    moves = await sync._check_native_returns(account, changes)
+    new, _ = await sync._apply_changes(account, changes, session, False, moves)
+    assert not new
+    # The removal was consumed (the row is hidden), but the pending record must not be settled:
+    # the later evidence would otherwise be discarded.
+    assert mail.folder == "IMAP_DELETED" and mail.provider_uid == "7:12"
+    assert record.pending_move
+    # The evidence arrives afterwards (the action layer records the COPYUID after the provider write).
+    await fake_store.action_record_move_evidence(record.id, moved_to="PROVIDER:" + Imap.target,
+                                                 moved_uid="8:31", moved_copy_uid="31", moved_uidvalidity="8")
+    # Second sync: no removal this time — recovery must not depend on it.
+    changes = sync_types.SyncChanges(cursor="7:12")
+    moves = await sync._check_native_returns(account, changes)
+    new, _ = await sync._apply_changes(account, changes, session, False, moves)
+    assert not new
+    assert (mail.folder, mail.provider_uid) == ("PROVIDER:" + Imap.target, "8:31")
+    assert not record.pending_move
+
+
+async def test_imap_move_failed_target_read_after_copy_is_uncertain(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, ())
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    # The COPY is applied, then the target read fails: without UIDPLUS the copy cannot be identified.
+    server.hooks["COPY"] = [lambda: server.fail.__setitem__("select", 1)]
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert server.writes == ["COPY"]
+    assert len(server.boxes[server.target]) == 1 and "12" in server.boxes["INBOX"] and "12" not in server.deleted
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+    # Not retried automatically: a retry refuses the unproven target copy instead of duplicating it.
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_unsupported"
+    assert server.writes == ["COPY"] and len(server.boxes[server.target]) == 1
+
+
+async def test_uidplus_server_omitting_copyuid_leaves_the_move_uncertain(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.omit_copyuid = True  # a UIDPLUS server that omits the COPYUID response code
+    server.hooks["COPY"] = [lambda: setattr(server, "searched_at_copy", len(server.searched))]
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert server.writes == ["COPY"]
+    assert len(server.boxes[server.target]) == 1 and "12" in server.boxes["INBOX"]
+    # The Message-ID search is only for servers without UIDPLUS: the target was not searched after the COPY.
+    assert server.searched[server.searched_at_copy:] == []
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+
+
+async def test_imap_move_lost_reply_after_native_move_is_uncertain(store, fake_store, monkeypatch):
+    from api.mail import sync, sync_types
+
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"MOVE", b"UIDPLUS"))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    server.lose_reply["MOVE"] = 1  # the native MOVE is applied, then the reply is dropped
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert server.writes == ["MOVE"]
+    assert not server.boxes["INBOX"] and len(server.boxes[server.target]) == 1
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+    # The next sync sees the Inbox removal but has no destination evidence: the record stays pending.
+    changes = sync_types.SyncChanges(cursor="7:12", moved_out=["12"])
+    monkeypatch.setattr(sync.message_access, "trash_origins", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.sync_imap, "confirm_inbox", AsyncMock(return_value=set()))
+    session = AsyncMock()
+    moves = await sync._check_native_returns(account, changes)
+    new, _ = await sync._apply_changes(account, changes, session, False, moves)
+    assert not new
+    assert record.pending_move
+    assert mail.folder != "PROVIDER:" + server.target
+
+
+async def test_graph_move_lost_reply_is_uncertain_and_not_retried(store, fake_store, monkeypatch):
+    from api.mail import sync, sync_types
+
+    account, mail, ctx = await setup_mail(fake_store, "microsoft")
+    target = {"id": "child", "displayName": "April"}
+    applied = []
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        if request.method == "POST" and path == "messages/12/move":
+            applied.append("moved")  # the move is applied at the provider ...
+            raise httpx.ConnectError("reply lost after the write was applied")  # ... then the reply is dropped
+        if path == "mailFolders":
+            if "page" in request.url.params:
+                return httpx.Response(200, json={"value": [{"id": "parent", "displayName": "Invoices", "childFolderCount": 1}]})
+            return httpx.Response(200, json={"value": [{"id": "inbox-id", "displayName": "Inbox"}],
+                                            "@odata.nextLink": providers.GRAPH_API + "/me/mailFolders?page=2"})
+        if path == "mailFolders/parent/childFolders":
+            return httpx.Response(200, json={"value": [target]})
+        return httpx.Response(200, json={"id": path.split("/")[-1] + "-id"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    result = await confirm(await propose(ctx, "Invoices/April"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert applied == ["moved"]
+    record = next(iter(fake_store.actions.values()))
+    previous = json.loads(record.previous_json)
+    assert record.pending_move and previous.get("moved_to") == "PROVIDER:child" and "moved_uid" not in previous
+    # The next sync sees the Inbox removal but no destination evidence: the record stays pending.
+    changes = sync_types.SyncChanges(cursor="delta-link", moved_out=["12"])
+    monkeypatch.setattr(sync.message_access, "trash_origins", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.sync_graph, "confirm_inbox", AsyncMock(return_value=set()))
+    session = AsyncMock()
+    moves = await sync._check_native_returns(account, changes)
+    new, _ = await sync._apply_changes(account, changes, session, False, moves)
+    assert not new
+    assert record.pending_move
+    assert (mail.folder, mail.provider_uid) == ("ARCHIVE", "12")
+
+
+async def test_deleted_target_copy_is_not_indexed_while_the_source_exists(store, fake_store, monkeypatch):
+    from api.mail import sync, sync_types
+
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    server.fail["EXPUNGE"] = 2  # the source expunge and the rollback's own copy expunge both fail
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    # The rollback ran: the copy is flagged \Deleted (its expunge failed) and the source still exists.
+    assert "12" in server.boxes["INBOX"] and "12" not in server.deleted
+    copy_uid = next(iter(server.boxes[server.target]))
+    assert copy_uid in server.deleted
+    record = next(iter(fake_store.actions.values()))
+    previous = json.loads(record.previous_json)
+    assert previous.get("moved_copy_uid") == copy_uid and "moved_uid" not in previous
+    # A sync must not publish the \Deleted copy to the index while the source still exists.
+    changes = sync_types.SyncChanges(cursor="7:12")
+    monkeypatch.setattr(sync.message_access, "trash_origins", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.sync_imap, "confirm_inbox", AsyncMock(return_value=set()))
+    session = AsyncMock()
+    moves = await sync._check_native_returns(account, changes)
+    new, _ = await sync._apply_changes(account, changes, session, False, moves)
+    assert not new
+    assert record.pending_move
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    # A retry removes the proven \Deleted copy and copies again: exactly one copy remains.
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert result.done == 1
+    assert len(server.boxes[server.target]) == 1 and not server.boxes["INBOX"]
+    assert server.writes.count("COPY") == 2
+    assert mail.folder == "PROVIDER:" + server.target
+    assert not record.pending_move
+
+
+async def test_legacy_archive_row_restores_with_a_different_archive_generation(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    # A legacy Archive row carries the Inbox UIDVALIDITY; the Archive mailbox has another generation.
+    server.boxes["INBOX"] = set()
+    server.boxes["Archive"] = {"12"}
+    server.validity["Archive"] = "10"
+    mail.folder = "ARCHIVE"
+    mail.provider_uid = "12"
+    mail.imap_uidvalidity = "7"
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    result = await confirm(await propose(ctx, "INBOX"))
+    assert result.done == 1
+    assert mail.folder == "INBOX" and mail.provider_uid in server.boxes["INBOX"] and mail.imap_uidvalidity == "7"
+    assert not server.boxes["Archive"] and len(server.boxes["INBOX"]) == 1
+    assert server.writes == ["COPY", "STORE", "UID EXPUNGE"]
+
+
+async def test_special_folder_retry_accepts_the_proven_copy(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.boxes["Archive"] = set()
+    server.validity["Archive"] = "10"
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    # COPY lands with its COPYUID, STORE \Deleted is applied, then the reply is lost.
+    server.lose_reply["STORE"] = 1
+    result = await confirm(await propose(ctx, "Archive"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    record = next(iter(fake_store.actions.values()))
+    previous = json.loads(record.previous_json)
+    # The evidence names the special key ARCHIVE while the backend moves to PROVIDER:Archive.
+    assert previous["moved_to"] == "ARCHIVE"
+    copy_uid = next(iter(server.boxes["Archive"]))
+    assert previous["moved_copy_uid"] == copy_uid and previous["moved_uid"] == f"10:{copy_uid}"
+    assert record.pending_move and "12" in server.boxes["INBOX"] and "12" in server.deleted
+    # A retry compares like with like (ARCHIVE and PROVIDER:Archive are the same destination)
+    # and reuses the proven copy instead of copying again.
+    result = await confirm(await propose(ctx, "Archive"))
+    assert result.done == 1
+    assert server.writes.count("COPY") == 1
+    assert len(server.boxes["Archive"]) == 1 and not server.boxes["INBOX"]
+    assert (mail.folder, mail.provider_uid) == ("ARCHIVE", f"10:{copy_uid}")
+    assert not record.pending_move

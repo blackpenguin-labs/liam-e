@@ -358,9 +358,13 @@ async def test_imap_spam_and_revert(imap, listing, capability, target):
     if command == "COPY":
         imap.uid.assert_any_call("EXPUNGE", "12")
     imap.uid.reset_mock()
+    if command == "COPY":
+        # The revert's COPY is answered with its own COPYUID; a UIDPLUS server that omits it
+        # leaves the move uncertain instead of identifying the copy by Message-ID.
+        imap.response.side_effect = lambda name: (name, [b"7 91 50"] if name == "COPYUID" else [b"7"])
     result = await backend.revert(message(folder="SPAM"), {"folder": "INBOX", "is_read": False})
     imap.uid.assert_any_call(command, "91", '"INBOX"')
-    assert result["provider_uid"] == "91"
+    assert result["provider_uid"] == ("50" if command == "COPY" else "91")
 
 
 @pytest.mark.anyio

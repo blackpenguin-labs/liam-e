@@ -1018,6 +1018,7 @@ export const de = {
     provider_folder_changed: 'Die Mail liegt inzwischen woanders oder der Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen.',
     provider_label_changed: 'Ein Gmail-Label wurde geändert oder entfernt. Lass dir einen neuen Vorschlag machen.',
     item_gone: 'Die Mail ist nicht mehr da.', sender_gone: 'Diesen Absender gibt es in deinen Mails nicht mehr.', action_unsupported: 'Das geht bei dieser Mail nicht.',
+    action_uncertain: 'Das Ergebnis ist unklar. liam-e hat nichts weiter geändert. Lade den Posteingang neu, um zu sehen, wo die Mail jetzt liegt.',
     item_changed: 'Der Absender hat seinen Abmeldeweg geändert. Lass dir einen neuen Vorschlag machen.',
     send_failed: 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.',
     send_unconfirmed: 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.',

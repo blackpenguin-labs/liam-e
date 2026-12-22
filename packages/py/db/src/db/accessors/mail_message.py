@@ -638,20 +638,18 @@ async def imap_inbox_moves_in_generation(session: AsyncSession, account_id: str,
     return dict(rows.all())
 
 
-async def pending_move_origins(session: AsyncSession, account_id: str, uids: Collection[str], *, imap_validity: str | None = None) -> dict[str, tuple[str, str, dict]]:
-    """Unsettled move records (written before the provider write) whose source UID is among the removals.
-
-    Only pending records qualify, never the records of finished moves, and the row must still sit at
-    the recorded source — a move that starts outside the Inbox is reconciled the same way.
+async def pending_move_origins(session: AsyncSession, account_id: str, *, imap_validity: str | None = None) -> dict[str, tuple[str, str, dict]]:
+    """Unsettled move records (written before the provider write) of this account whose row still
+    identifies the recorded source — still at the source folder, or hidden in the current IMAP
+    generation after an earlier sync consumed the removal. Only pending records qualify, never the
+    records of finished moves. Recovery does not depend on a removal the feed cannot supply, so
+    every pending record of the account is returned, keyed by its source UID.
     """
-    if not uids:
-        return {}
     stmt = select(MailAction.id, MailAction.move_source_uid, MailAction.previous_json,
                   MailMessage.id, MailMessage.folder, MailMessage.provider_uid).join_from(
         MailAction, MailMessage, MailAction.message_id == MailMessage.id).where(
         MailAction.account_id == account_id, MailAction.kind == "move", MailAction.pending_move.is_(True),
-        MailAction.move_source_uid.is_not(None), MailAction.move_source_uid.in_(list(uids)),
-        MailMessage.account_id == account_id)
+        MailAction.move_source_uid.is_not(None), MailMessage.account_id == account_id)
     if imap_validity is not None:
         stmt = stmt.where(or_(MailAction.imap_source_uidvalidity.is_(None), MailAction.imap_source_uidvalidity == imap_validity))
     found = {}
@@ -659,31 +657,44 @@ async def pending_move_origins(session: AsyncSession, account_id: str, uids: Col
         if not source_uid:
             continue
         previous = json.loads(previous_json)
-        if folder == previous.get("folder") and provider_uid == source_uid:
+        at_source = folder == previous.get("folder") and provider_uid == source_uid
+        hidden = (imap_validity is not None and folder in ("IMAP_DELETED", IMAP_RETIRED)
+                  and provider_uid in (f"{imap_validity}:{source_uid}", imap_archive_uid(imap_validity, source_uid)))
+        if at_source or hidden:
             found[source_uid] = (action_id, message_id, previous)
     return found
 
 
-async def apply_pending_move(session: AsyncSession, action_id: str, local_id: str, previous: dict, *, source_uid: str) -> bool:
-    """Publish a provider move whose index commit did not settle, unless another row already holds the
-    destination. The pending record is settled here, so a later removal is never reconciled again."""
+async def apply_pending_move(session: AsyncSession, action_id: str, local_id: str, previous: dict, *,
+                             source_uid: str, removed: bool = False, imap_validity: str | None = None) -> bool:
+    """Publish a provider move whose index commit did not settle, unless another row already holds
+    the destination. The pending record is settled only when the move is actually published: without
+    destination evidence, or when the row no longer identifies the recorded source, it stays pending,
+    so a sync that saw the removal before the evidence arrived can reconcile it once the evidence is
+    there. An Inbox source is published only once its removal is proven (or was consumed earlier)."""
     folder, uid = previous.get("moved_to"), previous.get("moved_uid")
-    action = await session.get(MailAction, action_id)
-    if action is not None:
-        action.pending_move = False
-    if not folder or not uid:
-        await session.flush()
-        return False
     row = await session.get(MailMessage, local_id, with_for_update=True)
-    if row is None or row.folder != previous.get("folder") or row.provider_uid != source_uid:
-        await session.flush()
+    if row is None:
+        return False
+    at_source = row.folder == previous.get("folder") and row.provider_uid == source_uid
+    hidden = (imap_validity is not None and row.folder in ("IMAP_DELETED", IMAP_RETIRED)
+              and row.provider_uid in (f"{imap_validity}:{source_uid}", imap_archive_uid(imap_validity, source_uid)))
+    if not (at_source or hidden):
+        # Never settle the record or change the index on a guess.
+        return False
+    if not folder or not uid:
+        # The destination evidence has not arrived yet: keep the move pending.
+        return False
+    if previous.get("folder") == "INBOX" and not (removed or hidden):
         return False
     conflict = await session.scalar(select(MailMessage.id).where(
         MailMessage.account_id == row.account_id, MailMessage.folder == folder,
         MailMessage.provider_uid == uid, MailMessage.id != local_id))
     if conflict:
-        await session.flush()
         return False
+    action = await session.get(MailAction, action_id)
+    if action is not None:
+        action.pending_move = False
     row.folder, row.provider_uid = folder, uid
     if "imap_uidvalidity" in previous:
         row.imap_uidvalidity = previous["imap_uidvalidity"]

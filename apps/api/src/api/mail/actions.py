@@ -209,20 +209,33 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
             await action_access.record_move_evidence(pending.id, **_moved_evidence(error.copy_uid, error.copy_validity))
         raise
     except action_backends.MovePartialError as error:
-        # The provider write started. A completed rollback restored the pre-move state; anything
-        # else keeps the pending record with the copy evidence for the next sync.
-        if error.copy_uid and error.copy_validity and not error.rolled_back:
-            await action_access.record_move_evidence(pending.id, **_moved_evidence(error.copy_uid, error.copy_validity))
-        else:
+        if error.rolled_back:
+            # The pre-move state is proven restored at the provider: settle the pending record.
             await action_access.settle_move(pending.id)
-        raise ActionFailedError() from None
+            raise ActionFailedError() from None
+        # Incomplete rollback: the state is not proven, so the move stays pending and is
+        # reported as uncertain, never as a failure. The copy may be indexed only when the source
+        # is gone; a \\Deleted or unproven copy is never published while the source still exists.
+        if error.copy_uid and error.copy_validity:
+            evidence_fields = {"moved_to": folder.key, "moved_copy_uid": error.copy_uid,
+                               "moved_uidvalidity": error.copy_validity}
+            if error.source_gone:
+                evidence_fields["moved_uid"] = (f"{error.copy_validity}:{error.copy_uid}"
+                                               if folder.key != "INBOX" else error.copy_uid)
+            await action_access.record_move_evidence(pending.id, **evidence_fields)
+        raise ActionUncertainError() from None
     except ActionUnsupportedError:
-        # Refused before any provider write: settle the pending record.
-        await action_access.settle_move(pending.id)
+        # Refused before any provider write: settle the pending record — unless an earlier attempt
+        # already wrote at the provider and left evidence, then the state is not proven and the
+        # record stays pending for the next sync.
+        if not (existing and (existing.get("moved_uid") or existing.get("moved_copy_uid"))):
+            await action_access.settle_move(pending.id)
         raise
     except Exception:
-        # A refused first write left nothing applied at the provider.
-        await action_access.settle_move(pending.id)
+        # A refused first write left nothing applied at the provider — unless an earlier attempt
+        # already wrote at the provider and left evidence, then the state is not proven either.
+        if not (existing and (existing.get("moved_uid") or existing.get("moved_copy_uid"))):
+            await action_access.settle_move(pending.id)
         raise
     copy_uid = updates.pop("move_copy_uid", None)
     copy_validity = updates.pop("move_copy_uidvalidity", None)

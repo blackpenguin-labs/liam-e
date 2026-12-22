@@ -399,6 +399,7 @@ test.each([
   ['item_gone', 'Diesen Absender gibt es in deinen Mails nicht mehr.'],
   ['item_changed', 'Der Absender hat seinen Abmeldeweg geändert. Lass dir einen neuen Vorschlag machen.'],
   ['action_unsupported', 'Das geht bei dieser Mail nicht.'],
+  ['action_uncertain', 'Das Ergebnis ist unklar. liam-e hat nichts weiter geändert. Lade den Posteingang neu, um zu sehen, wo die Mail jetzt liegt.'],
   ['credentials_invalid', 'Die Mail wurde nicht gesendet, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['send_failed', 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.'],
   ['provider_permission_missing', 'Für diese Aktion fehlt liam-e die Berechtigung. Melde das Konto erneut an; wie das geht, steht in der Betriebsanleitung. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],

@@ -1028,6 +1028,7 @@ export const en = {
     provider_folder_changed: 'The email moved or the destination folder changed. Ask for a new proposal.',
     provider_label_changed: 'A Gmail label changed or was removed. Ask for a new proposal.',
     item_gone: 'The email is gone.', sender_gone: 'This sender is no longer in your email.', action_unsupported: 'This action isn’t available for this email.',
+    action_uncertain: 'The outcome is uncertain. Nothing further was changed. Reload the inbox to see where the email is now.',
     item_changed: 'The sender changed how to unsubscribe. Ask for a new proposal.',
     send_failed: 'The provider didn’t accept the email. Try sending it again in a moment.',
     send_unconfirmed: 'The provider didn’t confirm the send. Check Sent before sending the email again.',

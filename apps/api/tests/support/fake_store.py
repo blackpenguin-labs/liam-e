@@ -168,37 +168,48 @@ class FakeStore:
         validity, _, position = state.cursor.partition(":")
         return validity if validity.isdigit() and position.partition(":")[0].isdigit() else None
 
-    async def pending_move_origins(self, session, account_id, uids, *, imap_validity=None):
+    async def pending_move_origins(self, session, account_id, *, imap_validity=None):
         found = {}
         for action in list(self.actions.values()):
             if action.account_id != account_id or action.kind != "move" or not action.pending_move or not action.move_source_uid:
-                continue
-            if action.move_source_uid not in set(uids):
                 continue
             row = self.messages.get(action.message_id)
             if row is None or row.account_id != account_id:
                 continue
             previous = json.loads(action.previous_json)
-            if row.folder != previous.get("folder") or row.provider_uid != action.move_source_uid:
+            at_source = row.folder == previous.get("folder") and row.provider_uid == action.move_source_uid
+            hidden = (imap_validity is not None and row.folder in ("IMAP_DELETED", "IMAP_RETIRED")
+                      and row.provider_uid in (f"{imap_validity}:{action.move_source_uid}",
+                                               f"inbox:{imap_validity}:{action.move_source_uid}"))
+            if not (at_source or hidden):
                 continue
             if imap_validity is not None and action.imap_source_uidvalidity not in (None, imap_validity):
                 continue
             found[action.move_source_uid] = (action.id, row.id, previous)
         return found
 
-    async def apply_pending_move(self, session, action_id, local_id, previous, *, source_uid):
-        action = self.actions.get(action_id)
-        if action is not None:
-            action.pending_move = False
+    async def apply_pending_move(self, session, action_id, local_id, previous, *, source_uid, removed=False, imap_validity=None):
+        row = self.messages.get(local_id)
+        if row is None:
+            return False
+        at_source = row.folder == previous.get("folder") and row.provider_uid == source_uid
+        hidden = (imap_validity is not None and row.folder in ("IMAP_DELETED", "IMAP_RETIRED")
+                  and row.provider_uid in (f"{imap_validity}:{source_uid}", f"inbox:{imap_validity}:{source_uid}"))
+        if not (at_source or hidden):
+            # Never settle the record or change the index on a guess.
+            return False
         folder, uid = previous.get("moved_to"), previous.get("moved_uid")
         if not folder or not uid:
+            # The destination evidence has not arrived yet: keep the move pending.
             return False
-        row = self.messages.get(local_id)
-        if row is None or row.folder != previous.get("folder") or row.provider_uid != source_uid:
+        if previous.get("folder") == "INBOX" and not (removed or hidden):
             return False
         if any(other.id != row.id and (other.account_id, other.folder, other.provider_uid) == (row.account_id, folder, uid)
                for other in self.messages.values()):
             return False
+        action = self.actions.get(action_id)
+        if action is not None:
+            action.pending_move = False
         row.folder, row.provider_uid = folder, uid
         if "imap_uidvalidity" in previous:
             row.imap_uidvalidity = previous["imap_uidvalidity"]
