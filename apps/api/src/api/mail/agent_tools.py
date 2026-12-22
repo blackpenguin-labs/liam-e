@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
-from api.mail import action_backends, action_capabilities, actions, provider_folders, providers
+from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
@@ -79,7 +79,7 @@ _ACTION_STEPS = (
      frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
     (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
-     frozenset({'propose_action', 'propose_filing', 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
+     frozenset({'propose_action', 'propose_filing', 'propose_provider_destination', 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
 )
 
 
@@ -149,7 +149,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
-_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'search_messages', 'get_message', 'get_insights',
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination', 'search_messages', 'get_message', 'get_insights',
                               'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
 
 
@@ -206,6 +206,8 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         if name == 'list_provider_labels' and 'label' not in available_actions:
             continue
         if name == 'list_provider_folders' and 'provider_folders' not in available_actions:
+            continue
+        if name == 'propose_provider_destination' and 'create_destination' not in available_actions:
             continue
         if name == 'search_messages' and 'provider_folders' not in available_actions:
             schema = deepcopy(schema)
@@ -540,6 +542,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         arguments.keys() != {'account_id'} or not isinstance(arguments['account_id'], str) or not arguments['account_id']
     ):
         return result({'error': 'invalid_arguments'})
+    if name == 'propose_provider_destination':
+        account_id = arguments.get('account_id')
+        destination_name = arguments.get('name')
+        if (set(arguments) - {'account_id', 'name', 'reason'} or not isinstance(account_id, str) or not account_id
+                or not isinstance(destination_name, str) or not isinstance(arguments.get('reason', ''), str)):
+            return result({'error': 'invalid_arguments'})
     if name == 'propose_filing':
         message_ids = arguments.get('message_ids')
         add_labels = arguments.get('add_labels', [])
@@ -601,6 +609,31 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except Exception:
             return result({'error': 'provider_labels_unavailable'})
         return result({'untrusted_labels': list(live.values())})
+    if name == 'propose_provider_destination':
+        account = await mail_account.get_account(arguments['account_id'])
+        if account is None:
+            return result({'error': 'account_not_found'})
+        try:
+            await action_capabilities.require_action(account, 'create_destination')
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
+        try:
+            destination = provider_destinations.ProviderDestination(
+                account_id=account.id, name=arguments['name'], kind=provider_destinations.kind_for(account))
+        except ValidationError:
+            return result({'error': 'destination_invalid'})
+        try:
+            existing = await provider_destinations.existing_names(account)
+        except actions.ActionUnsupportedError:
+            return result({'error': action_capabilities.ERROR_CODE})
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+        except Exception:
+            return result({'error': 'provider_destinations_unavailable'})
+        if provider_destinations.name_taken(existing, destination.name):
+            return result({'error': 'provider_destination_exists', 'name': destination.name})
+        return await _proposal(ctx, proposals.Proposal(
+            kind='provider_destination', reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
     if name == 'list_folders':
         from db.accessors import mail_filing
         return result({'untrusted_folders': [{'id': row.id, 'name': row.name, 'kind': row.kind} for row in await mail_filing.list_destinations()]})

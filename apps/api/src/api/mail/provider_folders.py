@@ -73,6 +73,28 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
         return list(folders.values())
 
 
+def imap_hierarchy_delimiter(listing: list) -> str | None:
+    """The hierarchy delimiter from a LIST answer, e.g. ``"/"`` or ``"."``; NIL means none."""
+    for line in listing:
+        if isinstance(line, tuple):
+            line = line[0]
+        if not isinstance(line, bytes):
+            continue
+        match = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+', line)
+        if not match:
+            continue
+        raw = match[2]
+        if raw == b"NIL":
+            return None
+        if raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
+        try:
+            return raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
 def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []
@@ -104,3 +126,28 @@ def imap_display_name(wire: str) -> str:
         return base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"+,", validate=True).decode("utf-16-be")
 
     return re.sub(r"&([A-Za-z0-9+,]*)-", decode, wire)
+
+
+def imap_wire_name(display: str) -> str:
+    """Encode a display name as IMAP4rev1 modified UTF-7, the inverse of :func:`imap_display_name`."""
+    parts: list[str] = []
+    buffer = ""
+
+    def flush() -> None:
+        nonlocal buffer
+        if buffer:
+            parts.append("&" + base64.b64encode(buffer.encode("utf-16-be"), altchars=b"+,").decode("ascii").rstrip("=") + "-")
+            buffer = ""
+
+    for character in display:
+        code = ord(character)
+        if character == "&":
+            flush()
+            parts.append("&-")
+        elif 32 <= code < 127:
+            flush()
+            parts.append(character)
+        else:
+            buffer += character
+    flush()
+    return "".join(parts)
