@@ -16,6 +16,8 @@ class FakeAudio {
   static playTypes: string[] = []
   static playError: Error | null = null
   private listeners = new Map<string, () => void>()
+  pauses = 0
+  removedSrc = false
   constructor(readonly url: string) { FakeAudio.instances.push(this) }
   addEventListener(name: string, listener: () => void) { this.listeners.set(name, listener) }
   emit(name: string) { this.listeners.get(name)?.() }
@@ -23,8 +25,8 @@ class FakeAudio {
     FakeAudio.playTypes.push(session.type)
     return FakeAudio.playError ? Promise.reject(FakeAudio.playError) : Promise.resolve()
   }
-  pause() {}
-  removeAttribute(_name: string) {}
+  pause() { this.pauses++ }
+  removeAttribute(name: string) { if (name === 'src') this.removedSrc = true }
   load() {}
 }
 
@@ -114,6 +116,10 @@ test('hiding the page stops read-aloud and gives the audio session back', async 
     act(() => { document.dispatchEvent(new Event('visibilitychange')) })
     expect(session.type).toBe('ambient')
     expect(screen.getByLabelText('phase').textContent).toBe('idle')
+    // The playback itself was stopped, not only the session reset: the element was paused
+    // and its source removed.
+    expect(FakeAudio.instances[0]!.pauses).toBe(1)
+    expect(FakeAudio.instances[0]!.removedSrc).toBe(true)
   } finally {
     if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden)
     else delete (document as unknown as Record<string, unknown>).hidden

@@ -86,8 +86,13 @@ test('dictation takes the audio session only while the microphone runs and gives
   } } })
   try {
     const uploads: string[] = []
+    // The upload stays pending until the test opens the gate, so the session can be
+    // asserted while the upload is still in flight.
+    let openUploadGate!: () => void
+    const uploadGate = new Promise<void>(resolve => { openUploadGate = resolve })
     const submit = async (body: { file: Blob; request_id: string }) => {
       uploads.push(await body.file.text())
+      await uploadGate
       return { request_id: body.request_id, text: 'Synthetischer Satz.' }
     }
     const onLock = () => {}
@@ -105,10 +110,14 @@ test('dictation takes the audio session only while the microphone runs and gives
     expect(atMicrophone).toEqual(['play-and-record'])
     expect(session.type).toBe('play-and-record')
 
-    // Stop and upload: the session is given back when the microphone stops.
+    // Stop and upload: the session is given back when the microphone stops. The upload
+    // promise is still pending here, so only the reset at stop time can satisfy this —
+    // the reset when the upload completes runs later.
     fireEvent.click(screen.getByRole('button', { name: de.audio.stopAndUpload }))
     await waitFor(() => expect(uploads).toEqual(['synthetic-capture']))
-    expect(transcripts).toEqual(['Synthetischer Satz.'])
+    expect(session.type).toBe('ambient')
+    openUploadGate()
+    await waitFor(() => expect(transcripts).toEqual(['Synthetischer Satz.']))
     expect(session.type).toBe('ambient')
 
     // Discard gives it back too.
@@ -200,6 +209,51 @@ test('a stale dictation attempt whose microphone resolves late does not reset a 
     // Ending the second attempt gives the session back.
     fireEvent.click(screen.getByRole('button', { name: de.audio.discard }))
     expect(session.type).toBe('ambient')
+  } finally {
+    Object.assign(globalThis, { MediaRecorder: original.recorder })
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
+    delete (navigator as { audioSession?: unknown }).audioSession
+  }
+})
+
+test('a recorder error during dictation gives the audio session back', async () => {
+  const original = { recorder: globalThis.MediaRecorder, media: navigator.mediaDevices }
+  const session = { type: 'ambient' as string }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  const recorders: FakeRecorder[] = []
+  class FakeRecorder {
+    state = 'inactive'; mimeType = 'audio/webm'
+    listeners = new Map<string, ((event: { data?: Blob }) => void)[]>()
+    constructor() { recorders.push(this) }
+    addEventListener(name: string, listener: (event: { data?: Blob }) => void) {
+      this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener])
+    }
+    emit(name: string, event: { data?: Blob } = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event) }
+    start() {
+      this.state = 'recording'
+      queueMicrotask(() => this.emit('dataavailable', { data: new Blob(['synthetic-capture'], { type: 'audio/webm' }) }))
+    }
+    stop() { this.state = 'inactive'; queueMicrotask(() => this.emit('stop')) }
+    static isTypeSupported() { return true }
+  }
+  Object.assign(globalThis, { MediaRecorder: FakeRecorder })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } })
+  try {
+    const onLock = () => {}
+    const onTranscript = () => {}
+    const client = new QueryClient()
+    client.setQueryData(['audio', 'capabilities'], null)
+    render(<QueryClientProvider client={client}><I18nProvider locale="de">
+      <AudioRecorder format="audio/webm" limits={limits} disabled={false}
+        onLock={onLock} onTranscript={onTranscript} /></I18nProvider></QueryClientProvider>)
+    // Capture starts successfully and takes the session.
+    fireEvent.click(screen.getByRole('button', { name: de.audio.record }))
+    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    expect(session.type).toBe('play-and-record')
+    // The recorder reports an error mid-capture: the attempt fails and gives the session back.
+    act(() => { recorders[0]!.emit('error') })
+    expect(session.type).toBe('ambient')
+    expect(await screen.findByText(de.audio.microphoneError)).toBeTruthy()
   } finally {
     Object.assign(globalThis, { MediaRecorder: original.recorder })
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })

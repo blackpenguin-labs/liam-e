@@ -705,3 +705,33 @@ test('a stale voice attempt whose microphone resolves late does not reset a newe
     delete (navigator as { audioSession?: unknown }).audioSession
   }
 })
+
+test('a microphone request that resolves while the page is hidden gives the audio session back', async () => {
+  const session = { type: 'ambient' as string }
+  Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session })
+  let resolvePermission!: (stream: unknown) => void
+  const stopped: string[] = []
+  const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden')
+  class FakeContext { async resume() {} async close() {} }
+  Object.assign(globalThis, { AudioContext: FakeContext, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: () =>
+    new Promise(resolve => { resolvePermission = resolve }),
+  } })
+  try {
+    render(<LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={() => new Promise(() => {})} />)
+    fireEvent.click(await screen.findByLabelText('Sprachmodus starten'))
+    await waitFor(() => expect(resolvePermission).toBeDefined())
+    expect(session.type).toBe('play-and-record')
+    // The page becomes hidden while this attempt's microphone request is pending; no
+    // visibilitychange is dispatched, so only the hidden check after the request resolves
+    // can stop the track and give the session back.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    await act(async () => { resolvePermission({ getTracks: () => [{ stop: () => { stopped.push('mic') } }] }) })
+    expect(stopped).toEqual(['mic'])
+    expect(session.type).toBe('ambient')
+  } finally {
+    delete (navigator as { audioSession?: unknown }).audioSession
+    if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
+})
