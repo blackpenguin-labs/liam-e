@@ -18,7 +18,7 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_mailboxes, imap_wire_name
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -88,6 +88,17 @@ class LabelBackend:
             response.raise_for_status()
             return {label["id"]: label["name"] for label in response.json()["labels"]
                     if label["type"] == "user"}
+
+    async def list_label_names(self) -> list[str]:
+        """All label names including system labels (INBOX, TRASH, ...); duplicate checks only.
+
+        The move and label inventory keeps using :meth:`list_user_labels`, which stays user-only.
+        """
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get("/labels")
+            response.raise_for_status()
+            return [label["name"] for label in response.json()["labels"]]
 
     async def create_user_label(self, name: str) -> dict:
         """``users.labels.create`` for own-OAuth Gmail; the Studio connector offers no such tool."""
@@ -272,8 +283,9 @@ class GraphBackend:
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
             response = await client.post("/me/mailFolders", json={"displayName": name})
             if response.status_code in (400, 409):
-                # Tenants answer a taken display name with 409 or 400; the live list decides.
-                if any(folder.name == name for folder in await graph_folders(headers)):
+                # Tenants answer a taken display name with 409 or 400; the live list decides,
+                # case-insensitively, because Graph treats display names that way.
+                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
                     raise DestinationExistsError(name)
             response.raise_for_status()
             folder = response.json()
@@ -484,21 +496,26 @@ class ImapBackend:
     def _create_folder(self, host: str, port: int, password: str, name: str) -> ProviderFolder:
         wire = imap_wire_name(name)
         with self._connection(host, port, password) as connection:
-            if self._mailbox_taken(connection, name, wire):
+            listing = _ok(connection.list('""', '"*"'))
+            delimiter = imap_hierarchy_delimiter(listing)
+            if delimiter and (delimiter in name or delimiter in wire):
+                # The server's delimiter would split the name into a hierarchy, creating more
+                # than one mailbox; refuse before CREATE so nothing is created at all.
+                raise ActionUnsupportedError()
+            if self._mailbox_taken(listing, name, wire):
                 raise DestinationExistsError(name)
             status, _ = connection.create(_quoted(wire))
             if status != "OK":
                 # CREATE answers NO both for a taken name and for a refusal; the list decides.
-                if self._mailbox_taken(connection, name, wire):
+                if self._mailbox_taken(_ok(connection.list('""', '"*"')), name, wire):
                     raise DestinationExistsError(name)
                 raise RuntimeError("IMAP CREATE failed")
-            if not self._mailbox_taken(connection, name, wire):
+            if not self._mailbox_taken(_ok(connection.list('""', '"*"')), name, wire):
                 raise RuntimeError("IMAP folder creation unconfirmed")
         return ProviderFolder(id=wire, name=imap_display_name(wire))
 
     @staticmethod
-    def _mailbox_taken(connection, name: str, wire: str) -> bool:
-        listing = _ok(connection.list('""', '"*"'))
+    def _mailbox_taken(listing, name: str, wire: str) -> bool:
         names = {imap_display_name(entry) for _, entry in imap_mailboxes(listing)}
         wires = {entry for _, entry in imap_mailboxes(listing)}
         return name in names or wire in wires or name.casefold() in {entry.casefold() for entry in names}

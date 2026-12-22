@@ -73,6 +73,28 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
         return list(folders.values())
 
 
+def imap_hierarchy_delimiter(listing: list) -> str | None:
+    """The hierarchy delimiter from a LIST answer, e.g. ``"/"`` or ``"."``; NIL means none."""
+    for line in listing:
+        if isinstance(line, tuple):
+            line = line[0]
+        if not isinstance(line, bytes):
+            continue
+        match = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+', line)
+        if not match:
+            continue
+        raw = match[2]
+        if raw == b"NIL":
+            return None
+        if raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
+        try:
+            return raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
 def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []

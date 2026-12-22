@@ -139,6 +139,31 @@ async def test_gmail_existing_label_is_reported_not_duplicated(store, fake_store
     assert not any(call[0] == "POST" for call in gmail_http)
 
 
+async def test_gmail_system_label_name_is_reported_not_duplicated(store, fake_store, monkeypatch):
+    """System labels (INBOX, ...) count as taken, without joining the move/label inventory."""
+    row, ctx = await setup(fake_store, "google", "oauth2")
+    calls = []
+    labels = [{"id": "INBOX", "name": "INBOX", "type": "system"},
+              {"id": "Label_1", "name": "Bestehend", "type": "user"}]
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path.endswith("/labels"):
+            return httpx.Response(200, json={"labels": labels})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    outcome = await execute_tool("propose_provider_destination", propose_args(row.id, "inbox"), ctx)
+    assert json.loads(outcome.content) == {"error": "provider_destination_exists", "name": "inbox"}
+    assert outcome.proposal_message is None
+    assert not any(call[0] == "POST" for call in calls)
+    # The duplicate check sees the system name; the label inventory stays user-only.
+    assert "INBOX" in await provider_destinations.existing_names(row)
+    assert await action_backends.LabelBackend(row).list_user_labels() == {"Label_1": "Bestehend"}
+
+
 async def test_gmail_confirm_reports_a_name_taken_in_the_meantime(store, fake_store, gmail_http):
     row, ctx = await setup(fake_store, "google", "oauth2")
     # The card was stored while the name was free; at confirm the provider answers 409.
@@ -182,7 +207,7 @@ def graph_http(monkeypatch):
             return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]})
         if request.method == "POST" and path == "/me/mailFolders":
             body = json.loads(request.content)
-            if body["displayName"] == "Schon da":
+            if body["displayName"].casefold() == "schon da":
                 folders.append({"id": "f-taken", "displayName": "Schon da", "childFolderCount": 0})
                 return httpx.Response(409, json={"error": {"code": "NameInUse", "message": "already exists"}})
             if body["displayName"] == "Ablehnung":
@@ -232,6 +257,19 @@ async def test_graph_taken_name_at_confirm_is_reported_not_duplicated(store, fak
     assert sum(folder["displayName"] == "Schon da" for folder in graph_http.folders) == 1
 
 
+async def test_graph_conflict_after_create_matches_case_insensitively(store, fake_store, graph_http):
+    """A 409 for a name that differs only in case is still reported as taken, not duplicated."""
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination", reason="Neu", items=[],
+        provider_destination=provider_destinations.ProviderDestination(account_id=row.id, name="SCHON DA", kind="folder")))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    assert not result.done and result.failed[0].code == "destination_exists"
+    assert len([call for call in graph_http if call[0] == "POST"]) == 1
+    assert sum(folder["displayName"].casefold() == "schon da" for folder in graph_http.folders) == 1
+
+
 async def test_graph_provider_refusal_is_a_clear_error(store, fake_store, graph_http):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
     outcome = await execute_tool("propose_provider_destination", propose_args(row.id, "Ablehnung"), ctx)
@@ -244,11 +282,12 @@ async def test_graph_provider_refusal_is_a_clear_error(store, fake_store, graph_
 class ImapServer:
     """A minimal fake IMAP server with CREATE support and modified UTF-7 mailbox names."""
 
-    def __init__(self):
+    def __init__(self, delimiter="/"):
         self.capabilities = (b"IMAP4rev1", b"UIDPLUS")
         self.boxes = {"INBOX", "Bestehend"}
         self.created = []
         self.refuse = False
+        self.delimiter = delimiter
 
     def login(self, *args):
         return "OK", []
@@ -257,7 +296,7 @@ class ImapServer:
         pass
 
     def list(self, *args):
-        return "OK", [f'() "/" "{name}"'.encode() for name in sorted(self.boxes)]
+        return "OK", [f'() "{self.delimiter}" "{name}"'.encode() for name in sorted(self.boxes)]
 
     def create(self, mailbox):
         name = mailbox.strip('"')
@@ -313,6 +352,21 @@ async def test_imap_existing_mailbox_is_reported(store, fake_store, monkeypatch)
     assert server.created == []
 
 
+async def test_imap_name_with_server_delimiter_is_refused_before_create(store, fake_store, monkeypatch):
+    """A "." server must not turn "a.b" into a hierarchy: refuse before CREATE, create nothing."""
+    server = ImapServer(delimiter=".")
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    outcome = await execute_tool("propose_provider_destination", propose_args(row.id, "a.b"), ctx)
+    assert outcome.proposal_message is not None
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    assert not result.done and result.failed[0].code == "action_unsupported"
+    assert server.created == [] and "a.b" not in server.boxes
+    assert proposals.proposal_view(confirmed).provider_destination.id is None
+    assert not fake_store.actions
+
+
 async def test_imap_provider_refusal_is_a_clear_error_and_changes_nothing(store, fake_store, monkeypatch):
     server = ImapServer()
     server.refuse = True
@@ -364,54 +418,16 @@ def test_imap_wire_name_roundtrip():
         assert imap_display_name(imap_wire_name(name)) == name
 
 
-# --- REST endpoint ---
+def test_imap_hierarchy_delimiter_parsing():
+    from api.mail.provider_folders import imap_hierarchy_delimiter
+
+    assert imap_hierarchy_delimiter([b'() "/" "INBOX"', b'(\\HasNoChildren) "." "Archive"']) == "/"
+    assert imap_hierarchy_delimiter([(b'() "." ', b'"Posteingang"')]) == "."
+    assert imap_hierarchy_delimiter([b'() NIL "INBOX"']) is None
+    assert imap_hierarchy_delimiter([b"garbage", b'untagged OK done']) is None
 
 
-def rest_setup(client, fake_store, monkeypatch, provider="google", auth_type="oauth2"):
-    row = MailAccount(provider=provider, auth_type=auth_type, email_address="work@example.test")
-    fake_store.accounts[row.id] = row
-    calls = []
-
-    def handle(request):
-        calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
-        if request.method == "GET" and request.url.path.endswith("/labels"):
-            return httpx.Response(200, json={"labels": []})
-        if request.method == "POST" and request.url.path.endswith("/labels"):
-            return httpx.Response(200, json={"id": "Label_9", "name": json.loads(request.content)["name"], "type": "user"})
-        return httpx.Response(404)
-
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
-    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
-    return row, calls
-
-
-def test_rest_create_destination_201(client, fake_store, monkeypatch):
-    row, calls = rest_setup(client, fake_store, monkeypatch)
-    response = client.post(f"/api/v1/mail/accounts/{row.id}/provider-destinations", json={"name": "Rechnungen", "kind": "label"})
-    assert response.status_code == 201
-    assert response.json() == {"account_id": row.id, "id": "Label_9", "name": "Rechnungen", "kind": "label"}
-    assert [call for call in calls if call[0] == "POST"] == [("POST", "/gmail/v1/users/me/labels", {"name": "Rechnungen", "labelListVisibility": "labelShow", "messageListVisibility": "show"})]
-
-
-def test_rest_create_destination_exists_409_and_invalid_kind_422(client, fake_store, monkeypatch):
-    row, calls = rest_setup(client, fake_store, monkeypatch)
-    response = client.post(f"/api/v1/mail/accounts/{row.id}/provider-destinations", json={"name": "Bestehend", "kind": "label"})
-    # The fake list is empty, so "Bestehend" is created; use the connector account for the exists path instead.
-    assert response.status_code == 201
-    response = client.post(f"/api/v1/mail/accounts/{row.id}/provider-destinations", json={"name": "Rechnungen", "kind": "folder"})
-    assert response.status_code == 422 and response.json()["detail"]["code"] == "destination_kind_unsupported"
-    response = client.post(f"/api/v1/mail/accounts/{row.id}/provider-destinations", json={"name": "a/b", "kind": "label"})
-    assert response.status_code == 422
-
-
-def test_rest_create_destination_unsupported_for_connector(client, fake_store, monkeypatch):
-    row, _ = rest_setup(client, fake_store, monkeypatch, provider="gmail", auth_type="mistral_connector")
-    response = client.post(f"/api/v1/mail/accounts/{row.id}/provider-destinations", json={"name": "X", "kind": "label"})
-    assert response.status_code == 409 and response.json()["detail"]["code"] == "provider_action_unsupported"
-
-
-def test_rest_create_destination_unknown_account_404(client, fake_store, monkeypatch):
-    rest_setup(client, fake_store, monkeypatch)
-    response = client.post("/api/v1/mail/accounts/nope/provider-destinations", json={"name": "X", "kind": "label"})
+def test_no_direct_rest_route_for_provider_destinations(client):
+    """Creation happens only through the confirmed proposal card, never via a REST call."""
+    response = client.post("/api/v1/mail/accounts/any/provider-destinations", json={"name": "X", "kind": "label"})
     assert response.status_code == 404

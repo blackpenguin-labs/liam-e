@@ -993,6 +993,8 @@ export const en = {
       confirmFolder: 'Create folder', confirmLabel: 'Create label',
       doneFolder: name => `Folder “${name}” created at the mail provider.`,
       doneLabel: name => `Label “${name}” created at the mail provider.`,
+      failedFolder: 'The mail provider didn’t create the folder. Nothing was created. Try again in a moment.',
+      failedLabel: 'The mail provider didn’t create the label. Nothing was created. Try again in a moment.',
       account: 'Account', folder: 'Folder', label: 'Label',
     },
     partialMailAction: n => ` Couldn’t change ${emails(n)}.`,

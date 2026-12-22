@@ -61,10 +61,13 @@ The name is a single name (no hierarchy separator) of at most 120 characters; a 
 at the provider already is reported (`provider_destination_exists`, or `destination_exists` when
 it appears between proposal and confirmation), never duplicated. Confirming creates exactly one
 destination; a provider refusal settles the card as failed with `provider_failed` and changes
-nothing locally, and the kind is never covered by a standing approval. After the card is
+nothing locally, and the kind is never covered by a standing approval. There is deliberately no
+REST route for it: creation happens only through the confirmed proposal card. After the card is
 confirmed, a following `move` or `label` proposal can use the new name, because the live lists
-see it. The same creation is exposed as `POST /api/v1/mail/accounts/{id}/provider-destinations`
-(`mail_account_provider_destination_create`), which is in the MCP mutating inventory.
+see it. The duplicate check reads all live label names on Gmail, system labels (`INBOX`, ...)
+included, while the move and label inventory keeps its user-only list; an IMAP name containing
+the server's hierarchy delimiter from `LIST` is refused before `CREATE`, and a Graph name
+conflict found after a refused create is matched case-insensitively.
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 

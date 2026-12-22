@@ -983,6 +983,8 @@ export const de = {
       confirmFolder: 'Ordner anlegen', confirmLabel: 'Label anlegen',
       doneFolder: (name: string) => `Ordner „${name}“ beim Mailanbieter angelegt.`,
       doneLabel: (name: string) => `Label „${name}“ beim Mailanbieter angelegt.`,
+      failedFolder: 'Der Mailanbieter hat den Ordner nicht angelegt. Es wurde nichts erstellt. Versuch es gleich noch mal.',
+      failedLabel: 'Der Mailanbieter hat das Label nicht angelegt. Es wurde nichts erstellt. Versuch es gleich noch mal.',
       account: 'Konto', folder: 'Ordner', label: 'Label',
     },
     partialMailAction: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht ändern.', other: '# Mails ließen sich nicht ändern.' })}`,

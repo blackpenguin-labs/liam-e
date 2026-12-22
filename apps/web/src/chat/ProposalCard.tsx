@@ -142,7 +142,15 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   if (proposal.kind === 'provider_destination') {
     const destination = proposal.provider_destination
     const failed = result?.failed ?? []
-    if (message.proposal_status === 'failed' || failed.length) return <Notice tone="danger">{failureText(failed[0]?.code, proposal.kind, texts)}</Notice>
+    if (message.proposal_status === 'failed' || failed.length) {
+      const code = failed[0]?.code
+      const t = texts.proposal.providerDestination
+      // A refused creation gets a folder- or label-specific error, not the generic provider one.
+      const refused = code === 'provider_failed' || code === 'action_failed'
+      return <Notice tone="danger">{refused && destination
+        ? (destination.kind === 'label' ? t.failedLabel : t.failedFolder)
+        : failureText(code, proposal.kind, texts)}</Notice>
+    }
     if (!destination) return null
     const t = texts.proposal.providerDestination
     return <Notice tone="success">{destination.kind === 'label' ? t.doneLabel(destination.name) : t.doneFolder(destination.name)}</Notice>

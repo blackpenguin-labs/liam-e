@@ -3923,44 +3923,6 @@ export type ProviderDestination = {
 };
 
 /**
- * ProviderDestinationIn
- */
-export type ProviderDestinationIn = {
-    /**
-     * Kind
-     */
-    kind: 'folder' | 'label';
-    /**
-     * Name
-     *
-     * Display name of the new folder or label; one name, no hierarchy separator.
-     */
-    name: string;
-};
-
-/**
- * ProviderDestinationOut
- */
-export type ProviderDestinationOut = {
-    /**
-     * Account Id
-     */
-    account_id: string;
-    /**
-     * Id
-     */
-    id: string;
-    /**
-     * Kind
-     */
-    kind: 'folder' | 'label';
-    /**
-     * Name
-     */
-    name: string;
-};
-
-/**
  * ProviderFolder
  */
 export type ProviderFolder = {
@@ -8257,36 +8219,6 @@ export type MailAccountUpdateResponses = {
 };
 
 export type MailAccountUpdateResponse = MailAccountUpdateResponses[keyof MailAccountUpdateResponses];
-
-export type MailAccountProviderDestinationCreateData = {
-    body: ProviderDestinationIn;
-    path: {
-        /**
-         * Account Id
-         */
-        account_id: string;
-    };
-    query?: never;
-    url: '/api/v1/mail/accounts/{account_id}/provider-destinations';
-};
-
-export type MailAccountProviderDestinationCreateErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type MailAccountProviderDestinationCreateError = MailAccountProviderDestinationCreateErrors[keyof MailAccountProviderDestinationCreateErrors];
-
-export type MailAccountProviderDestinationCreateResponses = {
-    /**
-     * Successful Response
-     */
-    201: ProviderDestinationOut;
-};
-
-export type MailAccountProviderDestinationCreateResponse = MailAccountProviderDestinationCreateResponses[keyof MailAccountProviderDestinationCreateResponses];
 
 export type MailAccountRetryProviderActionsData = {
     body?: never;

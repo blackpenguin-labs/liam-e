@@ -696,8 +696,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - A card for a new provider folder or label („Ordner/Label beim Anbieter anlegen“) names the
   account, the kind (folder or label, fixed by the provider) and the new name, and offers only
   confirm and cancel. Confirming creates exactly one destination at the provider; a name that
-  exists there already is reported on the card result, and a provider refusal shows an error and
-  changes nothing. The card has no „Rückgängig“ and never carries the standing-approval checkbox.
+  exists there already is reported on the card result, and a provider refusal shows a folder- or
+  label-specific error and changes nothing. The card has no „Rückgängig“ and never carries the
+  standing-approval checkbox.
   After it ran, a following move or label card can use the new name.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
