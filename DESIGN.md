@@ -701,15 +701,22 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   standing-approval checkbox.
   After it ran, a following move or label card can use the new name.
 - A card for renaming or deleting a provider folder or label names the account, the current name
-  and, for a rename, the new name. Renaming touches no mail. A delete states what happens to the
-  mail inside: a deleted Gmail label keeps its mail; a deleted Graph or IMAP folder is refused
-  while it still holds mail unless the card states that the mail is deleted with it
-  (`deletes_mail`), which the card then shows as a danger consequence. These cards, too, have no
-  „Rückgängig“, never carry the standing-approval checkbox, and have no REST route.
+  and, for a rename, the new name. Rename and delete are their own card kinds
+  (`provider_destination_rename` / `provider_destination_delete`), never the create kind
+  `provider_destination`, so an older client cannot render them as a creation; an existing nested
+  name (`Projects/2026`) is matched as it is, while a new name stays one level. Renaming touches no
+  mail; after an IMAP rename the indexed `PROVIDER:` folder keys follow the new name. A delete states
+  what happens to the mail inside: a deleted Gmail label keeps its mail; a deleted Graph or IMAP
+  folder is refused while it still holds mail unless the card states that the mail is deleted with
+  it (`deletes_mail`), which the card then shows as a danger consequence. At confirmation the
+  card's original provider id and name must both match the live folder (no fallback to a same-named
+  one), and emptiness must be positively established — an incomplete Graph count answer or an IMAP
+  `OK [None]` refuses the delete too. These cards, too, have no „Rückgängig“, never carry the
+  standing-approval checkbox, and have no REST route.
 - A card for renaming or deleting an app folder or label („Ordner/Label umbenennen/löschen“) names
   the destination and the new name or, for a delete, that its mail becomes unassigned and that the
-  rules referencing it are disabled and named in the card result. A rename keeps all assignments
-  and rules.
+  rules referencing it are disabled and named in the card result. Deleting a label reports the
+  removed label, never mail without a folder. A rename keeps all assignments and rules.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt

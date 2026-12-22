@@ -1144,12 +1144,13 @@ test('app destination card disables the action when the destination is gone from
 
 test('provider destination rename card names account, current and new name', async () => {
   const initial = message()
-  initial.proposal = { kind: 'provider_destination', reason: 'Umbenennen', items: [], provider_destination: { account_id: 'a', name: 'Bestehend', kind: 'label', id: 'Label_1', action: 'rename', new_name: 'Neu' } }
+  initial.proposal = { kind: 'provider_destination_rename', reason: 'Umbenennen', items: [], provider_destination: { account_id: 'a', name: 'Bestehend', kind: 'label', id: 'Label_1', action: 'rename', new_name: 'Neu' } }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
   setup(initial)
   expect(await screen.findByRole('heading', { name: 'Label „Bestehend“ beim Mailanbieter in „Neu“ umbenennen?' })).toBeTruthy()
-  expect(screen.getByText('Konto: Work')).toBeTruthy()
+  // The account name rides in on the accounts query, so wait for it like the rule card does.
+  expect(await screen.findByText('Konto: Work')).toBeTruthy()
   expect(screen.getByText('Label: Bestehend → Neu')).toBeTruthy()
   expect(confirm).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Umbenennen' }))
@@ -1159,7 +1160,7 @@ test('provider destination rename card names account, current and new name', asy
 
 test('provider folder delete card states the mail loss when the card says the mail is deleted', async () => {
   const initial = message()
-  initial.proposal = { kind: 'provider_destination', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete', deletes_mail: true } }
+  initial.proposal = { kind: 'provider_destination_delete', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete', deletes_mail: true } }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
   setup(initial)
@@ -1173,7 +1174,7 @@ test('provider folder delete card states the mail loss when the card says the ma
 
 test('provider label delete card states that the mail is kept', async () => {
   const initial = message()
-  initial.proposal = { kind: 'provider_destination', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Alt', kind: 'label', id: 'Label_1', action: 'delete' } }
+  initial.proposal = { kind: 'provider_destination_delete', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Alt', kind: 'label', id: 'Label_1', action: 'delete' } }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
   setup(initial)
@@ -1186,7 +1187,7 @@ test('provider label delete card states that the mail is kept', async () => {
 
 test('provider delete card shows the refusal when the folder still holds mail and the card did not state it', async () => {
   const initial = message('failed')
-  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete' }, result: { done: 0, failed: [{ id: 'p', code: 'folder_not_empty' }] } }
+  initial.proposal = { kind: 'provider_destination_delete', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete' }, result: { done: 0, failed: [{ id: 'p', code: 'folder_not_empty' }] } }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   setup(initial)
   expect(await screen.findByText(/enthält noch Mails und wurde nicht gelöscht/)).toBeTruthy()

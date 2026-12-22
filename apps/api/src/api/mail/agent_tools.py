@@ -680,13 +680,14 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         found = provider_destinations.resolve_destination(live, arguments['name'])
         if found is None:
             return result({'error': 'provider_destination_not_found', 'name': arguments['name']})
+        action_kind = 'provider_destination_rename' if name.endswith('rename') else 'provider_destination_delete'
         try:
             destination = provider_destinations.ProviderDestination(
                 account_id=account.id, name=found.name, kind=found.kind, id=found.id,
                 action='rename' if name.endswith('rename') else 'delete',
                 new_name=arguments.get('new_name') if name.endswith('rename') else None,
                 deletes_mail=bool(arguments.get('deletes_mail', False)))
-            proposals.Proposal(kind='provider_destination', reason='', items=[], provider_destination=destination)
+            proposals.Proposal(kind=action_kind, reason='', items=[], provider_destination=destination)
         except ValidationError:
             return result({'error': 'destination_invalid'})
         if destination.action == 'rename':
@@ -706,8 +707,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
             except Exception:
                 return result({'error': 'provider_destinations_unavailable'})
+        # Rename and delete carry their own kinds, so a client that only knows the create kind
+        # cannot mistake a destructive card for a creation.
         return await _proposal(ctx, proposals.Proposal(
-            kind='provider_destination', reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+            kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
     if name in ('propose_destination_rename', 'propose_destination_delete'):
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):

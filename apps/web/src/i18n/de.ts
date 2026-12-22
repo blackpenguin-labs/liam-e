@@ -23,6 +23,7 @@ export const de = {
     removeName: (name: string) => `${name} löschen`, removeTitle: 'Ordner oder Label löschen?',
     removeDescription: 'Die Zuordnung zu Mails wird entfernt; die Mails bleiben in liam-e erhalten. Beim Anbieter bleibt alles unverändert. Regeln, die diesen Ordner verwenden, werden deaktiviert.',
     deletedUnassigned: (n: number) => plural(n, { one: '# Mail ist jetzt ohne Ordner.', other: '# Mails sind jetzt ohne Ordner.' }),
+    deletedLabelRemoved: (n: number) => plural(n, { one: '# Mail hatte das Label und hat es jetzt nicht mehr.', other: '# Mails hatten das Label und haben es jetzt nicht mehr.' }),
     deletedRules: (names: string) => `Deaktivierte Regeln: ${names}.`,
     empty: 'Noch keine Ordner oder Labels. Erstelle einen Eintrag für deine Mails.',
     searchDestinations: 'Ordner und Labels suchen', clearSearch: 'Suche löschen', allKinds: 'Alle Arten', foldersOnly: 'Nur Ordner', labelsOnly: 'Nur Labels', noMatches: 'Keine passenden Ordner oder Labels.', previousPage: 'Vorherige Seite', nextPage: 'Nächste Seite', page: (current: number, total: number) => `Seite ${current} von ${total}`,

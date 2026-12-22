@@ -89,6 +89,30 @@ test('folder deletion dialog names the consequences and the result reports unass
   await waitFor(() => expect(screen.queryByText(/3 Mails sind jetzt ohne Ordner\./)).toBeNull())
 })
 
+test('deleting a label reports the removed label, not mail without a folder', async () => {
+  requests = []
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    requests.push({ method: req.method, url: req.url })
+    if (req.method === 'DELETE') {
+      return Response.json({ destination_id: 'label', name: 'Wichtig', kind: 'label', unassigned: 2, rules: [] })
+    }
+    return inventoryPage([{ id: 'label', name: 'Wichtig', kind: 'label' }], req)
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><FolderSettings /></QueryClientProvider>)
+  await screen.findByText('Wichtig')
+  fireEvent.click(screen.getByRole('button', { name: 'Wichtig löschen' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/Das Label wird von Mails und Regeln entfernt/)).toBeTruthy()
+  fireEvent.click(dialog.getByRole('button', { name: 'Löschen' }))
+  await waitFor(() => expect(requests.some(request => request.method === 'DELETE' && request.url.includes('confirm_delete=true'))).toBe(true))
+  // A label never leaves mail without a folder; the notice says what the label took from the mail.
+  expect(await screen.findByText(/2 Mails hatten das Label und haben es jetzt nicht mehr\./)).toBeTruthy()
+  expect(screen.queryByText(/ohne Ordner\./)).toBeNull()
+})
+
 test('folder settings search and filter the whole inventory and reset pagination', async () => {
   api.setConfig({ baseUrl: window.location.origin })
   const rows = Array.from({ length: 122 }, (_, i) => ({ id: `f${String(i).padStart(3, '0')}`, name: `Folder ${String(i).padStart(3, '0')}`, kind: 'folder' }))

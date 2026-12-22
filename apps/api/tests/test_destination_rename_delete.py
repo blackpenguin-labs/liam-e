@@ -9,6 +9,7 @@ import httpx
 import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_folder import MailFolder
+from db.models.mail_message import MailMessage
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -69,7 +70,7 @@ async def test_gmail_label_rename_via_confirmed_card_only(store, fake_store, gma
     card = outcome.proposal_message
     assert card is not None
     proposal = proposals.proposal_view(card)
-    assert proposal.kind == "provider_destination"
+    assert proposal.kind == "provider_destination_rename"
     # The name resolves case-insensitively; the card carries the live name and the provider id.
     assert proposal.provider_destination == provider_destinations.ProviderDestination(
         account_id=row.id, name="Bestehend", kind="label", id="Label_1", action="rename", new_name="Neu")
@@ -133,13 +134,13 @@ async def test_gmail_label_delete_cannot_claim_to_delete_mail(store, fake_store,
 async def test_gmail_destination_gone_at_confirm_is_reported(store, fake_store, gmail_rw_http):
     row, _ = await setup(fake_store, "google", "oauth2")
     rename_card = await proposals.create_proposal("chat", proposals.Proposal(
-        kind="provider_destination", reason="Umbenennen", items=[],
+        kind="provider_destination_rename", reason="Umbenennen", items=[],
         provider_destination=provider_destinations.ProviderDestination(
             account_id=row.id, name="Verschollen", kind="label", id="Label_gone", action="rename", new_name="Neu")))
     confirmed = await proposals.confirm(rename_card.id, selected_ids=[])
     assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
     delete_card = await proposals.create_proposal("chat", proposals.Proposal(
-        kind="provider_destination", reason="Weg", items=[],
+        kind="provider_destination_delete", reason="Weg", items=[],
         provider_destination=provider_destinations.ProviderDestination(
             account_id=row.id, name="Verschollen", kind="label", id="Label_gone", action="delete")))
     confirmed = await proposals.confirm(delete_card.id, selected_ids=[])
@@ -172,6 +173,9 @@ def graph_rw_http(monkeypatch):
                 folder = next((entry for entry in folders if entry["id"] == folder_id), None)
                 if folder is None:
                     return httpx.Response(404)
+                if getattr(calls, "incomplete_counts", False):
+                    # An incomplete answer states no count; it must not read as zero.
+                    return httpx.Response(200, json={})
                 return httpx.Response(200, json={"totalItemCount": folder.get("totalItemCount", 0),
                                                   "childFolderCount": folder.get("childFolderCount", 0)})
             return httpx.Response(200, json={"id": folder_id})
@@ -253,7 +257,7 @@ async def test_graph_non_empty_folder_delete_is_refused_unless_the_card_states_m
     assert outcome.proposal_message is None
     # A stored card that does not state the mail deletion is refused at confirm, without a DELETE.
     card = await proposals.create_proposal("chat", proposals.Proposal(
-        kind="provider_destination", reason="Weg", items=[],
+        kind="provider_destination_delete", reason="Weg", items=[],
         provider_destination=provider_destinations.ProviderDestination(
             account_id=row.id, name="Voll", kind="folder", id="f2", action="delete")))
     confirmed = await proposals.confirm(card.id, selected_ids=[])
@@ -274,12 +278,54 @@ async def test_graph_non_empty_folder_delete_is_refused_unless_the_card_states_m
 async def test_graph_rename_of_a_folder_gone_at_confirm_is_reported(store, fake_store, graph_rw_http):
     row, _ = await setup(fake_store, "microsoft", "oauth2")
     card = await proposals.create_proposal("chat", proposals.Proposal(
-        kind="provider_destination", reason="Umbenennen", items=[],
+        kind="provider_destination_rename", reason="Umbenennen", items=[],
         provider_destination=provider_destinations.ProviderDestination(
             account_id=row.id, name="Verschollen", kind="folder", id="f-gone", action="rename", new_name="Neu")))
     confirmed = await proposals.confirm(card.id, selected_ids=[])
     assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
     assert not any(call[0] == "PATCH" for call in graph_rw_http)
+
+
+async def test_graph_confirmed_id_gone_never_falls_back_to_a_same_named_folder(store, fake_store, graph_rw_http):
+    """The original id and name must both match; another folder with the stored name is not the card's folder."""
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    # f2 is gone at the provider, but a different folder now carries its name.
+    graph_rw_http.folders[:] = [folder for folder in graph_rw_http.folders if folder["id"] != "f2"] + [
+        {"id": "f9", "displayName": "Voll", "childFolderCount": 0, "totalItemCount": 0}]
+    delete_card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination_delete", reason="Weg", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Voll", kind="folder", id="f2", action="delete")))
+    confirmed = await proposals.confirm(delete_card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert not any(call[0] == "DELETE" for call in graph_rw_http)
+    assert any(folder["id"] == "f9" for folder in graph_rw_http.folders)
+    rename_card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination_rename", reason="Umbenennen", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Voll", kind="folder", id="f2", action="rename", new_name="Neu")))
+    confirmed = await proposals.confirm(rename_card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert not any(call[0] == "PATCH" for call in graph_rw_http)
+    assert next(folder for folder in graph_rw_http.folders if folder["id"] == "f9")["displayName"] == "Voll"
+
+
+async def test_graph_delete_refused_when_the_count_answer_is_incomplete(store, fake_store, graph_rw_http):
+    """An answer without counts does not establish emptiness: no card, no DELETE."""
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    graph_rw_http.incomplete_counts = True
+    outcome = await execute_tool("propose_provider_destination_delete",
+                                 {"account_id": row.id, "name": "Bestehend", "reason": "Weg"}, ctx)
+    assert json.loads(outcome.content)["error"] == "folder_not_empty"
+    assert outcome.proposal_message is None
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination_delete", reason="Weg", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Bestehend", kind="folder", id="f1", action="delete")))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_not_empty"
+    assert not any(call[0] == "DELETE" for call in graph_rw_http)
+    assert any(folder["id"] == "f1" for folder in graph_rw_http.folders)
 
 
 # ---------------------------------------------------------------- provider: IMAP mailboxes
@@ -346,7 +392,7 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     assert server.deleted == []
     # A stored card without the statement is refused at confirm, before any DELETE.
     card = await proposals.create_proposal("chat", proposals.Proposal(
-        kind="provider_destination", reason="Weg", items=[],
+        kind="provider_destination_delete", reason="Weg", items=[],
         provider_destination=provider_destinations.ProviderDestination(
             account_id=row.id, name="Voll", kind="folder", id="Voll", action="delete")))
     confirmed = await proposals.confirm(card.id, selected_ids=[])
@@ -374,6 +420,81 @@ async def test_imap_rename_to_taken_name_is_refused_before_a_card(store, fake_st
                                  {"account_id": row.id, "name": "Bestehend", "new_name": "INBOX"}, ctx)
     assert json.loads(outcome.content)["error"] == "provider_destination_exists"
     assert server.renamed == []
+
+
+async def test_imap_delete_refused_when_the_server_reports_no_count(store, fake_store, monkeypatch):
+    """``OK [None]`` is an unknown count, not zero: no card, no DELETE."""
+    server = FilingImapServer()
+    server.boxes.add("Voll")
+    server.counts["Voll"] = None  # SELECT answers OK [None]
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    outcome = await execute_tool("propose_provider_destination_delete",
+                                 {"account_id": row.id, "name": "Voll", "reason": "Weg"}, ctx)
+    assert json.loads(outcome.content)["error"] == "folder_not_empty"
+    assert outcome.proposal_message is None
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination_delete", reason="Weg", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Voll", kind="folder", id="Voll", action="delete")))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_not_empty"
+    assert server.deleted == [] and "Voll" in server.boxes
+
+
+async def test_imap_rename_updates_the_indexed_provider_folder_keys(store, fake_store, monkeypatch):
+    server = FilingImapServer()
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, folder="PROVIDER:Bestehend", provider_uid="1")
+    fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, folder="INBOX", provider_uid="2")
+    outcome = await execute_tool("propose_provider_destination_rename",
+                                 {"account_id": row.id, "name": "Bestehend", "new_name": "Neu", "reason": "Umbenennen"}, ctx)
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    assert server.renamed == [("Bestehend", "Neu")]
+    assert fake_store.messages["m1"].folder == "PROVIDER:Neu"
+    assert fake_store.messages["m2"].folder == "INBOX"
+
+
+async def test_imap_nested_existing_name_renames_but_new_names_stay_one_level(store, fake_store, monkeypatch):
+    """An existing "Projects/2026" is matched as it is; a new name may not carry the separator."""
+    server = FilingImapServer()
+    server.boxes.add("Projects/2026")
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    outcome = await execute_tool("propose_provider_destination_rename",
+                                 {"account_id": row.id, "name": "Projects/2026", "new_name": "Projects-2026", "reason": "Umbenennen"}, ctx)
+    card = outcome.proposal_message
+    assert card is not None
+    assert proposals.proposal_view(card).provider_destination.id == "Projects/2026"
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    assert server.renamed == [("Projects/2026", "Projects-2026")]
+    outcome = await execute_tool("propose_provider_destination", {"account_id": row.id, "name": "a/b", "reason": "Neu"}, ctx)
+    assert json.loads(outcome.content)["error"] == "destination_invalid"
+    assert server.created == []
+    outcome = await execute_tool("propose_provider_destination_rename",
+                                 {"account_id": row.id, "name": "Bestehend", "new_name": "x/y", "reason": ""}, ctx)
+    assert json.loads(outcome.content)["error"] == "destination_invalid"
+    assert server.renamed == [("Projects/2026", "Projects-2026")]
+
+
+def test_provider_destination_kind_must_match_the_action():
+    """A destructive card never reuses the create kind an older client would render as a creation."""
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        proposals.Proposal(kind="provider_destination", reason="", items=[],
+                           provider_destination=provider_destinations.ProviderDestination(
+                               account_id="a", name="X", kind="folder", id="f", action="rename", new_name="Y"))
+    with pytest.raises(ValidationError):
+        proposals.Proposal(kind="provider_destination_delete", reason="", items=[],
+                           provider_destination=provider_destinations.ProviderDestination(
+                               account_id="a", name="X", kind="folder", id="f", action="create"))
+    with pytest.raises(ValidationError):
+        proposals.Proposal(kind="provider_destination_rename", reason="", items=[],
+                           provider_destination=provider_destinations.ProviderDestination(
+                               account_id="a", name="X", kind="folder", id="f", action="delete"))
 
 
 # ---------------------------------------------------------------- capability and route gating
@@ -453,7 +574,8 @@ def claim_machinery(monkeypatch, card):
     session.commit = AsyncMock()
     session_manager = MagicMock()
     session_manager.__aenter__.return_value = session
-    monkeypatch.setattr(proposals, "get_session_maker", lambda: session_manager)
+    # get_session_maker() returns the session maker, so the handler calls it twice: ()().
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: session_manager)
     context = SimpleNamespace(account_scope_json=json.dumps({"account_ids": []}), revoked=False, conversation_id="chat")
     monkeypatch.setattr(proposals.context_access, "get_context_in_session", AsyncMock(return_value=context))
     claim = AsyncMock(side_effect=lambda _, proposal_id, **kw: card if proposal_id == card.id and card.proposal_status == "pending" else None)
@@ -551,3 +673,26 @@ async def test_app_destination_cards_reject_a_mail_selection(store, fake_store, 
     outcome = await execute_tool("propose_destination_rename", {"destination_id": "f1", "name": "Projekte", "reason": ""}, turn)
     with pytest.raises(proposals.ProposalSelectionError):
         await proposals.confirm(outcome.proposal_message.id, selected_ids=["some-mail"])
+
+
+async def test_app_destination_rename_conflict_is_409_and_the_card_stays_pending(store, fake_store, monkeypatch):
+    """A concurrent duplicate rename surfaces as IntegrityError inside the guard and maps to 409."""
+    from sqlalchemy.exc import IntegrityError
+    from db.accessors import mail_filing
+    monkeypatch.setattr(mail_filing, "list_destinations", AsyncMock(return_value=app_destinations()))
+    monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
+    row = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    turn = TurnContext("chat", None, date.today(), account_ids=[row.id], context_id="live")
+    outcome = await execute_tool("propose_destination_rename", {"destination_id": "f1", "name": "Projekte", "reason": ""}, turn)
+    card = outcome.proposal_message
+    rename = AsyncMock(side_effect=IntegrityError("uq_mail_folder_kind_name", {}, Exception()))
+    monkeypatch.setattr(mail_filing, "rename_destination", rename)
+    claim_machinery(monkeypatch, card)
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    client = TestClient(app)
+    response = client.post(f"/proposals/{card.id}/confirm", json={"selected_ids": []})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "folder_exists"
+    assert card.proposal_status == "pending"
+    rename.assert_awaited_once()

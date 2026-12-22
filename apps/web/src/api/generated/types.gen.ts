@@ -3807,7 +3807,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'destination_rename' | 'destination_delete';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes

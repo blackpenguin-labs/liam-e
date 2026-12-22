@@ -48,7 +48,13 @@ from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
                        "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag",
-                       "provider_destination", "destination_rename", "destination_delete"]
+                       "provider_destination", "provider_destination_rename", "provider_destination_delete",
+                       "destination_rename", "destination_delete"]
+
+# One kind per provider destination action: a client that only knows "provider_destination" (create)
+# must not render a destructive card as a creation, so rename and delete carry their own kinds.
+PROVIDER_DESTINATION_ACTIONS = {"provider_destination": "create", "provider_destination_rename": "rename",
+                                "provider_destination_delete": "delete"}
 
 MAIL_ACTION_FOLDERS = {
     "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
@@ -252,14 +258,15 @@ class Proposal(BaseModel):
             raise ValueError("skill requires one typed draft")
         if self.kind == "skill" and (self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule):
             raise ValueError("skill drafts cannot contain other actions")
-        if (self.kind == "provider_destination") != (self.provider_destination is not None):
-            raise ValueError("provider_destination requires exactly one typed destination")
-        if self.kind == "provider_destination" and (
-            self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
+        if (self.kind in PROVIDER_DESTINATION_ACTIONS) != (self.provider_destination is not None):
+            raise ValueError("provider destination kinds require exactly one typed destination")
+        if self.kind in PROVIDER_DESTINATION_ACTIONS and (
+            self.provider_destination.action != PROVIDER_DESTINATION_ACTIONS[self.kind]
+            or self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
             or self.skill or self.google_task or self.provider_changes or self.provider_folders
             or self.destination_rename or self.destination_delete
         ):
-            raise ValueError("a provider destination cannot contain other actions")
+            raise ValueError("a provider destination kind takes exactly its own action and nothing else")
         if (self.kind == "destination_rename") != (self.destination_rename is not None):
             raise ValueError("destination_rename requires exactly one typed command")
         if (self.kind == "destination_delete") != (self.destination_delete is not None):
@@ -836,7 +843,7 @@ async def _confirm_destination_rename(message: ChatMessage, *, standing: bool = 
     """Rename one app destination in the claim's transaction; assignments and rules keep their ID references."""
     from db.accessors import mail_filing
 
-    async with get_session_maker() as session:
+    async with get_session_maker()() as session:
         claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("destination_rename", standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
@@ -868,7 +875,7 @@ async def _confirm_destination_delete(message: ChatMessage, *, standing: bool = 
     """Delete one app destination; mail becomes unassigned, referencing rules are disabled and reported."""
     from db.accessors import mail_filing
 
-    async with get_session_maker() as session:
+    async with get_session_maker()() as session:
         claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("destination_delete", standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
@@ -927,7 +934,7 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
     try:
         claimed = await message_access.claim_proposal(
             message.id, required_accounts={proposal.provider_destination.account_id},
-            **_claim_options("provider_destination", standing))
+            **_claim_options(proposal.kind, standing))
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -1256,7 +1263,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_rule(message)
-    if proposal.kind == 'provider_destination':
+    if proposal.kind in PROVIDER_DESTINATION_ACTIONS:
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_provider_destination(message, proposal, standing=standing)

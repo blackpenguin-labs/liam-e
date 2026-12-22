@@ -122,6 +122,9 @@ async def rename_destination(destination_id: str, name: str, color: DestinationC
         row.name = name
         if color is not None:
             row.color = color
+        # Flush inside the guarded block, so a concurrent duplicate rename hits the unique
+        # constraint here and surfaces as IntegrityError (409) instead of at commit time.
+        await session.flush()
         return row
 
 

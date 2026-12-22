@@ -53,7 +53,13 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination', 'destination_rename', 'destination_delete'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination', 'provider_destination_rename', 'provider_destination_delete', 'destination_rename', 'destination_delete'] satisfies Proposal['kind'][])
+// One kind per provider destination action: an older client that only knows the create kind must
+// not render a rename or delete card as a creation, so those kinds stay unknown to it.
+type ProviderDestinationKind = 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete'
+function isProviderDestinationKind(kind: Proposal['kind']): kind is ProviderDestinationKind {
+  return kind === 'provider_destination' || kind === 'provider_destination_rename' || kind === 'provider_destination_delete'
+}
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null
@@ -172,7 +178,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
       : t.doneDeleteFolder(command.name, result?.unassigned ?? 0)}
       {disabled.length > 0 && <> {t.disabledRules(disabled.join(', '))}</>}</span></Notice>
   }
-  if (proposal.kind === 'provider_destination') {
+  if (isProviderDestinationKind(proposal.kind)) {
     const destination = proposal.provider_destination
     const failed = result?.failed ?? []
     const t = texts.proposal.providerDestination
@@ -278,7 +284,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   }, [client, current.id, ranUnasked])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
-  const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || proposal?.kind === 'provider_destination' })
+  const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
   useEffect(() => {
     if (current.proposal_status !== 'running') return
     let count = 0
@@ -425,7 +431,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       <div className="le-confirm-foot"><Button variant="primary" disabled={busy || unavailable} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{texts.mailFiling.addRule}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
     </section>
   }
-  if (proposal.kind === 'provider_destination') {
+  if (isProviderDestinationKind(proposal.kind)) {
     const destination = proposal.provider_destination
     if (!destination) return null
     const account = accounts.data?.find(row => row.id === destination.account_id)

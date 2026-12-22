@@ -30,6 +30,7 @@ export const en = {
     removeName: name => `Delete ${name}`, removeTitle: 'Delete folder or label?',
     removeDescription: 'Assignments are removed from emails; the emails stay in liam-e. Nothing changes at the provider. Rules that use this folder are disabled.',
     deletedUnassigned: n => plural(n, { one: '# email is now without a folder.', other: '# emails are now without a folder.' }),
+    deletedLabelRemoved: n => plural(n, { one: '# email had the label and no longer has it.', other: '# emails had the label and no longer have it.' }),
     deletedRules: names => `Disabled rules: ${names}.`,
     empty: 'No folders or labels yet. Create one for your emails.',
     searchDestinations: 'Search folders and labels', clearSearch: 'Clear search', allKinds: 'All types', foldersOnly: 'Folders only', labelsOnly: 'Labels only', noMatches: 'No matching folders or labels.', previousPage: 'Previous page', nextPage: 'Next page', page: (current, total) => `Page ${current} of ${total}`,

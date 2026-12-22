@@ -11,9 +11,11 @@ and the mail is kept; a Graph or IMAP folder is deleted only when empty, unless 
 card states that the contained mail is deleted (``deletes_mail``). Renaming never touches mail.
 """
 
+import re
 from typing import Annotated, Literal
 
 from db.models.mail_account import MailAccount
+from db.models.mail_message import PROVIDER_FOLDER
 from pydantic import BaseModel, StringConstraints, model_validator
 
 from api.mail import action_backends, providers
@@ -21,8 +23,10 @@ from api.mail.actions import ActionUnsupportedError, DestinationExistsError, Fol
 from api.mail.provider_folders import ProviderFolder
 
 NAME_MAX = 120
-# One name, no hierarchy separator: creating "a/b" would create more than one folder or label.
+# A new name is one level: creating "a/b" would create more than one folder or label.
 _NAME_PATTERN = r"^[^/\x00-\x1f\x7f]+$"
+# An existing destination may be nested ("Projects/2026"): its current name is matched as it is.
+_EXISTING_NAME_PATTERN = r"^[^\x00-\x1f\x7f]+$"
 
 
 class ProviderDestination(BaseModel):
@@ -30,7 +34,7 @@ class ProviderDestination(BaseModel):
 
     account_id: str
     # The current name; for create, the name to create.
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=NAME_MAX, pattern=_NAME_PATTERN)]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=NAME_MAX, pattern=_EXISTING_NAME_PATTERN)]
     kind: Literal["folder", "label"]
     # The provider's own id, filled in when the card is proposed or confirmed.
     id: str | None = None
@@ -45,6 +49,9 @@ class ProviderDestination(BaseModel):
         if self.action == "create":
             if self.new_name is not None or self.deletes_mail:
                 raise ValueError("create takes neither a new name nor a mail deletion")
+            if re.fullmatch(_NAME_PATTERN, self.name) is None:
+                # Only a new name is held to one level; an existing nested name stays matchable.
+                raise ValueError("a new destination name has one level, without a hierarchy separator")
         elif self.action == "rename":
             if self.new_name is None or self.deletes_mail:
                 raise ValueError("rename takes exactly one new name")
@@ -99,23 +106,27 @@ async def live_destinations(account: MailAccount) -> list[ProviderFolder] | dict
 
 
 def resolve_destination(live, name: str) -> ProviderDestination | None:
-    """Find one live destination by name: exact match first, then case-insensitive."""
+    """Find one live destination by name: exact match first, then case-insensitive.
+
+    The result is a carrier for the found id and name (built without validation, so an existing
+    nested name passes); the caller re-validates it with the action it proposes.
+    """
     if isinstance(live, dict):
         if name in live.values():
             label_id = next(key for key, value in live.items() if value == name)
-            return ProviderDestination(account_id="", name=live[label_id], kind="label", id=label_id)
+            return ProviderDestination.model_construct(account_id="", name=live[label_id], kind="label", id=label_id)
         folded = name.casefold()
         for label_id, label_name in live.items():
             if label_name.casefold() == folded:
-                return ProviderDestination(account_id="", name=label_name, kind="label", id=label_id)
+                return ProviderDestination.model_construct(account_id="", name=label_name, kind="label", id=label_id)
         return None
     exact = [folder for folder in live if folder.name == name]
     if len(exact) == 1:
-        return ProviderDestination(account_id="", name=exact[0].name, kind="folder", id=exact[0].id)
+        return ProviderDestination.model_construct(account_id="", name=exact[0].name, kind="folder", id=exact[0].id)
     folded = name.casefold()
     matches = [folder for folder in live if folder.name.casefold() == folded]
     if len(matches) == 1:
-        return ProviderDestination(account_id="", name=matches[0].name, kind="folder", id=matches[0].id)
+        return ProviderDestination.model_construct(account_id="", name=matches[0].name, kind="folder", id=matches[0].id)
     return None
 
 
@@ -164,8 +175,15 @@ async def rename_destination(account: MailAccount, destination: ProviderDestinat
         renamed = await backend.rename_folder(folder.id, destination.new_name)
     else:
         renamed = await backend.rename_mailbox(folder.id, destination.new_name)
+        await _reindex_imap_folder(account, folder.id, renamed.id)
     return ProviderDestination(account_id=account.id, name=destination.name, kind="folder", id=renamed.id,
                                action="rename", new_name=destination.new_name)
+
+
+async def _reindex_imap_folder(account: MailAccount, old_wire: str, new_wire: str) -> None:
+    """After an IMAP rename the indexed ``PROVIDER:`` folder keys follow the new wire name."""
+    from db.accessors import mail_message
+    await mail_message.rename_provider_folder_key(account.id, PROVIDER_FOLDER + old_wire, PROVIDER_FOLDER + new_wire)
 
 
 async def delete_destination(account: MailAccount, destination: ProviderDestination) -> None:
@@ -193,27 +211,36 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
-    """Refuse a folder deletion that would delete mail unless the card states it."""
+    """Refuse a folder deletion that would delete mail unless the card states it.
+
+    Emptiness must be positively established: an unknown message count refuses as well.
+    """
     if destination.kind == "label" or destination.deletes_mail:
         return
     backend = _backend(account)
     folder = await _resolve_folder(backend, destination)
     if isinstance(backend, action_backends.GraphBackend):
         messages, children = await backend.folder_item_count(folder.id)
-        if messages or children:
+        if messages is None or children is None or messages or children:
             raise FolderNotEmptyError(folder.name)
     else:
-        if await backend.mailbox_message_count(folder.id):
+        count = await backend.mailbox_message_count(folder.id)
+        if count is None or count:
             raise FolderNotEmptyError(folder.name)
 
 
 async def _resolve_folder(backend: action_backends.GraphBackend | action_backends.ImapBackend, destination: ProviderDestination) -> ProviderFolder:
-    """The live folder for a card: by provider id, else by the stored name."""
+    """The live folder for a card: the original provider id and name must both match.
+
+    A confirmed id that no longer carries the stored name is gone (renamed meanwhile); falling
+    back to another folder that happens to carry the name would act on the wrong one.
+    """
     folders = await backend.list_folders()
     if destination.id:
         for folder in folders:
-            if folder.id == destination.id:
+            if folder.id == destination.id and folder.name == destination.name:
                 return folder
+        raise LookupError("Provider folder not found")
     for folder in folders:
         if folder.name == destination.name:
             return folder

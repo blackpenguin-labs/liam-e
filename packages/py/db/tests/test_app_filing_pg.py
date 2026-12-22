@@ -535,3 +535,24 @@ def test_destination_inventory_uses_numeric_case_and_accent_order(pg_db):
         rows = await mail_filing.list_destinations()
         assert [row.name for row in rows] == ['Äpfel', 'archiv 2', 'Archiv 10']
     asyncio.run(run())
+
+
+def test_rename_flushes_inside_the_guard_so_a_duplicate_name_raises_at_the_call(pg_db):
+    """The unique (kind, name) conflict must surface inside the locked call, not at commit time."""
+    async def run():
+        import pytest
+        from sqlalchemy.exc import IntegrityError
+        from db.accessors import mail_filing
+        from db.engine import get_session_maker
+
+        first = await mail_filing.create_destination("Projects", "folder")
+        second = await mail_filing.create_destination("Archive", "folder")
+        async with get_session_maker()() as session:
+            with pytest.raises(IntegrityError):
+                await mail_filing.rename_destination(second.id, "Projects", session=session)
+        rows = {row.id: row.name for row in await mail_filing.list_destinations()}
+        assert rows == {first.id: "Projects", second.id: "Archive"}
+        renamed = await mail_filing.rename_destination(second.id, "Archiv")
+        assert renamed.name == "Archiv"
+
+    asyncio.run(run())
