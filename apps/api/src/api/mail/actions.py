@@ -309,6 +309,9 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
                 raise ActionPartialError(folder, reconciled=error.provider_unchanged) from None
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
+        except ActionUncertainError:
+            # The provider may have applied the write: report uncertain, never a plain failure.
+            raise
         except Exception as error:
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
@@ -337,6 +340,12 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         await message_access.set_state(message_id, **changes)
         optimistic_written = True
         updates = await backend.apply(message, kind)
+    except ActionUncertainError:
+        if optimistic_written:
+            # The provider state is not proven: restore the last synced index state, change nothing else.
+            await message_access.set_state(message_id, **(
+                {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
+        raise
     except Exception as error:
         if optimistic_written:
             # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.

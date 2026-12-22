@@ -136,6 +136,7 @@ class Imap:
         self.writes = []
         self.searched = []
         self.copy = None
+        self.uidvalidity = None
         self.omit_copyuid = False
         self.fail = {}
         self.lose_reply = {}
@@ -182,20 +183,27 @@ class Imap:
             return "NO", [b"injected failure"]
         self.current = name.strip('"')
         self.copy = None
+        # Like imaplib, SELECT arms the untagged UIDVALIDITY response and response() hands it out once.
+        self.uidvalidity = self.validity[self.current].encode()
         return "OK", []
 
     def response(self, code):
         if code == "UIDVALIDITY":
-            return code, [self.validity[self.current].encode()]
+            value, self.uidvalidity = self.uidvalidity, None
+            return code, [value] if value is not None else [None]
         assert code == "COPYUID"
+        copy, self.copy = self.copy, None
         if b"UIDPLUS" in self.capabilities and not self.omit_copyuid:
-            return code, [self.copy]
+            return code, [copy]
         return code, [None]
 
     def uid(self, command, *args):
         box = self.boxes[self.current]
         if command == "SEARCH":
             self.searched.append(self.current)
+            self._run_hooks("SEARCH")
+            if self._fail("SEARCH"):
+                return "NO", [b"injected failure"]
             if args[-1] == "DELETED":
                 found = sorted(self.deleted, key=int)
             elif "HEADER" in args:
@@ -908,3 +916,127 @@ async def test_special_folder_retry_accepts_the_proven_copy(store, fake_store, m
     assert len(server.boxes["Archive"]) == 1 and not server.boxes["INBOX"]
     assert (mail.folder, mail.provider_uid) == ("ARCHIVE", f"10:{copy_uid}")
     assert not record.pending_move
+
+
+def test_fake_hands_uidvalidity_out_once_per_select(monkeypatch):
+    # Like imaplib, SELECT arms the untagged UIDVALIDITY response and response() clears it on read,
+    # so a second read after the same SELECT finds nothing.
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.select('"INBOX"')
+    assert server.response("UIDVALIDITY") == ("UIDVALIDITY", [b"7"])
+    assert server.response("UIDVALIDITY") == ("UIDVALIDITY", [None])
+    server.select('"Done"')
+    assert server.response("UIDVALIDITY") == ("UIDVALIDITY", [b"9"])
+    assert server.response("UIDVALIDITY") == ("UIDVALIDITY", [None])
+
+
+async def test_imap_move_failed_target_select_after_native_move_is_uncertain(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"MOVE",))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    # The native MOVE is applied, then the target SELECT fails.
+    server.hooks["MOVE"] = [lambda: server.fail.__setitem__("select", 1)]
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert server.writes == ["MOVE"]
+    assert not server.boxes["INBOX"] and len(server.boxes[server.target]) == 1
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+
+
+async def test_imap_move_failed_target_search_after_native_move_is_uncertain(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"MOVE",))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    # The native MOVE is applied, then the target SEARCH fails.
+    server.hooks["MOVE"] = [lambda: server.fail.__setitem__("SEARCH", 1)]
+    result = await confirm(await propose(ctx, "Projekte/München"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert server.writes == ["MOVE"]
+    assert not server.boxes["INBOX"] and len(server.boxes[server.target]) == 1
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+
+
+@pytest.mark.parametrize("reply", [
+    httpx.Response(408, json={"error": {"code": "requestTimeout"}}),
+    httpx.Response(201, content=b"<html>gateway</html>"),
+    httpx.Response(201, json={"parentFolderId": "child"}),
+], ids=["http_408", "unreadable_json", "success_without_id"])
+async def test_graph_move_unreadable_or_incomplete_success_is_uncertain(store, fake_store, monkeypatch, reply):
+    account, mail, ctx = await setup_mail(fake_store, "microsoft")
+    target = {"id": "child", "displayName": "April"}
+    calls = []
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        calls.append((request.method, path))
+        if request.method == "POST" and path == "messages/12/move":
+            return reply
+        if path == "mailFolders":
+            if "page" in request.url.params:
+                return httpx.Response(200, json={"value": [{"id": "parent", "displayName": "Invoices", "childFolderCount": 1}]})
+            return httpx.Response(200, json={"value": [{"id": "inbox-id", "displayName": "Inbox"}],
+                                            "@odata.nextLink": providers.GRAPH_API + "/me/mailFolders?page=2"})
+        if path == "mailFolders/parent/childFolders":
+            return httpx.Response(200, json={"value": [target]})
+        return httpx.Response(200, json={"id": path.split("/")[-1] + "-id"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    result = await confirm(await propose(ctx, "Invoices/April"))
+    assert not result.done and result.failed[0].code == "action_uncertain"
+    assert ("POST", "messages/12/move") in calls
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    record = next(iter(fake_store.actions.values()))
+    assert record.pending_move and "moved_uid" not in json.loads(record.previous_json)
+
+
+async def test_direct_trash_reports_uncertain_when_the_provider_reply_is_lost(store, fake_store, monkeypatch):
+    account, mail, _ = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.boxes["Trash"] = set()
+    server.validity["Trash"] = "11"
+    server.lose_reply["COPY"] = 1  # the trash COPY is applied, then the reply is lost
+    with pytest.raises(actions.ActionUncertainError):
+        await actions.apply_action(mail.id, "trash")
+    assert server.writes == ["COPY"]
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    assert not fake_store.actions
+
+
+async def test_direct_archive_reports_uncertain_and_restores_the_index(store, fake_store, monkeypatch):
+    account, mail, _ = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.boxes["Archive"] = set()
+    server.validity["Archive"] = "10"
+    server.lose_reply["COPY"] = 1  # the archive COPY is applied, then the reply is lost
+    with pytest.raises(actions.ActionUncertainError):
+        await actions.apply_action(mail.id, "archive")
+    assert server.writes == ["COPY"]
+    # The optimistic index write was rolled back: the provider state is not proven.
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"
+    assert not fake_store.actions
+
+
+@pytest.fixture
+async def imap_trash_setup(fake_store, monkeypatch):
+    account, mail, _ = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"UIDPLUS",))
+    server.boxes["Trash"] = set()
+    server.validity["Trash"] = "11"
+    server.lose_reply["COPY"] = 1
+    return account, mail, server
+
+
+def test_trash_route_reports_provider_uncertain_when_the_reply_is_lost(client, imap_trash_setup):
+    _, mail, server = imap_trash_setup
+    response = client.post("/api/v1/mail/messages/m/actions", json={"kind": "trash"})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "provider_uncertain"
+    assert server.writes == ["COPY"]
+    assert mail.folder == "INBOX" and mail.provider_uid == "12"

@@ -153,7 +153,8 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   const changed = failed.filter(item => item.code === 'item_changed').length
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
-  const other = failed.length - gone - changed - reconciled - partlyChanged
+  const uncertain = failed.filter(item => item.code === 'action_uncertain').length
+  const other = failed.length - gone - changed - reconciled - partlyChanged - uncertain
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
@@ -168,6 +169,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   })}{failed.some(item => item.code === 'provider_permission_missing') && <Notice tone="info">{texts.errors.provider_permission_missing}</Notice>}
     {!entirelyFailed && failed.some(item => item.code === 'provider_folder_changed') && <Notice tone="info">{texts.proposalErrors.provider_folder_changed}</Notice>}
     {failed.some(item => item.code === 'provider_label_changed') && <Notice tone="info">{texts.proposalErrors.provider_label_changed}</Notice>}
+    {!entirelyFailed && uncertain > 0 && <Notice tone="info">{texts.proposalErrors.action_uncertain}</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}</>
 }
 

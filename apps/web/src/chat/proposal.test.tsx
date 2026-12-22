@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/generated/types.gen'
+import { de } from '../i18n/de'
+import { en } from '../i18n/en'
 import { ProposalCard } from './ProposalCard'
 import { ChatSessionProvider, useChatSession } from './session'
 
@@ -525,6 +527,19 @@ test.each([1, 2])('partial result uses the correct form for %i failures', async 
   setup(message('partial', { done: 1, failed: Array.from({ length: count }, (_, i) => ({ id: String(i), code: 'action_failed' })) }))
   const ending = count === 1 ? '1 ließ sich nicht abbestellen.' : '2 ließen sich nicht abbestellen.'
   expect(await screen.findByText(`1 Newsletter abbestellt. ${ending}`)).toBeTruthy()
+})
+
+test('a partial success with an uncertain item shows the uncertainty warning without retry advice', async () => {
+  const initial = message('partial', { done: 1, failed: [{ id: 'a', code: 'action_uncertain' }] })
+  initial.proposal = { ...initial.proposal!, kind: 'archive' }
+  setup(initial)
+  expect(await screen.findByText('1 Mail archiviert.')).toBeTruthy()
+  expect(await screen.findByText('Das Ergebnis ist unklar. liam-e hat nichts weiter geändert. Lade den Posteingang neu, um zu sehen, wo die Mail jetzt liegt.')).toBeTruthy()
+  expect(screen.queryByText(/Versuch es gleich noch mal/u)).toBeNull()
+  // The English warning exists as well and neither catalogue advises a retry for uncertain items.
+  expect(en.proposalErrors.action_uncertain).toBe('The outcome is uncertain. Nothing further was changed. Reload the inbox to see where the email is now.')
+  expect(en.proposalErrors.action_uncertain).not.toMatch(/try again/iu)
+  expect(de.proposalErrors.action_uncertain).not.toMatch(/Versuch es gleich noch mal/u)
 })
 
 test('manual unsubscribe links have a large touch target', async () => {
