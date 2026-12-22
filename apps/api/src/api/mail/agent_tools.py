@@ -158,29 +158,37 @@ _RULE_REQUEST_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in
 ))
 
 
-# Negation words that refuse a rule request when they appear in the request's main clause.
-# The main clause ends at the first comma, colon or sentence end (see _main_clause), so
-# "Erstelle eine Regel, die nicht gelesene Mails archiviert" keeps its negation inside the
-# relative clause after the comma and stays accepted.
+# Negation words that refuse a rule request when they appear outside a relative clause of the
+# first sentence (see _has_refusal). Contractions count like their long form, with a straight or
+# a typographic apostrophe.
 _NEGATION_WORDS = re.compile(
     r"\b(?:nicht|kein|keine|keinen|keinem|keiner|keines|niemals|nie|"
-    r"not|no|never|n't|cannot|can't|don't|doesn't|didn't|won't|wouldn't|shouldn't|couldn't|mustn't)\b",
+    r"not|no|never|n['’]t|cannot|can['’]t|don['’]t|doesn['’]t|didn['’]t|"
+    r"won['’]t|wouldn['’]t|shouldn['’]t|couldn['’]t|mustn['’]t)\b",
     re.IGNORECASE)
-# An English relative word that directly introduces a negation ("that does not ...") also starts
-# a relative clause without a comma, so that negation belongs to the relative clause and stays
-# accepted. German die/der/das/den without a preceding comma are articles, and English
-# that/which/who before other words hide nothing, so "Lege eine Regel für die Newsletter bitte
-# nicht an" stays refused.
+# An English relative word that directly introduces a negation ("that does not ...", "that
+# doesn't ...") also starts a relative clause without a comma, so that negation belongs to the
+# relative clause and stays accepted. German die/der/das/den without a preceding comma are
+# articles, and English that/which/who before other words hide nothing, so "Lege eine Regel für
+# die Newsletter bitte nicht an" stays refused.
 _INLINE_RELATIVE_CLAUSE = re.compile(
     r"\b(?:that|which|who|whom|whose|what)\s+"
     r"(?:(?:do|does|did|is|are|was|were|am|can|could|will|would|shall|should|"
     r"have|has|had|may|might|must)\s+)?"
-    r"(?:not|n['’]t)\b",
+    r"(?:not|(?:do|does|did|is|are|was|were|am|can|could|will|would|shall|should|"
+    r"have|has|had|may|might|must)?n['’]t)\b",
     re.IGNORECASE)
+# A question that offers an alternative (", or ..." / ", oder ...") asks about the app instead of
+# requesting a rule: "Can you create a rule in this app, or do I have to do it in Settings?" is
+# refused, while the plain request question "Can you create a rule for newsletters?" stays
+# accepted.
+_ALTERNATIVE_OFFER = re.compile(r",\s*(?:or|oder)\b", re.IGNORECASE)
 # Punctuation that ends a sentence or a clause only when whitespace or the end of the message
 # follows it, so a dot inside an address such as example.org never ends one.
 _SENTENCE_END_CHARS = ".!?"
 _CLAUSE_END_CHARS = ",.:;!?…"
+# Dashes that end a relative clause when whitespace or the end of the message follows them.
+_DASH_CHARS = "-–—"
 # Verbs that open an imperative request. An imperative whose first sentence ends in a question
 # mark with more text after it ("Create a rule? What does that option do?", "Create a rule that
 # moves newsletters? What does that option do?") asks about the option instead of requesting it,
@@ -220,18 +228,52 @@ def _main_clause(text: str) -> str:
     return text
 
 
+def _has_refusal(sentence: str) -> bool:
+    """Whether the first sentence refuses the request, in one linear pass: a negation word
+    outside every relative clause. A relative clause starts at a comma or at an English relative
+    word that directly introduces a negation, and ends at a dash, a semicolon or the end of the
+    sentence, so a refusal after it counts again ("Create a rule that does not touch invoices —
+    actually don't create anything yet."). Outside a relative clause the main clause ends at the
+    first comma, colon, semicolon or sentence end, and text after it no longer refuses."""
+    n = len(sentence)
+    in_relative = False
+    trailing = False
+    main_open = True
+    i = 0
+    while i < n:
+        ch = sentence[i]
+        at_boundary = i + 1 >= n or sentence[i + 1].isspace()
+        if in_relative:
+            if at_boundary and (ch in _DASH_CHARS or ch == ";"):
+                in_relative = False
+                trailing = True
+        elif ch == "," and at_boundary:
+            in_relative = True
+            main_open = False
+        elif ch in _CLAUSE_END_CHARS and at_boundary:
+            main_open = False
+        elif _INLINE_RELATIVE_CLAUSE.match(sentence, i):
+            in_relative = True
+        elif (main_open or trailing) and _NEGATION_WORDS.match(sentence, i):
+            return True
+        i += 1
+    return False
+
+
 def _is_direct_rule_request(text: str) -> bool:
     """Whether the stored user message directly asks the agent to create a mail rule: the first
     sentence carries the request — no imperative that is itself a question followed by more text,
-    no negation in the main clause, and a request frame."""
+    no question that offers an alternative, no negation outside a relative clause, and a request
+    frame."""
     text = _normalize_ws(text)
     sentence, ender, more = _first_sentence(text)
     if ender == "?" and more and _IMPERATIVE_START.match(text):
         return False
-    main = _main_clause(sentence)
-    relative = _INLINE_RELATIVE_CLAUSE.search(main)
-    if _NEGATION_WORDS.search(main[:relative.start()] if relative else main):
+    if ender == "?" and _ALTERNATIVE_OFFER.search(sentence):
         return False
+    if _has_refusal(sentence):
+        return False
+    main = _main_clause(sentence)
     return any(pattern.match(main) for pattern in _RULE_REQUEST_PATTERNS)
 
 

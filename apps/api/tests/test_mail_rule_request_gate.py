@@ -61,9 +61,16 @@ ACCEPTED = [
     # Negation inside a relative clause, after the main clause has ended.
     "Erstelle eine Regel, die nicht gelesene Mails archiviert",
     "Create a rule that does not touch invoices",
+    # Contractions count like the long form, with a straight or typographic apostrophe.
+    "Create a rule that doesn't touch invoices.",
+    "Create a rule that doesn’t touch invoices.",
+    # A hyphen inside a word never ends the relative clause.
+    "Create a rule that does not touch well-known invoices.",
     # Question forms with an auxiliary verb, not imperative questions.
     "Can you create a rule?",
     "Kannst du eine Regel anlegen?",
+    # A plain request question stays accepted; only questions that offer an alternative are out.
+    "Can you create a rule for newsletters?",
     # A dot inside an address never ends a clause, so the request still spans the address.
     "Erstelle für example.org eine Regel",
     "Create a rule for example.org",
@@ -114,6 +121,15 @@ REFUSED = [
     # later negation stays in the main clause.
     "Lege eine Regel für die Newsletter bitte nicht an.",
     "Erstelle eine Regel die nicht gelesene Mails archiviert",
+    # A relative clause ends at a dash, a semicolon or the end of the sentence, so a refusal
+    # after it counts again.
+    "Create a rule that does not touch invoices — actually don't create anything yet.",
+    "Create a rule that doesn’t touch invoices — actually don’t create anything yet.",
+    "Create a rule that does not touch invoices; actually don't create anything yet.",
+    "Erstelle eine Regel, die nicht gelesene Mails archiviert — aber nicht für Spam.",
+    # A question that offers an alternative asks about the app, not for a rule.
+    "Can you create a rule in this app, or do I have to do it in Settings?",
+    "Kannst du eine Regel in dieser App anlegen, oder muss ich das in den Einstellungen machen?",
     # Quotes and text that does not start with the request.
     "\"Create a rule for X\"",
     "„Create a rule for X“",
