@@ -165,7 +165,7 @@ _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination', 'search_messages', 'get_message', 'get_insights',
-                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
+                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders', 'list_rules'})
 
 
 def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
@@ -528,23 +528,23 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from api.mail.calendar_tools import read_calendar
         value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone)
         return result(value, calendars=refs)
-    if name == 'propose_rule':
-        from db.accessors import chat_message, mail_filing
-        from api.mail.rule_schemas import RuleIn
-        source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
-            return result({'error': 'explicit_rule_request_required'})
+    if name in ('list_rules', 'propose_rule'):
+        from api.mail import rule_tools
+        from db.accessors import chat_message
+
+        if name == 'propose_rule':
+            source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
+                return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
+        if name == 'list_rules':
+            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids)})
         try:
-            rule = RuleIn.model_validate({key: value for key, value in arguments.items() if key != 'reason'})
+            rule = await rule_tools.prepare(arguments, ctx.account_ids)
+        except rule_tools.RuleRefused as error:
+            return result({'error': error.code})
         except ValidationError:
-            return result({'error': 'rule_invalid'})
-        accounts = await mail_account.list_accounts()
-        if (rule.account_id and rule.account_id not in ctx.account_ids) or (not rule.account_id and not {a.id for a in accounts if a.is_active}.issubset(set(ctx.account_ids))):
-            return result({'error': 'account_out_of_scope'})
-        destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
-        if (rule.folder_id and destinations.get(rule.folder_id) != 'folder') or any(destinations.get(label_id) != 'label' for label_id in rule.label_ids):
             return result({'error': 'rule_invalid'})
         return await _proposal(ctx, proposals.Proposal(kind='rule', reason=str(arguments.get('reason', ''))[:500], items=[], rule=rule))
     if name == 'propose_action':

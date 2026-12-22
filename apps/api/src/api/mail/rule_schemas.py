@@ -1,11 +1,18 @@
 """Validated rule inputs shared by the browser and chat."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
-class RuleIn(BaseModel):
+class NewFilingDestination(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
+    kind: Literal["folder", "label"]
+
+
+class RuleFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=120)
     account_id: str | None = None
@@ -31,8 +38,6 @@ class RuleIn(BaseModel):
         self.recipient = self.recipient.strip().casefold()
         if not self.name or not any((self.account_id, self.sender_address, self.sender_domain, self.subject_contains, self.recipient)):
             raise ValueError("A name and at least one condition are required")
-        if not (self.folder_id or self.label_ids):
-            raise ValueError("A folder or label is required")
         if self.mark_read and self.mark_unread:
             raise ValueError("Choose one read action")
         if self.sender_address and ("@" not in self.sender_address or any(c.isspace() for c in self.sender_address)):
@@ -43,6 +48,55 @@ class RuleIn(BaseModel):
             raise ValueError("Invalid recipient")
         return self
 
+    def values(self) -> dict:
+        return self.model_dump(include=set(RuleFields.model_fields))
+
+
+class RuleIn(RuleFields):
+    @model_validator(mode="after")
+    def require_destination(self):
+        if not (self.folder_id or self.label_ids):
+            raise ValueError("A folder or label is required")
+        return self
+
 
 class RuleUpdate(RuleIn):
     expected_version: int = Field(ge=1)
+
+
+class RuleSnapshot(RuleFields):
+    """The saved rule may be paused without a target after its last label was deleted."""
+
+    id: str = Field(min_length=1)
+    version: int = Field(ge=1)
+
+
+class RuleCommand(RuleFields):
+    """Old rule cards are creates. Only the server supplies the previous snapshot."""
+
+    model_config = ConfigDict(from_attributes=True)
+    action: Literal["create", "update", "pause", "resume", "delete"] = "create"
+    previous: RuleSnapshot | None = None
+    new_destination: NewFilingDestination | None = None
+
+    @model_validator(mode="after")
+    def check_command(self):
+        if (self.action == "create") != (self.previous is None):
+            raise ValueError("A change needs the saved rule")
+        if self.new_destination:
+            if self.action != "create" or (self.new_destination.kind == "folder" and self.folder_id):
+                raise ValueError("Invalid new destination")
+            if self.new_destination.kind == "label" and len(self.label_ids) >= 20:
+                raise ValueError("Too many labels")
+        elif self.action != "delete" and not (self.folder_id or self.label_ids):
+            raise ValueError("A folder or label is required")
+        if self.previous:
+            expected = self.previous.values()
+            if self.action in ("pause", "resume"):
+                expected["is_active"] = self.action == "resume"
+            if self.action == "update":
+                if self.is_active != self.previous.is_active:
+                    raise ValueError("Use pause or resume")
+            elif self.values() != expected:
+                raise ValueError("Unexpected rule edits")
+        return self
