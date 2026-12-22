@@ -74,6 +74,27 @@ answers a refused create (400/409) for it; an IMAP name containing
 the server's hierarchy delimiter from `LIST` is refused before `CREATE`, and a Graph name
 conflict found after a refused create is matched case-insensitively.
 
+Renaming and deleting a provider destination are the same kind of confirmed-only action:
+`propose_provider_destination_rename` and `propose_provider_destination_delete` resolve a live
+destination by name (exact, then case-insensitive) and need the capability flags
+`rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
+Rename and delete carry their own card kinds, `provider_destination_rename` and
+`provider_destination_delete`, so a client that only knows the create kind `provider_destination`
+cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
+keeps the original name in `name`. An existing destination may be nested (`Projects/2026`): its
+current name is matched as it is, while a new name (`name` on create, `new_name` on rename) stays
+one level, without a hierarchy separator. At confirmation the card's original provider id and name
+must both match the live folder; when the id is gone there is no fallback to another folder that
+happens to carry the name. Renaming never touches the mail inside (Gmail `users.labels.patch`,
+Graph `PATCH displayName`, IMAP `RENAME`); after an IMAP `RENAME` the indexed `PROVIDER:` folder
+keys are rewritten to the new wire name. Deleting a Gmail label removes only the label and keeps
+the mail; deleting a Graph or IMAP folder is refused while it is not empty (`folder_not_empty` at
+proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
+card irreversible. Emptiness must be positively established: an incomplete Graph count answer or an
+IMAP `OK [None]` (no EXISTS count) refuses the deletion as well. IMAP otherwise counts the messages
+with a readonly `SELECT ... EXISTS`. Like creation, rename and delete have deliberately no REST
+route and are never covered by a standing approval.
+
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.
@@ -155,6 +176,23 @@ records the exact departing inbox ID, including an undo that moves a restored me
 to trash. IMAP binds that ID to the source UIDVALIDITY. Its sync cursor stores `UIDVALIDITY:last_uid`.
 The worker rechecks `\Deleted` deliveries in `IMAP_DELETED` rows until the flag clears, the UID
 disappears, or the mailbox generation changes.
+
+## Newsletter unsubscribe attempts
+
+Each selected sender gets a receipt before confirmation rechecks the route. An interrupted attempt
+can remain `pending`. A rejection is `failed`. For one-click and mailto, `done` means the request was
+accepted or sent. The sender may still deliver mail. A link stays `manual` until the owner uses the
+second button beside the link on the result card. The same confirmation endpoint takes
+`manual_attempt_id` and an empty selection. It rechecks the grant and context, claims the exact
+result and completes that attempt once, then archives the sender's verified inbox mail.
+Opening the page alone changes nothing.
+
+The chat newsletter list includes past attempts even when all mail was archived. It compares the
+latest verified inbox or archive mail date with the most recent completion for that account and
+sender, including after a later failed retry. Mail strictly more than `MAIL_UNSUBSCRIBE_GRACE_DAYS`
+days later (default 7) sets `still_sending`. Each answer keeps the snapshot from that lookup.
+The follow-up buttons send a contextual request for an unsubscribe or mail rule proposal.
+Both need explicit confirmation. Retry requires a currently usable inbox route.
 
 ## Drafts at the provider
 

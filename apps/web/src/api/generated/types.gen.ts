@@ -891,6 +891,10 @@ export type ChatExtrasOut = {
      * Model
      */
     model?: string;
+    /**
+     * Newsletters
+     */
+    newsletters?: Array<NewsletterView>;
     skill?: SkillExecutionRef | null;
     /**
      * Suggestions
@@ -1631,6 +1635,54 @@ export type DependencyStatus = {
 };
 
 /**
+ * DestinationDelete
+ *
+ * Delete one app folder or label; its mail becomes unassigned and referencing rules are disabled.
+ */
+export type DestinationDelete = {
+    /**
+     * Destination Id
+     */
+    destination_id: string;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * DestinationDeleteOut
+ *
+ * What deleting a destination did: mail unassigned, rules disabled and reported.
+ */
+export type DestinationDeleteOut = {
+    /**
+     * Destination Id
+     */
+    destination_id: string;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Rules
+     */
+    rules: Array<DisabledRuleOut>;
+    /**
+     * Unassigned
+     */
+    unassigned: number;
+};
+
+/**
  * DestinationIn
  */
 export type DestinationIn = {
@@ -1660,6 +1712,34 @@ export type DestinationPage = {
      * Next Cursor
      */
     next_cursor: string | null;
+};
+
+/**
+ * DestinationRename
+ *
+ * Rename one app folder or label; assignments and rules reference it by ID and are kept.
+ */
+export type DestinationRename = {
+    /**
+     * Color
+     */
+    color?: 'none' | 'moss' | 'olive' | 'teal' | 'lake' | 'denim' | 'indigo' | 'plum' | 'berry' | null;
+    /**
+     * Current Name
+     */
+    current_name: string;
+    /**
+     * Destination Id
+     */
+    destination_id: string;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -1706,6 +1786,20 @@ export type DeviceTestOut = {
      * Sample Text
      */
     sample_text: string;
+};
+
+/**
+ * DisabledRuleOut
+ */
+export type DisabledRuleOut = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -2575,6 +2669,10 @@ export type MailActionCapabilities = {
      */
     create_destination: boolean;
     /**
+     * Delete Destination
+     */
+    delete_destination: boolean;
+    /**
      * Flag
      */
     flag: boolean;
@@ -2594,6 +2692,10 @@ export type MailActionCapabilities = {
      * Move
      */
     move: boolean;
+    /**
+     * Rename Destination
+     */
+    rename_destination: boolean;
     /**
      * Restore
      */
@@ -2864,6 +2966,10 @@ export type MailsEvent = {
  * ManualStep
  */
 export type ManualStep = {
+    /**
+     * Attempt Id
+     */
+    attempt_id?: string | null;
     /**
      * Id
      */
@@ -3273,6 +3379,38 @@ export type NewFilingDestination = {
      * Name
      */
     name: string;
+};
+
+/**
+ * NewsletterView
+ *
+ * Chat snapshot without unsubscribe URLs or mailto payloads.
+ */
+export type NewsletterView = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Address
+     */
+    address: string;
+    /**
+     * Can Retry
+     */
+    can_retry: boolean;
+    /**
+     * Message Id
+     */
+    message_id: string | null;
+    /**
+     * Outcome
+     */
+    outcome: 'pending' | 'manual' | 'failed' | 'done' | null;
+    /**
+     * Still Sending
+     */
+    still_sending: boolean;
 };
 
 /**
@@ -3757,6 +3895,8 @@ export type PromptUpdate = {
  */
 export type Proposal = {
     calendar?: CalendarCommand | null;
+    destination_delete?: DestinationDelete | null;
+    destination_rename?: DestinationRename | null;
     draft?: SendDraft | null;
     /**
      * Excluded Accounts
@@ -3775,7 +3915,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -3827,6 +3967,10 @@ export type ProposalConfirmIn = {
      * Body
      */
     body?: string | null;
+    /**
+     * Manual Attempt Id
+     */
+    manual_attempt_id?: string | null;
     preference_decision?: PreferenceDecision | null;
     /**
      * Selected Ids
@@ -3914,6 +4058,10 @@ export type ProposalResult = {
      */
     calendar_write_id?: string | null;
     /**
+     * Disabled Rules
+     */
+    disabled_rules?: Array<string>;
+    /**
      * Done
      */
     done?: number;
@@ -3951,6 +4099,10 @@ export type ProposalResult = {
      */
     task_series_id?: string | null;
     /**
+     * Unassigned
+     */
+    unassigned?: number;
+    /**
      * Undo Action Ids
      */
     undo_action_ids?: Array<string>;
@@ -3973,13 +4125,21 @@ export type ProposalSaveDraftIn = {
 /**
  * ProviderDestination
  *
- * A folder or label to create at one account's provider.
+ * A folder or label at one account's provider, with the action proposed for it.
  */
 export type ProviderDestination = {
     /**
      * Account Id
      */
     account_id: string;
+    /**
+     * Action
+     */
+    action?: 'create' | 'rename' | 'delete';
+    /**
+     * Deletes Mail
+     */
+    deletes_mail?: boolean;
     /**
      * Id
      */
@@ -3992,6 +4152,10 @@ export type ProviderDestination = {
      * Name
      */
     name: string;
+    /**
+     * New Name
+     */
+    new_name?: string | null;
 };
 
 /**
@@ -8976,13 +9140,9 @@ export type MailFolderDeleteError = MailFolderDeleteErrors[keyof MailFolderDelet
 
 export type MailFolderDeleteResponses = {
     /**
-     * Response Mail Folder Delete
-     *
      * Successful Response
      */
-    200: {
-        [key: string]: boolean;
-    };
+    200: DestinationDeleteOut;
 };
 
 export type MailFolderDeleteResponse = MailFolderDeleteResponses[keyof MailFolderDeleteResponses];

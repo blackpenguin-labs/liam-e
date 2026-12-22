@@ -9,10 +9,10 @@ import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Any, Coroutine, Literal, Sequence
+from typing import Annotated, Any, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
-from db.accessors import chat_settings
+from db.accessors import chat_settings, mail_unsubscribe_attempt as attempts
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
 from db.accessors import mail_account as account_access
@@ -20,10 +20,11 @@ from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
+from db.models.mail_folder import DestinationColor
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from db.engine import get_session_maker
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
@@ -47,7 +48,13 @@ from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
                        "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag",
-                       "provider_destination"]
+                       "provider_destination", "provider_destination_rename", "provider_destination_delete",
+                       "destination_rename", "destination_delete"]
+
+# One kind per provider destination action: a client that only knows "provider_destination" (create)
+# must not render a destructive card as a creation, so rename and delete carry their own kinds.
+PROVIDER_DESTINATION_ACTIONS = {"provider_destination": "create", "provider_destination_rename": "rename",
+                                "provider_destination_delete": "delete"}
 
 MAIL_ACTION_FOLDERS = {
     "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
@@ -147,6 +154,29 @@ class ProviderLabelChange(BaseModel):
         return self
 
 
+class DestinationRename(BaseModel):
+    """Rename one app folder or label; assignments and rules reference it by ID and are kept."""
+    model_config = ConfigDict(extra="forbid")
+
+    destination_id: str = Field(min_length=1, max_length=100)
+    # Snapshot of the row at proposal time, so the card can name it even after it changed.
+    kind: Literal["folder", "label"]
+    current_name: str = Field(min_length=1, max_length=120)
+    # The new name.
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    color: DestinationColor | None = None
+
+
+class DestinationDelete(BaseModel):
+    """Delete one app folder or label; its mail becomes unassigned and referencing rules are disabled."""
+    model_config = ConfigDict(extra="forbid")
+
+    destination_id: str = Field(min_length=1, max_length=100)
+    # Snapshot of the row at proposal time, so the card can name it even after it is gone.
+    kind: Literal["folder", "label"]
+    name: str = Field(min_length=1, max_length=120)
+
+
 class ItemProblem(BaseModel):
     id: str
     code: str
@@ -154,6 +184,7 @@ class ItemProblem(BaseModel):
 
 
 class ManualStep(BaseModel):
+    attempt_id: str | None = None
     id: str
     link: str | None
 
@@ -173,6 +204,9 @@ class ProposalResult(BaseModel):
     skill_id: str | None = None
     # A send card settled by "save as draft": the draft is in the provider's drafts folder, unsent.
     draft_saved: bool = False
+    # A deleted app destination: how many mail assignments became unassigned and which rules were disabled.
+    unassigned: int = 0
+    disabled_rules: list[str] = Field(default_factory=list)
 
 
 class Proposal(BaseModel):
@@ -190,6 +224,8 @@ class Proposal(BaseModel):
     provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
     provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
     provider_destination: provider_destinations.ProviderDestination | None = None
+    destination_rename: DestinationRename | None = None
+    destination_delete: DestinationDelete | None = None
     excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
     # True once a standing approval confirmed the card instead of the owner's click.
@@ -216,14 +252,30 @@ class Proposal(BaseModel):
             raise ValueError("skill requires one typed draft")
         if self.kind == "skill" and (self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule):
             raise ValueError("skill drafts cannot contain other actions")
-        if (self.kind == "provider_destination") != (self.provider_destination is not None):
-            raise ValueError("provider_destination requires exactly one typed destination")
-        if self.kind == "provider_destination" and (
-            self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
+        if (self.kind in PROVIDER_DESTINATION_ACTIONS) != (self.provider_destination is not None):
+            raise ValueError("provider destination kinds require exactly one typed destination")
+        if self.kind in PROVIDER_DESTINATION_ACTIONS and (
+            self.provider_destination.action != PROVIDER_DESTINATION_ACTIONS[self.kind]
+            or self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
             or self.skill or self.google_task or self.provider_changes or self.provider_folders
+            or self.destination_rename or self.destination_delete
         ):
-            raise ValueError("a provider destination cannot contain other actions")
-        self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete")
+            raise ValueError("a provider destination kind takes exactly its own action and nothing else")
+        if (self.kind == "destination_rename") != (self.destination_rename is not None):
+            raise ValueError("destination_rename requires exactly one typed command")
+        if (self.kind == "destination_delete") != (self.destination_delete is not None):
+            raise ValueError("destination_delete requires exactly one typed command")
+        for command in (self.destination_rename, self.destination_delete):
+            if command is not None and (
+                self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
+                or self.skill or self.google_task or self.provider_changes or self.provider_folders or self.provider_destination
+            ):
+                raise ValueError("a destination command cannot contain other actions")
+        if self.kind in {"destination_rename", "destination_delete"} and self.items:
+            raise ValueError("destination commands do not select mail items")
+        self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete") \
+            or self.kind == "destination_delete" \
+            or (self.provider_destination is not None and self.provider_destination.action == "delete" and self.provider_destination.deletes_mail)
         if self.rule and self.rule.action == "delete":
             self.irreversible = True
         if (self.kind == "google_task") != (self.google_task is not None):
@@ -601,6 +653,58 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     return updated
 
 
+async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
+    account_id, _, address = item.id.partition("|")
+    attempt_id = await attempts.begin(account_id, address, item.method or "none")
+    outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
+    try:
+        sender = await newsletters.sender_by_id(item.id, chat_only=True)
+        account = await account_access.get_account(sender.account_id) if sender else None
+        if sender and account:
+            # Confirmation must still name the same route and exact verified message.
+            if (sender.method != item.method or sender.link != item.target
+                    or getattr(sender, "message_id", None) != item.message_id
+                    or not newsletters.route_usable(sender.method, sender.link)):
+                outcome.error_code = "item_changed"
+            else:
+                outcome = await newsletters.unsubscribe(sender, account)
+    finally:
+        await attempts.finish(attempt_id, outcome.status)
+    if outcome.status == "failed":
+        result.failed.append(ItemProblem(id=item.id, code=outcome.error_code or "unsubscribe_failed"))
+    elif outcome.status == "manual":
+        result.manual.append(ManualStep(id=item.id, link=outcome.link, attempt_id=attempt_id))
+    else:
+        result.undo_action_ids.extend(outcome.archived_action_ids)
+        result.done += 1
+
+
+async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: str) -> ChatMessage:
+    result = proposal.result
+    if proposal.kind != "unsubscribe" or not result or message.proposal_status not in ("done", "partial"):
+        raise ProposalStateError
+    step = next((entry for entry in result.manual if entry.attempt_id == attempt_id), None)
+    if not step or not newsletters.route_usable("link", step.link):
+        raise ProposalStateError
+    account_id, _, address = step.id.partition("|")
+    try:
+        claimed = await message_access.claim_manual_unsubscribe(message, attempt_id, account_id, address)
+    except chat_settings.AccountNotGranted:
+        raise ProposalContextRevokedError from None
+    if not claimed:
+        if not message.context_id or not await context_access.is_live(message.context_id):
+            raise ProposalContextRevokedError
+        raise ProposalStateError
+    result.manual.remove(step)
+    result.done += 1
+    result.undo_action_ids.extend(await newsletters.archive_sender(account_id, address))
+    updated = await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(),
+        proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
+    if updated is None:
+        raise ProposalStateError
+    return updated
+
+
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
                  label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]]) -> None:
     kind = proposal.kind
@@ -609,31 +713,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
 
     try:
         if kind == "unsubscribe":
-            sender = await newsletters.sender_by_id(item.id, chat_only=True)
-            account = await account_access.get_account(sender.account_id) if sender else None
-            if sender is None or account is None:
-                fail("item_gone")
-                return
-            if (sender.method != item.method or (sender.link or None) != (item.target or None)
-                    or (item.method != "none" and not item.target)
-                    or (getattr(sender, "message_id", None) or None) != (item.message_id or None)):
-                # The offered route must still come from the same verified message: another mail
-                # carrying the same URL is a changed selection, rejected before anything is sent.
-                fail("item_changed")
-                return
-            if not newsletters.route_usable(sender.method, sender.link):
-                # A card saved before route checks existed: without a route, confirming would only archive (#342).
-                fail("item_changed")
-                return
-            outcome = await newsletters.unsubscribe(sender, account)
-            if outcome.status == "failed":
-                fail(outcome.error_code)
-            else:
-                result.undo_action_ids.extend(outcome.archived_action_ids)
-                if outcome.status == "manual":
-                    result.manual.append(ManualStep(id=item.id, link=outcome.link))
-                else:
-                    result.done += 1
+            await _unsubscribe(item, result)
             return
         mail = await mail_access.get_message(item.id)
         if mail is None:
@@ -787,6 +867,67 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
         return updated
 
 
+async def _confirm_destination_rename(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
+    """Rename one app destination in the claim's transaction; assignments and rules keep their ID references."""
+    from db.accessors import mail_filing
+
+    async with get_session_maker()() as session:
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("destination_rename", standing))
+        if claimed is None:
+            current = await message_access.get_message(message.id)
+            if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+                raise ProposalContextRevokedError
+            raise ProposalStateError
+        proposal = proposal_view(claimed)
+        assert proposal is not None and proposal.destination_rename is not None
+        proposal.standing_approval = standing
+        command = proposal.destination_rename
+        context = await context_access.get_context_in_session(session, claimed.context_id) if claimed.context_id else None
+        if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
+            raise ProposalContextRevokedError
+        try:
+            await mail_filing.rename_destination(command.destination_id, command.name, command.color, session=session)
+        except LookupError:
+            raise refuse(404, "folder_not_found", "Der Ordner oder das Label ist nicht mehr da.") from None
+        except ValueError:
+            raise refuse(422, "folder_invalid", "Der Name ist ungültig.") from None
+        except IntegrityError:
+            raise refuse(409, "folder_exists", "Diesen Namen gibt es schon.") from None
+        proposal.result = ProposalResult(done=1)
+        updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
+        await session.commit()
+        return updated
+
+
+async def _confirm_destination_delete(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
+    """Delete one app destination; mail becomes unassigned, referencing rules are disabled and reported."""
+    from db.accessors import mail_filing
+
+    async with get_session_maker()() as session:
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("destination_delete", standing))
+        if claimed is None:
+            current = await message_access.get_message(message.id)
+            if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+                raise ProposalContextRevokedError
+            raise ProposalStateError
+        proposal = proposal_view(claimed)
+        assert proposal is not None and proposal.destination_delete is not None
+        proposal.standing_approval = standing
+        command = proposal.destination_delete
+        context = await context_access.get_context_in_session(session, claimed.context_id) if claimed.context_id else None
+        if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
+            raise ProposalContextRevokedError
+        try:
+            report = await mail_filing.delete_destination(command.destination_id, session=session)
+        except LookupError:
+            raise refuse(404, "folder_not_found", "Der Ordner oder das Label ist nicht mehr da.") from None
+        proposal.result = ProposalResult(done=1, unassigned=report.unassigned,
+                                         disabled_rules=[rule.name for rule in report.rules])
+        updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
+        await session.commit()
+        return updated
+
+
 async def _confirm_rule(message: ChatMessage) -> ChatMessage:
     from db.accessors import mail_filing, mail_rule
 
@@ -859,12 +1000,12 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
 
 
 async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal, *, standing: bool = False) -> ChatMessage:
-    """Create exactly one folder or label at the provider; nothing local changes on a refusal."""
+    """Create, rename or delete exactly one folder or label at the provider; nothing local changes on a refusal."""
     assert proposal.provider_destination is not None
     try:
         claimed = await message_access.claim_proposal(
             message.id, required_accounts={proposal.provider_destination.account_id},
-            **_claim_options("provider_destination", standing))
+            **_claim_options(proposal.kind, standing))
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -883,22 +1024,40 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
     result = ProposalResult()
     proposal.result = result
     status = "failed"
+    account_gone = False
     try:
         account = await account_access.get_account(destination.account_id)
         if account is None:
             raise LookupError("account gone")
-        await action_capabilities.require_action(account, "create_destination")
-        if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.name):
-            raise DestinationExistsError(destination.name)
-        created = await provider_destinations.create_destination(account, destination.name, destination.kind)
-        destination.id = created.id
-        destination.name = created.name
+        if destination.action == "create":
+            await action_capabilities.require_action(account, "create_destination")
+            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.name):
+                raise DestinationExistsError(destination.name)
+            created = await provider_destinations.create_destination(account, destination.name, destination.kind)
+            destination.id = created.id
+            destination.name = created.name
+        elif destination.action == "rename":
+            await action_capabilities.require_action(account, "rename_destination")
+            assert destination.new_name is not None
+            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+                raise DestinationExistsError(destination.new_name)
+            renamed = await provider_destinations.rename_destination(account, destination)
+            destination.id = renamed.id  # name stays the original, new_name carries the new one
+        else:
+            await action_capabilities.require_action(account, "delete_destination")
+            await provider_destinations.check_delete_allowed(account, destination)
+            await provider_destinations.delete_destination(account, destination)
+            destination.id = None
         result.done = 1
         status = "done"
-    except LookupError:
-        result.failed.append(ItemProblem(id=message.id, code="account_gone"))
+    except LookupError as error:
+        if str(error) == "account gone":
+            account_gone = True
+        result.failed.append(ItemProblem(id=message.id, code="account_gone" if account_gone else "destination_gone"))
     except DestinationExistsError:
         result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
+    except actions.FolderNotEmptyError:
+        result.failed.append(ItemProblem(id=message.id, code="folder_not_empty"))
     except actions.ActionUnsupportedError:
         result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
     except write_result.PermissionMissing as error:
@@ -1134,7 +1293,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
                   skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = (),
-                  standing: bool = False) -> ChatMessage:
+                  manual_attempt_id: str | None = None, standing: bool = False) -> ChatMessage:
     """Execute a pending card. ``standing`` marks a confirmation made by a standing approval
     instead of a click: every check is the same, the claim also requires the approval, and the
     card records it."""
@@ -1143,6 +1302,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     assert proposal is not None
     if standing and not standing_approval_allowed(proposal):
         raise StandingApprovalRefused
+    if manual_attempt_id is not None:
+        if standing or selected_ids or body is not None or task_edit or preference_decision or skill_edit or attachment_ids:
+            raise ProposalSelectionError("selection_invalid")
+        return await _uninterrupted(_complete_link(message, proposal, manual_attempt_id))
     if proposal.kind == 'skill':
         if selected_ids or body is not None or task_edit is not None or preference_decision is not None:
             raise ProposalSelectionError('selection_invalid')
@@ -1175,10 +1338,18 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         if selected_ids or body is not None or task_edit is not None or attachment_ids:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_rule(message)
-    if proposal.kind == 'provider_destination':
+    if proposal.kind in PROVIDER_DESTINATION_ACTIONS:
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_provider_destination(message, proposal, standing=standing)
+    if proposal.kind == 'destination_rename':
+        if selected_ids or body is not None or task_edit is not None:
+            raise ProposalSelectionError('selection_invalid')
+        return await _confirm_destination_rename(message, standing=standing)
+    if proposal.kind == 'destination_delete':
+        if selected_ids or body is not None or task_edit is not None:
+            raise ProposalSelectionError('selection_invalid')
+        return await _confirm_destination_delete(message, standing=standing)
     if task_edit is not None:
         raise ProposalSelectionError('selection_invalid')
     selected = set(selected_ids)

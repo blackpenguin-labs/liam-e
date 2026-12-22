@@ -50,6 +50,21 @@ class DestinationPage(BaseModel):
     next_cursor: str | None
 
 
+class DisabledRuleOut(BaseModel):
+    id: str
+    name: str
+
+
+class DestinationDeleteOut(BaseModel):
+    """What deleting a destination did: mail unassigned, rules disabled and reported."""
+
+    destination_id: str
+    name: str
+    kind: Literal["folder", "label"]
+    unassigned: int
+    rules: list[DisabledRuleOut]
+
+
 class QuickActionOut(BaseModel):
     destination: MailFolder
     use_count: int
@@ -123,13 +138,13 @@ async def rename_destination(destination_id: str, body: RenameIn) -> MailFolder:
 
 
 @router.delete("/{destination_id}", operation_id="mail_folder_delete")
-async def delete_destination(destination_id: str, confirm_delete: bool = False) -> dict[str, bool]:
+async def delete_destination(destination_id: str, confirm_delete: bool = False) -> DestinationDeleteOut:
     if not confirm_delete:
         raise refuse(422, "folder_confirmation_required", "Bestätige das Löschen.")
     try:
-        await mail_filing.delete_destination(destination_id)
+        report = await mail_filing.delete_destination(destination_id)
     except LookupError:
         raise refuse(404, "folder_not_found", "Der Ordner oder das Label ist nicht mehr da.") from None
-    except ValueError:
-        raise refuse(409, "folder_in_use", "Eine Regel verwendet diesen Ordner oder dieses Label.") from None
-    return {"ok": True}
+    return DestinationDeleteOut(destination_id=report.destination_id, name=report.name, kind=report.kind,
+                                unassigned=report.unassigned,
+                                rules=[DisabledRuleOut(id=rule.id, name=rule.name) for rule in report.rules])

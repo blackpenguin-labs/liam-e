@@ -56,6 +56,10 @@ class DestinationExistsError(RuntimeError):
     """The provider already has a folder or label with that name; nothing was created."""
 
 
+class FolderNotEmptyError(RuntimeError):
+    """The provider folder still holds mail and the card did not state that this mail is deleted."""
+
+
 @dataclass
 class UndoResult:
     restored: list[str] = field(default_factory=list)

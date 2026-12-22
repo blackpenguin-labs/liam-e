@@ -4,6 +4,8 @@ import json
 from contextlib import asynccontextmanager
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
+from db.accessors import mail_unsubscribe_attempt
+from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
 from db.models.mail_job import MailJob
@@ -21,6 +23,22 @@ class FakeStore:
         self.unread = {}
         self.messages = {}
         self.actions = {}
+        self.attempts = {}
+
+        async def begin(account_id, address, method):
+            row = MailUnsubscribeAttempt(account_id=account_id, sender_address=address, method=method)
+            self.attempts[row.id] = row
+            return row.id
+
+        async def finish(attempt_id, outcome):
+            self.attempts[attempt_id].outcome = outcome
+
+        async def history(account_ids):
+            return {}
+
+        monkeypatch.setattr(mail_unsubscribe_attempt, "begin", begin)
+        monkeypatch.setattr(mail_unsubscribe_attempt, "finish", finish)
+        monkeypatch.setattr(mail_unsubscribe_attempt, "history", history)
         self.insights = {}
         self.oauth_intents = {}
         self.draft_attachments = {}
@@ -107,6 +125,17 @@ class FakeStore:
         monkeypatch.setattr(mail_reference_snapshot, "read", no_snapshot)
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
+
+        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
+            """The indexed PROVIDER: keys follow a renamed mailbox."""
+            changed = 0
+            for row in self.messages.values():
+                if row.account_id == account_id and row.folder == old_key:
+                    row.folder = new_key
+                    changed += 1
+            return changed
+
+        monkeypatch.setattr(mail_message, "rename_provider_folder_key", rename_provider_folder_key)
         async def publish_flag(message, updates):
             await self.set_message_state(message.id, **updates)
         monkeypatch.setattr(mail_message, "publish_flag", publish_flag)

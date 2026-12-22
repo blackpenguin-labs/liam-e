@@ -6,6 +6,7 @@ from datetime import datetime
 from db.models.chat_message import ChatMessage
 from pydantic import BaseModel, Field, ValidationError
 
+from api.mail.newsletters import NewsletterView
 from api.mail.proposals import Proposal, proposal_view
 from api.skills.types import SkillExecutionRef
 
@@ -16,6 +17,7 @@ class CalendarRefOut(BaseModel):
 
 
 class ChatExtrasOut(BaseModel):
+    newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
     model: str = ""

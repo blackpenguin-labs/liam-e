@@ -318,3 +318,8 @@
 
 .le-mail-html { min-width: 0; max-width: 100%; }
 .le-mail-html iframe { display: block; width: 100%; max-width: 100%; height: min(70dvh, 48rem); min-height: 20rem; border: 0; background: var(--surface-mail-document); }
+
+.le-newsletters { display: grid; gap: var(--space-2); list-style: none; padding: 0; }
+.le-newsletters li { min-width: 0; overflow-wrap: anywhere; padding: var(--space-3); background: var(--surface-soft); border-radius: var(--radius-sm); }
+.le-newsletters .le-chat-suggestions { margin-top: var(--space-2); }
+.le-proposal-manual { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); overflow-wrap: anywhere; }

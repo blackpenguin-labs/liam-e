@@ -21,12 +21,6 @@ def moving_kinds(rule) -> list[str]:
                                        ("move", bool(rule.provider_folder))) if enabled]
 
 
-def has_action(rule) -> bool:
-    """Any action of any kind: app folder or labels, read marks, archive, trash, flag, provider destination."""
-    return bool(rule.folder_id or rule.label_ids or rule.mark_read or rule.mark_unread or rule.archive
-                or rule.trash or rule.flag or rule.provider_folder or rule.provider_label_id)
-
-
 class RuleOutOfScope(Exception):
     pass
 

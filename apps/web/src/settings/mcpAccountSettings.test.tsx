@@ -43,6 +43,8 @@ const accountFixture = (id: string, name: string, email: string, active = true):
     spam: true,
     trash: true,
     create_destination: true,
+    rename_destination: true,
+    delete_destination: true,
   },
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',

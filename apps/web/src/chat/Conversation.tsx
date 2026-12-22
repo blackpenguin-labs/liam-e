@@ -10,6 +10,7 @@ import { useI18n } from '../i18n/I18n'
 import { ModelMenu } from './ModelMenu'
 import { ActiveTemplateBanner, useTemplateSelection } from '../prompts/TemplateMenu'
 import { ChatHeader } from './ChatHeader'
+import { NewsletterList } from './NewsletterList'
 import { ProposalCard } from './ProposalCard'
 import { useFollowScroll } from './useFollowScroll'
 import { SafeMarkdown } from './SafeMarkdown'
@@ -472,6 +473,11 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     return <>{message.context && <PreferenceContext context={message.context} />}{usedSkillLabel && <div><Tag tone="on-surface" icon="sparkle">{usedSkillLabel}</Tag></div>}{message.id === firstRevokedId && <Notice tone="info" action={oldGrant ? undefined : restartAction}>{revokedText}</Notice>}<ChatMessage role="assistant" model={modelLabel(message.extras.model)} stopped={message.stopped}><SafeMarkdown text={message.content} /></ChatMessage>
       {speechEnabled && !message.stopped && !message.context?.revoked && message.content.trim() &&
         <SpeechControls messageId={message.id} player={speech} disabled={audioDraftLocked} />}
+      {!oldGrant && grantVersion != null && message.context && !message.context.revoked && message.extras.newsletters?.length ? (
+        <NewsletterList rows={message.extras.newsletters} accounts={accounts}
+          onRequest={message === lastAssistant && !message.extras.skill && !live && !draft.disabled
+            ? (text, id) => sendFollowUp(text, id, null) : undefined} />
+      ) : null}
       {message.extras.mails?.map(id => {
         // Only a missing or revoked context or an old grant is permanent for this conversation.
         if (oldGrant || !message.context || message.context.revoked) return <p className="le-hint" key={id}>{texts.chat.referenceUnavailable}</p>

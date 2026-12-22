@@ -499,12 +499,13 @@ def test_browser_save_resolves_the_destination_name_against_the_live_inventory(p
     asyncio.run(run())
 
 
-def test_deleting_the_last_label_keeps_an_archive_only_rule_active(pg_db):
+def test_deleting_a_label_disables_a_rule_that_referenced_it(pg_db):
     async def run():
         from db.accessors import mail_filing, mail_rule
         label = await mail_filing.create_destination("Work", "label")
         rule = await mail_rule.create(name="Archive", sender_domain="example.org", label_ids=[label.id], archive=True)
         await mail_filing.delete_destination(label.id)
         changed = await mail_rule.get(rule.id)
-        assert changed.label_ids == [] and changed.is_active
+        # Deleting a referenced destination disables the rule, even when another action remains.
+        assert changed.label_ids == [] and changed.archive and not changed.is_active
     asyncio.run(run())

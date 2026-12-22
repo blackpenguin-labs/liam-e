@@ -50,6 +50,7 @@ class ProposalConfirmIn(BaseModel):
     model_config = ConfigDict(extra='forbid')
     preference_decision: PreferenceDecision | None = None
     selected_ids: list[str]
+    manual_attempt_id: str | None = None
     body: str | None = None
     task_edit: TaskCreateCommand | None = None
     skill_edit: SkillEdit | None = None
@@ -93,7 +94,7 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
     try:
         return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
                                                       preference_decision=body.preference_decision, skill_edit=body.skill_edit,
-                                                      attachment_ids=body.attachment_ids))
+                                                      attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id))
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
 
