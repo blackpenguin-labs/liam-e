@@ -361,6 +361,13 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
+async def rename_provider_folder_key(account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None) -> int:
+    """After a provider rename: the indexed ``PROVIDER:`` folder keys follow the destination's new id."""
+    async with _writer(session) as session:
+        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, MailMessage.folder == old_key)
+                                      .values(folder=new_key))).rowcount
+
+
 async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, keep_id: str, rfc_message_id: str) -> bool:
     """Remove only a sync copy of the same identified message, never another mail."""
     if not rfc_message_id:

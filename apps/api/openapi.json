@@ -3004,6 +3004,80 @@
         "title": "DependencyStatus",
         "type": "object"
       },
+      "DestinationDelete": {
+        "additionalProperties": false,
+        "description": "Delete one app folder or label; its mail becomes unassigned and referencing rules are disabled.",
+        "properties": {
+          "destination_id": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Destination Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination_id",
+          "kind",
+          "name"
+        ],
+        "title": "DestinationDelete",
+        "type": "object"
+      },
+      "DestinationDeleteOut": {
+        "description": "What deleting a destination did: mail unassigned, rules disabled and reported.",
+        "properties": {
+          "destination_id": {
+            "title": "Destination Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/DisabledRuleOut"
+            },
+            "title": "Rules",
+            "type": "array"
+          },
+          "unassigned": {
+            "title": "Unassigned",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "destination_id",
+          "name",
+          "kind",
+          "unassigned",
+          "rules"
+        ],
+        "title": "DestinationDeleteOut",
+        "type": "object"
+      },
       "DestinationIn": {
         "additionalProperties": false,
         "properties": {
@@ -3071,6 +3145,68 @@
           "next_cursor"
         ],
         "title": "DestinationPage",
+        "type": "object"
+      },
+      "DestinationRename": {
+        "additionalProperties": false,
+        "description": "Rename one app folder or label; assignments and rules reference it by ID and are kept.",
+        "properties": {
+          "color": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "moss",
+                  "olive",
+                  "teal",
+                  "lake",
+                  "denim",
+                  "indigo",
+                  "plum",
+                  "berry"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Color"
+          },
+          "current_name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Current Name",
+            "type": "string"
+          },
+          "destination_id": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Destination Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination_id",
+          "kind",
+          "current_name",
+          "name"
+        ],
+        "title": "DestinationRename",
         "type": "object"
       },
       "DeviceInferenceOut": {
@@ -3150,6 +3286,24 @@
           "app_limits"
         ],
         "title": "DeviceTestOut",
+        "type": "object"
+      },
+      "DisabledRuleOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "DisabledRuleOut",
         "type": "object"
       },
       "DiscardInput": {
@@ -4759,6 +4913,10 @@
             "title": "Create Destination",
             "type": "boolean"
           },
+          "delete_destination": {
+            "title": "Delete Destination",
+            "type": "boolean"
+          },
           "flag": {
             "title": "Flag",
             "type": "boolean"
@@ -4777,6 +4935,10 @@
           },
           "move": {
             "title": "Move",
+            "type": "boolean"
+          },
+          "rename_destination": {
+            "title": "Rename Destination",
             "type": "boolean"
           },
           "restore": {
@@ -4807,7 +4969,9 @@
           "unflag",
           "move",
           "label",
-          "create_destination"
+          "create_destination",
+          "rename_destination",
+          "delete_destination"
         ],
         "title": "MailActionCapabilities",
         "type": "object"
@@ -6700,6 +6864,26 @@
               }
             ]
           },
+          "destination_delete": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DestinationDelete"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "destination_rename": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DestinationRename"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "draft": {
             "anyOf": [
               {
@@ -6770,7 +6954,11 @@
               "skill",
               "flag",
               "unflag",
-              "provider_destination"
+              "provider_destination",
+              "provider_destination_rename",
+              "provider_destination_delete",
+              "destination_rename",
+              "destination_delete"
             ],
             "title": "Kind",
             "type": "string"
@@ -7127,6 +7315,13 @@
             ],
             "title": "Calendar Write Id"
           },
+          "disabled_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Disabled Rules",
+            "type": "array"
+          },
           "done": {
             "default": 0,
             "title": "Done",
@@ -7221,6 +7416,11 @@
             ],
             "title": "Task Series Id"
           },
+          "unassigned": {
+            "default": 0,
+            "title": "Unassigned",
+            "type": "integer"
+          },
           "undo_action_ids": {
             "items": {
               "type": "string"
@@ -7259,11 +7459,26 @@
         "type": "object"
       },
       "ProviderDestination": {
-        "description": "A folder or label to create at one account's provider.",
+        "description": "A folder or label at one account's provider, with the action proposed for it.",
         "properties": {
           "account_id": {
             "title": "Account Id",
             "type": "string"
+          },
+          "action": {
+            "default": "create",
+            "enum": [
+              "create",
+              "rename",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "deletes_mail": {
+            "default": false,
+            "title": "Deletes Mail",
+            "type": "boolean"
           },
           "id": {
             "anyOf": [
@@ -7287,9 +7502,23 @@
           "name": {
             "maxLength": 120,
             "minLength": 1,
-            "pattern": "^[^/\\x00-\\x1f\\x7f]+$",
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
             "title": "Name",
             "type": "string"
+          },
+          "new_name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "pattern": "^[^/\\x00-\\x1f\\x7f]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Name"
           }
         },
         "required": [
@@ -15426,11 +15655,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "boolean"
-                  },
-                  "title": "Response Mail Folder Delete",
-                  "type": "object"
+                  "$ref": "#/components/schemas/DestinationDeleteOut"
                 }
               }
             },

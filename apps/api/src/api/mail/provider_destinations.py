@@ -1,34 +1,68 @@
-"""One new folder or label at the mail provider, created only after an explicit confirmation.
+"""Provider folders and labels, managed only after an explicit confirmation.
 
-This is separate from the move/label paths in ``action_backends.py``: a destination is created
-once, by name, and never carries mail. Gmail (own OAuth2) creates a label via
-``users.labels.create``, Microsoft Graph a mail folder via ``POST /me/mailFolders`` and IMAP a
-mailbox via ``CREATE``. The Studio Gmail connector has no such tool, so its accounts never offer
-this action.
+This is separate from the move/label paths in ``action_backends.py``: a destination is created,
+renamed or deleted once, by name, and never carries mail itself. Gmail (own OAuth2) manages a
+label via ``users.labels.*``, Microsoft Graph a mail folder via ``/me/mailFolders`` and IMAP a
+mailbox via ``RENAME``/``DELETE``. The Studio Gmail connector has no such tool, so its accounts
+never offer these actions.
+
+Semantics of the mail inside a deleted destination: a Gmail label is removed from its messages
+and the mail is kept; a Graph or IMAP folder is deleted only when empty, unless the confirmed
+card states that the contained mail is deleted (``deletes_mail``). Renaming never touches mail.
 """
 
+import re
 from typing import Annotated, Literal
 
 from db.models.mail_account import MailAccount
-from pydantic import BaseModel, StringConstraints
+from db.models.mail_message import PROVIDER_FOLDER
+from pydantic import BaseModel, StringConstraints, model_validator
 
 from api.mail import action_backends, providers
-from api.mail.actions import ActionUnsupportedError, DestinationExistsError
+from api.mail.actions import ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError
 from api.mail.provider_folders import ProviderFolder
 
 NAME_MAX = 120
-# One name, no hierarchy separator: creating "a/b" would create more than one folder or label.
+# A new name is one level: creating "a/b" would create more than one folder or label.
 _NAME_PATTERN = r"^[^/\x00-\x1f\x7f]+$"
+# An existing destination may be nested ("Projects/2026"): its current name is matched as it is.
+_EXISTING_NAME_PATTERN = r"^[^\x00-\x1f\x7f]+$"
 
 
 class ProviderDestination(BaseModel):
-    """A folder or label to create at one account's provider."""
+    """A folder or label at one account's provider, with the action proposed for it."""
 
     account_id: str
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=NAME_MAX, pattern=_NAME_PATTERN)]
+    # The current name; for create, the name to create.
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=NAME_MAX, pattern=_EXISTING_NAME_PATTERN)]
     kind: Literal["folder", "label"]
-    # The provider's own id, filled in when the card is confirmed.
+    # The provider's own id, filled in when the card is proposed or confirmed.
     id: str | None = None
+    action: Literal["create", "rename", "delete"] = "create"
+    # Rename only: the new name.
+    new_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=NAME_MAX, pattern=_NAME_PATTERN)] | None = None
+    # Delete only: the card states that mail inside a folder is deleted with it.
+    deletes_mail: bool = False
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if self.action == "create":
+            if self.new_name is not None or self.deletes_mail:
+                raise ValueError("create takes neither a new name nor a mail deletion")
+            if re.fullmatch(_NAME_PATTERN, self.name) is None:
+                # Only a new name is held to one level; an existing nested name stays matchable.
+                raise ValueError("a new destination name has one level, without a hierarchy separator")
+        elif self.action == "rename":
+            if self.new_name is None or self.deletes_mail:
+                raise ValueError("rename takes exactly one new name")
+            if self.new_name.casefold() == self.name.casefold():
+                raise ValueError("the new name must differ from the current one")
+        elif self.new_name is not None:
+            raise ValueError("delete takes no new name")
+        if self.action == "delete" and self.kind == "label" and self.deletes_mail:
+            # Gmail keeps the mail when a label is deleted; the card never claims otherwise.
+            raise ValueError("deleting a label never deletes mail")
+        return self
 
 
 def kind_for(account: MailAccount) -> Literal["folder", "label"]:
@@ -62,6 +96,51 @@ def name_taken(existing: list[str], name: str) -> bool:
     return any(entry.casefold() == name.casefold() for entry in existing)
 
 
+async def live_destinations(account: MailAccount) -> list[ProviderFolder] | dict[str, str]:
+    """The provider's live destinations that may be renamed or deleted.
+
+    Gmail answers its user labels as ``{id: name}``; Graph and IMAP answer folders as
+    :class:`ProviderFolder` rows. Special folders (INBOX, Trash, ...) are never offered.
+    """
+    backend = _backend(account)
+    if isinstance(backend, action_backends.LabelBackend):
+        return await backend.list_user_labels()
+    return [folder for folder in await backend.list_folders() if folder.special is None]
+
+
+def resolve_destination(live, name: str) -> ProviderDestination | None:
+    """Find one live destination by name: exact match first, then case-insensitive.
+
+    The result is a carrier for the found id and name (built without validation, so an existing
+    nested name passes); the caller re-validates it with the action it proposes.
+    """
+    if isinstance(live, dict):
+        if name in live.values():
+            label_id = next(key for key, value in live.items() if value == name)
+            return ProviderDestination.model_construct(account_id="", name=live[label_id], kind="label", id=label_id)
+        folded = name.casefold()
+        for label_id, label_name in live.items():
+            if label_name.casefold() == folded:
+                return ProviderDestination.model_construct(account_id="", name=label_name, kind="label", id=label_id)
+        return None
+    exact = [folder for folder in live if folder.name == name]
+    if len(exact) == 1:
+        return ProviderDestination.model_construct(account_id="", name=exact[0].name, kind="folder", id=exact[0].id)
+    folded = name.casefold()
+    matches = [folder for folder in live if folder.name.casefold() == folded]
+    if len(matches) == 1:
+        return ProviderDestination.model_construct(account_id="", name=matches[0].name, kind="folder", id=matches[0].id)
+    return None
+
+
+async def resolve(account: MailAccount, name: str) -> ProviderDestination | None:
+    """Resolve a name against the provider's live destinations; None when absent or ambiguous."""
+    found = resolve_destination(await live_destinations(account), name)
+    if found is not None:
+        found.account_id = account.id
+    return found
+
+
 async def create_destination(account: MailAccount, name: str, kind: Literal["folder", "label"]) -> ProviderDestination:
     """Create exactly one folder or label at the provider.
 
@@ -78,13 +157,112 @@ async def create_destination(account: MailAccount, name: str, kind: Literal["fol
     return ProviderDestination(account_id=account.id, name=folder.name, kind="folder", id=folder.id)
 
 
+async def rename_destination(account: MailAccount, destination: ProviderDestination) -> ProviderDestination:
+    """Rename exactly one folder or label at the provider; mail inside is untouched.
+
+    Raises :class:`DestinationExistsError` for a taken new name, :class:`LookupError` when the
+    destination is gone and :class:`ActionUnsupportedError` where the account cannot rename.
+    """
+    if destination.kind != kind_for(account) or destination.new_name is None:
+        raise ActionUnsupportedError()
+    backend = _backend(account)
+    if isinstance(backend, action_backends.LabelBackend):
+        if not destination.id:
+            raise LookupError("Provider label not found")
+        renamed = await backend.rename_user_label(destination.id, destination.new_name)
+        # name stays the original; the new name rides in new_name.
+        return ProviderDestination(account_id=account.id, name=destination.name, kind="label", id=renamed["id"],
+                                   action="rename", new_name=destination.new_name)
+    folder = await _resolve_folder(backend, destination)
+    if isinstance(backend, action_backends.GraphBackend):
+        renamed = await backend.rename_folder(folder.id, destination.new_name)
+    else:
+        renamed = await backend.rename_mailbox(folder.id, destination.new_name)
+        await _reindex_imap_folder(account, folder.id, renamed.id)
+    return ProviderDestination(account_id=account.id, name=destination.name, kind="folder", id=renamed.id,
+                               action="rename", new_name=destination.new_name)
+
+
+async def _reindex_imap_folder(account: MailAccount, old_wire: str, new_wire: str) -> None:
+    """After an IMAP rename the indexed ``PROVIDER:`` folder keys follow the new wire name."""
+    from db.accessors import mail_message
+    await mail_message.rename_provider_folder_key(account.id, PROVIDER_FOLDER + old_wire, PROVIDER_FOLDER + new_wire)
+
+
+async def delete_destination(account: MailAccount, destination: ProviderDestination) -> None:
+    """Delete exactly one folder or label at the provider.
+
+    A Gmail label is removed from its messages and the mail is kept. A Graph or IMAP folder is
+    deleted only when empty, unless ``deletes_mail`` states that the contained mail is deleted
+    with it. Raises :class:`FolderNotEmptyError` for a non-empty folder without that statement,
+    :class:`LookupError` when the destination is gone and :class:`ActionUnsupportedError`
+    where the account cannot delete.
+    """
+    if destination.kind != kind_for(account):
+        raise ActionUnsupportedError()
+    backend = _backend(account)
+    if isinstance(backend, action_backends.LabelBackend):
+        if not destination.id:
+            raise LookupError("Provider label not found")
+        await backend.delete_user_label(destination.id)
+        return
+    folder = await _resolve_folder(backend, destination)
+    if isinstance(backend, action_backends.GraphBackend):
+        await backend.delete_folder(folder.id, deletes_mail=destination.deletes_mail)
+    else:
+        await backend.delete_mailbox(folder.id, deletes_mail=destination.deletes_mail)
+
+
+async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
+    """Refuse a folder deletion that would delete mail unless the card states it.
+
+    Emptiness must be positively established: an unknown message count refuses as well.
+    """
+    if destination.kind == "label" or destination.deletes_mail:
+        return
+    backend = _backend(account)
+    folder = await _resolve_folder(backend, destination)
+    if isinstance(backend, action_backends.GraphBackend):
+        messages, children = await backend.folder_item_count(folder.id)
+        if messages is None or children is None or messages or children:
+            raise FolderNotEmptyError(folder.name)
+    else:
+        count = await backend.mailbox_message_count(folder.id)
+        if count is None or count:
+            raise FolderNotEmptyError(folder.name)
+
+
+async def _resolve_folder(backend: action_backends.GraphBackend | action_backends.ImapBackend, destination: ProviderDestination) -> ProviderFolder:
+    """The live folder for a card: the original provider id and name must both match.
+
+    A confirmed id that no longer carries the stored name is gone (renamed meanwhile); falling
+    back to another folder that happens to carry the name would act on the wrong one.
+    """
+    folders = await backend.list_folders()
+    if destination.id:
+        for folder in folders:
+            if folder.id == destination.id and folder.name == destination.name:
+                return folder
+        raise LookupError("Provider folder not found")
+    for folder in folders:
+        if folder.name == destination.name:
+            return folder
+    raise LookupError("Provider folder not found")
+
+
 __all__ = [
     "NAME_MAX",
     "ProviderDestination",
     "create_destination",
+    "delete_destination",
+    "rename_destination",
+    "check_delete_allowed",
     "existing_names",
     "kind_for",
+    "live_destinations",
     "name_taken",
+    "resolve",
     "ActionUnsupportedError",
     "DestinationExistsError",
+    "FolderNotEmptyError",
 ]

@@ -15,7 +15,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import (
-    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, write_connector_labels,
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
 from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
@@ -116,6 +116,38 @@ class LabelBackend:
             if not isinstance(label_id, str) or not label_id:
                 raise RuntimeError("Gmail label creation unconfirmed")
             return {"id": label_id, "name": label.get("name") or name}
+
+    async def rename_user_label(self, label_id: str, name: str) -> dict:
+        """``users.labels.patch`` for own-OAuth Gmail; the Studio connector offers no such tool.
+
+        Renaming keeps every message that carries the label.
+        """
+        if self.connector:
+            raise ActionUnsupportedError()
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.patch(f"/labels/{quote(label_id, safe='')}", json={"name": name})
+            if response.status_code == 409:
+                raise DestinationExistsError(name)
+            if response.status_code == 404:
+                raise LookupError("Gmail label not found")
+            response.raise_for_status()
+            label = response.json()
+            label_name = label.get("name")
+            if not isinstance(label_name, str) or not label_name:
+                raise RuntimeError("Gmail label rename unconfirmed")
+            return {"id": label.get("id") or label_id, "name": label_name}
+
+    async def delete_user_label(self, label_id: str) -> None:
+        """``users.labels.delete``; Gmail keeps the messages, only the label is removed."""
+        if self.connector:
+            raise ActionUnsupportedError()
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.delete(f"/labels/{quote(label_id, safe='')}")
+            if response.status_code == 404:
+                raise LookupError("Gmail label not found")
+            response.raise_for_status()
 
     async def change_user_labels(
         self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,
@@ -296,6 +328,63 @@ class GraphBackend:
             if not isinstance(folder_id, str) or not folder_id or not isinstance(display, str) or not display:
                 raise RuntimeError("Graph folder creation unconfirmed")
             return ProviderFolder(id=folder_id, name=display)
+
+    async def rename_folder(self, folder_id: str, name: str) -> ProviderFolder:
+        """``PATCH /me/mailFolders/{id}``; a taken display name is reported, never duplicated.
+
+        Renaming keeps every message in the folder.
+        """
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.patch(f"/me/mailFolders/{quote(folder_id, safe='')}", json={"displayName": name})
+            if response.status_code in (400, 409):
+                # As with creation, the live list decides case-insensitively whether the name is taken.
+                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
+                    raise DestinationExistsError(name)
+            if response.status_code == 404:
+                raise LookupError("Graph folder not found")
+            response.raise_for_status()
+            folder = response.json()
+            display = folder.get("displayName")
+            if not isinstance(display, str) or not display:
+                raise RuntimeError("Graph folder rename unconfirmed")
+            return ProviderFolder(id=folder.get("id") or folder_id, name=display)
+
+    async def folder_item_count(self, folder_id: str) -> tuple[int | None, int | None]:
+        """``(messages, child folders)`` of one folder, for the delete emptiness check.
+
+        ``None`` when the answer does not state a count: an incomplete answer must not read as zero.
+        """
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.get(f"/me/mailFolders/{quote(folder_id, safe='')}",
+                                        params={"$select": "totalItemCount,childFolderCount"})
+            response.raise_for_status()
+            data = response.json()
+            try:
+                return int(data["totalItemCount"]), int(data["childFolderCount"])
+            except (KeyError, TypeError, ValueError):
+                return None, None
+
+    async def delete_folder(self, folder_id: str, *, deletes_mail: bool = False) -> None:
+        """``DELETE /me/mailFolders/{id}``; a non-empty folder is refused unless mail may go.
+
+        Without ``deletes_mail`` the folder is checked first: Graph would otherwise delete the
+        contained mail with the folder, which the card must state explicitly. An unknown count
+        refuses too: emptiness must be positively established, not assumed.
+        """
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            if not deletes_mail:
+                messages, children = await self.folder_item_count(folder_id)
+                if messages is None or children is None or messages or children:
+                    raise FolderNotEmptyError(folder_id)
+            response = await client.delete(f"/me/mailFolders/{quote(folder_id, safe='')}")
+            if response.status_code == 404:
+                raise LookupError("Graph folder not found")
+            if response.status_code in (400, 409) and not deletes_mail:
+                raise FolderNotEmptyError(folder_id)
+            response.raise_for_status()
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         return await self._change(message, folder=folder, target_id=target_id)
@@ -527,6 +616,77 @@ class ImapBackend:
         names = {imap_display_name(entry) for _, entry in imap_mailboxes(listing)}
         wires = {entry for _, entry in imap_mailboxes(listing)}
         return name in names or wire in wires or name.casefold() in {entry.casefold() for entry in names}
+
+    def _mailbox_message_count(self, connection, wire: str) -> int | None:
+        """EXISTS of a readonly SELECT: reading the count must not set \\Seen.
+
+        ``None`` when the OK carries no count (``OK [None]``): unknown is not empty.
+        """
+        status, data = connection.select(_quoted(wire), readonly=True)
+        if status != "OK":
+            raise RuntimeError("IMAP mailbox not selectable")
+        if data and isinstance(data[0], bytes) and data[0].isdigit():
+            return int(data[0])
+        return None
+
+    async def mailbox_message_count(self, wire: str) -> int | None:
+        return await asyncio.to_thread(self._mailbox_message_count_in, *await self._credentials(), wire)
+
+    def _mailbox_message_count_in(self, host: str, port: int, password: str, wire: str) -> int | None:
+        with self._connection(host, port, password) as connection:
+            return self._mailbox_message_count(connection, wire)
+
+    async def rename_mailbox(self, wire: str, name: str) -> ProviderFolder:
+        """One IMAP ``RENAME``; renaming keeps every message in the mailbox."""
+        return await asyncio.to_thread(self._rename_mailbox, *await self._credentials(), wire, name)
+
+    def _rename_mailbox(self, host: str, port: int, password: str, wire: str, name: str) -> ProviderFolder:
+        new_wire = imap_wire_name(name)
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+            delimiter = imap_hierarchy_delimiter(listing)
+            if delimiter and (delimiter in name or delimiter in new_wire):
+                # As with CREATE, the server's delimiter must not split the new name into a hierarchy.
+                raise ActionUnsupportedError()
+            if self._mailbox_taken(listing, name, new_wire):
+                raise DestinationExistsError(name)
+            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+                raise LookupError("IMAP mailbox not found")
+            status, _ = connection.rename(_quoted(wire), _quoted(new_wire))
+            if status != "OK":
+                if self._mailbox_taken(_ok(connection.list('""', '"*"')), name, new_wire):
+                    raise DestinationExistsError(name)
+                raise RuntimeError("IMAP RENAME failed")
+            if not self._mailbox_taken(_ok(connection.list('""', '"*"')), name, new_wire) or \
+                    any(entry == wire for _, entry in imap_mailboxes(_ok(connection.list('""', '"*"')))):
+                raise RuntimeError("IMAP mailbox rename unconfirmed")
+        return ProviderFolder(id=new_wire, name=imap_display_name(new_wire))
+
+    async def delete_mailbox(self, wire: str, *, deletes_mail: bool = False) -> None:
+        """One IMAP ``DELETE``; a non-empty mailbox is refused unless the card states the mail goes.
+
+        Without ``deletes_mail`` the message count is checked first: DELETE would remove the
+        mailbox and everything in it, which the card must state explicitly.
+        """
+        await asyncio.to_thread(self._delete_mailbox, *await self._credentials(), wire, deletes_mail)
+
+    def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+                raise LookupError("IMAP mailbox not found")
+            if not deletes_mail:
+                # An unknown count refuses too: emptiness must be positively established, not assumed.
+                count = self._mailbox_message_count(connection, wire)
+                if count is None or count:
+                    raise FolderNotEmptyError(wire)
+            status, _ = connection.delete(_quoted(wire))
+            if status != "OK":
+                if any(entry == wire for _, entry in imap_mailboxes(_ok(connection.list('""', '"*"')))):
+                    raise RuntimeError("IMAP DELETE failed")
+                return
+            if any(entry == wire for _, entry in imap_mailboxes(_ok(connection.list('""', '"*"')))):
+                raise RuntimeError("IMAP mailbox delete unconfirmed")
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         # Pin the LIST name even if the server reassigns a special-use flag.

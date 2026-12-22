@@ -1127,6 +1127,99 @@ test('opening a manual link leaves mail in place until the owner confirms this a
   expect(screen.queryByRole('link', { name: 'Abmeldeseite öffnen' })).toBeNull()
 })
 
+test('app destination rename card names old and new name and confirms with an empty selection', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'destination_rename', reason: 'Umbenennen', items: [], destination_rename: { destination_id: 'f', kind: 'folder', current_name: 'Projects', name: 'Projekte' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'f', kind: 'folder', name: 'Projects' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
+  const client = setup(initial), invalidate = spyOn(client, 'invalidateQueries')
+  expect(await screen.findByRole('heading', { name: 'Ordner „Projects“ umbenennen?' })).toBeTruthy()
+  expect(screen.getByText('Neuer Name: „Projekte“')).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Umbenennen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText('Ordner „Projects“ heißt jetzt „Projekte“.')).toBeTruthy()
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-folders'] })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-rules'] })
+})
+
+test('app destination delete card states the consequences and reports unassigned mail and disabled rules', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'destination_delete', reason: 'Weg damit', items: [], destination_delete: { destination_id: 'f', kind: 'folder', name: 'Projects' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'f', kind: 'folder', name: 'Projects' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, unassigned: 3, disabled_rules: ['Auto filing'] } } } })) as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: 'Ordner „Projects“ löschen?' })).toBeTruthy()
+  expect(screen.getByText('Die Zuordnung zu Mails wird entfernt. Die Mails bleiben in liam-e erhalten.')).toBeTruthy()
+  expect(screen.getByText('Regeln, die diesen Eintrag verwenden, werden deaktiviert.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Löschen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText(/Ordner „Projects“ gelöscht\. 3 Mails waren zugewiesen und sind jetzt ohne Ordner\./)).toBeTruthy()
+  expect(screen.getByText(/Deaktivierte Regeln: Auto filing\./)).toBeTruthy()
+})
+
+test('app destination card disables the action when the destination is gone from the inventory', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'destination_delete', reason: '', items: [], destination_delete: { destination_id: 'gone', kind: 'label', name: 'Alt' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [] } as never)
+  setup(initial)
+  expect(await screen.findByText(/ist nicht mehr vorhanden/)).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Löschen' }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: 'Abbrechen' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('provider destination rename card names account, current and new name', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination_rename', reason: 'Umbenennen', items: [], provider_destination: { account_id: 'a', name: 'Bestehend', kind: 'label', id: 'Label_1', action: 'rename', new_name: 'Neu' } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: 'Label „Bestehend“ beim Mailanbieter in „Neu“ umbenennen?' })).toBeTruthy()
+  // The account name rides in on the accounts query, so wait for it like the rule card does.
+  expect(await screen.findByText('Konto: Work')).toBeTruthy()
+  expect(screen.getByText('Label: Bestehend → Neu')).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Umbenennen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText('Label „Bestehend“ heißt beim Mailanbieter jetzt „Neu“.')).toBeTruthy()
+})
+
+test('provider folder delete card states the mail loss when the card says the mail is deleted', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination_delete', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete', deletes_mail: true } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: 'Ordner „Voll“ beim Mailanbieter löschen?' })).toBeTruthy()
+  // The mail fate is stated in the body and again as a danger notice above the button.
+  expect(screen.getAllByText('Die Mails im Ordner werden mitgelöscht.').length).toBe(2)
+  fireEvent.click(screen.getByRole('button', { name: 'Löschen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText('Ordner „Voll“ beim Mailanbieter gelöscht.')).toBeTruthy()
+})
+
+test('provider label delete card states that the mail is kept', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination_delete', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Alt', kind: 'label', id: 'Label_1', action: 'delete' } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1 } } } })) as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: 'Label „Alt“ beim Mailanbieter löschen?' })).toBeTruthy()
+  expect(screen.getByText('Nur das Label wird entfernt. Die Mails bleiben erhalten.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Löschen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+  expect(await screen.findByText('Label „Alt“ beim Mailanbieter gelöscht. Die Mails sind erhalten.')).toBeTruthy()
+})
+
+test('provider delete card shows the refusal when the folder still holds mail and the card did not state it', async () => {
+  const initial = message('failed')
+  initial.proposal = { kind: 'provider_destination_delete', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Voll', kind: 'folder', id: 'f2', action: 'delete' }, result: { done: 0, failed: [{ id: 'p', code: 'folder_not_empty' }] } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  setup(initial)
+  expect(await screen.findByText(/enthält noch Mails und wurde nicht gelöscht/)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Löschen' })).toBeNull()
+})
+
 test.each([
   ['update', 'Regel ändern', 'Regel geändert.'],
   ['pause', 'Regel pausieren', 'Regel pausiert.'],

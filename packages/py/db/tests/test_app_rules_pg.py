@@ -716,21 +716,26 @@ def test_multiple_rule_labels_are_applied_and_deletion_updates_versions(pg_db):
         result = await rules.execute_rule_run(rule.id, rule.version, message.id)
         assert result.status == 'done'
         assert set((await mail_filing.for_message(message.id)).label_ids) == {first.id, second.id}
-        await mail_filing.delete_destination(first.id)
+        report = await mail_filing.delete_destination(first.id)
         changed = await mail_rule.get(rule.id)
-        assert changed.label_ids == [second.id] and changed.version == rule.version + 1
+        # The rule referenced the deleted label: the reference is removed, the rule is disabled and reported.
+        assert changed.label_ids == [second.id] and changed.version == rule.version + 1 and not changed.is_active
+        assert [entry.id for entry in report.rules] == [rule.id] and report.unassigned == 1
         with pytest.raises(mail_rule.VersionConflict):
             await mail_rule.update(rule.id, rule.version, label_ids=[second.id])
         await mail_filing.delete_destination(second.id)
         changed = await mail_rule.get(rule.id)
-        assert changed.label_ids == [] and changed.is_active
+        assert changed.label_ids == [] and not changed.is_active
         only = await mail_filing.create_destination('Only', 'label')
         last = await mail_rule.create(name='Only label', label_ids=[only.id])
         await mail_filing.delete_destination(only.id)
         changed = await mail_rule.get(last.id)
         assert changed.label_ids == [] and not changed.is_active
-        with pytest.raises(ValueError):
-            await mail_filing.delete_destination(folder.id)
+        # A folder referenced by a rule is deleted too: the rule loses the reference, is disabled and reported.
+        report = await mail_filing.delete_destination(folder.id)
+        changed = await mail_rule.get(rule.id)
+        assert changed.folder_id is None and not changed.is_active and changed.version == rule.version + 3
+        assert [entry.id for entry in report.rules] == [rule.id]
     asyncio.run(run())
 
 
@@ -852,7 +857,8 @@ def test_concurrent_rule_update_and_label_deletion_do_not_deadlock(pg_db, monkey
         updated = await mail_rule.get(rule.id)
         assert updated.name == 'Updated'
         assert updated.label_ids == [] and updated.version == rule.version + 2
-        assert updated.is_active  # The folder is still present.
+        # The deleted label was referenced, so the rule is disabled and reported, not silently broken.
+        assert not updated.is_active
 
     asyncio.run(run())
 
