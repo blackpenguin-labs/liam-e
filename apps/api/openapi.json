@@ -6883,6 +6883,17 @@
             ],
             "title": "Last Read At"
           },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
           "method": {
             "anyOf": [
               {

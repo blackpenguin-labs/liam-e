@@ -564,7 +564,9 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'message_not_found'})
             verified_messages[id] = row
     if arguments.get('sender_ids'):
-        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True)} if scope else set()
+        # The same verified listing the cards come from: a sender whose one-click route an older
+        # signed mail supplies must stay authorized here, too.
+        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True)} if scope else set()
         if any(id not in allowed for id in arguments['sender_ids']):
             return result({'error': 'sender_not_found'})
     if name == 'list_accounts':
@@ -692,7 +694,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows = await newsletters.find_newsletters(account_ids=scope, chat_only=True) if scope != [] else []
+        # verify_one_click: the listing shows the same DKIM-checked route the card and confirmation use.
+        rows = await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True) if scope != [] else []
         return result({'untrusted_senders':[{k:getattr(s, k) for k in ('sender_id','address','display_name','total','unread','last_read_at','method')} for s in rows]})
     if name == 'propose_action':
         if arguments['kind'] != 'unsubscribe':
@@ -706,7 +709,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
                                             sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
             items.append(proposals.ProposalItem(id=id, kind='sender', title=sender.display_name, subtitle=subtitle,
-                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link))
+                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link,
+                message_id=getattr(sender, 'message_id', None)))
         if not items:
             return result({'error': 'no_valid_items'})
         return await _proposal(ctx, proposals.Proposal(kind='unsubscribe', reason=arguments.get('reason', ''), items=items))
@@ -779,7 +783,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 if _UNSUBSCRIBE_WORDS.search(text):
                     # Only when a sender in scope has a route that confirmation accepts.
                     if unsubscribable is None:
-                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True) if ctx.account_ids else []
+                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True, verify_one_click=True) if ctx.account_ids else []
                         unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
                     if not unsubscribable:
                         continue
