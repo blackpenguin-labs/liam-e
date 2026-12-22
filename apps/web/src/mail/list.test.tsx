@@ -680,6 +680,22 @@ test('two accounts with the same mailbox name keep heading and checked state per
   expect(other.getAttribute('aria-checked')).toBe('false')
 })
 
+test('a stored folder whose key exceeds the byte limit stays selectable in the browser', async () => {
+  // The folder endpoint merges folders that already hold indexed mail even above the shared byte
+  // limit (synthetic 2,049-byte key); the browser offers them like any other folder and filters
+  // the list by them. New moves to such a key stay refused in the API.
+  const key = 'PROVIDER:' + 'z'.repeat(2049 - 'PROVIDER:'.length)
+  expect(key.length).toBe(2049)
+  const { router, list } = setup('rows', '/mail', false, false, false, false, false, 1280, { a: [{ key, name: 'Sehr langer Ordner' }] })
+  fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
+  const menu = await screen.findByRole('menu', { name: 'Anbieter-Ordner' })
+  fireEvent.click(within(menu).getByRole('menuitemradio', { name: 'Sehr langer Ordner' }))
+  await waitFor(() => expect(router.state.location.searchStr).toContain('provider_folder='))
+  expect(router.state.location.search).toMatchObject({ provider_folder: key, account: ['a'] })
+  expect(await screen.findByRole('heading', { name: 'Sehr langer Ordner' })).toBeTruthy()
+  await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.folder === key && options?.query?.account_id?.[0] === 'a')).toBe(true))
+})
+
 test('mail in a named provider folder offers no archive, trash or spam in the list', async () => {
   // The list answers mail whose indexed folder is a named provider folder.
   setup('row', '/mail', false, false, false, false, false, 1280, {}, 'PROVIDER:child')

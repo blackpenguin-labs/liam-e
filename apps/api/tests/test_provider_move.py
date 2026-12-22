@@ -190,10 +190,13 @@ def mock_imap(monkeypatch, capabilities):
 
 
 @pytest.mark.parametrize("provider", ["microsoft", "imap"])
-async def test_move_to_folder_key_above_the_shared_limit_is_refused_before_any_provider_call(store, fake_store, monkeypatch, provider):
+@pytest.mark.parametrize("suffix", [MAX_FOLDER_KEY_BYTES, MAX_FOLDER_KEY_BYTES + 1 - len("PROVIDER:")], ids=["2056-byte key", "2049-byte key"])
+async def test_move_to_folder_key_above_the_shared_limit_is_refused_before_any_provider_call(store, fake_store, monkeypatch, provider, suffix):
     account, mail, ctx = await setup_mail(fake_store, provider)
-    # A destination whose key exceeds the shared byte limit can never be indexed.
-    folder = ProviderFolder(id="x" * MAX_FOLDER_KEY_BYTES, name="Zu lang")
+    # A destination whose key exceeds the shared byte limit can never be indexed — including a
+    # synthetic key of exactly 2,049 bytes, one byte over MAX_FOLDER_KEY_BYTES.
+    folder = ProviderFolder(id="x" * suffix, name="Zu lang")
+    assert len(folder.key.encode()) > MAX_FOLDER_KEY_BYTES
     assert not folder_key_within_limit(folder.key)
 
     calls = []

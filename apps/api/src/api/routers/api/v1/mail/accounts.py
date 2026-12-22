@@ -19,7 +19,7 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_job as job_access
 from db.accessors import mail_sync_state as sync_state_access
 from db.models.mail_account import MailAccount, gmail_studio
-from db.models.mail_message import folder_key_within_limit
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from env.mail import env as mail_env
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
@@ -28,7 +28,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, providers, secrets, transport
+from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, provider_folders, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
@@ -90,9 +90,11 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
 
     Special folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;
     the web's built-in views cover them. A key above the shared byte limit
-    (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered. Answers 409
-    ``provider_action_unsupported`` when the account has no folder support, so the web shows
-    no folder list for it.
+    (MAX_FOLDER_KEY_BYTES) cannot be indexed by a new move, so live discovery does not offer
+    it — but a folder that already holds indexed mail under such a key stays listed, so the
+    web keeps it selectable and the mail in it reachable; new moves to it remain refused.
+    Answers 409 ``provider_action_unsupported`` when the account has no folder support, so
+    the web shows no folder list for it.
     """
     account = await account_access.get_account(account_id)
     if account is None:
@@ -107,8 +109,15 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     except Exception as error:
         logger.warning("Provider folder listing failed: %s", type(error).__name__)
         raise refuse(502, "provider_failed", "Die Ordner ließen sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
-    return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in folders
-            if folder.special is None and folder_key_within_limit(folder.key)]
+    named = [folder for folder in folders if folder.special is None and folder_key_within_limit(folder.key)]
+    listed = {folder.key for folder in named}
+    # The byte limit guards new moves and discovery, not reading: merge in the stored keys the
+    # live list no longer offers, so a folder that already holds indexed mail stays selectable.
+    stored = [key for key in await message_access.stored_provider_folders(account_id) if key not in listed]
+    return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
+        NamedProviderFolderOut(key=key, name=provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]))
+        for key in stored
+    ]
 
 
 class AccountUpdateIn(BaseModel):

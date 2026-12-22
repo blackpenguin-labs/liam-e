@@ -8,6 +8,7 @@ from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
 from db.models.mail_job import MailJob
 from db.models.mail_account import MailAccount
+from db.models.mail_message import PROVIDER_FOLDER
 from db.models.mail_sync_state import MailSyncState
 
 
@@ -125,6 +126,7 @@ class FakeStore:
         monkeypatch.setattr(mail_rule_run, "record_import_notice", no_import_notice)
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
+        monkeypatch.setattr(mail_message, "stored_provider_folders", self.stored_provider_folders)
         async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
@@ -260,6 +262,10 @@ class FakeStore:
 
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
+
+    async def stored_provider_folders(self, account_id, session=None):
+        return sorted({row.folder for row in self.messages.values()
+                       if row.account_id == account_id and row.folder.startswith(PROVIDER_FOLDER)})
 
     async def count_unread(self, *, folder="INBOX", account_ids=None, chat_only=False):
         return {id: count for id, count in self.unread.items() if account_ids is None or id in account_ids}

@@ -72,12 +72,17 @@ reading: a move to a longer key is refused before anything happens at the provid
 over-long key is hidden, but its child folders are still traversed and listed when their keys
 fit); the list filter accepts every key however long — also above the limit — so mail already
 indexed under a longer key stays reachable, and every key just below the limit stays
-filterable, however long an IMAP wire name is.
+filterable, however long an IMAP wire name is. The browser-only folder endpoint merges the
+live list with the stored keys that already hold indexed mail, so a folder whose key exceeds
+the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
+not offering it.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named
 folder. The web compares account and folder key together for the folder menu's checked
-state and the list heading, offers no archive, trash or spam for mail in a named folder
+state and the heading, which the desktop list's top bar and the phone header share (on
+`mobile` the header shows the selected named folder, not „Posteingang“), offers no archive,
+trash or spam for mail in a named folder
 (the backend refuses them there), and reloads the folder list after a confirmed move and on
 the inbox refresh; read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as

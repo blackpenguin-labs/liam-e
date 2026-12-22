@@ -19,7 +19,7 @@ from db.models.mail_filing import MailFiling
 from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
-from db.models.mail_message import IMAP_RETIRED, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from db.models.mail_sync_state import MailSyncState
 
 
@@ -238,6 +238,22 @@ async def count_for_account(account_id: str) -> int:
             .where(MailMessage.account_id == account_id)
         )
         return int(result.scalar_one())
+
+
+async def stored_provider_folders(account_id: str) -> list[str]:
+    """Distinct named provider folder keys that hold indexed mail of the account, however long.
+
+    The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
+    key above it that was indexed before the limit stays listed, so the mail in it stays
+    reachable through the browser's folder choices.
+    """
+    async with get_session_maker()() as session:
+        rows = await session.execute(
+            select(MailMessage.folder)
+            .where(MailMessage.account_id == account_id, MailMessage.folder.startswith(PROVIDER_FOLDER))
+            .distinct()
+        )
+        return sorted(rows.scalars().all())
 
 
 async def delete_for_account(account_id: str) -> None:

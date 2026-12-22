@@ -1,6 +1,6 @@
 import pytest
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MAX_FOLDER_KEY_BYTES
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
 from unittest.mock import AsyncMock, Mock
 
@@ -219,6 +219,34 @@ def test_provider_folders_list_only_keys_the_index_can_store(client, fake_store,
     assert r.status_code == 200
     keys = {entry['key'] for entry in r.json()}
     assert keys == {'PROVIDER:child', 'PROVIDER:' + below}
+
+
+def test_provider_folders_keep_a_stored_folder_whose_key_exceeds_the_limit(client, fake_store, monkeypatch):
+    # A folder that already holds indexed mail stays selectable in the browser even when its key
+    # is above the shared byte limit: the browser-only list merges the stored keys with the live
+    # ones. Live discovery keeps hiding the over-long key, and new moves to it stay refused
+    # (test_provider_move.py). Synthetic 2,049-byte key, one byte over MAX_FOLDER_KEY_BYTES.
+    row = provider_account(fake_store)
+    suffix = "z" * (MAX_FOLDER_KEY_BYTES + 1 - len("PROVIDER:"))
+    key = "PROVIDER:" + suffix
+    assert len(key.encode()) == MAX_FOLDER_KEY_BYTES + 1 == 2049
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder=key)
+    fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, provider_uid="2", folder="ARCHIVE")
+    # Another account's stored folder must not leak into this account's list (keys are per account).
+    other = provider_account(fake_store)
+    fake_store.messages["m3"] = MailMessage(id="m3", account_id=other.id, provider_uid="1", folder="PROVIDER:other-folder")
+    backend = Mock()
+    backend.list_folders = AsyncMock(return_value=[
+        ProviderFolder(id="child", name="Invoices/April"),
+        ProviderFolder(id=suffix, name="Too long to index"),
+    ])
+    monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 200
+    entries = {entry["key"]: entry["name"] for entry in r.json()}
+    # The over-limit key the provider still lists is hidden by discovery, but because it holds
+    # indexed mail it is offered anyway, named by its stored wire name.
+    assert entries == {"PROVIDER:child": "Invoices/April", key: suffix}
 
 
 def test_provider_folders_without_folder_support_show_none(client, fake_store):
