@@ -42,14 +42,27 @@ class DeleteReport:
     rules: list[DisabledRule]
 
 
-async def create_destination(name: str, kind: str, color: DestinationColor = 'none') -> MailFolder:
+async def create_destination(name: str, kind: str, color: DestinationColor = 'none', *,
+                             session=None, reuse_existing: bool = False) -> MailFolder:
+    async with _writer(session) as session:
+        await user_preference.lock(session)
+        return await _resolve_destination(session, name, kind, color, reuse_existing)
+
+
+async def _resolve_destination(session, name: str, kind: str, color: DestinationColor, reuse_existing: bool) -> MailFolder:
+    """Resolve under the shared name lock. Prefer an exact match, then a stable case-folded match."""
     name = name.strip()
     if not name or len(name) > 120 or kind not in ("folder", "label") or color not in get_args(DestinationColor):
         raise ValueError("Invalid folder or label")
+    if reuse_existing:
+        rows = await session.scalars(select(MailFolder).where(MailFolder.kind == kind).order_by(MailFolder.id))
+        folded_name = name.casefold()
+        matches = [destination for destination in rows if destination.name.casefold() == folded_name]
+        if matches:
+            return next((destination for destination in matches if destination.name == name), matches[0])
     row = MailFolder(name=name, kind=kind, color=color)
-    async with get_session_maker().begin() as session:
-        await user_preference.lock(session)
-        session.add(row)
+    session.add(row)
+    await session.flush()
     return row
 
 
@@ -57,9 +70,8 @@ async def create_and_assign(message_id: str | list[str], name: str, kind: str, c
                             *, session=None, account_ids: list[str] | None = None,
                             reuse_existing: bool = False) -> MailFolder:
     """Create and file in one transaction, optionally reusing a name within its kind."""
-    name = name.strip()
     ids = [message_id] if isinstance(message_id, str) else message_id
-    if not ids or not name or len(name) > 120 or kind not in ('folder', 'label') or color not in get_args(DestinationColor):
+    if not ids:
         raise ValueError('Invalid folder or label')
     async with _writer(session) as session:
         # Serialize name resolution with other creations, renames and account removal.
@@ -71,16 +83,7 @@ async def create_and_assign(message_id: str | list[str], name: str, kind: str, c
             source = next((row for row in candidates if row.id == message_id), None) or (candidates[0] if len(candidates) == 1 else None)
             if source is None or await session.get(MailAccount, source.account_id) is None:
                 raise LookupError('Source mail not found')
-        row = None
-        if reuse_existing:
-            rows = await session.scalars(select(MailFolder).where(MailFolder.kind == kind).order_by(MailFolder.id))
-            folded_name = name.casefold()
-            matches = [destination for destination in rows if destination.name.casefold() == folded_name]
-            row = next((destination for destination in matches if destination.name == name), matches[0] if matches else None)
-        if row is None:
-            row = MailFolder(name=name, kind=kind, color=color)
-            session.add(row)
-            await session.flush()
+        row = await _resolve_destination(session, name, kind, color, reuse_existing)
         filing = {'folder_id': row.id} if kind == 'folder' else {'add_labels': [row.id]}
         await assign(ids, session=session, account_ids=account_ids, **filing)
         return row

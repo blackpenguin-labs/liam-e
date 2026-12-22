@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/generated/types.gen'
+import { I18nProvider } from '../i18n/I18n'
 import { ProposalCard } from './ProposalCard'
 import { ChatSessionProvider, useChatSession } from './session'
 
@@ -1195,4 +1196,88 @@ test('provider delete card shows the refusal when the folder still holds mail an
   setup(initial)
   expect(await screen.findByText(/enthält noch Mails und wurde nicht gelöscht/)).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Löschen' })).toBeNull()
+})
+
+test.each([
+  ['update', 'Regel ändern', 'Regel geändert.'],
+  ['pause', 'Regel pausieren', 'Regel pausiert.'],
+  ['resume', 'Regel wieder aktivieren', 'Regel wieder aktiviert.'],
+  ['delete', 'Regel löschen', 'Regel gelöscht.'],
+] as const)('rule %s displays the target and needs an individual click', async (action, label, result) => {
+  const initial = message()
+  const previous = { id: 'target', version: 3, name: 'Projects', position: 4, sender_domain: 'example.test', folder_id: 'f', is_active: action !== 'resume' }
+  initial.proposal = { kind: 'rule', reason: 'Test', items: [], rule: {
+    action, previous, name: action === 'update' ? 'Work' : previous.name,
+    position: action === 'update' ? 8 : 4, sender_domain: previous.sender_domain, folder_id: 'f', is_active: action !== 'pause',
+  } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'f', name: 'Work folder', kind: 'folder' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: { ...initial, proposal_status: 'done',
+    proposal: { ...initial.proposal, result: { done: 1, rule_id: 'target' } } } } as never)
+  const client = setup(initial), invalidate = spyOn(client, 'invalidateQueries')
+  expect(await screen.findByText('Projects')).toBeTruthy()
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  if (action === 'update') {
+    expect(screen.getByText('Bisher')).toBeTruthy()
+    expect(screen.getByText('Vorschlag')).toBeTruthy()
+    expect(screen.getByText('Work')).toBeTruthy()
+    expect(screen.getByText('Aktiv · Reihenfolge: 8')).toBeTruthy()
+  }
+  if (action === 'delete') expect(screen.getByText(/Das Löschen lässt sich nicht rückgängig machen/)).toBeTruthy()
+  if (action === 'pause') expect(screen.getByText('Pausiert · Reihenfolge: 4')).toBeTruthy()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: label }))
+  expect(await screen.findByText(result)).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-rules'] })
+})
+
+test('a stale rule card explains the conflict and can only be cancelled', async () => {
+  const initial = message()
+  const previous = { id: 'target', version: 3, name: 'Work', sender_domain: 'example.test', label_ids: ['l'] }
+  initial.proposal = { kind: 'rule', reason: 'Test', items: [], rule: { ...previous, previous, action: 'delete' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'l', name: 'Projects', kind: 'label' }] } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'rule_version_conflict' } })
+  const cancel = spyOn(sdk, 'chatProposalCancel').mockResolvedValue({ data: { ...initial, proposal_status: 'cancelled' } } as never)
+  setup(initial)
+  await screen.findByText('Label: Projects')
+  const button = screen.getByRole('button', { name: 'Regel löschen' }) as HTMLButtonElement
+  fireEvent.click(button)
+  expect(await screen.findByText(/Die Regel wurde inzwischen geändert/)).toBeTruthy()
+  expect(button.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1))
+  expect(confirm).toHaveBeenCalledTimes(1)
+})
+
+test.each(['folder', 'label'] as const)('a rule can create a named %s on the same card', async kind => {
+  const initial = message()
+  initial.proposal = { kind: 'rule', reason: 'Test', items: [], rule: {
+    name: 'Projects', sender_domain: 'example.test', new_destination: { kind, name: 'Work' },
+  } }
+  const folders = spyOn(sdk, 'mailFoldersList')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: { ...initial, proposal_status: 'done',
+    proposal: { ...initial.proposal, result: { done: 1 } } } } as never)
+  const client = setup(initial), invalidate = spyOn(client, 'invalidateQueries')
+  expect(await screen.findByText(kind === 'folder' ? 'Ordner: Work' : 'Label: Work')).toBeTruthy()
+  expect(screen.getByText(/wird bei Bedarf angelegt/)).toBeTruthy()
+  expect(folders).not.toHaveBeenCalled()
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
+  expect(await screen.findByText('Regel erstellt.')).toBeTruthy()
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['mail-folders'] })
+})
+
+test('deleting a paused rule without a remaining label explains the consequence in English', () => {
+  const initial = message()
+  const fields = { name: '<b>Projects</b>', sender_domain: 'example.test', is_active: false }
+  initial.proposal = { kind: 'rule', reason: '', items: [], rule: {
+    ...fields, action: 'delete', previous: { ...fields, id: 'target', version: 3 },
+  } }
+  render(<QueryClientProvider client={testClient()}><TestRouter><I18nProvider locale="en">
+    <ProposalCard message={initial} />
+  </I18nProvider></TestRouter></QueryClientProvider>)
+  expect(screen.getByText(fields.name)).toBeTruthy()
+  expect(screen.getByText(/You can’t undo this deletion/)).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Delete rule' }) as HTMLButtonElement).disabled).toBe(false)
 })

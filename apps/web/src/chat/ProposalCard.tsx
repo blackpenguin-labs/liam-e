@@ -12,6 +12,7 @@ import type { Catalogue } from '../i18n/catalogue'
 import { useI18n } from '../i18n/I18n'
 import { useRestartConversation } from './session'
 import { GoogleTaskProposal } from './GoogleTaskProposal'
+import { RuleProposal } from './RuleProposal'
 import { TaskProposal } from './TaskProposal'
 import { PreferenceProposal } from './PreferenceProposal'
 import { CalendarProposal } from './CalendarProposal'
@@ -74,6 +75,9 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'google_tasks_stale': return texts.googleTasks.chatStale
     case 'google_tasks_unavailable': return texts.googleTasks.error
     case 'google_tasks_owner_required': return texts.googleTasks.settingsError
+    case 'rule_version_conflict': return texts.mailFiling.ruleConflict
+    case 'rule_not_found': return texts.mailFiling.ruleNotFound
+    case 'rule_invalid': return texts.mailFiling.ruleInvalid
     case 'task_version_conflict': return texts.tasks.conflict
     case 'task_revision_conflict': return texts.taskChat.revisionConflict
     case 'task_source_gone': return texts.tasks.unavailableMail
@@ -152,7 +156,7 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   if (proposal.kind === 'skill') return <SkillSaved conversationId={message.conversation_id} skillId={result?.skill_id} name={proposal.skill?.name ?? ''} composer={composer} />
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
-  if (proposal.kind === 'filing' || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone}</Notice>
+  if (proposal.kind === 'filing' || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
   if (proposal.kind === 'destination_rename') {
     const command = proposal.destination_rename
     const failed = result?.failed ?? []
@@ -286,8 +290,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
   }, [client, current.id, ranUnasked, proposal?.kind])
   const newDestination = proposal?.filing?.new_destination
-  const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
-  const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
+  const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
+  const accounts = useQuery({ ...accountsQuery(), enabled: (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
   useEffect(() => {
     if (current.proposal_status !== 'running') return
     let count = 0
@@ -316,7 +320,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {
         void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
         if (proposal.kind === 'filing') void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
-        if (newDestination && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
+        if ((newDestination || proposal.rule?.new_destination) && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
       }
       if (proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete') {
         void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
@@ -418,24 +422,11 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     confirm={preference_decision => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [], preference_decision }, throwOnError: true })), true) }}
     cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}
   /> : null
-  if (proposal.kind === 'rule') {
-    const rule = proposal.rule
-    if (!rule) return null
-    const folder = destinations.data?.find(row => row.id === rule.folder_id), labels = (rule.label_ids ?? []).map(id => destinations.data?.find(row => row.id === id && row.kind === 'label'))
-    const account = accounts.data?.find(row => row.id === rule.account_id)
-    const loading = destinations.isPending || accounts.isPending
-    const loadError = destinations.isError || accounts.isError
-    const missingDestination = !loading && !destinations.isError && (Boolean(rule.folder_id && !folder) || labels.some(label => !label))
-    const missingAccount = !loading && !accounts.isError && Boolean(rule.account_id && !account)
-    const unavailable = loading || loadError || missingDestination || missingAccount
-    return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{texts.mailFiling.ruleConfirm}</h3><span>{proposal.reason}</span></div>
-      <p>{rule.name}</p><p>{texts.mailFiling.account}: {account ? account.display_name || account.email_address : rule.account_id ? texts.mailFiling.none : texts.mailFiling.allAccounts}</p>
-      {rule.sender_address && <p>{texts.mailFiling.sender}: {rule.sender_address}</p>}{rule.sender_domain && <p>{texts.mailFiling.domain}: {rule.sender_domain}</p>}{rule.subject_contains && <p>{texts.mailFiling.subject}: {rule.subject_contains}</p>}{rule.recipient && <p>{texts.mailFiling.recipient}: {rule.recipient}</p>}
-      {folder && <p>{texts.mailFiling.folder}: {folder.name}</p>}{labels.map(label => label && <p key={label.id}>{texts.mailFiling.label}: {label.name}</p>)}{rule.mark_read && <p>{texts.mailFiling.markRead}</p>}{rule.mark_unread && <p>{texts.mailFiling.markUnread}</p>}{rule.archive && <p>{texts.mailFiling.archive}</p>}
-      {loadError && <Notice tone="danger">{texts.mailFiling.error}</Notice>}{missingDestination && <Notice tone="info">{texts.mailFiling.missingDestination}</Notice>}{missingAccount && <Notice tone="info">{texts.mailFiling.missingAccount}</Notice>}{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
-      <div className="le-confirm-foot"><Button variant="primary" disabled={busy || unavailable} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{texts.mailFiling.addRule}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
-    </section>
-  }
+  if (proposal.kind === 'rule') return proposal.rule ? <RuleProposal rule={proposal.rule} reason={proposal.reason} busy={busy}
+    error={error && failureText(error, proposal.kind, texts)} stale={error === 'rule_version_conflict' || error === 'rule_not_found'}
+    confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}
+    cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}
+  /> : null
   if (isProviderDestinationKind(proposal.kind)) {
     const destination = proposal.provider_destination
     if (!destination) return null
