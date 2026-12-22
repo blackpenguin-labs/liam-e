@@ -4,9 +4,11 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from typing import get_args
 
 from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
+from db.models.mail_folder import DestinationColor
 from fastapi import HTTPException
 from pydantic import ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
@@ -78,8 +80,10 @@ _ACTION_STEPS = (
     (re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE),
      frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
-    (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel', re.IGNORECASE),
-     frozenset({'propose_action', 'propose_filing', 'propose_provider_destination', 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
+    (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel|umbenenn|rename', re.IGNORECASE),
+     frozenset({'propose_action', 'propose_filing', 'propose_provider_destination', 'propose_provider_destination_rename',
+                'propose_provider_destination_delete', 'propose_destination_rename', 'propose_destination_delete',
+                'list_folders', 'list_provider_labels', 'list_provider_folders'})),
 )
 
 
@@ -164,8 +168,10 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
-_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination', 'search_messages', 'get_message', 'get_insights',
-                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders', 'list_rules'})
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
+                              'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages', 'get_message', 'get_insights',
+                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders',
+                              'propose_destination_rename', 'propose_destination_delete', 'list_rules'})
 
 
 def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
@@ -223,6 +229,10 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         if name == 'list_provider_folders' and 'provider_folders' not in available_actions:
             continue
         if name == 'propose_provider_destination' and 'create_destination' not in available_actions:
+            continue
+        if name == 'propose_provider_destination_rename' and 'rename_destination' not in available_actions:
+            continue
+        if name == 'propose_provider_destination_delete' and 'delete_destination' not in available_actions:
             continue
         if name == 'search_messages' and 'provider_folders' not in available_actions:
             schema = deepcopy(schema)
@@ -562,6 +572,22 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if (set(arguments) - {'account_id', 'name', 'reason'} or not isinstance(account_id, str) or not account_id
                 or not isinstance(destination_name, str) or not isinstance(arguments.get('reason', ''), str)):
             return result({'error': 'invalid_arguments'})
+    if name in ('propose_provider_destination_rename', 'propose_provider_destination_delete'):
+        account_id = arguments.get('account_id')
+        destination_name = arguments.get('name')
+        deletes_mail = arguments.get('deletes_mail', False)
+        if (set(arguments) - {'account_id', 'name', 'new_name', 'deletes_mail', 'reason'} or not isinstance(account_id, str) or not account_id
+                or not isinstance(destination_name, str) or not isinstance(arguments.get('reason', ''), str)
+                or (name.endswith('rename') and not isinstance(arguments.get('new_name'), str))
+                or not isinstance(deletes_mail, bool)):
+            return result({'error': 'invalid_arguments'})
+    if name in ('propose_destination_rename', 'propose_destination_delete'):
+        destination_id = arguments.get('destination_id')
+        if (set(arguments) - {'destination_id', 'name', 'color', 'reason'} or not isinstance(destination_id, str) or not destination_id
+                or (name.endswith('rename') and not isinstance(arguments.get('name'), str))
+                or not isinstance(arguments.get('reason', ''), str)
+                or ('color' in arguments and arguments['color'] not in get_args(DestinationColor))):
+            return result({'error': 'invalid_arguments'})
     if name == 'propose_filing':
         message_ids = arguments.get('message_ids')
         add_labels = arguments.get('add_labels', [])
@@ -648,6 +674,78 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'provider_destination_exists', 'name': destination.name})
         return await _proposal(ctx, proposals.Proposal(
             kind='provider_destination', reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+    if name in ('propose_provider_destination_rename', 'propose_provider_destination_delete'):
+        account = await mail_account.get_account(arguments['account_id'])
+        if account is None:
+            return result({'error': 'account_not_found'})
+        action = 'rename_destination' if name.endswith('rename') else 'delete_destination'
+        try:
+            await action_capabilities.require_action(account, action)
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
+        try:
+            live = await provider_destinations.live_destinations(account)
+        except actions.ActionUnsupportedError:
+            return result({'error': action_capabilities.ERROR_CODE})
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+        except Exception:
+            return result({'error': 'provider_destinations_unavailable'})
+        found = provider_destinations.resolve_destination(live, arguments['name'])
+        if found is None:
+            return result({'error': 'provider_destination_not_found', 'name': arguments['name']})
+        action_kind = 'provider_destination_rename' if name.endswith('rename') else 'provider_destination_delete'
+        try:
+            destination = provider_destinations.ProviderDestination(
+                account_id=account.id, name=found.name, kind=found.kind, id=found.id,
+                action='rename' if name.endswith('rename') else 'delete',
+                new_name=arguments.get('new_name') if name.endswith('rename') else None,
+                deletes_mail=bool(arguments.get('deletes_mail', False)))
+            proposals.Proposal(kind=action_kind, reason='', items=[], provider_destination=destination)
+        except ValidationError:
+            return result({'error': 'destination_invalid'})
+        if destination.action == 'rename':
+            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+                return result({'error': 'provider_destination_exists', 'name': destination.new_name})
+        else:
+            try:
+                await provider_destinations.check_delete_allowed(account, destination)
+            except actions.FolderNotEmptyError:
+                return result({'error': 'folder_not_empty', 'name': destination.name,
+                               'note': 'The folder still holds mail; only a card that states the mail is deleted can remove it.'})
+            except LookupError:
+                return result({'error': 'provider_destination_not_found', 'name': destination.name})
+            except actions.ActionUnsupportedError:
+                return result({'error': action_capabilities.ERROR_CODE})
+            except HTTPException as error:
+                return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+            except Exception:
+                return result({'error': 'provider_destinations_unavailable'})
+        # Rename and delete carry their own kinds, so a client that only knows the create kind
+        # cannot mistake a destructive card for a creation.
+        return await _proposal(ctx, proposals.Proposal(
+            kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+    if name in ('propose_destination_rename', 'propose_destination_delete'):
+        from db.accessors import mail_filing
+        if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
+            return result({'error': 'context_revoked'})
+        destinations = await mail_filing.list_destinations()
+        row = next((entry for entry in destinations if entry.id == arguments['destination_id']), None)
+        if row is None:
+            return result({'error': 'destination_not_found'})
+        if name == 'propose_destination_rename':
+            try:
+                command = proposals.DestinationRename(destination_id=row.id, kind=row.kind, current_name=row.name,
+                                                      name=arguments['name'], color=arguments.get('color'))
+            except ValidationError:
+                return result({'error': 'destination_invalid'})
+            if any(other.id != row.id and other.kind == row.kind and other.name.casefold() == command.name.casefold() for other in destinations):
+                return result({'error': 'destination_exists_app', 'name': command.name})
+            return await _proposal(ctx, proposals.Proposal(
+                kind='destination_rename', reason=str(arguments.get('reason', ''))[:500], items=[], destination_rename=command))
+        return await _proposal(ctx, proposals.Proposal(
+            kind='destination_delete', reason=str(arguments.get('reason', ''))[:500], items=[],
+            destination_delete=proposals.DestinationDelete(destination_id=row.id, kind=row.kind, name=row.name)))
     if name == 'list_folders':
         from db.accessors import mail_filing
         return result({'untrusted_folders': [{'id': row.id, 'name': row.name, 'kind': row.kind} for row in await mail_filing.list_destinations()]})

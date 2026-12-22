@@ -24,7 +24,9 @@ CREATOR_TOOLS = {"list_authorable_tools", "propose_skill", "suggest_followups"}
 APPROVED = {
     "collect_daily_briefing", "create_draft", "find_newsletters", "get_calendar_occurrence", "get_insights",
     "get_message", "get_task", "list_accounts", "list_folders", "list_provider_folders", "list_provider_labels", "list_rules", "propose_action", "propose_calendar_change",
-    "propose_filing", "propose_provider_destination", "propose_task", "search_calendar", "search_messages", "search_tasks", "show_mails",
+    "propose_destination_delete", "propose_destination_rename", "propose_filing", "propose_provider_destination",
+    "propose_provider_destination_delete", "propose_provider_destination_rename", "propose_task",
+    "search_calendar", "search_messages", "search_tasks", "show_mails",
     "suggest_followups",
 }
 

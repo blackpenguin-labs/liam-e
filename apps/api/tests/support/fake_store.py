@@ -107,6 +107,17 @@ class FakeStore:
         monkeypatch.setattr(mail_reference_snapshot, "read", no_snapshot)
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
+
+        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
+            """The indexed PROVIDER: keys follow a renamed mailbox."""
+            changed = 0
+            for row in self.messages.values():
+                if row.account_id == account_id and row.folder == old_key:
+                    row.folder = new_key
+                    changed += 1
+            return changed
+
+        monkeypatch.setattr(mail_message, "rename_provider_folder_key", rename_provider_folder_key)
         async def publish_flag(message, updates):
             await self.set_message_state(message.id, **updates)
         monkeypatch.setattr(mail_message, "publish_flag", publish_flag)
