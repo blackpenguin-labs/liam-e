@@ -492,8 +492,10 @@ Quoted German labels in this section are UI text.
   (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. When accounts have named
   folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
   choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
-  to the inbox. An account without folder support adds no group, and while no account has a named
-  folder the menu does not appear. In a named provider folder the list and the reader offer no
+  to the inbox. The folder list reloads on the inbox fetch and after a confirmed move, so a
+  folder that appeared at the provider shows up without waiting for the cache. An account without
+  folder support adds no group, and while no account has a named folder the menu does not
+  appear. In a named provider folder the list and the reader offer no
   archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
   stay. On `mobile` the header
   carries the title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,

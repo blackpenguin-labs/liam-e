@@ -8,7 +8,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx
-from db.models.mail_message import MAX_FOLDER_KEY, PROVIDER_FOLDER
+from db.models.mail_message import PROVIDER_FOLDER
 from pydantic import BaseModel
 
 from api.mail import providers
@@ -26,15 +26,6 @@ class ProviderFolder(BaseModel):
         return self.special or PROVIDER_FOLDER + self.id
 
 
-def within_key_limit(folder: ProviderFolder) -> bool:
-    """Whether discovery may offer this folder: its key fits the one shared bound.
-
-    Discovery, confirmed moves and the message list filter share :data:`MAX_FOLDER_KEY`, so a
-    key the filter would refuse can never be offered or stored in the first place.
-    """
-    return len(folder.key) <= MAX_FOLDER_KEY
-
-
 def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     matches = [folder for folder in folders if folder.name == name]
     return matches[0] if len(matches) == 1 else None
@@ -43,8 +34,8 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
 async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
-    Folders whose key exceeds the shared bound are left out: the message list filter would
-    refuse them, so offering them would only lead to a move the index cannot list.
+    Every discovered folder is returned, however long its key: the index column and the list
+    filter carry no length limit, so a stored key always stays listed and filterable.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -83,7 +74,7 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
-        return [folder for folder in folders.values() if within_key_limit(folder)]
+        return list(folders.values())
 
 
 def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:

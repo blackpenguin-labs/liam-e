@@ -212,7 +212,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     saved.reloaded = ranUnasked
     for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
     void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
-  }, [client, current.id, ranUnasked])
+    // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
+    if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
+  }, [client, current.id, ranUnasked, proposal?.kind])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' })
@@ -255,6 +257,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
         void client.invalidateQueries({ queryKey: ['messages'] })
         void client.invalidateQueries({ queryKey: ['message'] })
+        // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
+        if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
       }
     } catch (failure) {
       const code = errorCode(failure instanceof Error ? failure.cause : failure) ?? 'action_failed'

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from db.accessors import agent_access
-from db.models.mail_message import MAX_FOLDER_KEY, MailMessage
+from db.models.mail_message import MailMessage
 
 from api.routers.api.v1.mail import messages
 
@@ -57,9 +57,10 @@ def test_messages_list_accepts_named_provider_folder(client, access):
 
 
 def test_messages_list_accepts_long_named_folder_key(client, access):
-    # IMAP wire names grow beyond 255 characters; the filter shares one limit with discovery.
-    folder = "PROVIDER:" + "x" * 300
-    assert len(folder) <= MAX_FOLDER_KEY
+    # IMAP wire names have no protocol length limit and the index column is unbounded text, so
+    # the filter and discovery carry no length limit either: every storable key stays listable.
+    folder = "PROVIDER:" + "x" * 2000
+    assert len(folder) > 1024
     response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
     assert response.status_code == 200
     assert access.page.await_args.kwargs["folder"] == folder
@@ -88,7 +89,7 @@ def test_messages_list_named_folder_stays_browser_only(client, access, monkeypat
     access.page.assert_awaited_once()
 
 
-@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX ", "PROVIDER:" + "x" * (MAX_FOLDER_KEY - len("PROVIDER:") + 1)])
+@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX "])
 def test_messages_list_rejects_unknown_folder(client, access, folder):
     response = client.get("/api/v1/mail/messages", params={"folder": folder})
     assert response.status_code == 422
@@ -155,6 +156,32 @@ def test_unsubscribe_follows_the_sender_the_chat_resolves(client, access, sender
 def test_unverified_connector_mail_is_no_chat_reference(client, access):
     access.get.return_value = message(unverified_connector=True)
     assert client.get("/api/v1/mail/messages/m1").json()["chat_reference"] is False
+
+
+@pytest.mark.parametrize("folder,category", [
+    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("TRASH", "trash"), ("SPAM", "spam"),
+    ("IMAP_DELETED", "inbox"), ("IMAP_RETIRED", "archive"), ("PROVIDER:child", "named"),
+])
+def test_message_detail_returns_folder_category_not_the_raw_key(client, access, folder, category):
+    # The detail never carries a raw PROVIDER: key, which names a private per-account mailbox.
+    access.get.return_value = message(folder=folder)
+    response = client.get("/api/v1/mail/messages/m1")
+    assert response.status_code == 200
+    assert response.json()["folder"] == category
+    assert "PROVIDER:" not in response.text
+
+
+def test_message_detail_hides_named_folder_key_from_agent_callers(client, access, monkeypatch):
+    # An agent caller (workspace key, outside access on) reads the mail by ID and gets the
+    # category only, never the raw key.
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    access.get.return_value = message(folder="PROVIDER:Projects")
+    response = client.get("/api/v1/mail/messages/m1", headers={"x-api-key": "workspace-key-test-only"})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["folder"] == "named"
+    assert "PROVIDER:Projects" not in response.text
+    assert "Projects" not in response.text
 
 
 def test_missing_message_and_invalid_limits(client, access):

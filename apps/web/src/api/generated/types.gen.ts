@@ -2948,9 +2948,9 @@ export type MessageDetailOut = {
     /**
      * Folder
      *
-     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+     * Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
      */
-    folder: string;
+    folder: 'inbox' | 'archive' | 'trash' | 'spam' | 'named';
     /**
      * Has Attachments
      */
@@ -3102,7 +3102,7 @@ export type MessageListItemOut = {
     /**
      * Folder
      *
-     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
+     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.
      */
     folder: string;
     /**

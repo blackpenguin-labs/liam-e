@@ -10,7 +10,7 @@ import { providerLabel } from '../ds/providerLabel'
 import { useI18n } from '../i18n/I18n'
 import { formatBytes, formatMailTime } from '../i18n/format'
 import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
-import { toMessageFilters, inNamedProviderFolder, type InboxSearch } from './filters'
+import { toMessageFilters, isNamedFolderCategory, type InboxSearch } from './filters'
 import { InsightBox, type FollowupHandlers } from './InsightBox'
 import { OriginalDialog } from './OriginalDialog'
 import { gmailActionHint } from './gmailActionHint'
@@ -49,9 +49,10 @@ export function MailView({ id }: { id: string }) {
   const data = message.data
   const account = summary.data?.accounts.find(item => item.id === data?.account_id)
   const capabilities = account?.action_capabilities
-  // The backend refuses archive, trash and spam for mail in a named provider folder, so the
-  // reader does not offer them there; read status, star and undo of the move stay available.
-  const namedFolder = inNamedProviderFolder(data?.folder)
+  // The detail returns the folder as a category, never the raw PROVIDER: key. The backend
+  // refuses archive, trash and spam for mail in a named provider folder, so the reader does
+  // not offer them there; read status, star and undo of the move stay available.
+  const namedFolder = isNamedFolderCategory(data?.folder)
   const readKind = data?.is_read ? 'mark_unread' : 'mark_read'
   const flagKind = data?.is_flagged ? 'unflag' : 'flag'
   const actionHint = gmailActionHint(account, texts)

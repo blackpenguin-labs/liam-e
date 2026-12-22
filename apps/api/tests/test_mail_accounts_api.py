@@ -198,6 +198,24 @@ def test_provider_folders_list_named_folders_only(client, fake_store, monkeypatc
     assert r.json() == [{'key': 'PROVIDER:child', 'name': 'Invoices/April'}]
 
 
+def test_provider_folders_list_keys_of_any_storable_length(client, fake_store, monkeypatch):
+    # IMAP wire names are unbounded and the index column is unbounded text, so discovery lists
+    # every key that can be stored, however long — a limit would hide storable mail.
+    row = provider_account(fake_store)
+    backend = Mock()
+    long_id = "x" * 2000
+    assert len('PROVIDER:' + long_id) > 1024
+    backend.list_folders = AsyncMock(return_value=[
+        ProviderFolder(id='child', name='Invoices/April'),
+        ProviderFolder(id=long_id, name='Long mailbox'),
+    ])
+    monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 200
+    keys = {entry['key'] for entry in r.json()}
+    assert keys == {'PROVIDER:child', 'PROVIDER:' + long_id}
+
+
 def test_provider_folders_without_folder_support_show_none(client, fake_store):
     # Own-OAuth Google moves through labels and has no named folders to list.
     row = account(fake_store)

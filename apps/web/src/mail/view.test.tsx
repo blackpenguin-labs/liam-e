@@ -12,7 +12,7 @@ import { MailView } from './MailView'
 import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
-const mail = { id: 'm1', account_id: 'a', folder: 'INBOX', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
+const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
 function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, namedFolder = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; namedFolder?: boolean } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
@@ -24,8 +24,8 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
     if (preferencesFail && requests.length === 1) return Promise.resolve(Response.json({ detail: { code: 'preferences_unavailable' } }, { status: 503 }))
     return Promise.resolve(new Response(new ReadableStream({ start(controller) { if (stream) controller.enqueue(new TextEncoder().encode('event: start\ndata: {"event":"start","conversation_id":"c1","user_message_id":"u1"}\n\n')) } })))
   }) as typeof fetch
-  // A mail in a named provider folder carries its PROVIDER: key as the indexed folder.
-  const base = namedFolder ? { ...mail, folder: 'PROVIDER:child' } : mail
+  // The detail returns the folder as a category; a named provider folder is 'named' and its raw key stays private.
+  const base = namedFolder ? { ...mail, folder: 'named' } : mail
   const rows = [{ ...base, is_read: !unread }, { ...base, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)

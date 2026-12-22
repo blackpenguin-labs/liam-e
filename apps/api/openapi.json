@@ -5326,7 +5326,14 @@
             "title": "Deadline"
           },
           "folder": {
-            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).",
+            "description": "Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
+            "enum": [
+              "inbox",
+              "archive",
+              "trash",
+              "spam",
+              "named"
+            ],
             "title": "Folder",
             "type": "string"
           },
@@ -5566,7 +5573,7 @@
             "title": "Deadline"
           },
           "folder": {
-            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361).",
+            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.",
             "title": "Folder",
             "type": "string"
           },
@@ -15282,7 +15289,7 @@
     },
     "/api/v1/mail/messages/{message_id}": {
       "get": {
-        "description": "Return one indexed message or 404 if it does not exist.",
+        "description": "Return one indexed message or 404 if it does not exist.\n\nThe detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private\nper-account mailbox and is never returned, to browser and agent callers alike. The reader\nuses the category to hide the actions the backend refuses in a named folder.",
         "operationId": "mail_message_get",
         "parameters": [
           {

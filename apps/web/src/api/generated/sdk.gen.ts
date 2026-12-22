@@ -825,6 +825,10 @@ export const mailMessagesBulkAction = <ThrowOnError extends boolean = false>(opt
  * Read one synced message in full
  *
  * Return one indexed message or 404 if it does not exist.
+ *
+ * The detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private
+ * per-account mailbox and is never returned, to browser and agent callers alike. The reader
+ * uses the category to hide the actions the backend refuses in a named folder.
  */
 export const mailMessageGet = <ThrowOnError extends boolean = false>(options: Options<MailMessageGetData, ThrowOnError>): RequestResult<MailMessageGetResponses, MailMessageGetErrors, ThrowOnError> => (options.client ?? client).get<MailMessageGetResponses, MailMessageGetErrors, ThrowOnError>({ url: '/api/v1/mail/messages/{message_id}', ...options });
 

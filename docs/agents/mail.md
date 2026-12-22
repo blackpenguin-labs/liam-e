@@ -63,12 +63,16 @@ a named folder stays reachable without the chat. An account without folder suppo
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
 `mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
-the built-in folders keep working for them. One shared limit, `MAX_FOLDER_KEY` next to
-`PROVIDER_FOLDER` in the mail message model, bounds folder discovery, confirmed moves and the
-list filter together, so an IMAP wire name longer than 255 characters stays storable and
-filterable. The web compares account and folder key together for the folder menu's checked
-state and the list heading, and offers no archive, trash or spam for mail in a named folder
-(the backend refuses them there); read status, star and undo of the move stay available.
+the built-in folders keep working for them. Folder keys carry no length limit: an IMAP wire
+name is unbounded protocol-wise and the `folder` column is unbounded text, so discovery,
+confirmed moves and the list filter accept every key that can be stored, however long. The
+message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
+callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
+`named`), which is enough for the reader to hide the actions the backend refuses in a named
+folder. The web compares account and folder key together for the folder menu's checked
+state and the list heading, offers no archive, trash or spam for mail in a named folder
+(the backend refuses them there), and reloads the folder list after a confirmed move and on
+the inbox refresh; read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation

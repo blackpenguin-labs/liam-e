@@ -21,13 +21,11 @@ from db.models._common import new_id, utc_datetime_column, utcnow
 
 IMAP_RETIRED = "IMAP_RETIRED"
 PROVIDER_FOLDER = "PROVIDER:"
-# The one shared bound for a named folder key (PROVIDER_FOLDER plus the Graph folder ID or
-# IMAP wire name), used by folder discovery, confirmed moves and the message list filter so
-# the three can never drift apart: discovery offers and moves store only keys within this
-# bound, and the filter accepts exactly that range. An IMAP modified UTF-7 wire name expands
-# a mailbox name by up to about 8/3 characters plus delimiters, so names well beyond 255
-# characters occur and must stay filterable; the bound only caps a single key.
-MAX_FOLDER_KEY = 1024
+# A named folder key is PROVIDER_FOLDER plus the Graph folder ID or IMAP wire name. It carries
+# no length limit of its own: an IMAP modified UTF-7 wire name expands a mailbox name by up
+# to about 8/3 characters plus delimiters and is unbounded protocol-wise, and this column is
+# unbounded text, so folder discovery, confirmed moves and the message list filter must accept
+# every key that can be stored — a limit here would hide stored mail.
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 
 

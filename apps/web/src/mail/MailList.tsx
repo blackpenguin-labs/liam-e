@@ -204,6 +204,8 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
       const result = await mailSyncAll({ body: {} })
       if (result.error || !result.response?.ok) throw new Error('sync failed')
       void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['messages'] })
+      // A folder may have appeared at the provider; refresh the folder list without waiting for its cache.
+      void client.invalidateQueries({ queryKey: ['provider-folders'] })
     } catch { notify(texts.inbox.refreshError) } finally { setSyncing(false) }
   }
   const controlSize = breakpoint === 'mobile' || coarse ? 'lg' : 'md'

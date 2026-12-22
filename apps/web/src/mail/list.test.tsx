@@ -15,7 +15,7 @@ function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = '
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailFoldersList').mockImplementation((async () => ({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Projects', kind: 'label' }] })) as never)
   // Named provider folders per account; an account without folder support answers 409.
-  spyOn(sdk, 'mailAccountProviderFoldersList').mockImplementation((async (options: { path: { account_id: string } }) => {
+  const providerFolders = spyOn(sdk, 'mailAccountProviderFoldersList').mockImplementation((async (options: { path: { account_id: string } }) => {
     const listed = folders[options.path.account_id]
     return listed ? { data: listed, response: { ok: true, status: 200 } } : { error: { detail: { code: 'provider_action_unsupported' } }, response: { ok: false, status: 409 } }
   }) as never)
@@ -37,7 +37,7 @@ function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = '
   const message = createRoute({ getParentRoute: () => mail, path: '$messageId', component: () => <div /> })
   const router = createRouter({ routeTree: root.addChildren([mail.addChildren([index, message])]), history: createMemoryHistory({ initialEntries: [path] }) })
   const view = render(<RouterProvider router={router} />)
-  return { router, list, view, client }
+  return { router, list, view, client, providerFolders }
 }
 afterEach(() => { cleanup(); mock.restore(); window.matchMedia = originalMatchMedia })
 // Lets queries a view starts on mount settle inside act() before the test moves on or ends.
@@ -647,6 +647,17 @@ test('no provider folder menu while no account has a named folder', async () => 
   await screen.findByText('Termin')
   await settleFetches(client)
   expect(screen.queryByRole('button', { name: 'Anbieter-Ordner' })).toBeNull()
+})
+
+test('the inbox refresh reloads the provider folder list without waiting for its cache', async () => {
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {}, response: { ok: true, status: 202 } })) as never)
+  const { providerFolders } = setup('row', '/mail', false, false, false, false, false, 1280, { a: [{ key: 'PROVIDER:child', name: 'April' }] })
+  await screen.findByText('Termin')
+  await waitFor(() => expect(providerFolders.mock.calls.length).toBeGreaterThan(0))
+  const before = providerFolders.mock.calls.length
+  fireEvent.click(screen.getByRole('button', { name: 'Jetzt abrufen' }))
+  // The refresh invalidates the folder queries, so a folder that appeared at the provider shows up now.
+  await waitFor(() => expect(providerFolders.mock.calls.length).toBeGreaterThan(before))
 })
 
 test('two accounts with the same mailbox name keep heading and checked state per account', async () => {

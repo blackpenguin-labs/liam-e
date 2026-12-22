@@ -15,7 +15,7 @@ from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
-from db.models.mail_message import MAX_FOLDER_KEY, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from api.errors import refuse
@@ -25,7 +25,7 @@ from api.mail import actions, connector_throttle, connector_write_results as wri
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mcp.exposure import agent_caller, agent_operation_refused
-from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
+from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, FolderCategory, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -36,9 +36,22 @@ BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
 def valid_folder(folder: str) -> bool:
     if folder in BUILTIN_FOLDERS:
         return True
-    # A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361),
-    # bounded by the one limit discovery and confirmed moves share (MAX_FOLDER_KEY).
-    return folder.startswith(PROVIDER_FOLDER) and len(PROVIDER_FOLDER) < len(folder) <= MAX_FOLDER_KEY
+    # A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name
+    # (#361). Keys carry no length limit: every key discovery and confirmed moves can store
+    # (the column is unbounded text) stays filterable, however long an IMAP wire name is.
+    return folder.startswith(PROVIDER_FOLDER) and len(folder) > len(PROVIDER_FOLDER)
+
+
+# The message detail reduces the indexed folder to a category: a raw PROVIDER: key is a private
+# per-account name and is never returned to any caller (agent callers included).
+FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
+
+
+def folder_category(folder: str) -> FolderCategory:
+    if folder.startswith(PROVIDER_FOLDER):
+        return "named"
+    # Unknown keys do not occur in the index; treating them as named keeps the refused actions hidden.
+    return FOLDER_CATEGORIES.get(folder, "named")
 
 
 def encode_cursor(message: MailMessage) -> str:
@@ -274,7 +287,12 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
 
 @router.get("/{message_id}", operation_id="mail_message_get", summary="Read one synced message in full")
 async def get_message(message_id: str) -> MessageDetailOut:
-    """Return one indexed message or 404 if it does not exist."""
+    """Return one indexed message or 404 if it does not exist.
+
+    The detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private
+    per-account mailbox and is never returned, to browser and agent callers alike. The reader
+    uses the category to hide the actions the backend refuses in a named folder.
+    """
     message = await message_access.get_message(message_id)
     local_reference = message is None
     if local_reference:
@@ -286,8 +304,9 @@ async def get_message(message_id: str) -> MessageDetailOut:
     accounts = await account_access.list_accounts()
     colors = color_indexes(accounts)
     account = next((account for account in accounts if account.id == message.account_id), None)
+    item = list_item(message, colors, insights.get(message.id), filing.get(message.id))
     return MessageDetailOut(
-        **list_item(message, colors, insights.get(message.id), filing.get(message.id)).model_dump(),
+        **{**item.model_dump(), "folder": folder_category(message.folder)},
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
         thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
