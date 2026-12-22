@@ -11,7 +11,7 @@ import { shortcutHint } from '../mail/inboxShortcuts'
 afterEach(cleanup)
 const items: ProposalItem[] = ['a', 'b', 'c', 'd'].map(id => ({ id, kind: 'mail', title: id, subtitle: '' }))
 const draft: SendDraft = { account_id: '1', body: 'Alt', cc: [], mode: 'new', quote: '', reply_to_message_id: null, subject: 'Betreff', to: ['max@example.org'] }
-const mail: MessageListItemOut = { id: '1', account_id: '1', color_index: 0, deadline: '2026-11-21', has_attachments: true, internal_date: null, is_flagged: false, is_read: false, needs_reply: false, sender_address: 'a@example.org', sender_name: 'Anna', snippet: '', subject: 'Nebenkostenabrechnung 2025' }
+const mail: MessageListItemOut = { id: '1', account_id: '1', folder: 'INBOX', color_index: 0, deadline: '2026-11-21', has_attachments: true, internal_date: null, is_flagged: false, is_read: false, needs_reply: false, sender_address: 'a@example.org', sender_name: 'Anna', snippet: '', subject: 'Nebenkostenabrechnung 2025' }
 
 test('confirmation uses selection count and edited draft', () => {
   const confirm = mock(() => {})

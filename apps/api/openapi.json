@@ -5494,6 +5494,18 @@
             ],
             "title": "Deadline"
           },
+          "folder": {
+            "description": "Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
+            "enum": [
+              "inbox",
+              "archive",
+              "trash",
+              "spam",
+              "named"
+            ],
+            "title": "Folder",
+            "type": "string"
+          },
           "has_attachments": {
             "title": "Has Attachments",
             "type": "boolean"
@@ -5562,6 +5574,7 @@
         "required": [
           "id",
           "account_id",
+          "folder",
           "color_index",
           "subject",
           "sender_name",
@@ -5728,6 +5741,11 @@
             ],
             "title": "Deadline"
           },
+          "folder": {
+            "description": "The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.",
+            "title": "Folder",
+            "type": "string"
+          },
           "has_attachments": {
             "title": "Has Attachments",
             "type": "boolean"
@@ -5780,6 +5798,7 @@
         "required": [
           "id",
           "account_id",
+          "folder",
           "color_index",
           "subject",
           "sender_name",
@@ -5881,6 +5900,25 @@
           "provider"
         ],
         "title": "ModelRecipientOut",
+        "type": "object"
+      },
+      "NamedProviderFolderOut": {
+        "description": "One named folder at the provider; ``key`` is the ``folder`` filter of the message list.",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "name"
+        ],
+        "title": "NamedProviderFolderOut",
         "type": "object"
       },
       "NewFilingDestination": {
@@ -14772,6 +14810,50 @@
         "summary": "Update Account"
       }
     },
+    "/api/v1/mail/accounts/{account_id}/provider-folders": {
+      "get": {
+        "description": "Read the account's folders live from the provider and return the named ones (#361).\n\nSpecial folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;\nthe web's built-in views cover them. A key above the shared byte limit\n(MAX_FOLDER_KEY_BYTES) cannot be indexed by a new move, so live discovery does not offer\nit \u2014 but a folder that already holds indexed mail under such a key stays listed, so the\nweb keeps it selectable and the mail in it reachable; new moves to it remain refused.\nWhen live discovery fails (timeout or provider error), the answer still lists the folders\nthat hold indexed mail, so that mail stays reachable from the picker. Answers 409\n``provider_action_unsupported`` when the account has no folder support, so the web shows\nno folder list for it.",
+        "operationId": "mail_account_provider_folders_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamedProviderFolderOut"
+                  },
+                  "title": "Response Mail Account Provider Folders List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List the named provider folders of one account"
+      }
+    },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {
       "post": {
         "operationId": "mail_account_retry_provider_actions",
@@ -15314,7 +15396,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Named folder\nkeys are private per-account names, so that filter stays browser-only: agent callers keep\nthe built-in folders.",
         "operationId": "mail_messages_list",
         "parameters": [
           {
@@ -15398,11 +15480,6 @@
             "required": false,
             "schema": {
               "default": "INBOX",
-              "enum": [
-                "INBOX",
-                "ARCHIVE",
-                "TRASH"
-              ],
               "title": "Folder",
               "type": "string"
             }
@@ -15506,7 +15583,7 @@
     },
     "/api/v1/mail/messages/{message_id}": {
       "get": {
-        "description": "Return one indexed message or 404 if it does not exist.",
+        "description": "Return one indexed message or 404 if it does not exist.\n\nThe detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private\nper-account mailbox and is never returned, to browser and agent callers alike. The reader\nuses the category to hide the actions the backend refuses in a named folder.",
         "operationId": "mail_message_get",
         "parameters": [
           {

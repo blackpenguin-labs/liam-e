@@ -112,6 +112,21 @@ _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\b
 
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
+# A rule proposal needs the owner's own mention of a rule in the current stored user message
+# (docs/agents/mail-filing-and-rules.md): a word ending in "Regel"/"Regeln" or "rule"/"rules",
+# case-insensitive. The server does not parse sentences — whether the message asks for a rule,
+# only asks about one or refuses one is the model's decision; the system prompt tells it to call
+# propose_rule only for an explicit request in the current user message. The caller checks role,
+# conversation and context of the stored message separately, which keeps mail text, tool results
+# and earlier assistant answers out of the gate. The pattern has no leading \w*, so even a long
+# word without a rule ending is searched in linear time.
+_RULE_WORD = re.compile(r"(?:regeln?|rules?)\b", re.IGNORECASE)
+
+
+def _mentions_rule(text: str) -> bool:
+    """Whether the stored user message mentions a rule at all, in one linear search."""
+    return bool(_RULE_WORD.search(text))
+
 
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
@@ -527,8 +542,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from db.accessors import chat_message, mail_filing
         from api.mail.rule_schemas import RuleIn
         source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-        direct = r'(?is)^\s*(?:(?:please\s+)?(?:create|make|add|set up)\s+(?:me\s+)?(?:a\s+)?rule\b|(?:bitte\s+)?(?:erstelle?|lege|richte|mach|erzeuge)\s+(?:mir\s+)?(?:eine?\s+)?regel\b)'
-        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not re.match(direct, source.content):
+        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
             return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})

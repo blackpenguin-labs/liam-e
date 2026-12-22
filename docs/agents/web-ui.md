@@ -6,7 +6,14 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 - `/` — chat start with greeting, account status, quick actions and composer; optionally with mail context.
 - `/chat/$conversationId` — conversation with history, replies and proposal cards.
-- `/mail` — inbox with list and filters; `/mail/$messageId` — opened mail with reading pane.
+- `/mail` — inbox with list and filters, including the named provider folders per account
+  („Anbieter-Ordner“); the folder choice filters by account and folder key together, and mail in
+  a named folder offers no archive, trash or spam in list and reader ([mail.md](mail.md)). The
+  folder list reloads on the inbox refresh and after a confirmed move, so a folder that appeared
+  at the provider shows up without waiting for the cache to expire;
+  `/mail/$messageId` — opened mail with reading pane; the detail returns the folder only as a
+  category (`named` for a named provider folder, whose raw key stays private), and the reader
+  hides the refused actions from it.
 - `/accounts` — mail accounts only: overview, connect, fetch, sign in again, rename and remove ([DESIGN.md §7.8](../../DESIGN.md#78-accounts)).
 - `/tasks` and `/tasks/$taskId` — task list, manual creation and due dates with history.
 - `/calendar` and `/calendar/$occurrenceId` — calendar with month, week, day and list views (`view` and `date` as search parameters) and an opened occurrence, shown beside the calendar on desktop and wide screens and in its place otherwise ([calendar.md](calendar.md)).

@@ -21,6 +21,20 @@ from db.models._common import new_id, utc_datetime_column, utcnow
 
 IMAP_RETIRED = "IMAP_RETIRED"
 PROVIDER_FOLDER = "PROVIDER:"
+# One shared byte limit for a named folder key (PROVIDER_FOLDER plus the Graph folder ID or IMAP
+# wire name). ``folder`` is indexed (uq_mail_message_account_folder_uid and
+# ix_mail_message_folder_date), and Postgres refuses a B-tree index row above roughly 2704 bytes
+# (a third of an 8 KiB page), so a key must stay safely below that, with room left for the other
+# indexed columns of the same row. 2048 bytes is well above 1024 characters and above any
+# realistic mailbox name. The limit applies to new moves and to discovery — a longer key is
+# refused before the provider and not offered — but not to reading: the list filter accepts
+# every key, so mail already indexed under a longer key stays reachable.
+MAX_FOLDER_KEY_BYTES = 2048
+
+
+def folder_key_within_limit(key: str) -> bool:
+    """Whether the index can store this folder key (one shared byte limit, UTF-8 encoded)."""
+    return len(key.encode("utf-8")) <= MAX_FOLDER_KEY_BYTES
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 
 

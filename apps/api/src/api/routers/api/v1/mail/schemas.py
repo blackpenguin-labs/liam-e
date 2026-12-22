@@ -18,6 +18,7 @@ class AttachmentOut(BaseModel):
 class MessageListItemOut(BaseModel):
     id: str
     account_id: str
+    folder: str = Field(description="The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.")
     color_index: int
     subject: str
     sender_name: str
@@ -57,7 +58,13 @@ class MessageHtmlOut(BaseModel):
     html: str | None
 
 
+# The folder category of one message. The detail returns it instead of a raw PROVIDER: key, which
+# names a private per-account mailbox and must not reach any caller.
+FolderCategory = Literal["inbox", "archive", "trash", "spam", "named"]
+
+
 class MessageDetailOut(MessageListItemOut):
+    folder: FolderCategory = Field(description="Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.")
     local_reference_only: bool = False
     to: list[str]
     cc: list[str]

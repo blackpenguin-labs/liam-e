@@ -1,0 +1,199 @@
+"""Table-driven phrases for the propose_rule gate.
+
+The server only checks that the current stored user message mentions a rule: a word ending in
+"Regel"/"Regeln" or "rule"/"rules", case-insensitive (docs/agents/mail-filing-and-rules.md).
+Whether the message asks for a rule, only asks about one or refuses one is the model's decision —
+the system prompt tells it to call propose_rule only for an explicit request in the current user
+message. Every request phrasing named in the issue is exercised through propose_rule itself and
+must return a pending card; the unit suite replaces the database accessors behind the gate, and
+the live-Postgres suite (packages/py/db/tests/test_mail_filing_chat_pg.py) covers role,
+conversation and context of the stored message.
+"""
+
+import json
+import time
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from api.mail.agent_tools import TurnContext, _mentions_rule, execute_tool
+
+pytestmark = pytest.mark.anyio
+
+ACCOUNT_ID = "acc-1"
+FOLDER_ID = "folder-1"
+CONVERSATION_ID = "conv-1"
+CONTEXT_ID = "ctx-1"
+MESSAGE_ID = "msg-1"
+
+ACCEPTED = [
+    # Every request phrasing named in the issue, in German and English.
+    "Erstelle eine Regel für Newsletter",
+    "Erstelle eine neue Regel",
+    "Lege bitte eine Regel an",
+    "Leg eine Regel an",
+    "Leg eine Regel an: Mails von news@example.org in den Ordner Newsletter",
+    "Kannst du eine Regel anlegen, die Newsletter in den Ordner Newsletter verschiebt?",
+    "Kannst du eine Regel anlegen?",
+    "Ich möchte eine Regel",
+    "Erstelle für Yahoo eine Regel",
+    "Erstelle zwei Regeln",
+    "Erstelle eine Regel, die nicht gelesene Mails archiviert",
+    "Can you create a rule that files newsletters?",
+    "Can you create a rule for newsletters?",
+    "Can you create a rule?",
+    "Create a new rule",
+    "Create a rule",
+    "Create a rule for Yahoo",
+    "Create a rule for these messages",
+    "Create two rules",
+    "Create a rule that does not touch invoices",
+    "Create a rule that doesn't touch invoices.",
+    "Create a rule that doesn’t touch invoices.",
+    "I want a rule that files newsletters",
+    "I want a rule for Yahoo",
+    # Further direct requests in both languages.
+    "Erstelle mir eine Regel",
+    "Erstelle Regel",
+    "Bitte erstelle eine Regel",
+    "Ich möchte eine Regel anlegen",
+    "Richte eine Regel ein",
+    "Kannst du mir bitte eine Regel anlegen?",
+    "Kannst du zwei Regeln anlegen?",
+    "Könntest du eine Regel erstellen?",
+    "Create me a rule",
+    "Make a rule",
+    "Add a rule",
+    "Set up a rule",
+    "Please create a rule",
+    "Please set up a rule for Yahoo",
+    "Create rule",
+    "I want to create a rule",
+    "I'd like to create a rule",
+    "I need a rule",
+    "Would you create a rule for me?",
+    "Could you please set up a new rule?",
+]
+
+# A message that mentions a rule but only asks about rules or refuses one still passes the server
+# gate: the server does not parse sentences, the model decides not to propose (system prompt).
+MENTION_ONLY = [
+    "Welche Regeln habe ich?",
+    "What does the rule in this mail say?",
+    "What rules do I have?",
+    "Kannst du eine Regel erklären?",
+    "Erstelle keine Regel",
+    "Don't create a rule",
+    "Erstelle für Yahoo keine Regel",
+    "Erstelle bitte für Yahoo keine neue Regel",
+    "Erstelle für example.org keine Regel.",
+    "Lege eine Regel nicht an",
+    "Leg die Regel nicht an",
+    "Lege eine Regel für die Newsletter bitte nicht an.",
+    "Regel erstellen? Was macht das?",
+    "Richte eine Regel ein? Was macht das?",
+    "Create a rule? What does that option do?",
+    "Create a rule for example.org? What does that option do?",
+    "Create a rule that moves newsletters? What does that option do?",
+    "Can you create a rule in this app, or do I have to do it in Settings?",
+    "Kannst du eine Regel in dieser App erstellen, oder muss ich das in den Einstellungen?",
+    "Create a rule that does not touch invoices — actually don't create anything yet.",
+]
+
+REFUSED = [
+    # No rule word at all: the gate refuses before the model is involved.
+    "Summarize my email",
+    "Create a summary of my inbox",
+    "Erstelle eine Zusammenfassung",
+    "Lege die Mail in den Ordner Newsletter",
+    "File this mail into the newsletter folder",
+    "Hi, wie geht es dir?",
+    "Create a task for tomorrow",
+]
+
+
+@pytest.fixture
+def stored_user_message(monkeypatch):
+    """The propose_rule gate reads the current stored user message of the same conversation and
+    context; the unit suite replaces the database accessors and the proposal store behind it."""
+    message = SimpleNamespace(id=MESSAGE_ID, role="user", conversation_id=CONVERSATION_ID,
+                              context_id=CONTEXT_ID, content="")
+    card = SimpleNamespace(id="proposal-1", role="proposal", conversation_id=CONVERSATION_ID,
+                           context_id=CONTEXT_ID, proposal_status="pending", proposal_json="{}")
+
+    async def get_message(message_id):
+        return message if message_id == MESSAGE_ID else None
+
+    async def is_live(context_id):
+        return context_id == CONTEXT_ID
+
+    async def list_accounts():
+        return [SimpleNamespace(id=ACCOUNT_ID, is_active=True)]
+
+    async def list_destinations():
+        return [SimpleNamespace(id=FOLDER_ID, kind="folder")]
+
+    async def create_proposal(conversation_id, proposal, *, context_id=None, extras_json=""):
+        assert conversation_id == CONVERSATION_ID and context_id == CONTEXT_ID
+        return card
+
+    async def confirm_by_standing_approval(row):
+        return row
+
+    monkeypatch.setattr("db.accessors.chat_message.get_message", get_message)
+    monkeypatch.setattr("db.accessors.chat_context.is_live", is_live)
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", list_accounts)
+    monkeypatch.setattr("db.accessors.mail_filing.list_destinations", list_destinations)
+    monkeypatch.setattr("api.mail.proposals.create_proposal", create_proposal)
+    monkeypatch.setattr("api.mail.proposals.confirm_by_standing_approval", confirm_by_standing_approval)
+    monkeypatch.setattr("api.mail.proposals.proposal_view", lambda row: None)
+    return message
+
+
+def _context() -> TurnContext:
+    return TurnContext(conversation_id=CONVERSATION_ID, account_id=ACCOUNT_ID, today=date(2026, 12, 22),
+                       account_ids=[ACCOUNT_ID], context_id=CONTEXT_ID, source_message_id=MESSAGE_ID)
+
+
+def _rule_arguments() -> dict:
+    return {"name": "Newsletter", "account_id": ACCOUNT_ID, "sender_domain": "example.org",
+            "folder_id": FOLDER_ID, "reason": "Aus dem Chat"}
+
+
+@pytest.mark.parametrize("phrase", ACCEPTED)
+async def test_request_phrasing_returns_a_pending_rule_card(stored_user_message, phrase):
+    stored_user_message.content = phrase
+    outcome = await execute_tool("propose_rule", _rule_arguments(), _context())
+    assert outcome.proposal_message is not None
+    assert outcome.proposal_message.proposal_status == "pending"
+    assert json.loads(outcome.content)["status"] == "pending"
+
+
+@pytest.mark.parametrize("phrase", MENTION_ONLY)
+def test_message_with_rule_word_passes_gate(phrase):
+    assert _mentions_rule(phrase)
+
+
+@pytest.mark.parametrize("phrase", REFUSED)
+def test_message_without_rule_word_is_refused(phrase):
+    assert not _mentions_rule(phrase)
+
+
+def test_long_word_without_rule_ending_matches_in_linear_time():
+    # One 8,000-character word without a rule ending: a leading \w* in the pattern would make the
+    # search quadratic, the shipped pattern stays linear.
+    word = "r" * 8000
+    start = time.perf_counter()
+    assert not _mentions_rule(word)
+    assert time.perf_counter() - start < 0.5
+    assert _mentions_rule("x" * 7999 + "Regel")
+
+
+def test_system_prompt_restricts_propose_rule_to_an_explicit_request():
+    """The system prompt says plainly: call propose_rule only for an explicit request in the
+    current user message — a question about rules or a refusal is not a request."""
+    from api.mail.agent_prompt import system_prompt
+    prompt = system_prompt(today=date(2026, 12, 22), account_scope=None)
+    assert "propose_rule nur auf, wenn der aktuelle Nutzerbeitrag ausdrücklich eine Regel verlangt" in prompt
+    assert "ist keine Bitte" in prompt

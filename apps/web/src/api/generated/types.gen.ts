@@ -3048,6 +3048,12 @@ export type MessageDetailOut = {
      */
     deadline: string | null;
     /**
+     * Folder
+     *
+     * Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
+     */
+    folder: 'inbox' | 'archive' | 'trash' | 'spam' | 'named';
+    /**
      * Has Attachments
      */
     has_attachments: boolean;
@@ -3196,6 +3202,12 @@ export type MessageListItemOut = {
      */
     deadline: string | null;
     /**
+     * Folder
+     *
+     * The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.
+     */
+    folder: string;
+    /**
      * Has Attachments
      */
     has_attachments: boolean;
@@ -3289,6 +3301,22 @@ export type ModelRecipientOut = {
      * Provider
      */
     provider: 'mistral' | 'openai_compatible';
+};
+
+/**
+ * NamedProviderFolderOut
+ *
+ * One named folder at the provider; ``key`` is the ``folder`` filter of the message list.
+ */
+export type NamedProviderFolderOut = {
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -8344,6 +8372,38 @@ export type MailAccountUpdateResponses = {
 
 export type MailAccountUpdateResponse = MailAccountUpdateResponses[keyof MailAccountUpdateResponses];
 
+export type MailAccountProviderFoldersListData = {
+    body?: never;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/accounts/{account_id}/provider-folders';
+};
+
+export type MailAccountProviderFoldersListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailAccountProviderFoldersListError = MailAccountProviderFoldersListErrors[keyof MailAccountProviderFoldersListErrors];
+
+export type MailAccountProviderFoldersListResponses = {
+    /**
+     * Response Mail Account Provider Folders List
+     *
+     * Successful Response
+     */
+    200: Array<NamedProviderFolderOut>;
+};
+
+export type MailAccountProviderFoldersListResponse = MailAccountProviderFoldersListResponses[keyof MailAccountProviderFoldersListResponses];
+
 export type MailAccountRetryProviderActionsData = {
     body?: never;
     path: {
@@ -8758,7 +8818,7 @@ export type MailMessagesListData = {
         /**
          * Folder
          */
-        folder?: 'INBOX' | 'ARCHIVE' | 'TRASH';
+        folder?: string;
         /**
          * App Folder Id
          */

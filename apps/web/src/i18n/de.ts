@@ -1062,6 +1062,7 @@ export const de = {
   },
   proposalErrors: {
     provider_folder_changed: 'Die Mail liegt inzwischen woanders oder der Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen.',
+    folder_key_too_long: 'Der Zielordnername ist zu lang zum Speichern. Wähle einen kürzeren Ordner.',
     provider_label_changed: 'Ein Gmail-Label wurde geändert oder entfernt. Lass dir einen neuen Vorschlag machen.',
     destination_exists: 'Diesen Namen gibt es beim Anbieter schon. Es wurde nichts angelegt.',
     destination_exists_app: 'Diesen Namen gibt es in liam-e schon. Es wurde nichts geändert.',
@@ -1126,6 +1127,7 @@ export const de = {
     },
     bulkUndoFailed: (n: number) => plural(n, { one: '# Aktion ließ sich nicht rückgängig machen.', other: '# Aktionen ließen sich nicht rückgängig machen.' }),
     title: 'Posteingang', groups: { today: 'Heute', yesterday: 'Gestern', week: 'Diese Woche', older: 'Älter' },
+    providerFolders: 'Anbieter-Ordner',
     done: { archive: (subject: string) => `„${noticeSubject(subject)}“ archiviert.`, trash: (subject: string) => `„${noticeSubject(subject)}“ in den Papierkorb gelegt.`, spam: (subject: string) => `„${noticeSubject(subject)}“ als Spam markiert.`, mark_read: (subject: string) => `„${noticeSubject(subject)}“ als gelesen markiert.`, mark_unread: (subject: string) => `„${noticeSubject(subject)}“ als ungelesen markiert.`, flag: (subject: string) => `„${noticeSubject(subject)}“ als wichtig markiert.`, unflag: (subject: string) => `Wichtig-Markierung von „${noticeSubject(subject)}“ entfernt.` },
     doneShort: { archive: 'Mail archiviert.', trash: 'Mail in den Papierkorb gelegt.', spam: 'Mail als Spam markiert.', mark_read: 'Mail als gelesen markiert.', mark_unread: 'Mail als ungelesen markiert.', flag: 'Mail als wichtig markiert.', unflag: 'Wichtig-Markierung entfernt.' },
     recentActions: (n: number) => `Letzte Aktionen (${n})`, undoAction: (text: string) => `Rückgängig: ${String(text).replace(/\.$/, '')}`, undoRunning: 'Wird zurückgenommen …',

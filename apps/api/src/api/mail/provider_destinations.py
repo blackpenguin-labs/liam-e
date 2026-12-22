@@ -80,12 +80,15 @@ async def existing_names(account: MailAccount) -> list[str]:
     """The live destination names at the provider, for the duplicate check.
 
     Gmail answers with all label names, system labels (INBOX, TRASH, ...) included, so a system
-    name is reported as taken; the move and label inventory keeps its user-only list.
+    name is reported as taken; the move and label inventory keeps its user-only list. Folder
+    backends are read with ``all_keys=True``: the check runs against the complete live
+    inventory, including folders whose key is above the shared byte limit — the limit applies
+    only to the choices offered for moving and viewing, not to whether a name is taken.
     """
     backend = _backend(account)
     if isinstance(backend, action_backends.LabelBackend):
         return await backend.list_label_names()
-    return [folder.name for folder in await backend.list_folders()]
+    return [folder.name for folder in await backend.list_folders(all_keys=True)]
 
 
 def name_taken(existing: list[str], name: str) -> bool:

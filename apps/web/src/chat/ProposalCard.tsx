@@ -85,6 +85,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'action_unsupported': return texts.proposalErrors.action_unsupported
     case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
     case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
+    case 'folder_key_too_long': return texts.proposalErrors.folder_key_too_long
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
     case 'destination_exists': return texts.proposalErrors.destination_exists
     case 'destination_exists_app': return texts.proposalErrors.destination_exists_app
@@ -281,7 +282,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     saved.reloaded = ranUnasked
     for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
     void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
-  }, [client, current.id, ranUnasked])
+    // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
+    if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
+  }, [client, current.id, ranUnasked, proposal?.kind])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
@@ -328,6 +331,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
         void client.invalidateQueries({ queryKey: ['messages'] })
         void client.invalidateQueries({ queryKey: ['message'] })
+        // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
+        if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
       }
     } catch (failure) {
       const code = errorCode(failure instanceof Error ? failure.cause : failure) ?? 'action_failed'

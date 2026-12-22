@@ -11,6 +11,7 @@ import { IconButton } from './IconButton'
 import { Menu, type MenuItem } from './Menu'
 import { Tooltip } from './Tooltip'
 import { FilingTags } from '../mail/FilingTags'
+import { inNamedProviderFolder } from '../mail/filters'
 import { shortcutHint } from '../mail/inboxShortcuts'
 import { QuickActions, useQuickActions } from '../mail/QuickActions'
 import { Notice } from './Notice'
@@ -20,18 +21,21 @@ export function MailRow({ mail, actionCapabilities, providerActionHint, accountL
   const gesture = useSwipeRow(swipe?.basis, swipe?.enabled ?? false, swipe?.navigation ?? '', basis => swipe?.valid(basis) ?? false, action => swipe?.run(action))
   const readLabel = mail.is_read ? texts.controls.markUnread : texts.controls.markRead
   const hint = providerActionHint ?? texts.errors.provider_action_unsupported
+  // The backend refuses archive and trash for mail in a named provider folder, so the row does
+  // not offer them there; the read toggle, filing and the star stay.
+  const namedFolder = inNamedProviderFolder(mail.folder)
   const archiveDisabled = actionCapabilities?.archive === false
   const readDisabled = actionCapabilities?.[mail.is_read ? 'mark_unread' : 'mark_read'] === false
   const trashDisabled = actionCapabilities?.trash === false
   const items = [
-    { label: texts.controls.archive, icon: 'archive' as const, shortcut: shortcutsEnabled ? shortcutHint('archive', locale) : undefined, onSelect: onArchive, disabled: archiveDisabled },
+    ...(!namedFolder ? [{ label: texts.controls.archive, icon: 'archive' as const, shortcut: shortcutsEnabled ? shortcutHint('archive', locale) : undefined, onSelect: onArchive, disabled: archiveDisabled }] : []),
     { label: readLabel, icon: 'mail-open' as const, shortcut: shortcutsEnabled ? shortcutHint('read', locale) : undefined, onSelect: onToggleRead, disabled: readDisabled },
-    { label: texts.controls.trash, icon: 'trash-2' as const, shortcut: shortcutsEnabled ? shortcutHint('trash', locale) : undefined, tone: 'danger' as const, onSelect: onTrash, disabled: trashDisabled },
+    ...(!namedFolder ? [{ label: texts.controls.trash, icon: 'trash-2' as const, shortcut: shortcutsEnabled ? shortcutHint('trash', locale) : undefined, tone: 'danger' as const, onSelect: onTrash, disabled: trashDisabled }] : []),
   ]
   const menuGroup = items.some(item => item.disabled) ? [{ label: hint, items }] : undefined
   const preview = gesture.preview
-  const blockedPreview = preview && actionCapabilities?.[preview.action] === false
-  const label = preview && (blockedPreview ? hint : ({ archive: texts.controls.archive, trash: texts.controls.trash, mark_read: texts.controls.markRead, mark_unread: texts.controls.markUnread })[preview.action])
+  const blockedPreview = preview && (namedFolder ? preview.action === 'archive' || preview.action === 'trash' : actionCapabilities?.[preview.action] === false)
+  const label = preview && (blockedPreview ? (namedFolder ? texts.proposalErrors.action_unsupported : hint) : ({ archive: texts.controls.archive, trash: texts.controls.trash, mark_read: texts.controls.markRead, mark_unread: texts.controls.markUnread })[preview.action])
   const swipeLabel = preview?.armed && !blockedPreview ? texts.inbox.swipeRelease[preview.action] : label
   return <div className="le-mailrow-swipe"><div className={`le-mailrow-preview${!blockedPreview && preview?.action === 'trash' ? ' is-danger' : ''}${preview?.direction === 'left' ? ' is-left' : ''}`} aria-hidden="true" />{preview && <div className={`le-mailrow-preview-label${!blockedPreview && preview.action === 'trash' ? ' is-danger' : ''}${preview.direction === 'left' ? ' is-left' : ''}`} aria-hidden="true"><Icon name={blockedPreview ? 'info' : preview.action === 'trash' ? 'trash-2' : preview.action === 'archive' ? 'archive' : 'mail-open'} /><span>{swipeLabel}</span></div>}<span className="le-sr" role="status">{preview ? swipeLabel : ''}</span><div ref={gesture.row} onPointerDown={gesture.onPointerDown} onPointerMove={gesture.onPointerMove} onPointerUp={gesture.onPointerUp} onPointerCancel={gesture.onPointerCancel} onLostPointerCapture={gesture.onLostPointerCapture} onClickCapture={gesture.onClickCapture} onClick={event => { if (!(event.target as Element).closest('button, a, input, select, textarea, [role="menu"]')) selectionMode ? onSelect?.(event.shiftKey) : onOpen() }} className={`le-mailrow${mail.is_read ? '' : ' is-unread'}${checked ? ' is-checked' : ''}`} aria-current={!selectionMode && selected ? 'true' : undefined}><button type="button" className={`le-mailrow-avatar${checked ? ' is-checked' : ''}${selectionMode ? ' is-selecting' : ''}`} aria-label={texts.inbox.selectMail(mail.subject)} aria-pressed={checked} onClick={event => { event.stopPropagation(); onSelect?.(event.shiftKey) }}><Avatar name={mail.sender_name} address={mail.sender_address} colorIndex={mail.color_index} /><span className="le-mailrow-avatar-check"><Icon name="check" /></span></button><div className="le-mailrow-main"><div className="le-mailrow-top"><span className="le-mailrow-from">{mail.sender_name || mail.sender_address}</span>{accountLabel && <Tag tone="on-surface" dot={mail.color_index}>{accountLabel}</Tag>}</div><button type="button" className="le-mailrow-link le-mailrow-subject" data-swipe-start="" onClick={event => selectionMode ? onSelect?.(event.shiftKey) : onOpen()}><span className="le-mailrow-subject-text">{texts.mail.subjectText(mail.subject)}</span></button><div className="le-mailrow-snippet-slot"><span className="le-mailrow-snippet">{mail.snippet}</span>{!selectionMode && !coarse && <div className="le-mailrow-actions">
       {quickActions}

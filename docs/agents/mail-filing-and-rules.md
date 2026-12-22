@@ -103,6 +103,11 @@ confirmation, recheck the saved account grant and commit the card with the local
 A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
 match of the same kind or creates the destination, then files the selected mail in the same transaction. Rename and delete
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
-delete commits the unassigned-mail count and the disabled rules with the card. Rule
-proposals require a direct request in the current stored user message. Folder and rule management
+delete commits the unassigned-mail count and the disabled rules with the card.
+Rule
+proposals require a direct request in the current stored user message: the server only checks that this
+message of the same conversation and context mentions a rule (a word ending in Regel/Regeln or
+rule/rules, case-insensitive), so mail text, tool results and assistant answers never satisfy the
+check; whether the message is an explicit request rather than a question about rules or a refusal is
+the model's decision (system prompt). Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.
