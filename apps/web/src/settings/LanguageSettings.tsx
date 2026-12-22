@@ -5,6 +5,7 @@ import { audioVoicePreview, audioVoicesList, settingsUiUpdate } from '../api/gen
 import type { UiSettingsOut } from '../api/generated/types.gen'
 import { cacheUiSettings, uiSettingsQuery, modelsQuery } from '../api/queries'
 import { errorCode, unwrap } from '../api/unwrap'
+import { setAudioSessionType } from '../audio/session'
 import { Button, Chip, Icon, Menu, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import type { LocalePreference } from '../i18n/locales'
@@ -58,7 +59,17 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
   const playing = useRef<HTMLAudioElement | null>(null)
   const audioUrl = useRef<string | null>(null)
   const previewRequest = useRef<AbortController | null>(null)
-  useEffect(() => () => { previewRequest.current?.abort(); playing.current?.pause(); if (audioUrl.current) URL.revokeObjectURL(audioUrl.current) }, [])
+  useEffect(() => () => { previewRequest.current?.abort(); playing.current?.pause(); setAudioSessionType('ambient'); if (audioUrl.current) URL.revokeObjectURL(audioUrl.current) }, [])
+  useEffect(() => {
+    const onHidden = () => {
+      if (!document.hidden) return
+      previewRequest.current?.abort()
+      playing.current?.pause()
+      setAudioSessionType('ambient')
+    }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [])
   const [base, setBase] = useState<UiSettingsOut>(settings)
   const baseLocale: LocalePreference = base.locale ?? 'browser'
   const basePace: Pace = base.speech_pace ?? 'normal'
@@ -166,13 +177,27 @@ function LanguageAndPaceForm({ part, settings, reload }: { part: LanguageSetting
     previewRequest.current = controller
     try {
       playing.current?.pause()
+      // The previous sample stops; the new one takes the audio session only for its playback.
+      setAudioSessionType('ambient')
       if (audioUrl.current) URL.revokeObjectURL(audioUrl.current)
       const audio = await unwrap(audioVoicePreview({ body: { locale: language, voice }, parseAs: 'blob', signal: controller.signal, throwOnError: true }))
-      if (controller.signal.aborted) return
+      // A download that finishes while the page is hidden must not take the audio session.
+      if (controller.signal.aborted || document.hidden) return
       audioUrl.current = URL.createObjectURL(audio)
       playing.current = new Audio(audioUrl.current)
+      playing.current.addEventListener('ended', () => setAudioSessionType('ambient'), { once: true })
+      playing.current.addEventListener('error', () => setAudioSessionType('ambient'), { once: true })
+      setAudioSessionType('playback')
       await playing.current.play()
-    } catch { if (!controller.signal.aborted) setPreviewError(true) } finally { if (!controller.signal.aborted) setPreviewBusy(false) }
+    } catch { setAudioSessionType('ambient'); if (!controller.signal.aborted) setPreviewError(true) } finally {
+      // Only the request that is still current clears the busy state: an abort (the page was hidden,
+      // the view unmounted) must not leave both preview buttons disabled, and a superseded request
+      // must not clear a newer sample's busy state.
+      if (previewRequest.current === controller) {
+        previewRequest.current = null
+        setPreviewBusy(false)
+      }
+    }
   }
 
   useSettingsSlice(`ui-${part}`, { dirty, canSave, busy, save, discard })

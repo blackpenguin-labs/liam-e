@@ -31,6 +31,10 @@ export const getRouter = () => {
       // oxlint-disable-next-line no-use-before-define -- called only once the router exists, to pick where `/` goes
       landingPath(router, landingFallbacks),
     appName: resolveAppName(),
+    // The root route's `beforeLoad` reads the locale from here, so `routes/__root.tsx` itself
+    // never imports `root-screens-source.ts` (`import.meta.glob` is Vite-only) and stays loadable
+    // without Vite.
+    rootScreens: contributedRootScreens,
   };
 
   const router = createRouter({

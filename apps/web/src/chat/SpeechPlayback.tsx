@@ -1,6 +1,7 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { audioSpeech } from '../api/generated/sdk.gen'
 import { errorCode, messageForCode, unwrap } from '../api/unwrap'
+import { setAudioSessionType } from '../audio/session'
 import { IconButton } from '../ds'
 import { useI18n } from '../i18n/I18n'
 
@@ -17,6 +18,8 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
   const release = useCallback(() => {
     const job = active.current
     active.current = null
+    // Playback is over (stop, end, error, abort or unmount); other apps' audio may play again.
+    setAudioSessionType('ambient')
     if (!job) return
     job.controller.abort()
     if (job.audio) {
@@ -39,6 +42,11 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
   useLayoutEffect(() => {
     if (recording && active.current) stop()
   }, [recording, stop])
+  useEffect(() => {
+    const onHidden = () => { if (document.hidden) stop() }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [stop])
 
   const finish = (job: Job, phase: 'finished' | 'error', error?: string) => {
     if (active.current !== job) return
@@ -49,12 +57,15 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
   const play = async (job: Job) => {
     if (active.current !== job || !job.audio) return
     try {
+      // Read-aloud takes the audio session only for the playback itself.
+      setAudioSessionType('playback')
       await job.audio.play()
       if (active.current === job) setState({ messageId: job.messageId, phase: 'playing' })
     } catch (error) {
       if (active.current !== job) return
       // A browser may require another gesture after the download. Keep the bytes locally.
       if (error instanceof DOMException && error.name === 'NotAllowedError') {
+        setAudioSessionType('ambient')
         setState({ messageId: job.messageId, phase: 'ready' })
       } else finish(job, 'error', texts.audio.speechPlaybackError)
     }
@@ -73,6 +84,8 @@ export function useSpeechPlayback(conversationId: string, enabled: boolean, reco
         signal, parseAs: 'blob', throwOnError: true,
       }))
       if (active.current !== job) return
+      // A download that finishes while the page is hidden must not take the audio session.
+      if (document.hidden) { stop(); return }
       if (!blob.size || blob.type !== 'audio/mpeg') {
         finish(job, 'error', texts.audio.speechPlaybackError)
         return

@@ -1,19 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
-import {
-  HeadContent,
-  Scripts,
-  createRootRouteWithContext,
-} from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
-import serviceWorkerUrl from "../pwa/service-worker.ts?worker&url";
-import { registerServiceWorker } from "../pwa/register";
+import { createRootRouteWithContext } from "@tanstack/react-router";
+import type { ReactNode } from "react";
 
 import { DEFAULT_APP_NAME } from "../app-name";
-import { useRootTexts } from "../root-screens";
-import { contributedRootScreens } from "../root-screens-source";
-import { themeScript, useThemeSync } from "../shell/theme";
-
-import appCss from "../index.css?url";
+import { plainRootScreens, type RootScreens } from "../root-screens";
+import { RootDocument } from "../shell/RootDocument";
 
 export interface RouterContext {
   queryClient: QueryClient;
@@ -21,45 +12,42 @@ export interface RouterContext {
   landingPath: () => string | undefined;
   /** The app's display name; see `app-name.ts`. Absent only in a test's hand-built router. */
   appName?: string;
+  /**
+   * The contributed root screens; see `root-screens-source.ts`. `router.tsx` provides them; absent
+   * only in a test's hand-built router, which falls back to the plain English screens.
+   */
+  rootScreens?: RootScreens;
 }
 
 /**
- * The HTML document. Layout belongs in a layout route, not here: wrap pages in a pathless
- * `routes/_<name>.tsx` so a page can opt out of it by living outside that directory.
+ * The root route's document shell. The document itself lives in `shell/RootDocument.tsx`.
  *
- * It renders in the root screens' language and direction (`root-screens.tsx`), so the server's
- * document already says which language it is in. `suppressHydrationWarning` covers attributes a
- * script sets on `<html>` before React hydrates, such as the theme class.
+ * This module deliberately loads without Vite (bun's test runner imports it to render the shell):
+ * the Vite-only URLs — the service worker's (`?worker&url`) and the stylesheet's (`?url`) — are
+ * imported lazily where they are used, never at module load, and the contributed root screens
+ * arrive through the router context instead of `root-screens-source.ts` (`import.meta.glob`).
  */
-const RootDocument = ({ children }: { children: ReactNode }) => {
-  const { lang, dir } = useRootTexts();
-  useThemeSync();
-  useEffect(() => {
-    if (!import.meta.env.PROD) return;
-    return registerServiceWorker(serviceWorkerUrl);
-  }, []);
-
-  return (
-    <html lang={lang} dir={dir} suppressHydrationWarning>
-      <head>
-        {/* Sets a stored theme on <html> before the first paint (see shell/theme.ts). */}
-        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
-        <HeadContent />
-      </head>
-      <body>
-        {children}
-        <Scripts />
-      </body>
-    </html>
-  );
-};
+const shellComponent = ({ children }: { children: ReactNode }) => (
+  <RootDocument>{children}</RootDocument>
+);
 
 export const Route = createRootRouteWithContext<RouterContext>()({
   // The initial language can vary between requests to the same URL.
   headers: () => ({ Vary: "Accept-Language, Cookie", "Cache-Control": "private, no-cache" }),
-  beforeLoad: () => ({ locale: contributedRootScreens.resolveLocale() }),
-  head: ({ match }) => {
+  beforeLoad: ({ context }) => ({
+    locale: (context.rootScreens ?? plainRootScreens).resolveLocale(),
+  }),
+  head: async ({ match }) => {
     const appName = match.context.appName ?? DEFAULT_APP_NAME;
+    // The bundled stylesheet's URL, imported lazily so this module also loads where Vite's `?url`
+    // imports do not exist (bun's test runner); `head` only runs inside the router, never at import
+    // time. Without the URL the page keeps its default look rather than losing the whole head.
+    let appCss: string | undefined;
+    try {
+      appCss = (await import("../index.css?url")).default;
+    } catch {
+      appCss = undefined;
+    }
     return {
       meta: [
         { charSet: "utf-8" },
@@ -71,12 +59,12 @@ export const Route = createRootRouteWithContext<RouterContext>()({
         { title: appName },
       ],
       links: [
-        { rel: "stylesheet", href: appCss },
+        ...(appCss === undefined ? [] : [{ rel: "stylesheet", href: appCss }]),
         { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
         { rel: "manifest", href: "/manifest.webmanifest", crossOrigin: "use-credentials" },
         { rel: "apple-touch-icon", sizes: "180x180", href: "/app-180.png" },
       ],
     };
   },
-  shellComponent: RootDocument,
+  shellComponent,
 });
