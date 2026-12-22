@@ -543,25 +543,35 @@ _TRASH_NAME_PLAIN_FLAGS = frozenset({
 })
 
 
-def _trash_mailbox(listing: list) -> str:
+def _trash_mailbox(listing: list, capabilities: set[str]) -> str:
     """Resolve the trash mailbox for a destructive command as a positive rule.
 
     Permanent delete and empty trash run only in the mailbox the server marks ``\\Trash``.
     The listing is parsed without dropping entries, so a ``\\Trash`` entry that is not
     selectable, has a NIL delimiter or cannot be parsed leads to a refusal, never to the
-    name fallback. When the server marks none, the known trash name is used only if that
-    mailbox carries nothing but non-role attributes; everything else is refused. The move
+    name fallback; a line whose attribute list is malformed (two flags merged into one
+    atom, for example) refuses the whole listing, because a missed ``\\Trash`` designation
+    must never send the deletion to another mailbox. When the server marks none, the known
+    trash name is used only on a plain LIST server — when the server offers SPECIAL-USE or
+    XLIST and marks no ``\\Trash``, the designation may have been removed, and the deletion
+    is refused — and only if that mailbox carries nothing but non-role attributes. The move
     paths keep their own, weaker name fallback.
     """
     entries = imap_listing_entries(listing)
+    if any(not well_formed for _, _, _, well_formed in entries):
+        raise ActionUnsupportedError()
     designated = [entry for entry in entries if "\\trash" in entry[0]]
-    for flags, delimiter, name in designated:
+    for flags, delimiter, name, _well_formed in designated:
         if delimiter is None or not name or {"\\noselect", "\\nonexistent"}.intersection(flags):
             raise ActionUnsupportedError()
     if designated:
         return designated[0][2]
+    if {"SPECIAL-USE", "XLIST"}.intersection(capabilities):
+        # Role discovery answered but marks no \\Trash: the designation may have been removed
+        # since the proposal. The name fallback exists only for plain LIST servers.
+        raise ActionUnsupportedError()
     for fallback in _FOLDER_NAME_FALLBACKS["TRASH"]:
-        for flags, _delimiter, name in entries:
+        for flags, _delimiter, name, _well_formed in entries:
             if name == fallback:
                 if not set(flags).issubset(_TRASH_NAME_PLAIN_FLAGS):
                     raise ActionUnsupportedError()
@@ -573,10 +583,18 @@ def _capabilities_after_login(connection) -> set[str]:
     """CAPABILITY asked again explicitly after authentication; refuses when the refresh fails.
 
     Older imaplib versions keep the pre-login capability set in ``connection.capabilities``,
-    so the destructive path refreshes with CAPABILITY itself and uses that answer. Both login
-    kinds (password and OAuth) authenticate in ``_connection`` before this runs, so the refresh
+    and every imaplib caches the login response's bracketed CAPABILITY in
+    ``untagged_responses`` — ``capability()`` would pop that stale entry and answer from
+    it. The cache is dropped first, so only the fresh answer counts: a refresh without
+    UIDPLUS, or with only a tagged OK and no untagged line, refuses. Both login kinds
+    (password and OAuth) authenticate in ``_connection`` before this runs, so the refresh
     sees the post-authentication set for either.
     """
+    cached = getattr(connection, "untagged_responses", None)
+    if isinstance(cached, dict):
+        # The login response's CAPABILITY is cached here and would be popped by
+        # capability() as if it were the answer to the explicit request.
+        cached.pop("CAPABILITY", None)
     try:
         status, data = connection.capability()
     except Exception as error:
@@ -885,7 +903,7 @@ class ImapBackend:
             # special-use role that changed after the proposal is caught before any
             # destructive command; a rejected role discovery refuses the deletion.
             listing = _role_aware_list(connection, capabilities)
-            trash = _trash_mailbox(listing)
+            trash = _trash_mailbox(listing, capabilities)
             if "UIDPLUS" not in capabilities:
                 # Without UIDPLUS there is no UID EXPUNGE, and a mailbox-wide EXPUNGE could also
                 # remove another client's deletions, so permanent deletion is refused.

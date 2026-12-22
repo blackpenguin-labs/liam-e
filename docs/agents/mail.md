@@ -199,16 +199,23 @@ mailbox-wide `EXPUNGE` could also remove another client's deletions — and also
 identity without UIDVALIDITY, where a Message-ID alone is not enough to delete irreversibly.
 Before any destructive command IMAP refreshes the capabilities explicitly with `CAPABILITY`
 after the login (password and OAuth alike; older imaplib versions keep the pre-login set) and
-refuses when that refresh fails or answers nothing. It then asks for the special-use roles
+refuses when that refresh fails or answers nothing. The capabilities the login response cached
+in imaplib's `untagged_responses` are dropped first — `capability()` would otherwise pop that
+stale entry and answer from it — so only the fresh answer counts: a refresh without UIDPLUS, or
+with only a tagged OK and no untagged line, refuses. It then asks for the special-use roles
 explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XLIST` on legacy
 servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
 failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
 mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
-delimiter or cannot be parsed refuses, and a LIST line whose attribute list is malformed but
-still mentions `\Trash` refuses too — and when the server marks none, the known trash name only
-if that mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`,
-`\Marked`, `\Unmarked`, `\Noinferiors`, `\Subscribed`); any other flag refuses. The move paths
-keep their own, weaker name fallback.
+delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed
+refuses the whole listing (two flags merged into one atom, as in `\Trash\HasNoChildren`, would
+otherwise hide the `\Trash` designation and send the deletion to another mailbox; the blank
+trailers imaplib appends after a literal are not entries) — and when the server marks none, the
+known trash name is used only on a plain LIST server and only if that mailbox carries nothing
+but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
+`\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
+`\Trash`, the designation may have been removed, and the deletion is refused; any other flag
+refuses too. The move paths keep their own, weaker name fallback.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action

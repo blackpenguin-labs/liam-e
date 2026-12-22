@@ -393,7 +393,7 @@ class FakeImapServer:
 
     def __init__(self, *, preauth_caps="IMAP4rev1", login_caps="IMAP4rev1 UIDPLUS",
                  caps="IMAP4rev1 UIDPLUS", list_lines=(), return_lines=None, xlist_lines=None,
-                 capability_refused=False, return_refused=False, xlist_refused=False):
+                 capability_refused=False, capability_silent=False, return_refused=False, xlist_refused=False):
         self.preauth_caps = preauth_caps.encode()
         self.login_caps = login_caps.encode()
         self.caps = caps.encode()
@@ -401,6 +401,7 @@ class FakeImapServer:
         self.return_lines = self.list_lines if return_lines is None else [line.encode() for line in return_lines]
         self.xlist_lines = self.list_lines if xlist_lines is None else [line.encode() for line in xlist_lines]
         self.capability_refused = capability_refused
+        self.capability_silent = capability_silent
         self.return_refused = return_refused
         self.xlist_refused = xlist_refused
         self.authed = False
@@ -436,6 +437,10 @@ class FakeImapServer:
         if name == "CAPABILITY":
             if self.authed and self.capability_refused:
                 return [tagged + b" NO capability refused"]
+            if self.authed and self.capability_silent:
+                # Only a tagged OK, no untagged CAPABILITY line: the refresh must not
+                # answer from the capabilities the login response cached.
+                return [tagged + b" OK CAPABILITY completed"]
             caps = self.caps if self.authed else self.preauth_caps
             return [b"* CAPABILITY " + caps, tagged + b" OK CAPABILITY completed"]
         if name == "LOGIN":
@@ -604,6 +609,63 @@ async def test_imap_delete_live_refuses_a_rejected_xlist(fake_imap, fake_store, 
     server = fake_imap(caps="IMAP4rev1 UIDPLUS XLIST", xlist_refused=True, xlist_lines=[r'(\Trash) "/" "Bin"'])
     await _assert_refused_live(fake_store, via_empty_trash, server)
     assert 'XLIST "" "*"' in server.rests()
+
+
+# --- sixth round: name fallback only on plain LIST, fresh capabilities, flag syntax ------
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+@pytest.mark.parametrize("server_kind", ["special-use", "xlist"])
+async def test_imap_delete_live_refuses_when_the_trash_designation_was_removed(fake_imap, fake_store, via_empty_trash, server_kind):
+    # The proposal-time listing marked \\Trash; by the confirmation the server answers role
+    # discovery (SPECIAL-USE or XLIST) but marks no mailbox \\Trash any more. The name
+    # fallback exists only for plain LIST servers, so the deletion is refused — the benignly
+    # named mailbox must not be expunged in place of the removed designation.
+    if server_kind == "special-use":
+        server = fake_imap(caps="IMAP4rev1 UIDPLUS SPECIAL-USE",
+                           return_lines=[r'(\HasNoChildren) "/" "Trash"'])
+    else:
+        server = fake_imap(caps="IMAP4rev1 UIDPLUS XLIST",
+                           xlist_lines=[r'(\HasNoChildren) "/" "Papierkorb"'])
+    await _assert_refused_live(fake_store, via_empty_trash, server)
+    rests = server.rests()
+    if server_kind == "special-use":
+        assert 'LIST "" "*" RETURN (SPECIAL-USE)' in rests
+    else:
+        assert 'XLIST "" "*"' in rests
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_delete_live_refuses_when_the_capability_refresh_lacks_uidplus(fake_imap, fake_store, via_empty_trash):
+    # The login response still carries UIDPLUS, but the explicit CAPABILITY after the login
+    # answers without it: only the fresh answer counts, so the deletion is refused before
+    # anything is selected, flagged or expunged.
+    server = fake_imap(login_caps="IMAP4rev1 UIDPLUS", caps="IMAP4rev1",
+                       list_lines=[r'(\Trash) "/" "Bin"'])
+    await _assert_refused_live(fake_store, via_empty_trash, server)
+    rests = server.rests()
+    login_at = next(index for index, rest in enumerate(rests) if rest.startswith("LOGIN"))
+    assert any(rest == "CAPABILITY" for rest in rests[login_at + 1:])
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_delete_live_refuses_a_capability_refresh_with_only_a_tagged_ok(fake_imap, fake_store, via_empty_trash):
+    # The explicit CAPABILITY is answered with only a tagged OK and no untagged line: the
+    # capabilities the login response cached must not be read as its answer.
+    server = fake_imap(login_caps="IMAP4rev1 UIDPLUS", capability_silent=True,
+                       list_lines=[r'(\Trash) "/" "Bin"'])
+    await _assert_refused_live(fake_store, via_empty_trash, server)
+    assert "CAPABILITY" in server.rests()
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_delete_live_refuses_a_merged_flag_atom(fake_imap, fake_store, via_empty_trash):
+    # (\\Trash\\HasNoChildren) merges two flags into one invalid atom: the \\Trash
+    # designation must not be missed, and the deletion must never fall back to the benignly
+    # named second mailbox.
+    server = fake_imap(caps="IMAP4rev1 UIDPLUS",
+                       list_lines=[r'(\Trash\HasNoChildren) "/" "Bin"', r'(\HasNoChildren) "/" "Papierkorb"'])
+    await _assert_refused_live(fake_store, via_empty_trash, server)
 
 
 # --- apply_delete: capability, trash-only refusal, index removal ---------------

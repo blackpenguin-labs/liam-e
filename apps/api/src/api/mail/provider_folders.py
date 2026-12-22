@@ -138,35 +138,45 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
-def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None]]:
-    """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name)``.
+# A LIST attribute must be one flag atom: an optional backslash followed by atom characters
+# (RFC 3501 atom-specials, controls and non-ASCII excluded). Two flags merged into a single
+# token, as in ``\Trash\HasNoChildren``, fail this and mark the entry as malformed.
+_FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
+
+
+def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
+    """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
 
     Unlike :func:`imap_mailboxes` this also keeps non-selectable mailboxes, NIL delimiters
     and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
     ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
     special-use designation (a destructive command) needs the complete picture: a dropped
-    ``\\Trash`` entry would hide which mailbox the server actually marks as trash. A line whose
-    attribute list is malformed but still mentions ``\\Trash`` is kept with that flag marked,
-    so the caller refuses it instead of falling back to the plain mailbox name.
+    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
+
+    ``well_formed`` is false when the line does not parse as a LIST answer at all or its
+    attribute list carries a token that is not a single flag atom — for example
+    ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
+    ``\\Trash`` designation would be missed. A destructive caller refuses such a listing
+    instead of falling back to another mailbox. Blank fragments that imaplib appends after
+    a literal, and ``None`` when no untagged answer arrived, are not entries and are skipped.
     """
     entries = []
     for line in listing:
         literal = None
         if isinstance(line, tuple):
             line, literal = line
-        if not isinstance(line, bytes):
-            entries.append(([], None, None))
+        if not isinstance(line, bytes) or not line:
+            # None (no untagged answer) or the blank trailer imaplib appends after a
+            # literal: not a LIST entry.
             continue
         head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
         flags_match = re.match(rb"\(([^)]*)\)", line)
-        flags = flags_match[1].decode("ascii", "replace").lower().split() if flags_match else []
+        raw_flags = flags_match[1] if flags_match else None
+        flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
+        well_formed = raw_flags is not None and all(
+            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split())
         if not head:
-            # A line whose attribute list is malformed but still mentions \Trash must not be
-            # dropped: a destructive caller would otherwise miss the designation and fall back
-            # to the plain mailbox name. Mark it, so the caller refuses the unusable entry.
-            if "\\trash" not in flags and re.search(rb"\\trash\b", line, re.IGNORECASE):
-                flags = [*flags, "\\trash"]
-            entries.append((flags, None, None))
+            entries.append((flags, None, None, False))
             continue
         raw_delimiter = head[2]
         if raw_delimiter == b"NIL":
@@ -182,7 +192,7 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
         except UnicodeDecodeError:
             name = None
-        entries.append((flags, delimiter, name))
+        entries.append((flags, delimiter, name, well_formed))
     return entries
 
 
