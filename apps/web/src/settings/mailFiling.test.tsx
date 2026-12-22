@@ -1252,7 +1252,7 @@ test('an archive-only rule can be created and the moving switches exclude each o
   globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client, '/settings/rules/new')
-  fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Archiv' } })
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Archiv' } })
   fireEvent.change(screen.getByLabelText('Absenderdomain'), { target: { value: 'example.org' } })
   const save = screen.getByRole('button', { name: 'Regel anlegen' }) as HTMLButtonElement
   expect(save.disabled).toBe(true)
@@ -1274,7 +1274,10 @@ test('an archive-only rule can be created and the moving switches exclude each o
   expect(flag.getAttribute('aria-checked')).toBe('true')
   fireEvent.click(save)
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Archiv', sender_domain: 'example.org', archive: true, trash: false, flag: true, folder_id: null, label_ids: [], provider_folder: null, provider_label_id: null })
+  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Archiv', sender_domain: 'example.org', archive: true, trash: false, flag: true, provider_folder: null, provider_label_id: null })
+  // A new rule without an app destination leaves those fields out; the API defaults them to none.
+  expect(create.mock.calls[0]?.[0]?.body?.folder_id ?? null).toBeNull()
+  expect(create.mock.calls[0]?.[0]?.body?.label_ids ?? []).toEqual([])
 })
 
 
@@ -1295,7 +1298,7 @@ test('provider destinations bind the rule to one account and follow its provider
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client, '/settings/rules/new')
-  fireEvent.change(screen.getByLabelText('Name der Regel'), { target: { value: 'Regel' } })
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Regel' } })
   fireEvent.change(screen.getByLabelText('Absenderdomain'), { target: { value: 'example.org' } })
   // No account selected: no provider destination picker at all.
   expect(screen.queryByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' })).toBeNull()

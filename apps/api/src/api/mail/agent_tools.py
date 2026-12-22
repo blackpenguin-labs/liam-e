@@ -108,6 +108,21 @@ _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\b
 
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
+# A rule proposal needs the owner's own mention of a rule in the current stored user message
+# (docs/agents/mail-filing-and-rules.md): a word ending in "Regel"/"Regeln" or "rule"/"rules",
+# case-insensitive. The server does not parse sentences — whether the message asks for a rule,
+# only asks about one or refuses one is the model's decision; the system prompt tells it to call
+# propose_rule only for an explicit request in the current user message. The caller checks role,
+# conversation and context of the stored message separately, which keeps mail text, tool results
+# and earlier assistant answers out of the gate. The pattern has no leading \w*, so even a long
+# word without a rule ending is searched in linear time.
+_RULE_WORD = re.compile(r"(?:regeln?|rules?)\b", re.IGNORECASE)
+
+
+def _mentions_rule(text: str) -> bool:
+    """Whether the stored user message mentions a rule at all, in one linear search."""
+    return bool(_RULE_WORD.search(text))
+
 
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
@@ -150,7 +165,7 @@ _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination', 'search_messages', 'get_message', 'get_insights',
-                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders'})
+                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders', 'list_rules'})
 
 
 def _step_tools(schemas: list[dict], ctx: TurnContext | None = None) -> list[str]:
@@ -513,32 +528,24 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from api.mail.calendar_tools import read_calendar
         value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone)
         return result(value, calendars=refs)
-    if name == 'propose_rule':
-        from db.accessors import chat_message, mail_filing
-        from api.mail.rule_schemas import RuleIn
-        source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-        direct = r'(?is)^\s*(?:(?:please\s+)?(?:create|make|add|set up)\s+(?:me\s+)?(?:a\s+)?rule\b|(?:bitte\s+)?(?:erstelle?|lege|richte|mach|erzeuge)\s+(?:mir\s+)?(?:eine?\s+)?regel\b)'
-        if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not re.match(direct, source.content):
-            return result({'error': 'explicit_rule_request_required'})
+    if name in ('list_rules', 'propose_rule'):
+        from api.mail import rule_tools
+        from db.accessors import chat_message
+
+        if name == 'propose_rule':
+            source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
+                return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
+        if name == 'list_rules':
+            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids)})
         try:
-            rule = RuleIn.model_validate({key: value for key, value in arguments.items() if key != 'reason'})
+            rule = await rule_tools.prepare(arguments, ctx.account_ids)
+        except rule_tools.RuleRefused as error:
+            return result({'error': error.code})
         except ValidationError:
             return result({'error': 'rule_invalid'})
-        accounts = await mail_account.list_accounts()
-        if (rule.account_id and rule.account_id not in ctx.account_ids) or (not rule.account_id and not {a.id for a in accounts if a.is_active}.issubset(set(ctx.account_ids))):
-            return result({'error': 'account_out_of_scope'})
-        destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
-        if (rule.folder_id and destinations.get(rule.folder_id) != 'folder') or any(destinations.get(label_id) != 'label' for label_id in rule.label_ids):
-            return result({'error': 'rule_invalid'})
-        if rule.provider_folder or rule.provider_label_id:
-            # A provider destination is bound to the rule's one account and must fit its provider:
-            # named folders for Outlook and IMAP, a Gmail label for own-OAuth Gmail.
-            account = next((item for item in accounts if item.id == rule.account_id), None)
-            if account is None or (rule.provider_folder and account.provider not in (providers.MICROSOFT, providers.IMAP)) \
-                    or (rule.provider_label_id and (account.provider, account.auth_type) != (providers.GOOGLE, 'oauth2')):
-                return result({'error': 'rule_invalid'})
         return await _proposal(ctx, proposals.Proposal(kind='rule', reason=str(arguments.get('reason', ''))[:500], items=[], rule=rule))
     if name == 'propose_action':
         if arguments.get('kind') == 'send':

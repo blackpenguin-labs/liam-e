@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query, Request
 from api.errors import refuse
 from api.mail.agent import visible_messages
 from api.mail.chat_schemas import ContextOut, to_message_out
+from api.mcp.exposure import agent_caller, agent_operation_refused
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
 
 from . import schemas
@@ -33,7 +34,12 @@ async def history(
     conversation = await conversation_access.get_conversation(conversation_id)
     if conversation is None:
         raise refuse(404, "conversation_not_found", "Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.")
-    messages = visible_messages(await message_access.list_messages(conversation_id))
+    rows = await message_access.list_messages(conversation_id)
+    # Assistant replies can quote the private inventory even when tool rows are hidden.
+    external = request is not None and agent_caller(request)
+    if external and any(row.tool_name in {"list_rules", "propose_rule"} for row in rows):
+        raise agent_operation_refused()
+    messages = visible_messages(rows)
     contexts = await context_access.get_contexts({m.context_id for m in messages if m.context_id})
     if any(getattr(context, "google_tasks_scope_json", "{}") != "{}" for context in contexts.values()):
         await require_google_tasks_owner(request)
@@ -41,6 +47,8 @@ async def history(
     result = []
     for message in messages:
         output = to_message_out(message)
+        if external and output.proposal and output.proposal.kind == "rule":
+            raise agent_operation_refused()
         context = contexts.get(message.context_id)
         if context:
             output.context = ContextOut.model_validate(context, from_attributes=True)

@@ -6810,7 +6810,7 @@
           "rule": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/RuleIn"
+                "$ref": "#/components/schemas/RuleCommand"
               },
               {
                 "type": "null"
@@ -7690,6 +7690,182 @@
         "title": "Revision",
         "type": "object"
       },
+      "RuleCommand": {
+        "additionalProperties": false,
+        "description": "Old rule cards are creates. Only the server supplies the previous snapshot.",
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "action": {
+            "default": "create",
+            "enum": [
+              "create",
+              "update",
+              "pause",
+              "resume",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "archive": {
+            "default": false,
+            "title": "Archive",
+            "type": "boolean"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "label_ids": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Label Ids",
+            "type": "array"
+          },
+          "mark_read": {
+            "default": false,
+            "title": "Mark Read",
+            "type": "boolean"
+          },
+          "mark_unread": {
+            "default": false,
+            "title": "Mark Unread",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "new_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NewFilingDestination"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "position": {
+            "default": 0,
+            "title": "Position",
+            "type": "integer"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "default": "",
+            "maxLength": 320,
+            "title": "Recipient",
+            "type": "string"
+          },
+          "sender_address": {
+            "default": "",
+            "maxLength": 320,
+            "title": "Sender Address",
+            "type": "string"
+          },
+          "sender_domain": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Sender Domain",
+            "type": "string"
+          },
+          "subject_contains": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Subject Contains",
+            "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RuleCommand",
+        "type": "object"
+      },
       "RuleFromMessageIn": {
         "additionalProperties": false,
         "properties": {
@@ -8185,6 +8361,162 @@
           "message_ids"
         ],
         "title": "RulePreviewOut",
+        "type": "object"
+      },
+      "RuleSnapshot": {
+        "additionalProperties": false,
+        "description": "The saved rule may be paused without a target after its last label was deleted.",
+        "properties": {
+          "account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Id"
+          },
+          "archive": {
+            "default": false,
+            "title": "Archive",
+            "type": "boolean"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
+          "folder_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "label_ids": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Label Ids",
+            "type": "array"
+          },
+          "mark_read": {
+            "default": false,
+            "title": "Mark Read",
+            "type": "boolean"
+          },
+          "mark_unread": {
+            "default": false,
+            "title": "Mark Unread",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "position": {
+            "default": 0,
+            "title": "Position",
+            "type": "integer"
+          },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "default": "",
+            "maxLength": 320,
+            "title": "Recipient",
+            "type": "string"
+          },
+          "sender_address": {
+            "default": "",
+            "maxLength": 320,
+            "title": "Sender Address",
+            "type": "string"
+          },
+          "sender_domain": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Sender Domain",
+            "type": "string"
+          },
+          "subject_contains": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Subject Contains",
+            "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "id",
+          "version"
+        ],
+        "title": "RuleSnapshot",
         "type": "object"
       },
       "RuleUpdate": {

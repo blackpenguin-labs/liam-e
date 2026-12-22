@@ -32,6 +32,10 @@ def has_action(rule) -> bool:
                 or rule.trash or rule.flag or rule.provider_folder or rule.provider_label_id)
 
 
+class RuleOutOfScope(Exception):
+    pass
+
+
 async def _lock_targets(session, rule: MailRule) -> dict[str, MailFolder]:
     """Lock all proposed destinations in one order before acquiring any rule lock."""
     ids = {destination_id for destination_id in [rule.folder_id, *rule.label_ids] if destination_id}
@@ -123,9 +127,9 @@ async def list_rules() -> list[MailRule]:
         return list((await session.scalars(select(MailRule).order_by(MailRule.position, MailRule.created_at, MailRule.id))).all())
 
 
-async def update(rule_id: str, expected_version: int, **values) -> MailRule:
+async def update(rule_id: str, expected_version: int, *, session=None, permitted: list[str] | None = None, **values) -> MailRule:
     allowed = {"name", "account_id", "sender_address", "sender_domain", "subject_contains", "recipient", "folder_id", "label_ids", "mark_read", "mark_unread", "archive", "trash", "flag", "provider_folder", "provider_folder_name", "provider_label_id", "provider_label_name", "position", "is_active"}
-    async with get_session_maker().begin() as session:
+    async with _writer(session) as session:
         previous = await session.get(MailRule, rule_id)
         if previous is None:
             raise LookupError("Rule not found")
@@ -147,6 +151,8 @@ async def update(rule_id: str, expected_version: int, **values) -> MailRule:
             raise LookupError("Rule not found")
         if rule.version != expected_version:
             raise VersionConflict()
+        if permitted is not None and not await scope_allows_rule(session, rule.account_id, permitted):
+            raise RuleOutOfScope()
         for key, value in values.items():
             setattr(rule, key, value)
         await _check_targets(session, rule, destinations)
@@ -155,11 +161,13 @@ async def update(rule_id: str, expected_version: int, **values) -> MailRule:
         return rule
 
 
-async def delete_rule(rule_id: str, expected_version: int) -> None:
-    async with get_session_maker().begin() as session:
+async def delete_rule(rule_id: str, expected_version: int, *, session=None, permitted: list[str] | None = None) -> None:
+    async with _writer(session) as session:
         rule = (await session.scalars(select(MailRule).where(MailRule.id == rule_id).with_for_update())).one_or_none()
         if rule is None:
             raise LookupError("Rule not found")
         if rule.version != expected_version:
             raise VersionConflict()
+        if permitted is not None and not await scope_allows_rule(session, rule.account_id, permitted):
+            raise RuleOutOfScope()
         await session.delete(rule)
