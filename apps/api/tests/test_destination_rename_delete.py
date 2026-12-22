@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from api.mail import action_backends, action_capabilities, agent, agent_tools, proposals, provider_destinations
 from api.mail.agent_tools import TurnContext, execute_tool
+from api.mail.provider_folders import imap_wire_name
 from api.routers.api.v1.chat.proposals import router
 from test_chat_proposals import store  # noqa: F401
 from test_provider_destinations import GraphFake, ImapServer, mock_imap, setup
@@ -153,6 +154,7 @@ async def test_gmail_destination_gone_at_confirm_is_reported(store, fake_store, 
 @pytest.fixture
 def graph_rw_http(monkeypatch):
     calls = GraphFake()
+    calls.aliases = {"inbox": "inbox"}
     folders = [
         {"id": "inbox", "displayName": "Posteingang", "childFolderCount": 0, "totalItemCount": 7},
         {"id": "f1", "displayName": "Bestehend", "childFolderCount": 0, "totalItemCount": 0},
@@ -178,7 +180,9 @@ def graph_rw_http(monkeypatch):
                     return httpx.Response(200, json={})
                 return httpx.Response(200, json={"totalItemCount": folder.get("totalItemCount", 0),
                                                   "childFolderCount": folder.get("childFolderCount", 0)})
-            return httpx.Response(200, json={"id": folder_id})
+            if folder_id not in calls.aliases:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"id": calls.aliases[folder_id]})
         if request.method == "PATCH" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
             body = json.loads(request.content)
@@ -202,6 +206,46 @@ def graph_rw_http(monkeypatch):
     monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
     monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
     return calls
+
+
+async def test_graph_system_folders_are_excluded_by_live_id_only(store, fake_store, graph_rw_http):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    for index, alias in enumerate((
+        "archive", "clutter", "conflicts", "conversationhistory", "deleteditems", "drafts", "junkemail",
+        "localfailures", "msgfolderroot", "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders",
+        "sentitems", "serverfailures", "syncissues",
+    )):
+        graph_rw_http.aliases[alias] = f"id-{index}"
+        graph_rw_http.folders.append({"id": f"id-{index}", "displayName": f"Folder {index}"})
+    graph_rw_http.folders.append({"id": "custom", "displayName": "Sent Items"})
+    assert {folder.id for folder in await provider_destinations.live_destinations(row)} == {"f1", "f2", "custom"}
+    for action, args in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
+        outcome = await execute_tool(f"propose_provider_destination_{action}",
+                                     {"account_id": row.id, "name": "Folder 9", **args}, ctx)
+        assert outcome.proposal_message is None
+        assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+    assert all(method == "GET" for method, *_ in graph_rw_http)
+
+
+@pytest.mark.parametrize("action,args", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
+async def test_graph_confirm_rechecks_system_id_before_writing(store, fake_store, graph_rw_http, action, args):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    outcome = await execute_tool(f"propose_provider_destination_{action}",
+                                 {"account_id": row.id, "name": "Bestehend", **args}, ctx)
+    graph_rw_http.aliases["sentitems"] = "f1"
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert all(method == "GET" for method, *_ in graph_rw_http)
+
+
+async def test_graph_invalid_system_id_stops_confirmation(store, fake_store, graph_rw_http):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    graph_rw_http.aliases["drafts"] = None
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "provider_failed"
+    assert all(method == "GET" for method, *_ in graph_rw_http)
 
 
 async def test_graph_folder_rename_via_confirmed_card(store, fake_store, graph_rw_http):
@@ -244,6 +288,8 @@ async def test_graph_empty_folder_delete_via_confirmed_card(store, fake_store, g
     assert proposals.proposal_view(confirmed).result.done == 1
     deletes = [call for call in graph_rw_http if call[0] == "DELETE"]
     assert len(deletes) == 1 and deletes[0][1].endswith("/me/mailFolders/f1")
+    # Resolve system IDs once at proposal and once again at confirmation.
+    assert sum(path.endswith("/mailFolders/drafts") for _, path, _ in graph_rw_http) == 2
     assert proposals.proposal_view(confirmed).provider_destination.id is None
     assert {folder["displayName"] for folder in graph_rw_http.folders} == {"Posteingang", "Voll"}
 
@@ -338,6 +384,10 @@ class FilingImapServer(ImapServer):
         self.counts = {}
         self.renamed = []
         self.deleted = []
+        self.flags = {}
+
+    def list(self, *args):
+        return "OK", [f'({self.flags.get(name, "")}) "{self.delimiter}" "{name}"'.encode() for name in sorted(self.boxes)]
 
     def select(self, name, readonly=False):
         wire = name.strip('"')
@@ -361,6 +411,42 @@ class FilingImapServer(ImapServer):
             return "NO", [b"Mailbox does not exist"]
         self.boxes.discard(wire)
         return "OK", []
+
+
+async def test_imap_protects_every_special_use_mailbox_and_localized_fallback(store, fake_store, monkeypatch):
+    server = FilingImapServer()
+    for flag in ("Sent", "Drafts", "Junk", "Trash", "Archive", "All", "Flagged", "Important", "sEnT"):
+        server.flags[f"Other/{flag}"] = rf"\HasNoChildren \{flag}"
+    server.boxes.update(server.flags)
+    server.boxes.update(imap_wire_name(name) for name in (
+        "Sent", "Sent Items", "Gesendet", "Gesendete Elemente", "Drafts", "Entwürfe", "INBOX.Drafts",
+        "Junk", "Junk-E-Mail", "Trash", "Papierkorb", "Gelöschte Elemente", "Archive", "Archiv",
+        "All Mail", "Alle Nachrichten", "[Gmail]/Alle E-Mails", "Flagged", "Markiert", "Starred",
+    ))
+    server.boxes.add("Projects/Sent")
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    assert {folder.name for folder in await provider_destinations.live_destinations(row)} == {"Bestehend", "Projects/Sent"}
+    assert "Entwürfe" in await provider_destinations.existing_names(row)
+    for action, name, args in (("rename", "Entwürfe", {"new_name": "Neu"}), ("delete", "Other/Sent", {"deletes_mail": True})):
+        outcome = await execute_tool(f"propose_provider_destination_{action}", {"account_id": row.id, "name": name, **args}, ctx)
+        assert outcome.proposal_message is None
+        assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+    assert not server.renamed and not server.deleted
+
+
+@pytest.mark.parametrize("action,args", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
+async def test_imap_confirm_rechecks_special_use_before_writing(store, fake_store, monkeypatch, action, args):
+    server = FilingImapServer()
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    outcome = await execute_tool(f"propose_provider_destination_{action}",
+                                 {"account_id": row.id, "name": "Bestehend", **args}, ctx)
+    server.flags["Bestehend"] = r"\Drafts"
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert not server.renamed and not server.deleted
 
 
 async def test_imap_mailbox_rename_uses_modified_utf7_wire_names(store, fake_store, monkeypatch):
