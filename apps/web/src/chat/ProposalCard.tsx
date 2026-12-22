@@ -53,7 +53,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination', 'destination_rename', 'destination_delete'] satisfies Proposal['kind'][])
 
 function safeLink(value: string | null): string | null {
   if (!value || !/^https?:/u.test(value)) return null
@@ -81,6 +81,13 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
     case 'destination_exists': return texts.proposalErrors.destination_exists
+    case 'destination_exists_app': return texts.proposalErrors.destination_exists_app
+    case 'destination_not_found': return texts.proposalErrors.destination_not_found
+    case 'destination_gone': return texts.proposalErrors.destination_gone
+    case 'folder_not_empty': return texts.proposalErrors.folder_not_empty
+    case 'folder_not_found': return texts.proposalErrors.folder_not_found
+    case 'folder_exists': return texts.proposalErrors.folder_exists
+    case 'folder_invalid': return texts.proposalErrors.folder_invalid
     case 'provider_failed': return texts.errors.provider_failed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
@@ -139,20 +146,58 @@ function Result({ message, proposal, clock, onUndone, composer }: { message: Cha
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
   if (proposal.kind === 'filing' || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone}</Notice>
+  if (proposal.kind === 'destination_rename') {
+    const command = proposal.destination_rename
+    const failed = result?.failed ?? []
+    if (message.proposal_status === 'failed' || failed.length) {
+      return <Notice tone="danger">{failureText(failed[0]?.code, proposal.kind, texts)}</Notice>
+    }
+    if (!command) return null
+    const t = texts.proposal.destination
+    return <Notice tone="success">{command.kind === 'label'
+      ? t.doneRenameLabel(command.current_name, command.name)
+      : t.doneRenameFolder(command.current_name, command.name)}</Notice>
+  }
+  if (proposal.kind === 'destination_delete') {
+    const command = proposal.destination_delete
+    const failed = result?.failed ?? []
+    if (message.proposal_status === 'failed' || failed.length) {
+      return <Notice tone="danger">{failureText(failed[0]?.code, proposal.kind, texts)}</Notice>
+    }
+    if (!command) return null
+    const t = texts.proposal.destination
+    const disabled = result?.disabled_rules ?? []
+    return <Notice tone="success"><span>{command.kind === 'label'
+      ? t.doneDeleteLabel(command.name, result?.unassigned ?? 0)
+      : t.doneDeleteFolder(command.name, result?.unassigned ?? 0)}
+      {disabled.length > 0 && <> {t.disabledRules(disabled.join(', '))}</>}</span></Notice>
+  }
   if (proposal.kind === 'provider_destination') {
     const destination = proposal.provider_destination
     const failed = result?.failed ?? []
+    const t = texts.proposal.providerDestination
+    const action = destination?.action ?? 'create'
     if (message.proposal_status === 'failed' || failed.length) {
       const code = failed[0]?.code
-      const t = texts.proposal.providerDestination
-      // A refused creation gets a folder- or label-specific error, not the generic provider one.
+      // A refused provider call gets a folder- or label-specific error, not the generic provider one.
       const refused = code === 'provider_failed' || code === 'action_failed'
-      return <Notice tone="danger">{refused && destination
-        ? (destination.kind === 'label' ? t.failedLabel : t.failedFolder)
-        : failureText(code, proposal.kind, texts)}</Notice>
+      if (refused && destination) {
+        if (action === 'rename') return <Notice tone="danger">{destination.kind === 'label' ? t.failedRenameLabel : t.failedRenameFolder}</Notice>
+        if (action === 'delete') return <Notice tone="danger">{destination.kind === 'label' ? t.failedDeleteLabel : t.failedDeleteFolder}</Notice>
+        return <Notice tone="danger">{destination.kind === 'label' ? t.failedLabel : t.failedFolder}</Notice>
+      }
+      return <Notice tone="danger">{failureText(code, proposal.kind, texts)}</Notice>
     }
     if (!destination) return null
-    const t = texts.proposal.providerDestination
+    if (action === 'rename') {
+      const newName = destination.new_name ?? destination.name
+      return <Notice tone="success">{destination.kind === 'label'
+        ? t.doneRenameLabel(destination.name, newName)
+        : t.doneRenameFolder(destination.name, newName)}</Notice>
+    }
+    if (action === 'delete') {
+      return <Notice tone="success">{destination.kind === 'label' ? t.doneDeleteLabel(destination.name) : t.doneDeleteFolder(destination.name)}</Notice>
+    }
     return <Notice tone="success">{destination.kind === 'label' ? t.doneLabel(destination.name) : t.doneFolder(destination.name)}</Notice>
   }
   if (undone) return <Notice tone="info">{texts.proposal.undone}</Notice>
@@ -232,7 +277,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
   }, [client, current.id, ranUnasked])
   const newDestination = proposal?.filing?.new_destination
-  const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' })
+  const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'rule' || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
   const accounts = useQuery({ ...accountsQuery(), enabled: proposal?.kind === 'rule' || proposal?.kind === 'provider_destination' })
   useEffect(() => {
     if (current.proposal_status !== 'running') return
@@ -263,6 +308,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
         if (proposal.kind === 'filing') void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
         if (newDestination && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
+      }
+      if (proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete') {
+        void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
+        void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }); void client.invalidateQueries({ queryKey: ['messages'] })
       }
       if (proposal?.kind === 'preference') {
         for (const key of ['preference-candidates', 'preferences', 'personalization']) void client.invalidateQueries({ queryKey: [key] })
@@ -382,11 +431,61 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const account = accounts.data?.find(row => row.id === destination.account_id)
     const t = texts.proposal.providerDestination
     const isLabel = destination.kind === 'label'
+    const action = destination.action ?? 'create'
+    if (action === 'rename') {
+      const newName = destination.new_name ?? destination.name
+      return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleRenameLabel(destination.name, newName) : t.titleRenameFolder(destination.name, newName)}</h3><span>{proposal.reason}</span></div>
+        <p>{t.account}: {account ? account.display_name || account.email_address : destination.account_id}</p>
+        <p>{isLabel ? t.label : t.folder}: {destination.name} → {newName}</p>
+        {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+        <div className="le-confirm-foot"><Button variant="primary" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{t.confirmRename}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
+      </section>
+    }
+    if (action === 'delete') {
+      const mailNote = isLabel ? t.deleteLabelKeepsMail : destination.deletes_mail ? t.deleteFolderDeletesMail : t.deleteEmptyFolder
+      return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleDeleteLabel(destination.name) : t.titleDeleteFolder(destination.name)}</h3><span>{proposal.reason}</span></div>
+        <p>{t.account}: {account ? account.display_name || account.email_address : destination.account_id}</p>
+        <p>{isLabel ? t.label : t.folder}: {destination.name}</p>
+        <p>{mailNote}</p>
+        {destination.deletes_mail && <Notice tone="danger">{t.deleteFolderDeletesMail}</Notice>}
+        {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+        <div className="le-confirm-foot"><Button variant="danger" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{t.confirmDelete}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
+      </section>
+    }
     return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleLabel(destination.name) : t.titleFolder(destination.name)}</h3><span>{proposal.reason}</span></div>
       <p>{t.account}: {account ? account.display_name || account.email_address : destination.account_id}</p>
       <p>{isLabel ? t.label : t.folder}: {destination.name}</p>
       {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
       <div className="le-confirm-foot"><Button variant="primary" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{isLabel ? t.confirmLabel : t.confirmFolder}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
+    </section>
+  }
+  if (proposal.kind === 'destination_rename') {
+    const command = proposal.destination_rename
+    if (!command) return null
+    const t = texts.proposal.destination
+    const isLabel = command.kind === 'label'
+    const row = destinations.data?.find(entry => entry.id === command.destination_id)
+    const missing = !destinations.isPending && !destinations.isError && !row
+    return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleRenameLabel(command.current_name) : t.titleRenameFolder(command.current_name)}</h3><span>{proposal.reason}</span></div>
+      <p>{command.name !== command.current_name ? t.newName(command.name) : command.current_name}</p>
+      {missing && <Notice tone="info">{texts.mailFiling.missingDestination}</Notice>}
+      {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+      <div className="le-confirm-foot"><Button variant="primary" disabled={busy || missing} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{t.confirmRename}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
+    </section>
+  }
+  if (proposal.kind === 'destination_delete') {
+    const command = proposal.destination_delete
+    if (!command) return null
+    const t = texts.proposal.destination
+    const isLabel = command.kind === 'label'
+    const row = destinations.data?.find(entry => entry.id === command.destination_id)
+    const missing = !destinations.isPending && !destinations.isError && !row
+    return <section className="le-confirm"><div className="le-confirm-head"><h3 className="le-confirm-title">{isLabel ? t.titleDeleteLabel(command.name) : t.titleDeleteFolder(command.name)}</h3><span>{proposal.reason}</span></div>
+      <p>{t.deleteMailNote}</p>
+      <p>{t.deleteRulesNote}</p>
+      {missing && <Notice tone="info">{texts.mailFiling.missingDestination}</Notice>}
+      {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
+      <div className="le-confirm-foot"><Button variant="danger" disabled={busy || missing} onClick={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}>{t.confirmDelete}</Button><Button variant="ghost" disabled={busy} onClick={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}>{texts.controls.cancel}</Button></div>
     </section>
   }
   if (proposal.kind === 'filing') {

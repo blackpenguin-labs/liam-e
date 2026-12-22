@@ -42,9 +42,10 @@ Folders and labels are global app data, never provider folders or labels. Each i
 at most one app folder and any number of labels. The owner inbox hides foldered messages; label
 filters include filed and unfiled mail. App filters include the indexed inbox and archive, while
 trash remains separate. Filing works across accounts regardless of provider capabilities.
-Deleting a destination requires confirmation; deleting a folder is blocked while a rule references it.
-Deleting a label removes it from rules and increments their versions; a rule with no remaining
-folder or labels is paused so it cannot run provider actions without a filing target. Rule creation,
+Renaming a destination keeps every assignment and rule that references it, because they store its
+ID. Deleting a destination requires confirmation; its mail becomes unassigned and every rule that
+referenced the destination loses that reference, is disabled with a version increment and is
+reported in the delete result, so no rule silently breaks. Rule creation,
 updates and filing lock target destinations by ID. Rule updates take these locks before any rule
 row; deletion locks the destination before its affected rules. Workers lock multiple rule rows by ID, then evaluate them in priority order.
 Updates recheck the rule version after acquiring the destination locks. Removing
@@ -100,6 +101,8 @@ are tracked in `mail_sync_state.rules_initial_import` and commit with the sync p
 Chat proposals require
 confirmation, recheck the saved account grant and commit the card with the local mutation.
 A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
-match of the same kind or creates the destination, then files the selected mail in the same transaction. Rule
+match of the same kind or creates the destination, then files the selected mail in the same transaction. Rename and delete
+proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
+delete commits the unassigned-mail count and the disabled rules with the card. Rule
 proposals require a direct request in the current stored user message. Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.

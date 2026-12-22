@@ -700,6 +700,16 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   label-specific error and changes nothing. The card has no „Rückgängig“ and never carries the
   standing-approval checkbox.
   After it ran, a following move or label card can use the new name.
+- A card for renaming or deleting a provider folder or label names the account, the current name
+  and, for a rename, the new name. Renaming touches no mail. A delete states what happens to the
+  mail inside: a deleted Gmail label keeps its mail; a deleted Graph or IMAP folder is refused
+  while it still holds mail unless the card states that the mail is deleted with it
+  (`deletes_mail`), which the card then shows as a danger consequence. These cards, too, have no
+  „Rückgängig“, never carry the standing-approval checkbox, and have no REST route.
+- A card for renaming or deleting an app folder or label („Ordner/Label umbenennen/löschen“) names
+  the destination and the new name or, for a delete, that its mail becomes unassigned and that the
+  rules referencing it are disabled and named in the card result. A rename keeps all assignments
+  and rules.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt
@@ -883,8 +893,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 
 - `/settings/folders` manages global app folders and labels. Explain that a folder hides mail from
   liam-e's inbox, labels do not, and neither changes the provider. Deletion names the consequence
-  and needs a confirmation dialog; a folder used by a rule cannot be deleted. Deleting a label
-  removes it from rules and pauses rules left without a folder or label.
+  and needs a confirmation dialog. Deleting names the consequence in the dialog and the result:
+  the destination's mail becomes unassigned and every rule that referenced it is disabled and
+  named in the result, so no rule silently breaks. Renaming keeps all assignments and rules,
+  because they reference the destination by ID.
   „Ordner anlegen“ and „Label anlegen“ open the form with its kind; the form takes the focus and
   gives it back to its opener after saving, „Abbrechen“ or Escape, and „Umbenennen“ opens the same
   form for a row. Search and the type filter apply to the complete inventory, with 20 rows per page;

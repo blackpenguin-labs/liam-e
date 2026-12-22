@@ -63,6 +63,32 @@ test('folder deletion asks for confirmation and sends it explicitly', async () =
   await waitFor(() => expect(requests.some(request => request.method === 'DELETE' && request.url.includes('confirm_delete=true'))).toBe(true))
 })
 
+test('folder deletion dialog names the consequences and the result reports unassigned mail and disabled rules', async () => {
+  requests = []
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    requests.push({ method: req.method, url: req.url })
+    if (req.method === 'DELETE') {
+      return Response.json({ destination_id: 'folder', name: 'Projects', kind: 'folder', unassigned: 3, rules: [{ id: 'r1', name: 'Auto filing' }] })
+    }
+    return inventoryPage([{ id: 'folder', name: 'Projects', kind: 'folder' }], req)
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}><FolderSettings /></QueryClientProvider>)
+  await screen.findByText('Projects')
+  fireEvent.click(screen.getByRole('button', { name: 'Projects löschen' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/Die Zuordnung zu Mails wird entfernt; die Mails bleiben in liam-e erhalten\./)).toBeTruthy()
+  expect(dialog.getByText(/Regeln, die diesen Ordner verwenden, werden deaktiviert\./)).toBeTruthy()
+  fireEvent.click(dialog.getByRole('button', { name: 'Löschen' }))
+  await waitFor(() => expect(requests.some(request => request.method === 'DELETE' && request.url.includes('confirm_delete=true'))).toBe(true))
+  expect(await screen.findByText(/3 Mails sind jetzt ohne Ordner\./)).toBeTruthy()
+  expect(screen.getByText(/Deaktivierte Regeln: Auto filing\./)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Schließen' }))
+  await waitFor(() => expect(screen.queryByText(/3 Mails sind jetzt ohne Ordner\./)).toBeNull())
+})
+
 test('folder settings search and filter the whole inventory and reset pagination', async () => {
   api.setConfig({ baseUrl: window.location.origin })
   const rows = Array.from({ length: 122 }, (_, i) => ({ id: `f${String(i).padStart(3, '0')}`, name: `Folder ${String(i).padStart(3, '0')}`, kind: 'folder' }))

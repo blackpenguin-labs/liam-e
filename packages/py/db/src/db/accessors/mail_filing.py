@@ -25,6 +25,23 @@ class Filing:
     label_ids: list[str]
 
 
+@dataclass(frozen=True)
+class DisabledRule:
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class DeleteReport:
+    """What deleting a destination did: mail unassigned, rules disabled and reported."""
+
+    destination_id: str
+    name: str
+    kind: str
+    unassigned: int
+    rules: list[DisabledRule]
+
+
 async def create_destination(name: str, kind: str, color: DestinationColor = 'none') -> MailFolder:
     name = name.strip()
     if not name or len(name) > 120 or kind not in ("folder", "label") or color not in get_args(DestinationColor):
@@ -92,11 +109,12 @@ async def destination_page(cursor: str | None, limit: int) -> tuple[list[MailFol
     return rows[:limit], rows[limit - 1].id if len(rows) > limit else None
 
 
-async def rename_destination(destination_id: str, name: str, color: DestinationColor | None = None) -> MailFolder:
+async def rename_destination(destination_id: str, name: str, color: DestinationColor | None = None, *, session=None) -> MailFolder:
+    """Rename (and optionally recolor) one destination; assignments and rules reference it by ID and keep working."""
     name = name.strip()
     if not name or len(name) > 120 or (color is not None and color not in get_args(DestinationColor)):
         raise ValueError("Invalid name")
-    async with get_session_maker().begin() as session:
+    async with _writer(session) as session:
         await user_preference.lock(session)
         row = (await session.scalars(select(MailFolder).where(MailFolder.id == destination_id).with_for_update())).one_or_none()
         if row is None:
@@ -107,29 +125,44 @@ async def rename_destination(destination_id: str, name: str, color: DestinationC
         return row
 
 
-async def delete_destination(destination_id: str) -> None:
-    async with get_session_maker().begin() as session:
+async def delete_destination(destination_id: str, *, session=None) -> DeleteReport:
+    """Delete one destination: its mail becomes unassigned, referencing rules are disabled and reported.
+
+    The destination row is locked before its affected rules, so a concurrent rule update either
+    sees the deletion or waits for it. Rules keep no dangling reference: the deleted destination
+    is removed from their targets, they are paused and their version advances.
+    """
+    async with _writer(session) as session:
+        await user_preference.lock(session)
         row = (await session.scalars(select(MailFolder).where(MailFolder.id == destination_id).with_for_update())).one_or_none()
         if row is None:
             raise LookupError("Destination not found")
+        from db.models._common import utcnow
         if row.kind == "folder":
-            in_use = await session.scalar(select(MailRule.id).where(MailRule.folder_id == destination_id).limit(1))
-            if in_use is not None:
-                raise ValueError("Destination is used by a rule")
+            rules = (await session.scalars(select(MailRule).where(MailRule.folder_id == destination_id)
+                                           .order_by(MailRule.id).with_for_update())).all()
+            for rule in rules:
+                rule.folder_id = None
+                rule.is_active = False
+                rule.version += 1
+                rule.updated_at = utcnow()
+            unassigned = (await session.execute(
+                update(MailFiling).where(MailFiling.folder_id == destination_id).values(folder_id=None))).rowcount
         else:
-            from db.models._common import utcnow
             rules = (await session.scalars(select(MailRule).where(
                 MailRule.label_ids.contains([destination_id])).order_by(MailRule.id).with_for_update())).all()
             for rule in rules:
                 rule.label_ids = [item for item in rule.label_ids if item != destination_id]
-                if not rule.folder_id and not rule.label_ids:
-                    rule.is_active = False
+                rule.is_active = False
                 rule.version += 1
                 rule.updated_at = utcnow()
-        await session.execute(update(MailFiling).where(MailFiling.folder_id == destination_id).values(folder_id=None))
-        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.label_id == destination_id))
+            unassigned = (await session.execute(
+                delete(MailLabelAssignment).where(MailLabelAssignment.label_id == destination_id))).rowcount
+        report = DeleteReport(destination_id=row.id, name=row.name, kind=row.kind,
+                              unassigned=unassigned, rules=[DisabledRule(id=rule.id, name=rule.name) for rule in rules])
         await session.execute(delete(MailFilingUsage).where(MailFilingUsage.destination_id == destination_id))
         await session.delete(row)
+        return report
 
 
 _UNSET = object()

@@ -70,6 +70,19 @@ included, while the move and label inventory keeps its user-only list; an IMAP n
 the server's hierarchy delimiter from `LIST` is refused before `CREATE`, and a Graph name
 conflict found after a refused create is matched case-insensitively.
 
+Renaming and deleting a provider destination are the same kind of confirmed-only action:
+`propose_provider_destination_rename` and `propose_provider_destination_delete` resolve a live
+destination by name (exact, then case-insensitive) and need the capability flags
+`rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
+The card kind stays `provider_destination` with `action` `rename` or `delete`; a rename carries the
+new name in `new_name` and keeps the original name in `name`. Renaming never touches the mail
+inside (Gmail `users.labels.patch`, Graph `PATCH displayName`, IMAP `RENAME`). Deleting a Gmail
+label removes only the label and keeps the mail; deleting a Graph or IMAP folder is refused while
+it is not empty (`folder_not_empty` at proposal and again at confirmation) unless the card states
+`deletes_mail: true`, which makes the card irreversible; IMAP counts the messages with a readonly
+`SELECT ... EXISTS`. Like creation, rename and delete have deliberately no REST route and are never
+covered by a standing approval.
+
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
 For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per granted account.

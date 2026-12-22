@@ -28,6 +28,7 @@ export function FolderSettings() {
   const [search, setSearch] = useState(''), [filter, setFilter] = useState<'all' | 'folder' | 'label'>('all'), [page, setPage] = useState(0)
   const [editing, setEditing] = useState<MailFolder>(), [deleting, setDeleting] = useState<MailFolder>()
   const [busy, setBusy] = useState(false), [error, setError] = useState(false)
+  const [deleted, setDeleted] = useState<{ unassigned: number; rules: string[] }>()
   const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) }
   const formOpen = Boolean(editing || kind)
   useEffect(() => { if (formOpen) formRef.current?.querySelector('input')?.focus() }, [formOpen, editing?.id])
@@ -51,7 +52,12 @@ export function FolderSettings() {
   const remove = async () => {
     if (!deleting?.id || busy) return
     setBusy(true); setError(false)
-    try { await unwrap(mailFolderDelete({ path: { destination_id: deleting.id }, query: { confirm_delete: true }, throwOnError: true })); setDeleting(undefined); refresh() }
+    try {
+      const outcome = await unwrap(mailFolderDelete({ path: { destination_id: deleting.id }, query: { confirm_delete: true }, throwOnError: true }))
+      setDeleting(undefined)
+      setDeleted({ unassigned: outcome.unassigned, rules: outcome.rules.map(rule => rule.name) })
+      refresh()
+    }
     catch { setError(true) } finally { setBusy(false) }
   }
   const fold = (value: string) => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLocaleLowerCase(locale)
@@ -73,6 +79,9 @@ export function FolderSettings() {
     </form>}
     {query.isPending && <p role="status">{t.loading}</p>}
     {(query.isError || error) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setError(false); void query.refetch() } }}>{t.error}</Notice>}
+    {deleted && <Notice tone="info" action={{ label: texts.shell.close, onClick: () => setDeleted(undefined) }}>
+      <span>{t.deletedUnassigned(deleted.unassigned)}{deleted.rules.length > 0 && <> {t.deletedRules(deleted.rules.join(', '))}</>}</span>
+    </Notice>}
     {query.data?.length === 0 && <p>{t.empty}</p>}
     {query.data && query.data.length > 0 && <><div className="le-filing-form"><TextField type="search" label={t.searchDestinations} value={search} onChange={event => { setSearch(event.target.value); setPage(0) }} />
       {search && <Button variant="secondary" onClick={() => { setSearch(''); setPage(0) }}>{t.clearSearch}</Button>}
