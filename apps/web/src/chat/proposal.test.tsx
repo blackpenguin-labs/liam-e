@@ -404,7 +404,7 @@ test.each([
   ['provider_permission_missing', 'Für diese Aktion fehlt liam-e die Berechtigung. Melde das Konto erneut an; wie das geht, steht in der Betriebsanleitung. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],
   ['send_unconfirmed', 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.'],
   ['account_gone', 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.'],
-  ...['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_invalid', 'unsubscribe_send_failed'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
+  ...['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
   ['proposal_not_pending', 'Dieser Vorschlag ist schon erledigt oder abgebrochen.'],
   ['selection_empty', 'Wähle mindestens einen Eintrag aus.'],
   ['action_failed', 'Das hat nicht geklappt. Versuch es gleich noch mal.'],

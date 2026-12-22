@@ -7,7 +7,7 @@ import imaplib
 import logging
 from urllib.parse import urlencode
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 import httpx
 from db.accessors import chat_settings

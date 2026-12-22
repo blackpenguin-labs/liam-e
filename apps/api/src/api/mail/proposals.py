@@ -28,6 +28,8 @@ from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
 from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
+from api.mail import provider_destinations
+from api.mail.actions import DestinationExistsError
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import RuleIn
@@ -44,7 +46,8 @@ from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
-                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag"]
+                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag",
+                       "provider_destination"]
 
 MAIL_ACTION_FOLDERS = {
     "archive": ("INBOX",), "trash": ("INBOX",), "mark_read": ("INBOX",),
@@ -75,6 +78,9 @@ class ProposalItem(BaseModel):
     last_read_at: datetime | None = None
     method: str | None = None
     target: str | None = None
+    # For an unsubscribe item: the message whose verified original supplied the one-click route.
+    # Confirmation re-checks exactly this message and rejects a changed selection.
+    message_id: str | None = None
     selected: bool = True
     source_folder: str | None = None
 
@@ -190,6 +196,7 @@ class Proposal(BaseModel):
     skill: SkillDraft | None = None
     provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
     provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
+    provider_destination: provider_destinations.ProviderDestination | None = None
     excluded_accounts: list[str] = Field(default_factory=list)
     irreversible: bool = False
     # True once a standing approval confirmed the card instead of the owner's click.
@@ -216,6 +223,13 @@ class Proposal(BaseModel):
             raise ValueError("skill requires one typed draft")
         if self.kind == "skill" and (self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule):
             raise ValueError("skill drafts cannot contain other actions")
+        if (self.kind == "provider_destination") != (self.provider_destination is not None):
+            raise ValueError("provider_destination requires exactly one typed destination")
+        if self.kind == "provider_destination" and (
+            self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule
+            or self.skill or self.google_task or self.provider_changes or self.provider_folders
+        ):
+            raise ValueError("a provider destination cannot contain other actions")
         self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete")
         if (self.kind == "google_task") != (self.google_task is not None):
             raise ValueError("google_task requires one typed command")
@@ -606,7 +620,10 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                 fail("item_gone")
                 return
             if (sender.method != item.method or (sender.link or None) != (item.target or None)
-                    or (item.method != "none" and not item.target)):
+                    or (item.method != "none" and not item.target)
+                    or (getattr(sender, "message_id", None) or None) != (item.message_id or None)):
+                # The offered route must still come from the same verified message: another mail
+                # carrying the same URL is a changed selection, rejected before anything is sent.
                 fail("item_changed")
                 return
             if not newsletters.route_usable(sender.method, sender.link):
@@ -801,6 +818,61 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
         await session.commit()
         return updated
+
+
+async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal, *, standing: bool = False) -> ChatMessage:
+    """Create exactly one folder or label at the provider; nothing local changes on a refusal."""
+    assert proposal.provider_destination is not None
+    try:
+        claimed = await message_access.claim_proposal(
+            message.id, required_accounts={proposal.provider_destination.account_id},
+            **_claim_options("provider_destination", standing))
+    except ProviderActionPermissionMissing:
+        raise action_capabilities.permission_missing() from None
+    except ProviderActionUnsupported:
+        raise action_capabilities.unsupported() from None
+    except chat_settings.AccountNotGranted:
+        raise ProposalContextRevokedError from None
+    if claimed is None:
+        current = await message_access.get_message(message.id)
+        if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+            raise ProposalContextRevokedError
+        raise ProposalStateError
+    proposal = proposal_view(claimed)
+    assert proposal is not None and proposal.provider_destination is not None
+    destination = proposal.provider_destination
+    proposal.standing_approval = standing
+    result = ProposalResult()
+    proposal.result = result
+    status = "failed"
+    try:
+        account = await account_access.get_account(destination.account_id)
+        if account is None:
+            raise LookupError("account gone")
+        await action_capabilities.require_action(account, "create_destination")
+        if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.name):
+            raise DestinationExistsError(destination.name)
+        created = await provider_destinations.create_destination(account, destination.name, destination.kind)
+        destination.id = created.id
+        destination.name = created.name
+        result.done = 1
+        status = "done"
+    except LookupError:
+        result.failed.append(ItemProblem(id=message.id, code="account_gone"))
+    except DestinationExistsError:
+        result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
+    except actions.ActionUnsupportedError:
+        result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
+    except write_result.PermissionMissing as error:
+        result.failed.append(ItemProblem(id=message.id, code=error.code))
+    except HTTPException as error:
+        code = error.detail.get("code") if isinstance(error.detail, dict) else None
+        result.failed.append(ItemProblem(id=message.id, code=code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING) else "action_failed"))
+    except Exception as error:
+        logger.warning("%s", type(error).__name__)
+        result.failed.append(ItemProblem(id=message.id, code="provider_failed"))
+    updated = await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+    return updated or await _get_proposal(message.id)
 
 
 async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMessage:
@@ -1065,6 +1137,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_rule(message)
+    if proposal.kind == 'provider_destination':
+        if selected_ids or body is not None or task_edit is not None:
+            raise ProposalSelectionError('selection_invalid')
+        return await _confirm_provider_destination(message, proposal, standing=standing)
     if task_edit is not None:
         raise ProposalSelectionError('selection_invalid')
     selected = set(selected_ids)

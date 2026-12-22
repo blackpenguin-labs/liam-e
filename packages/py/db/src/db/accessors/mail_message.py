@@ -282,6 +282,9 @@ class NewsletterRow:
     labels_json: str
     # (List-Unsubscribe, List-Unsubscribe-Post) of older inbox mail with a header, newest first.
     older_headers: tuple[tuple[str, str], ...] = ()
+    # Same order as older_headers: (message_id, provider_uid, folder) of each older mail, so a
+    # fallback route can be verified against that exact mail's original.
+    older_mails: tuple[tuple[str, str, str], ...] = ()
 
 
 NEWSLETTER_FALLBACK_MAILS = 20
@@ -388,6 +391,7 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
         func.count().filter(MailMessage.is_read.is_(False)).over(partition_by=partition).label("unread"),
         func.max(MailMessage.internal_date).filter(MailMessage.is_read.is_(True)).over(partition_by=partition).label("last_read_at"),
         MailMessage.list_unsubscribe, MailMessage.list_unsubscribe_post, MailMessage.labels_json,
+        MailMessage.id, MailMessage.provider_uid, MailMessage.folder,
         func.row_number().over(partition_by=partition, order_by=(date_key.desc(), MailMessage.id.desc())).label("rank"),
         # Ranks mail with and without the header separately, so headerless mail does not use up the fallback cap.
         func.row_number().over(partition_by=(*partition, MailMessage.list_unsubscribe != ""),
@@ -401,20 +405,37 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
         ranked = ranked.where(MailMessage.unverified_connector.is_(False))
     ranked = ranked.subquery()
     older = (ranked.c.rank > 1) & (ranked.c.header_rank <= NEWSLETTER_FALLBACK_MAILS) & (ranked.c.list_unsubscribe != "")
-    stmt = select(ranked.c.account_id, ranked.c.sender_address, ranked.c.sender, ranked.c.total, ranked.c.unread, ranked.c.last_read_at, ranked.c.list_unsubscribe, ranked.c.list_unsubscribe_post, ranked.c.labels_json, ranked.c.rank).where((ranked.c.rank == 1) | older).order_by(ranked.c.total.desc(), ranked.c.sender_address, ranked.c.account_id, ranked.c.rank)
+    stmt = select(ranked.c.account_id, ranked.c.sender_address, ranked.c.sender, ranked.c.total, ranked.c.unread, ranked.c.last_read_at, ranked.c.list_unsubscribe, ranked.c.list_unsubscribe_post, ranked.c.labels_json, ranked.c.id, ranked.c.provider_uid, ranked.c.folder, ranked.c.rank).where((ranked.c.rank == 1) | older).order_by(ranked.c.total.desc(), ranked.c.sender_address, ranked.c.account_id, ranked.c.rank)
     async with get_session_maker()() as session:
         found = (await session.execute(stmt)).all()
     rows: list[NewsletterRow] = []
-    by_sender: dict[tuple[str, str], list[tuple[str, str]]] = {}
-    for *values, rank in found:
+    by_sender: dict[tuple[str, str], list[tuple[tuple[str, str], tuple[str, str, str]]]] = {}
+    for *values, message_id, provider_uid, folder, rank in found:
         if rank == 1:
             rows.append(NewsletterRow(*values))
             by_sender[(values[0], values[1])] = []
         else:
-            by_sender[(values[0], values[1])].append((values[6], values[7]))
+            by_sender[(values[0], values[1])].append(((values[6], values[7]), (message_id, provider_uid, folder)))
     for row in rows:
-        row.older_headers = tuple(by_sender[(row.account_id, row.sender_address)])
+        pairs = by_sender[(row.account_id, row.sender_address)]
+        row.older_headers = tuple(pair[0] for pair in pairs)
+        row.older_mails = tuple(pair[1] for pair in pairs)
     return rows
+
+
+async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat_only: bool = False) -> MailMessage | None:
+    """The sender's newest inbox mail with the same ordering as ``newsletter_senders``' rank 1,
+    so the message whose headers produced the unsubscribe route is the one that gets checked."""
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    stmt = select(MailMessage).where(
+        MailMessage.account_id == account_id,
+        MailMessage.sender_address == sender_address.lower(),
+        MailMessage.folder == "INBOX",
+    ).order_by(date_key.desc(), MailMessage.id.desc())
+    if chat_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
+    async with get_session_maker()() as session:
+        return await session.scalar(stmt)
 
 
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:
