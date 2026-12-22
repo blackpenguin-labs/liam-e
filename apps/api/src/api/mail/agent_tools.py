@@ -114,8 +114,9 @@ _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash'
 # only asks about one or refuses one is the model's decision; the system prompt tells it to call
 # propose_rule only for an explicit request in the current user message. The caller checks role,
 # conversation and context of the stored message separately, which keeps mail text, tool results
-# and earlier assistant answers out of the gate.
-_RULE_WORD = re.compile(r"\w*(?:regeln?|rules?)\b", re.IGNORECASE)
+# and earlier assistant answers out of the gate. The pattern has no leading \w*, so even a long
+# word without a rule ending is searched in linear time.
+_RULE_WORD = re.compile(r"(?:regeln?|rules?)\b", re.IGNORECASE)
 
 
 def _mentions_rule(text: str) -> bool:
