@@ -306,8 +306,8 @@ class GraphBackend:
             status = response.json()["flag"]["flagStatus"].lower()
             return {"flagged": "flagged", "notflagged": "notFlagged", "complete": "complete"}[status]
 
-    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
-        return await graph_folders(await _headers(self.account), all_keys=all_keys)
+    async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+        return await graph_folders(await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only)
 
     async def create_folder(self, name: str) -> ProviderFolder:
         """``POST /me/mailFolders``; a taken display name is reported, never duplicated."""
@@ -566,10 +566,10 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             return _flagged(connection, uid)
 
-    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
-        return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys)
+    async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+        return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys, mutable_only)
 
-    def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False) -> list[ProviderFolder]:
+    def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
         special = {}
@@ -578,7 +578,7 @@ class ImapBackend:
                 special[_folder(key, listing)] = key
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
-                   for _, name in imap_mailboxes(listing)]
+                   for _, name in imap_mailboxes(listing, mutable_only=mutable_only)]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. ``all_keys`` lifts the
         # limit for callers that need the complete live inventory (the duplicate check).
@@ -650,7 +650,7 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             if self._mailbox_taken(listing, name, new_wire):
                 raise DestinationExistsError(name)
-            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             status, _ = connection.rename(_quoted(wire), _quoted(new_wire))
             if status != "OK":
@@ -673,7 +673,7 @@ class ImapBackend:
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
-            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             if not deletes_mail:
                 # An unknown count refuses too: emptiness must be positively established, not assumed.

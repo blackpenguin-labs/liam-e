@@ -78,6 +78,10 @@ Renaming and deleting a provider destination are the same kind of confirmed-only
 `propose_provider_destination_rename` and `propose_provider_destination_delete` resolve a live
 destination by name (exact, then case-insensitive) and need the capability flags
 `rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
+Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
+Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
+attributes and common German and English names after decoding the wire name, including on the
+last `LIST` before the write. These restrictions leave reading, moving and duplicate checks unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
