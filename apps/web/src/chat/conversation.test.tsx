@@ -1316,3 +1316,36 @@ test('saved question chips are hidden, steps stay clickable', () => {
   rerender(<Suggestions items={['Nur eine Frage?']} onSend={() => {}} />)
   expect(container.querySelector('.le-chat-suggestions')).toBeNull()
 })
+
+test.each(['retry', 'rule'] as const)('newsletter state offers %s as a contextual chat request only', async action => {
+  setup('/chat/c')
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  const row = { address: 'news@example.org', account_id: 'a', message_id: 'new-mail', still_sending: true, can_retry: true, outcome: 'done' as const }
+  history = [{ ...historyRow('answer', 'assistant'), context: currentContext, extras: { newsletters: [
+    row, { ...row, address: 'quiet@example.org', still_sending: false },
+    { ...row, address: 'other@example.org', still_sending: false, outcome: 'manual' },
+    { ...row, address: 'failed@example.org', still_sending: false, outcome: 'failed' },
+  ] } }]
+  const t = de.proposal.newsletter
+  expect(await screen.findByText(t.stillSending)).toBeTruthy()
+  expect(screen.getAllByText('Privat · ' + t.done)).toHaveLength(2)
+  expect(screen.getByText('Privat · ' + t.manual)).toBeTruthy()
+  expect(screen.getByText('Privat · ' + t.failed)).toBeTruthy()
+  expect(screen.getAllByRole('button', { name: t.retry })).toHaveLength(1)
+  expect(screen.getAllByRole('button', { name: t.rule })).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: t[action] }))
+  await waitFor(() => expect(requestBody).toMatchObject({
+    context_message_id: 'new-mail', text: action === 'retry' ? t.retryPrompt : t.rulePrompt,
+  }))
+  expect(confirm).not.toHaveBeenCalled()
+})
+
+test('a sender without a current route only offers a rule, in English', async () => {
+  setup('/chat/c', false, null, false, 'en')
+  history = [{ ...historyRow('answer', 'assistant'), context: currentContext, extras: { newsletters: [
+    { address: 'news@example.org', account_id: 'a', message_id: 'new-mail', still_sending: true, can_retry: false, outcome: 'done' },
+  ] } }]
+  expect(await screen.findByText('Still sending')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: en.proposal.newsletter.retry })).toBeNull()
+  expect(screen.getByRole('button', { name: en.proposal.newsletter.rule })).toBeTruthy()
+})

@@ -684,3 +684,65 @@ def test_verified_gmail_studio_proposal_checks_write_evidence_inside_claim(pg_db
             backend.apply.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_manual_unsubscribe_rechecks_grant_and_claims_each_attempt_once(pg_db, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from db.accessors import mail_unsubscribe_attempt as attempts
+    from api.mail import newsletters
+
+    async def run():
+        account = await connect('reader')
+        await chat_settings.update(1, [account.id])
+        conversation, context, _ = await resolve()
+        address = 'weekly@example.org'
+        link = 'https://example.org/leave'
+        mail = MailMessage(account_id=account.id, provider_uid='first', sender_address=address,
+                           list_unsubscribe=f'<{link}>', internal_date=datetime.now(UTC))
+        async with get_session_maker().begin() as session:
+            session.add(mail)
+        archive = AsyncMock()
+        monkeypatch.setattr(newsletters, 'archive_sender', archive)
+        archive.return_value = ['archived']
+        item = proposals.ProposalItem(id=f'{account.id}|{address}', kind='sender', method='link', target=link,
+                                      title='Weekly', subtitle='')
+        async def open_link():
+            card = await proposals.create_proposal(conversation.id, proposals.Proposal(
+                kind='unsubscribe', reason='', items=[item]), context_id=context.id)
+            result = await proposals.confirm(card.id, selected_ids=[item.id])
+            step, = proposals.proposal_view(result).result.manual
+            return card.id, step.attempt_id
+
+        card_id, attempt_id = await open_link()
+        archive.assert_not_awaited()
+        key = (account.id, address)
+        assert (await attempts.history([account.id]))[key].outcome == 'manual'
+        assert not await attempts.history(['other'])
+        completed = await asyncio.gather(*(
+            proposals.confirm(card_id, selected_ids=[], manual_attempt_id=attempt_id) for _ in range(2)
+        ), return_exceptions=True)
+        assert sum(isinstance(row, proposals.ProposalStateError) for row in completed) == 1
+        archive.assert_awaited_once_with(*key)
+        receipt = (await attempts.history([account.id]))[key]
+        assert receipt.outcome == 'done' and receipt.completed_at is not None
+        failed = await attempts.begin(*key, 'mailto')
+        await attempts.finish(failed, 'failed')
+        later = receipt.completed_at + timedelta(days=8)
+        async with get_session_maker().begin() as session:
+            session.add(MailMessage(account_id=account.id, provider_uid='later', sender_address=address,
+                                    folder='ARCHIVE', internal_date=later))
+            session.add(MailMessage(account_id=account.id, provider_uid='hidden', sender_address=address,
+                                    unverified_connector=True, internal_date=later + timedelta(days=1)))
+        retry = (await attempts.history([account.id]))[key]
+        assert retry.outcome == 'failed' and retry.completed_at == receipt.completed_at
+        assert retry.latest_mail_at == later
+        card_id, attempt_id = await open_link()
+        await chat_settings.update(2, [])
+        with pytest.raises(proposals.ProposalContextRevokedError):
+            await proposals.confirm(card_id, selected_ids=[], manual_attempt_id=attempt_id)
+        archive.assert_awaited_once()
+        assert (await attempts.history([account.id]))[key].outcome == 'manual'
+        assert await mail_account.delete_account(account.id)
+        assert not await attempts.history([account.id])
+
+    asyncio.run(run())

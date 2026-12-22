@@ -4,6 +4,8 @@ import json
 from contextlib import asynccontextmanager
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
+from db.accessors import mail_unsubscribe_attempt
+from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
 from db.models.mail_job import MailJob
@@ -21,6 +23,22 @@ class FakeStore:
         self.unread = {}
         self.messages = {}
         self.actions = {}
+        self.attempts = {}
+
+        async def begin(account_id, address, method):
+            row = MailUnsubscribeAttempt(account_id=account_id, sender_address=address, method=method)
+            self.attempts[row.id] = row
+            return row.id
+
+        async def finish(attempt_id, outcome):
+            self.attempts[attempt_id].outcome = outcome
+
+        async def history(account_ids):
+            return {}
+
+        monkeypatch.setattr(mail_unsubscribe_attempt, "begin", begin)
+        monkeypatch.setattr(mail_unsubscribe_attempt, "finish", finish)
+        monkeypatch.setattr(mail_unsubscribe_attempt, "history", history)
         self.insights = {}
         self.oauth_intents = {}
         self.draft_attachments = {}

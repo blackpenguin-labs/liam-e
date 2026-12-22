@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Annotated, Any, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
-from db.accessors import chat_settings
+from db.accessors import chat_settings, mail_unsubscribe_attempt as attempts
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
 from db.accessors import mail_account as account_access
@@ -184,6 +184,7 @@ class ItemProblem(BaseModel):
 
 
 class ManualStep(BaseModel):
+    attempt_id: str | None = None
     id: str
     link: str | None
 
@@ -652,6 +653,58 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     return updated
 
 
+async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
+    account_id, _, address = item.id.partition("|")
+    attempt_id = await attempts.begin(account_id, address, item.method or "none")
+    outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
+    try:
+        sender = await newsletters.sender_by_id(item.id, chat_only=True)
+        account = await account_access.get_account(sender.account_id) if sender else None
+        if sender and account:
+            # Confirmation must still name the same route and exact verified message.
+            if (sender.method != item.method or sender.link != item.target
+                    or getattr(sender, "message_id", None) != item.message_id
+                    or not newsletters.route_usable(sender.method, sender.link)):
+                outcome.error_code = "item_changed"
+            else:
+                outcome = await newsletters.unsubscribe(sender, account)
+    finally:
+        await attempts.finish(attempt_id, outcome.status)
+    if outcome.status == "failed":
+        result.failed.append(ItemProblem(id=item.id, code=outcome.error_code or "unsubscribe_failed"))
+    elif outcome.status == "manual":
+        result.manual.append(ManualStep(id=item.id, link=outcome.link, attempt_id=attempt_id))
+    else:
+        result.undo_action_ids.extend(outcome.archived_action_ids)
+        result.done += 1
+
+
+async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: str) -> ChatMessage:
+    result = proposal.result
+    if proposal.kind != "unsubscribe" or not result or message.proposal_status not in ("done", "partial"):
+        raise ProposalStateError
+    step = next((entry for entry in result.manual if entry.attempt_id == attempt_id), None)
+    if not step or not newsletters.route_usable("link", step.link):
+        raise ProposalStateError
+    account_id, _, address = step.id.partition("|")
+    try:
+        claimed = await message_access.claim_manual_unsubscribe(message, attempt_id, account_id, address)
+    except chat_settings.AccountNotGranted:
+        raise ProposalContextRevokedError from None
+    if not claimed:
+        if not message.context_id or not await context_access.is_live(message.context_id):
+            raise ProposalContextRevokedError
+        raise ProposalStateError
+    result.manual.remove(step)
+    result.done += 1
+    result.undo_action_ids.extend(await newsletters.archive_sender(account_id, address))
+    updated = await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(),
+        proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
+    if updated is None:
+        raise ProposalStateError
+    return updated
+
+
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
                  label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]]) -> None:
     kind = proposal.kind
@@ -660,31 +713,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
 
     try:
         if kind == "unsubscribe":
-            sender = await newsletters.sender_by_id(item.id, chat_only=True)
-            account = await account_access.get_account(sender.account_id) if sender else None
-            if sender is None or account is None:
-                fail("item_gone")
-                return
-            if (sender.method != item.method or (sender.link or None) != (item.target or None)
-                    or (item.method != "none" and not item.target)
-                    or (getattr(sender, "message_id", None) or None) != (item.message_id or None)):
-                # The offered route must still come from the same verified message: another mail
-                # carrying the same URL is a changed selection, rejected before anything is sent.
-                fail("item_changed")
-                return
-            if not newsletters.route_usable(sender.method, sender.link):
-                # A card saved before route checks existed: without a route, confirming would only archive (#342).
-                fail("item_changed")
-                return
-            outcome = await newsletters.unsubscribe(sender, account)
-            if outcome.status == "failed":
-                fail(outcome.error_code)
-            else:
-                result.undo_action_ids.extend(outcome.archived_action_ids)
-                if outcome.status == "manual":
-                    result.manual.append(ManualStep(id=item.id, link=outcome.link))
-                else:
-                    result.done += 1
+            await _unsubscribe(item, result)
             return
         mail = await mail_access.get_message(item.id)
         if mail is None:
@@ -1247,7 +1276,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
                   skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = (),
-                  standing: bool = False) -> ChatMessage:
+                  manual_attempt_id: str | None = None, standing: bool = False) -> ChatMessage:
     """Execute a pending card. ``standing`` marks a confirmation made by a standing approval
     instead of a click: every check is the same, the claim also requires the approval, and the
     card records it."""
@@ -1256,6 +1285,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     assert proposal is not None
     if standing and not standing_approval_allowed(proposal):
         raise StandingApprovalRefused
+    if manual_attempt_id is not None:
+        if standing or selected_ids or body is not None or task_edit or preference_decision or skill_edit or attachment_ids:
+            raise ProposalSelectionError("selection_invalid")
+        return await _uninterrupted(_complete_link(message, proposal, manual_attempt_id))
     if proposal.kind == 'skill':
         if selected_ids or body is not None or task_edit is not None or preference_decision is not None:
             raise ProposalSelectionError('selection_invalid')

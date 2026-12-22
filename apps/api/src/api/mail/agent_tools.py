@@ -52,6 +52,7 @@ class TurnContext:
     calendar_writable: bool | None = field(default=None, init=False)
     # The mail action kinds propose_action offers in this turn, for follow-up steps.
     step_action_kinds: frozenset[str] | None = field(default=None, init=False)
+    newsletter_views: list[newsletters.NewsletterView] = field(default_factory=list, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
@@ -839,9 +840,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        # verify_one_click: the listing shows the same DKIM-checked route the card and confirmation use.
-        rows = await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True) if scope != [] else []
-        return result({'untrusted_senders':[{k:getattr(s, k) for k in ('sender_id','address','display_name','total','unread','last_read_at','method')} for s in rows]})
+        rows = await newsletters.newsletter_report(scope)
+        ctx.newsletter_views = [view for _, view in rows]
+        return result({'untrusted_senders': [
+            dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
+                 last_read_at=s.last_read_at, method=s.method, **view.model_dump())
+            for s, view in rows
+        ]})
     if name == 'propose_action':
         if arguments['kind'] != 'unsubscribe':
             return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})

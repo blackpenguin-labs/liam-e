@@ -888,7 +888,7 @@ def _unsubscribe_card(monkeypatch, originals, *, dns):
     return sender_id, outcome.proposal_message
 
 
-def test_confirmed_unsubscribe_card_posts_the_offered_message(monkeypatch):
+def test_confirmed_unsubscribe_card_posts_the_offered_message(monkeypatch, fake_store):
     # The stored card keeps the offered message; unchanged at confirmation, the verified POST
     # goes to exactly that message's signed URL.
     pem, dns = _key_and_dns()
@@ -896,6 +896,7 @@ def test_confirmed_unsubscribe_card_posts_the_offered_message(monkeypatch):
     sender_id, card = _unsubscribe_card(monkeypatch, {'m1': [signed], 'm2': [signed]}, dns=dns)
     stored = proposals.proposal_view(card)
     assert stored.kind == 'unsubscribe' and stored.items[0].message_id == 'm1'
+    assert not fake_store.attempts
     post = AsyncMock(return_value=204)
     monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
     monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1']))
@@ -903,11 +904,13 @@ def test_confirmed_unsubscribe_card_posts_the_offered_message(monkeypatch):
     monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
     result = run(proposals.confirm(card.id, selected_ids=[sender_id]))
     assert result.proposal_status == 'done'
+    attempt, = fake_store.attempts.values()
+    assert (attempt.method, attempt.outcome) == ('one_click', 'done')
     post.assert_awaited_once_with(ONE_CLICK_URL, data=ONE_CLICK_POST, max_redirects=0)
     archive.assert_awaited_once_with('1', 'archive')
 
 
-def test_confirmed_unsubscribe_card_rejects_a_changed_message_selection(monkeypatch):
+def test_confirmed_unsubscribe_card_rejects_a_changed_message_selection(monkeypatch, fake_store):
     # The card stored the message that supplied the route; at confirmation another mail carries
     # the same URL. The changed selection is rejected before any POST or archive.
     pem, dns = _key_and_dns()
@@ -925,6 +928,8 @@ def test_confirmed_unsubscribe_card_rejects_a_changed_message_selection(monkeypa
     result = run(proposals.confirm(card.id, selected_ids=[sender_id]))
     settled = proposals.proposal_view(result)
     assert result.proposal_status == 'failed'
+    attempt, = fake_store.attempts.values()
+    assert (attempt.method, attempt.outcome) == ('one_click', 'failed')
     assert [(problem.id, problem.code) for problem in settled.result.failed] == [(sender_id, 'item_changed')]
     post.assert_not_called()
     archive.assert_not_called()
