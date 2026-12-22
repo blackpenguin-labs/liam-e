@@ -150,6 +150,30 @@ async def test_safe_https_post_never_logs_the_request_url(dns, caplog):
 
 
 @pytest.mark.anyio
+async def test_url_logging_is_suppressed_only_during_the_sensitive_post(dns, caplog):
+    # The suppression is scoped to the one-click request: before and after it, the HTTP
+    # client logs of the process flow normally. (at_level without a logger name only sets
+    # the root level, so the httpx logger's own level is left as the module set it.)
+    httpx_logger = logging.getLogger("httpx")
+    with caplog.at_level(logging.DEBUG):
+        httpx_logger.info("HTTP Request: GET https://other.example/before")
+        assert "https://other.example/before" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        status = await netguard.safe_https_post(
+            "https://news.example/u?token=secret-token-123", data="x",
+            transport=httpx.MockTransport(lambda request: httpx.Response(204)),
+        )
+        assert status == 204
+        assert "secret-token-123" not in caplog.text
+        assert "news.example/u" not in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        httpx_logger.info("HTTP Request: GET https://other.example/after")
+        assert "https://other.example/after" in caplog.text
+
+
+@pytest.mark.anyio
 async def test_safe_https_post_returns_status_only(dns):
     class Unreadable(httpx.AsyncByteStream):
         async def __aiter__(self):

@@ -8,10 +8,11 @@ headers exactly once: DKIM signs header instances bottom-up while the mail index
 reads the first occurrence, so an ambiguous pair can never authorize a URL.
 
 Verification fails closed: a malformed message, a missing or wrong key, duplicate
-headers or a failing signature mean "not verified" (``None``), while a DNS or
-crypto backend failure raises :class:`VerificationError` — the check could not
-run, which is not a verdict on the message. Nothing about the message (header
-values, addresses, content) is ever logged or put into an exception.
+headers or a failing signature mean "not verified" (``None``), while an operational
+failure while setting up or running the verifier (DNS, crypto or any other backend
+error) raises :class:`VerificationError` — the check could not run, which is not a
+verdict on the message. Nothing about the message (header values, addresses,
+content) is ever logged or put into an exception.
 """
 
 import logging
@@ -154,9 +155,10 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
     Returns the proof — the signed URL and POST directive — when one valid DKIM signature
     covers both List-Unsubscribe headers (each present exactly once) and its ``d=`` domain
     aligns with ``sender_address``'s organizational domain. Returns None when the message
-    definitively has no such signature. Raises VerificationError when the check itself
-    could not run (DNS or crypto backend failure). ``dnsfunc`` overrides the DNS lookup
-    (tests pass the generated key). Never logs message content.
+    definitively has no such signature (malformed input is a negative verdict). Raises
+    VerificationError when the check itself could not run (verifier setup, DNS or crypto
+    backend failure). ``dnsfunc`` overrides the DNS lookup (tests pass the generated key).
+    Never logs message content.
     """
     sender_domain = sender_address.rsplit('@', 1)[1] if '@' in sender_address else ''
     if not sender_domain:
@@ -164,8 +166,10 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
     lookup = _guarded_lookup(dnsfunc or _dns_txt)
     try:
         verifier = dkim.DKIM(raw, logger=_SILENT_LOGGER)
-    except Exception:
+    except dkim.DKIMException:
         return None
+    except Exception as error:
+        raise VerificationError() from error
     counts = _header_instances(raw)
     if counts.get(b'list-unsubscribe') != 1 or counts.get(b'list-unsubscribe-post') != 1:
         # DKIM selects header instances bottom-up, the mail index reads the first occurrence:
@@ -177,6 +181,8 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
             prep = verifier.verify_headerprep(index)
         except dkim.DKIMException:
             continue
+        except Exception as error:
+            raise VerificationError() from error
         if not prep:
             continue
         signature, include_headers, _sigheaders = prep
@@ -186,12 +192,12 @@ def check_one_click(raw: bytes, sender_address: str, *, dnsfunc=None) -> OneClic
             continue
         try:
             valid = verifier.verify(idx=index, dnsfunc=lookup)
-        except _DnsUnavailable as error:
-            raise VerificationError() from error
-        except dkim.NaClNotFoundError as error:
+        except (_DnsUnavailable, dkim.NaClNotFoundError) as error:
             raise VerificationError() from error
         except dkim.DKIMException:
             continue
+        except Exception as error:
+            raise VerificationError() from error
         if not valid:
             continue
         proof = _proof_from_signed_headers(raw)

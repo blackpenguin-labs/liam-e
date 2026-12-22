@@ -12,17 +12,27 @@ import asyncio
 import ipaddress
 import logging
 import socket
+from contextvars import ContextVar
 
 import httpcore
 import httpx
 
 
-# httpx logs every request line at INFO ("HTTP Request: POST <url> ..."); an unsubscribe URL
-# carries the recipient's token, so the HTTP client loggers are raised above CRITICAL for the
-# whole process and no request URL is logged at any level. Child loggers (httpx._client, ...)
-# inherit this effective level.
-for _http_logger in ("httpx", "httpcore"):
-    logging.getLogger(_http_logger).setLevel(logging.CRITICAL + 1)
+# httpx logs every request line ("HTTP Request: POST <url> ..."); an unsubscribe URL carries
+# the recipient's token. Only the sensitive one-click POST — the sole caller of
+# safe_https_post — sets the context-local flag below, and the filter then drops exactly that
+# request's httpx/httpcore records. Every other request in the process keeps its logs.
+_sensitive_post: ContextVar[bool] = ContextVar("netguard_sensitive_post", default=False)
+
+
+class _SensitivePostFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _sensitive_post.get()
+
+
+for _http_logger in ("httpx", "httpcore", "httpcore.connection", "httpcore.http11",
+                     "httpcore.http2", "httpcore.proxy", "httpcore.socks"):
+    logging.getLogger(_http_logger).addFilter(_SensitivePostFilter())
 del _http_logger
 
 
@@ -197,8 +207,21 @@ async def safe_https_post(
     destination is security-sensitive (the RFC 8058 one-click POST) must pass
     ``max_redirects=0``: a redirect answer is then refused, never followed.
     ``transport`` is a test seam only: it bypasses the pinned backend but not
-    destination checks.
+    destination checks. This is the one-click request: while it runs, the
+    context-local filter above keeps its URL out of the HTTP client logs; all
+    other requests of the process log normally.
     """
+    token = _sensitive_post.set(True)
+    try:
+        return await _safe_https_post(url, data=data, timeout=timeout, max_redirects=max_redirects, transport=transport)
+    finally:
+        _sensitive_post.reset(token)
+
+
+async def _safe_https_post(
+    url: str, *, data: str, timeout: float = 10.0, max_redirects: int = 3,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
     if max_redirects < 0:
         raise BlockedAddressError("Invalid redirect limit")
     try:

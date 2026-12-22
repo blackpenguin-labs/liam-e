@@ -22,8 +22,8 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def sender(method, link, error_code=None):
-    return newsletters.NewsletterSender('a|news@beispiel-shop.test', 'a', 'news@beispiel-shop.test', 'Shop', 2, 1, None, method, link, error_code)
+def sender(method, link, error_code=None, message_id='m1'):
+    return newsletters.NewsletterSender('a|news@beispiel-shop.test', 'a', 'news@beispiel-shop.test', 'Shop', 2, 1, None, method, link, error_code, message_id)
 
 
 # --- Synthetic DKIM messages: signed at test time with a generated key, no real mail. ---
@@ -80,11 +80,16 @@ def _sign_ed25519(privkey: bytes, raw: bytes, *, domain: bytes = b'beispiel-shop
                      include_headers=list(include)) + raw
 
 
-def _dkim_env(monkeypatch, raw: bytes, *, original_available: bool = True, fetch_error: Exception | None = None,
+def _dkim_env(monkeypatch, raw=None, *, originals=None, original_available: bool = True, fetch_error: Exception | None = None,
               truncated: bool = False, dns=None,
               list_unsubscribe: str = f'<{ONE_CLICK_URL}>, <mailto:ab@beispiel-shop.test>',
               older_headers=(), older_mails=()):
-    """Wire a sender row, its newest inbox mail and the original fetch to a synthetic message."""
+    """Wire a sender row, its inbox mails and the original fetch to synthetic messages.
+
+    ``originals`` maps a message id to a list of fetch results consumed one per read, so
+    different messages can carry different originals and successive reads of one message can
+    return distinct originals; a bare bytes/Exception value is returned on every read.
+    """
     if dns is None:
         _pem, dns = _key_and_dns()
     monkeypatch.setattr(dkimcheck, '_dns_txt', dns)
@@ -93,16 +98,29 @@ def _dkim_env(monkeypatch, raw: bytes, *, original_available: bool = True, fetch
     monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[row]))
     monkeypatch.setattr(newsletters.mail_account, 'list_accounts',
                         AsyncMock(return_value=[SimpleNamespace(id='a', auth_type='oauth', provider='google')]))
-    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender',
-                        AsyncMock(return_value=SimpleNamespace(id='m1', account_id='a', folder='INBOX', provider_uid='1')))
-    monkeypatch.setattr(mail_message, 'get_message',
-                        AsyncMock(return_value=SimpleNamespace(id='m2', account_id='a', folder='INBOX', provider_uid='2')))
+    messages = {'m1': SimpleNamespace(id='m1', account_id='a', folder='INBOX', provider_uid='1'),
+                'm2': SimpleNamespace(id='m2', account_id='a', folder='INBOX', provider_uid='2')}
+    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', AsyncMock(return_value=messages['m1']))
+
+    async def get_message(message_id, *args, **kwargs):
+        return messages.get(message_id)
+
+    monkeypatch.setattr(mail_message, 'get_message', get_message)
     monkeypatch.setattr(newsletters.original, 'available', lambda account, message: original_available)
+
+    if originals is None:
+        originals = {'m1': [raw], 'm2': [raw]}
 
     async def fetch_raw(account, message, **kwargs):
         if fetch_error is not None:
             raise fetch_error
-        return raw, truncated
+        seq = originals.get(message.id, [raw])
+        item = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, tuple):
+            return item
+        return item, truncated
 
     monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch_raw)
     return row
@@ -389,6 +407,53 @@ def test_dkimcheck_dns_failure_raises_verification_error():
         dkimcheck.check_one_click(signed, SENDER_ADDRESS, dnsfunc=dns_down)
 
 
+def test_dkimcheck_malformed_message_is_a_negative_verdict(monkeypatch):
+    # Only malformed input is a negative verdict; the constructor rejecting it means "no".
+    def malformed(message, **kwargs):
+        raise dkim.MessageFormatError('not a mail')
+
+    monkeypatch.setattr(dkim, 'DKIM', malformed)
+    assert dkimcheck.check_one_click(b'x', SENDER_ADDRESS, dnsfunc=lambda name, timeout=5: None) is None
+
+
+def test_dkimcheck_verifier_setup_failure_is_an_error_not_a_verdict(monkeypatch):
+    # An operational failure while setting up the verifier is not a verdict on the message.
+    def broken(message, **kwargs):
+        raise RuntimeError('verifier broken')
+
+    monkeypatch.setattr(dkim, 'DKIM', broken)
+    with pytest.raises(dkimcheck.VerificationError):
+        dkimcheck.check_one_click(_raw_message(), SENDER_ADDRESS, dnsfunc=lambda name, timeout=5: None)
+
+
+def test_dkimcheck_verify_backend_failure_is_an_error_not_a_verdict(monkeypatch):
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+
+    class FakeVerifier:
+        headers = [(b'dkim-signature', b'v=1; d=beispiel-shop.test')]
+
+        def verify_headerprep(self, index):
+            return ({b'd': b'beispiel-shop.test'},
+                    [b'from', b'list-unsubscribe', b'list-unsubscribe-post'], self.headers)
+
+        def verify(self, idx=0, dnsfunc=None):
+            raise ValueError('crypto backend down')
+
+    monkeypatch.setattr(dkim, 'DKIM', lambda message, **kwargs: FakeVerifier())
+    with pytest.raises(dkimcheck.VerificationError):
+        dkimcheck.check_one_click(signed, SENDER_ADDRESS, dnsfunc=dns)
+
+
+def test_dkimcheck_rejects_signed_but_wrong_one_click_directive():
+    # Valid signature covering both headers, but the signed POST directive is not the
+    # RFC 8058 one-click value: no one-click route.
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message(list_unsubscribe_post=b'List-Unsubscribe=Bulk'))
+    assert dkim.DKIM(signed).verify(dnsfunc=dns)
+    assert dkimcheck.check_one_click(signed, SENDER_ADDRESS, dnsfunc=dns) is None
+
+
 def test_sender_by_id_keeps_one_click_for_valid_dkim(monkeypatch):
     pem, dns = _key_and_dns()
     _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
@@ -481,17 +546,18 @@ def test_sender_by_id_keeps_error_state_when_verification_errors(monkeypatch):
 def test_sender_by_id_keeps_one_click_from_older_signed_mail(monkeypatch):
     # The newest mail has no usable route; an older mail's original is signed validly.
     pem, dns = _key_and_dns()
-    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns,
+    signed_older = _sign(pem, _raw_message())
+    _dkim_env(monkeypatch, originals={'m1': [_raw_message()], 'm2': [signed_older]}, dns=dns,
               list_unsubscribe='<https://192.0.2.10/u>',
               older_headers=((f'<{ONE_CLICK_URL}>, <mailto:ab@beispiel-shop.test>', 'List-Unsubscribe=One-Click'),),
               older_mails=(('m2', '2', 'INBOX'),))
     found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
-    assert (found.method, found.link, found.error_code) == ('one_click', ONE_CLICK_URL, None)
+    assert (found.method, found.link, found.error_code, found.message_id) == ('one_click', ONE_CLICK_URL, None, 'm2')
 
 
 def test_sender_by_id_downgrades_older_one_click_when_its_signature_fails(monkeypatch):
     pem, dns = _key_and_dns()
-    _dkim_env(monkeypatch, _raw_message(), dns=dns,
+    _dkim_env(monkeypatch, originals={'m1': [_raw_message()], 'm2': [_raw_message()]}, dns=dns,
               list_unsubscribe='<https://192.0.2.10/u>',
               older_headers=((f'<{ONE_CLICK_URL}>, <mailto:ab@beispiel-shop.test>', 'List-Unsubscribe=One-Click'),),
               older_mails=(('m2', '2', 'INBOX'),))
@@ -512,6 +578,71 @@ def test_unsubscribe_posts_one_click_after_valid_dkim_without_redirects(monkeypa
     # Only the verified URL is posted, with the signed directive, and redirects are not followed.
     post.assert_awaited_once_with(ONE_CLICK_URL, data=ONE_CLICK_POST, max_redirects=0)
     archive.assert_awaited_once_with('1', 'archive')
+
+
+def test_unsubscribe_rejects_when_the_reread_original_offers_a_different_url(monkeypatch):
+    # The route was offered from the first read of m1's original (URL A); the original read
+    # again at confirmation is validly signed but carries URL B. Only the offered, verified
+    # URL may be posted: the changed target is rejected before sending — no POST, no archive.
+    pem, dns = _key_and_dns()
+    other_url = 'https://beispiel-shop.test/u?id=2'
+    signed_a = _sign(pem, _raw_message())
+    signed_b = _sign(pem, _raw_message(list_unsubscribe=f'<{other_url}>, <mailto:ab@beispiel-shop.test>'.encode()))
+    _dkim_env(monkeypatch, originals={'m1': [signed_a, signed_b], 'm2': [signed_b]}, dns=dns)
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.message_id) == ('one_click', ONE_CLICK_URL, 'm1')
+    post = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    ids = AsyncMock(return_value=['1'])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', ids)
+    outcome = run(newsletters.unsubscribe(found, SimpleNamespace(id='a')))
+    assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_unverified')
+    post.assert_not_called()
+    archive.assert_not_called()
+    ids.assert_not_called()
+
+
+def test_unsubscribe_rejects_when_the_offered_message_is_gone(monkeypatch):
+    # The message behind the offered route no longer exists at confirmation time.
+    pem, dns = _key_and_dns()
+    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.message_id) == ('one_click', ONE_CLICK_URL, 'm1')
+    monkeypatch.setattr(mail_message, 'get_message', AsyncMock(return_value=None))
+    post = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+    ids = AsyncMock(return_value=['1'])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', ids)
+    outcome = run(newsletters.unsubscribe(found, SimpleNamespace(id='a')))
+    assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_unverified')
+    post.assert_not_called()
+    archive.assert_not_called()
+    ids.assert_not_called()
+
+
+def test_unsubscribe_confirms_the_older_signed_message_that_supplied_the_route(monkeypatch):
+    # The newest mail is unsigned with an unusable header; the older mail m2 carries the
+    # signed one-click route. Confirmation must verify and post m2's original, not the
+    # newest mail's, and the two originals are distinct.
+    pem, dns = _key_and_dns()
+    old_url = 'https://beispiel-shop.test/old?id=7'
+    signed_older = _sign(pem, _raw_message(list_unsubscribe=f'<{old_url}>, <mailto:ab@beispiel-shop.test>'.encode()))
+    _dkim_env(monkeypatch, originals={'m1': [_raw_message()], 'm2': [signed_older]}, dns=dns,
+              list_unsubscribe='<https://192.0.2.10/u>',
+              older_headers=((f'<{old_url}>, <mailto:ab@beispiel-shop.test>', 'List-Unsubscribe=One-Click'),),
+              older_mails=(('m2', '2', 'INBOX'),))
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.message_id) == ('one_click', old_url, 'm2')
+    post = AsyncMock(return_value=204)
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=[]))
+    outcome = run(newsletters.unsubscribe(found, SimpleNamespace(id='a')))
+    assert outcome.status == 'done'
+    post.assert_awaited_once_with(old_url, data=ONE_CLICK_POST, max_redirects=0)
 
 
 def _assert_no_post_no_archive(monkeypatch):
@@ -582,6 +713,41 @@ def test_unsubscribe_sends_no_post_when_verification_errors(monkeypatch):
 
     _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns_down)
     _assert_no_post_no_archive(monkeypatch)
+
+
+def test_unsubscribe_sends_no_post_when_the_verifier_cannot_run(monkeypatch):
+    # An operational verifier failure at confirmation is an error state, not a negative
+    # verdict: no POST, no fallback send, no archive.
+    pem, dns = _key_and_dns()
+    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
+
+    def broken(message, **kwargs):
+        raise RuntimeError('verifier broken')
+
+    monkeypatch.setattr(dkim, 'DKIM', broken)
+    _assert_no_post_no_archive(monkeypatch)
+
+
+def test_unsubscribe_sends_no_post_for_signed_wrong_one_click_directive(monkeypatch):
+    # Valid signature over both headers, but the signed directive is not one-click.
+    pem, dns = _key_and_dns()
+    _dkim_env(monkeypatch, _sign(pem, _raw_message(list_unsubscribe_post=b'List-Unsubscribe=Bulk')), dns=dns)
+    _assert_no_post_no_archive(monkeypatch)
+
+
+def test_sender_by_id_keeps_error_state_when_the_verifier_cannot_run(monkeypatch):
+    # The verifier could not run: the error state is kept — no route at all, and in
+    # particular no mailto fallback that would send and archive without a check.
+    pem, dns = _key_and_dns()
+    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
+
+    def broken(message, **kwargs):
+        raise RuntimeError('verifier broken')
+
+    monkeypatch.setattr(dkim, 'DKIM', broken)
+    found = run(newsletters.sender_by_id(f'a|{SENDER_ADDRESS}', chat_only=True))
+    assert (found.method, found.link, found.error_code) == ('none', None, 'unsubscribe_unverified')
+    assert not newsletters.route_usable(found.method, found.link)
 
 
 def test_unsubscribe_keeps_error_state_without_fallback_send_or_archive(monkeypatch):

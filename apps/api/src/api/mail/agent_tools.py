@@ -564,7 +564,9 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'message_not_found'})
             verified_messages[id] = row
     if arguments.get('sender_ids'):
-        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True)} if scope else set()
+        # The same verified listing the cards come from: a sender whose one-click route an older
+        # signed mail supplies must stay authorized here, too.
+        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True)} if scope else set()
         if any(id not in allowed for id in arguments['sender_ids']):
             return result({'error': 'sender_not_found'})
     if name == 'list_accounts':

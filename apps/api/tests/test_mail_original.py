@@ -170,19 +170,41 @@ async def test_graph_stream_is_capped(http_transport, chunks, expected, truncate
 
 @pytest.mark.parametrize('size,truncated', [(3, False), (262144, False), (262145, True)])
 async def test_imap_archive_searches_message_id_readonly(imap_connection, size, truncated):
+    body = b'a' * min(size, original.MAX_SOURCE_BYTES + 1)
     def uid(command, *args):
         if command == 'SEARCH':
             assert args == (None, 'HEADER', 'Message-ID', '"<invented@example.test>"')
             return 'OK', [b'91']
         assert (command, args) == ('FETCH', ('91', '(RFC822.SIZE BODY.PEEK[]<0.262144>)'))
-        return 'OK', [(f'1 (RFC822.SIZE {size} BODY[]<0> {{3}}'.encode(), b'abc')]
+        return 'OK', [(f'1 (RFC822.SIZE {size} BODY[]<0> {{{len(body)}}}'.encode(), body)]
     imap_connection.uid.side_effect = uid
     result = await original.fetch(account(), message(folder='ARCHIVE'))
-    assert result['source'] == 'abc' and result['truncated'] is truncated
+    assert result['source'] == body[:original.MAX_SOURCE_BYTES].decode() and result['truncated'] is truncated
     imap_connection.list.assert_called_once_with('""', '"*"')
     imap_connection.select.assert_called_once_with('"Archiv"', readonly=True)
     assert [call.args[0] for call in imap_connection.uid.call_args_list] == ['SEARCH', 'FETCH']
     imap_connection.logout.assert_called_once()
+
+
+@pytest.mark.parametrize('declared,literal,truncated', [
+    (5000, b'abc', True),   # short read below the declared size: incomplete, never verified
+    (3, b'abc', False),     # literal matches the declared size: complete
+    (4, b'abc', True),      # one byte missing: incomplete
+    (original.MAX_EXACT_BYTES + 1, b'a' * (original.MAX_EXACT_BYTES + 1), True),  # larger than the fetch cap
+])
+def test_imap_short_read_below_declared_size_is_incomplete(monkeypatch, declared, literal, truncated):
+    class Connection:
+        def login(self, *args): return 'OK', []
+        def select(self, name, readonly=False): return 'OK', []
+        def uid(self, command, uid, query):
+            return 'OK', [(f'1 (RFC822.SIZE {declared} BODY[]<0> {{{len(literal)}}}'.encode(), literal)]
+        def logout(self): pass
+    monkeypatch.setattr(original.transport, 'open_imap', lambda *args: Connection())
+    raw, result = original._imap_fetch(SimpleNamespace(email_address='a'),
+                                       SimpleNamespace(folder='INBOX', provider_uid='12'),
+                                       'host', 993, 'password', original.MAX_EXACT_BYTES)
+    assert result is truncated
+    assert len(raw) == min(len(literal), original.MAX_EXACT_BYTES)
 
 
 def test_unresolvable_imap_folder_returns_409(client, monkeypatch, imap_connection):

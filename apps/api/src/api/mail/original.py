@@ -52,7 +52,14 @@ def _imap_fetch(account, message, host, port, password, max_bytes):
         # Servers may report the size before or after the body literal, so look at everything but the literal.
         parts = [item[0] if isinstance(item, tuple) else item for item in data]
         size = re.search(rb'RFC822\.SIZE\s+(\d+)', b" ".join(part for part in parts if isinstance(part, bytes)), re.I)
-        return body[:max_bytes], int(size.group(1)) > max_bytes if size else len(body) >= max_bytes
+        body = body[:max_bytes]
+        if size:
+            # A literal shorter than the declared size is a short read: an incomplete original,
+            # which must never be verified as complete.
+            truncated = len(body) < int(size.group(1))
+        else:
+            truncated = len(body) >= max_bytes
+        return body, truncated
     finally:
         try:
             connection.logout()

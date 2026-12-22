@@ -1822,3 +1822,27 @@ async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monk
     tools_for_context(ctx)
     outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|n@example.test'], 'reason': 'x'}, ctx)
     assert json.loads(outcome.content) == {'error': 'no_valid_items'}
+
+
+async def test_sender_authorization_uses_the_same_verified_listing_as_the_cards(store, monkeypatch):
+    # A sender whose one-click route only an older signed mail supplies is in the verified
+    # listing but not in the unverified one; it must stay authorized for a chat proposal.
+    from api.mail.agent_tools import execute_tool, TurnContext
+    from api.mail.proposals import proposal_view
+    sender_id = f'{store.account.id}|n@example.test'
+    verified = [NS(sender_id=sender_id, method='one_click', link='https://n.example.test/u')]
+    calls = []
+
+    async def find_newsletters(**kwargs):
+        calls.append(kwargs.get('verify_one_click'))
+        return verified if kwargs.get('verify_one_click') else []
+
+    monkeypatch.setattr(newsletters, 'find_newsletters', find_newsletters)
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=NS(
+        sender_id=sender_id, account_id=store.account.id, address='n@example.test', total=1, display_name='N',
+        unread=0, last_read_at=None, method='one_click', link='https://n.example.test/u')))
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'x'},
+                                 TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale='de'))
+    assert json.loads(outcome.content) != {'error': 'sender_not_found'}
+    assert proposal_view(outcome.proposal_message).items[0].id == sender_id
+    assert True in calls  # the sender authorization resolved through the verified listing
