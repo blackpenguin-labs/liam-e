@@ -580,8 +580,9 @@ class ImapBackend:
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
                    for _, name in imap_mailboxes(listing, mutable_only=mutable_only)]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
-        # indexed, so moves refuse it and discovery does not offer it. ``all_keys`` lifts the
-        # limit for callers that need the complete live inventory (the duplicate check).
+        # indexed, so moves refuse it and discovery does not offer it. The display name has no
+        # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the
+        # key limit for callers that need the complete live inventory (the duplicate check).
         if all_keys:
             return folders
         return [folder for folder in folders if folder_key_within_limit(folder.key)]

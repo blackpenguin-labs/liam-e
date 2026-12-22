@@ -4,6 +4,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit, stored_provider_destination_name
+
 
 class NewFilingDestination(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -25,6 +27,16 @@ class RuleFields(BaseModel):
     mark_read: bool = False
     mark_unread: bool = False
     archive: bool = False
+    trash: bool = False
+    flag: bool = False
+    # A named provider folder (Outlook, IMAP) as its key, and one Gmail label by id; each binds the
+    # rule to exactly one account. The display names carry no length limit here: they are
+    # shortened to the shared bound (MAX_PROVIDER_DESTINATION_NAME_CHARS) when the rule is stored,
+    # so no destination is unsaveable because of its name length.
+    provider_folder: str | None = Field(default=None, max_length=2100)
+    provider_folder_name: str = ""
+    provider_label_id: str | None = Field(default=None, max_length=100)
+    provider_label_name: str = ""
     position: int = 0
     is_active: bool = True
 
@@ -36,10 +48,28 @@ class RuleFields(BaseModel):
         self.sender_domain = self.sender_domain.strip().lstrip("@").casefold()
         self.subject_contains = self.subject_contains.strip()
         self.recipient = self.recipient.strip().casefold()
+        self.provider_folder_name = stored_provider_destination_name(self.provider_folder_name.strip())
+        self.provider_label_name = stored_provider_destination_name(self.provider_label_name.strip())
         if not self.name or not any((self.account_id, self.sender_address, self.sender_domain, self.subject_contains, self.recipient)):
             raise ValueError("A name and at least one condition are required")
         if self.mark_read and self.mark_unread:
             raise ValueError("Choose one read action")
+        if self.provider_folder and self.provider_label_id:
+            raise ValueError("Choose one provider destination")
+        # A display name without its key is meaningless; the server takes the name from the
+        # account's live inventory when it saves, so a caller-supplied name never stays stored.
+        if not self.provider_folder:
+            self.provider_folder_name = ""
+        if not self.provider_label_id:
+            self.provider_label_name = ""
+        if sum(bool(value) for value in (self.archive, self.trash, self.provider_folder)) > 1:
+            raise ValueError("Choose one moving action")
+        if self.provider_folder and not (self.provider_folder.startswith(PROVIDER_FOLDER)
+                                          and folder_key_within_limit(self.provider_folder)):
+            raise ValueError("Invalid provider folder")
+        if (self.provider_folder or self.provider_label_id) and not self.account_id:
+            # A provider destination belongs to exactly one account.
+            raise ValueError("A provider destination needs one account")
         if self.sender_address and ("@" not in self.sender_address or any(c.isspace() for c in self.sender_address)):
             raise ValueError("Invalid sender")
         if self.sender_domain and ("@" in self.sender_domain or any(c.isspace() for c in self.sender_domain)):
@@ -48,15 +78,19 @@ class RuleFields(BaseModel):
             raise ValueError("Invalid recipient")
         return self
 
+    def has_action(self) -> bool:
+        return bool(self.folder_id or self.label_ids or self.mark_read or self.mark_unread or self.archive
+                    or self.trash or self.flag or self.provider_folder or self.provider_label_id)
+
     def values(self) -> dict:
         return self.model_dump(include=set(RuleFields.model_fields))
 
 
 class RuleIn(RuleFields):
     @model_validator(mode="after")
-    def require_destination(self):
-        if not (self.folder_id or self.label_ids):
-            raise ValueError("A folder or label is required")
+    def require_action(self):
+        if not self.has_action():
+            raise ValueError("An action is required")
         return self
 
 
@@ -88,8 +122,8 @@ class RuleCommand(RuleFields):
                 raise ValueError("Invalid new destination")
             if self.new_destination.kind == "label" and len(self.label_ids) >= 20:
                 raise ValueError("Too many labels")
-        elif self.action != "delete" and not (self.folder_id or self.label_ids):
-            raise ValueError("A folder or label is required")
+        elif self.action != "delete" and not self.has_action():
+            raise ValueError("An action is required")
         if self.previous:
             expected = self.previous.values()
             if self.action in ("pause", "resume"):

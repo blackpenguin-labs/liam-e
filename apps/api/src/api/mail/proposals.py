@@ -949,6 +949,23 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
             raise ProposalContextRevokedError
         previous = command.previous
         try:
+            if command.action in ("create", "update") and (command.provider_folder or command.provider_label_id):
+                # The stored key is resolved against the account's live inventory at save time,
+                # too: the name comes from that inventory, a caller-supplied name never reaches
+                # the saved rule, and a key that is not in the inventory is refused.
+                account = await account_access.get_account(command.account_id) if command.account_id else None
+                if account is None:
+                    raise refuse(404, "account_not_found", "Das Konto ist nicht mehr da.")
+                try:
+                    names = await actions.resolve_rule_destination_names(command, account)
+                except actions.ActionUnsupportedError:
+                    raise refuse(422, "provider_destination_not_found", "Der Ordner oder das Label ist nicht mehr verfügbar.") from None
+                except HTTPException:
+                    raise
+                except Exception:
+                    raise refuse(503, "provider_destination_unavailable", "Der Ordner oder das Label ist gerade nicht erreichbar.") from None
+                command.provider_folder_name = names.get("provider_folder_name", "")
+                command.provider_label_name = names.get("provider_label_name", "")
             if previous is None:
                 values = command.values()
                 if target := command.new_destination:

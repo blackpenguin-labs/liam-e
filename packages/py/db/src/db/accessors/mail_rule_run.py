@@ -5,6 +5,11 @@ claimed in ``mail_rule_action`` under the identity (rule, mail, action kind), so
 creates a new version never repeats an action the rule already handled for that mail. Only the
 run named by the claim may dispatch it. Locks are taken in the order runs, messages, rules, then
 action claims.
+
+Besides the read marks, a rule can trash, flag, move to a named provider folder (``move``) and set
+one Gmail label (``label``). At most one moving action runs per rule, and when several rules match
+one mail, the first matching rule in priority order decides where it moves: the moving actions of
+all lower-priority matches are recorded as ``overridden`` and never dispatched.
 """
 
 from sqlalchemy import select
@@ -14,7 +19,9 @@ from db.engine import get_session_maker
 from db.models.mail_rule_action import MailRuleAction
 from db.models.mail_rule_run import MailRuleRun
 
-PROVIDER_KINDS = ("mark_read", "mark_unread", "archive")
+PROVIDER_KINDS = ("mark_read", "mark_unread", "archive", "trash", "flag", "move", "label")
+# Actions that decide where a mail ends up; at most one runs per rule and per mail.
+MOVING_KINDS = ("archive", "trash", "move")
 _OBSERVED_OUTCOMES = ("partial_permission", "partial", "reconciled_permission", "reconciled")
 _TERMINAL_OUTCOMES = {"done", "skipped_permission", "skipped_unsupported", "skipped_stale", "overridden", *_OBSERVED_OUTCOMES}
 # Skips recorded before any dispatch; an explicit manual apply may claim these again.
@@ -25,8 +32,29 @@ class RuleInactive(Exception):
     """Manual application was refused because the rule is paused."""
 
 
+def _rule_moving_kinds(rule) -> list[str]:
+    return [kind for kind, enabled in (("archive", rule.archive), ("trash", getattr(rule, "trash", False)),
+                                       ("move", bool(getattr(rule, "provider_folder", None)))) if enabled]
+
+
 def enabled_kinds(rule) -> list[str]:
-    return [kind for kind in PROVIDER_KINDS if getattr(rule, kind)]
+    kinds = []
+    for kind in PROVIDER_KINDS:
+        if kind == "move":
+            if getattr(rule, "provider_folder", None):
+                kinds.append(kind)
+        elif kind == "label":
+            if getattr(rule, "provider_label_id", None):
+                kinds.append(kind)
+        elif getattr(rule, kind, False):
+            kinds.append(kind)
+    return kinds
+
+
+def moving_winner(rules, message, matcher, rule):
+    """The first matching rule in priority order that moves this mail, if it is not ``rule``."""
+    winner = next((item for item in rules if _rule_moving_kinds(item) and matcher(item, message)), None)
+    return None if winner is None or winner.id == rule.id else winner
 
 
 def _rearmable(action: MailRuleAction) -> bool:
@@ -301,8 +329,14 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
                     await session.delete(run)
                 continue
             winner, changed = await _apply_assignments(session, message, rule, active_rules, matcher)
+            overridden = {kind for kind in enabled_kinds(rule)
+                         if kind in MOVING_KINDS and moving_winner(active_rules, message, matcher, rule) is not None}
             owned = []
             for kind in enabled_kinds(rule):
+                if kind in overridden:
+                    # A higher-priority matching rule decides where this mail moves.
+                    result['provider_skipped'] += 1
+                    continue
                 if not created and run.status == 'queued':
                     # A reserved run claims its actions when its worker prepares it.
                     result['provider_queued'] += 1
@@ -320,21 +354,22 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
                     result['provider_skipped'] += 1
             if changed:
                 result['app_changed'] += 1
-            if changed or owned:
+            if changed or owned or overridden:
                 result['matched'] += 1
                 realized.add(message.id)
-            if created and not changed and not owned:
+            if created and not changed and not owned and not overridden:
                 await session.delete(run)
                 continue
             if created:
-                provider = {kind: 'pending' for kind in owned}
+                provider = {kind: 'pending' for kind in owned} | {kind: 'overridden' for kind in overridden}
                 if rule.folder_id and winner and winner.id != rule.id:
                     provider['_folder'] = 'overridden'
                 run.provider_results_json = json.dumps(provider)
                 run.status = 'local_done' if owned else 'done'
                 run.updated_at = utcnow()
-            elif owned:
-                run.provider_results_json = json.dumps(json.loads(run.provider_results_json) | {kind: 'pending' for kind in owned})
+            elif owned or overridden:
+                provider = json.loads(run.provider_results_json) | {kind: 'pending' for kind in owned} | {kind: 'overridden' for kind in overridden}
+                run.provider_results_json = json.dumps(provider)
                 run.status, run.updated_at = 'local_done', utcnow()
             if owned:
                 payload = {'account_id': message.account_id, 'message_id': message.id,
@@ -375,9 +410,16 @@ async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) 
             run.status = "skipped_conflict"
         else:
             winner, _ = await _apply_assignments(session, message, rule, rules, matcher)
-            # Automatic runs claim only actions no version of the rule has claimed for this mail.
-            pending = {kind: "pending" for kind in enabled_kinds(rule) if (await _claim(session, run, kind, rearm=False))[1]}
-            has_provider_actions = bool(pending)
+            move_winner = moving_winner(rules, message, matcher, rule)
+            pending = {}
+            for kind in enabled_kinds(rule):
+                if kind in MOVING_KINDS and move_winner is not None:
+                    # A higher-priority matching rule decides where this mail moves.
+                    pending[kind] = "overridden"
+                    continue
+                if (await _claim(session, run, kind, rearm=False))[1]:
+                    pending[kind] = "pending"
+            has_provider_actions = any(state == "pending" for state in pending.values())
             if rule.folder_id and winner and winner.id != rule.id:
                 pending['_folder'] = 'overridden'
             run.provider_results_json = json.dumps(pending)

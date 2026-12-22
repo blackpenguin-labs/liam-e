@@ -5,13 +5,20 @@ from contextlib import asynccontextmanager
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
-from db.models.mail_rule import MailRule
-from db.models.mail_folder import MailFolder
 from db.models.mail_account import MailAccount
+from db.models.mail_folder import MailFolder
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
+from db.models.mail_rule import MailRule
 
 
 class VersionConflict(Exception):
     pass
+
+
+def moving_kinds(rule) -> list[str]:
+    """The moving actions of a rule: archive, trash and a move to a named provider folder."""
+    return [kind for kind, enabled in (("archive", rule.archive), ("trash", rule.trash),
+                                       ("move", bool(rule.provider_folder))) if enabled]
 
 
 class RuleOutOfScope(Exception):
@@ -38,10 +45,27 @@ async def _check_targets(session, rule: MailRule, locked: dict[str, MailFolder] 
             row = destinations.get(destination_id)
             if row is None or row.kind != kind:
                 raise ValueError("Invalid destination")
-    if rule.account_id and await session.get(MailAccount, rule.account_id) is None:
+    account = await session.get(MailAccount, rule.account_id) if rule.account_id else None
+    if rule.account_id and account is None:
         raise ValueError("Invalid account")
     if rule.mark_read and rule.mark_unread:
         raise ValueError("Conflicting read actions")
+    if len(moving_kinds(rule)) > 1:
+        raise ValueError("Conflicting move actions")
+    if rule.provider_folder and rule.provider_label_id:
+        raise ValueError("Invalid destination")
+    if rule.provider_folder:
+        # Only a named provider folder key the index can store; the special folders are the
+        # archive and trash actions.
+        if not rule.provider_folder.startswith(PROVIDER_FOLDER) or not folder_key_within_limit(rule.provider_folder):
+            raise ValueError("Invalid provider folder")
+    if (rule.provider_folder or rule.provider_label_id) and account is None:
+        # A provider destination belongs to exactly one account, so it needs the rule's account.
+        raise ValueError("Invalid account")
+    if rule.provider_folder and account.provider not in ("microsoft", "imap"):
+        raise ValueError("Invalid destination")
+    if rule.provider_label_id and (account.provider, account.auth_type) != ("google", "oauth2"):
+        raise ValueError("Invalid destination")
 
 
 @asynccontextmanager
@@ -93,7 +117,7 @@ async def list_rules() -> list[MailRule]:
 
 
 async def update(rule_id: str, expected_version: int, *, session=None, permitted: list[str] | None = None, **values) -> MailRule:
-    allowed = {"name", "account_id", "sender_address", "sender_domain", "subject_contains", "recipient", "folder_id", "label_ids", "mark_read", "mark_unread", "archive", "position", "is_active"}
+    allowed = {"name", "account_id", "sender_address", "sender_domain", "subject_contains", "recipient", "folder_id", "label_ids", "mark_read", "mark_unread", "archive", "trash", "flag", "provider_folder", "provider_folder_name", "provider_label_id", "provider_label_name", "position", "is_active"}
     async with _writer(session) as session:
         previous = await session.get(MailRule, rule_id)
         if previous is None:
@@ -104,6 +128,13 @@ async def update(rule_id: str, expected_version: int, *, session=None, permitted
             raise ValueError("Invalid rule fields")
         # Preview without mutating the attached row: autoflush would lock the rule too early.
         draft = MailRule.model_validate(previous.model_dump() | values)
+        if "account_id" in values and values["account_id"] != previous.account_id and (
+                (draft.provider_folder and draft.provider_folder == previous.provider_folder)
+                or (draft.provider_label_id and draft.provider_label_id == previous.provider_label_id)):
+            # The destination belongs to the account the rule was saved with; re-scoping the rule
+            # to another account while keeping the stored destination key is refused, no matter
+            # which fields the update supplies (the confirm path passes all of them).
+            raise ValueError("Invalid destination")
         destinations = await _lock_targets(session, draft)
         rule = (await session.scalars(select(MailRule).where(MailRule.id == rule_id)
                                       .with_for_update().execution_options(populate_existing=True))).one_or_none()

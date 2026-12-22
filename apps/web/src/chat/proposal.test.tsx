@@ -1105,6 +1105,29 @@ test('a stale provider move suggests requesting another proposal', async () => {
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
+test('rule card names every provider action and its destination', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'rule', reason: '', items: [], rule: { name: 'Projects', account_id: 'a', sender_domain: 'example.test', trash: true, flag: true, provider_folder: 'PROVIDER:proj-1', provider_folder_name: 'Projects' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  setup(initial)
+  expect(await screen.findByText('Konto: Work')).toBeTruthy()
+  expect(screen.getByText('Beim Anbieter in den Papierkorb')).toBeTruthy()
+  expect(screen.getByText('Beim Anbieter markieren')).toBeTruthy()
+  expect(screen.getByText('Ordner beim Anbieter: Projects')).toBeTruthy()
+})
+
+
+test('rule card names a Gmail label destination', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'rule', reason: '', items: [], rule: { name: 'Work', account_id: 'a', sender_domain: 'example.test', archive: true, provider_label_id: 'Label_1', provider_label_name: 'Work' } }
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  setup(initial)
+  expect(await screen.findByText('Beim Anbieter archivieren')).toBeTruthy()
+  expect(screen.getByText('Gmail-Label: Work')).toBeTruthy()
+})
+
 test('opening a manual link leaves mail in place until the owner confirms this attempt', async () => {
   const initial = message()
   initial.proposal!.items = [{ id: 'b', kind: 'sender', title: 'Beta', subtitle: '2 Mails', method: 'link' }]

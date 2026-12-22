@@ -29,8 +29,8 @@ transaction; a missing source or duplicate name leaves no partial destination. T
 prefill account, sender, domain and subject from that mail, proposing a rule name from the sender.
 The form waits for source initialization before edits, permits cancellation during loading and
 falls back to an empty manual draft on failure.
-The form has one explicit save action; it explains the required folder or label before enabling
-save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
+The form has one explicit save action; it explains that at least one action is required before
+enabling save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
 the source and its account are rechecked under lock during creation, including verified aliases.
 List-header conditions are not supported. Unsaved rule edits use the settings leave guard.
 Each destination has a validated named colour or `none`; existing rows default to `none` on upgrade.
@@ -53,7 +53,26 @@ an account also removes rules scoped to it and their runs, without widening thos
 
 Rules match account, sender address or domain, subject and recipient, in ascending priority. The
 first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
-matching labels accumulate in stable order without duplicates. The generated migration carries each
+matching labels accumulate in stable order without duplicates. A rule needs at least one action of
+any kind: an app folder or labels, read marks, archive, trash, flag, a named provider folder or a
+Gmail label. Besides read marks, the provider actions are `archive`, `trash`, `flag`, `move` (to a
+named provider folder key `PROVIDER:<id>`, offered for Outlook and IMAP accounts) and `label` (one
+Gmail user label by id, for own-OAuth Gmail accounts). A provider destination belongs to exactly one
+account: it requires the rule's `account_id`, fits only its provider, and re-scoping the rule to
+another account while keeping the stored destination key is refused — the comparison is against
+the saved rule, no matter which fields an update supplies, so a name field alone cannot carry the
+destination to the other account. The stored key is resolved against the account's live inventory
+at every boundary where a destination is shown or saved: when a chat proposal is prepared and when
+a rule is saved (browser and chat). The displayed name (`provider_folder_name` /
+`provider_label_name`) is taken from that inventory — a caller-supplied name never reaches a card
+or the settings list — and a key that is not in the inventory is refused. At most one moving action (`archive`,
+`trash`, `move`) runs per rule, and when several rules match one mail the first matching rule in
+priority order decides where it moves; the lower-priority matches record `overridden` in their run
+results without a claim and never dispatch. The claim identity is the action kind, not the
+destination, so changing a rule's destination does not re-handle mail it already handled. Before a
+`move` or `label` is dispatched, the stored destination is resolved against the account's live
+inventory; a missing folder or label is recorded as `skipped_unsupported` without anything being
+sent, and an explicit apply resolves it again. The generated migration carries each
 legacy `label_id` into that list, and refuses a downgrade that would discard extra labels. New-message jobs and their versioned
 rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
 actions pass through `require_action`, unsupported actions are recorded as skipped, and uncertain
@@ -105,12 +124,30 @@ match of the same kind or creates the destination, then files the selected mail 
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
 delete commits the unassigned-mail count and the disabled rules with the card.
 
-The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data.
+The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data;
+provider destinations appear by name only, never as a folder key or label id. The proposal tool
+identifies rules by id and version and names the destination it wants to set, change or clear.
 Account-specific rules require that account in the turn. Global rules require every active account
 in the turn and at least one active account. These checks cover both sides of an account change.
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
 the same name resolution as filing and commits the destination, rule and card together.
-For update, pause, resume and delete, the model supplies the ID and version from the listing.
+A provider destination is supplied by name, never by key: `provider_folder_name` carries the
+exact folder path from `list_provider_folders` (Outlook, IMAP) and `provider_label_name` the
+exact label name from `list_provider_labels` (own-OAuth Gmail), both resolved by the server
+against the rule account's live inventory — the stored key or id is taken from that inventory
+together with its name, an unknown or ambiguous name is refused and a chat-supplied key is
+refused outright, because the list tools return names only. A null or empty name field clears the
+destination, and choosing another moving action (archive, trash or a provider folder) in an
+update replaces the stored move instead of surviving next to it. For update, pause, resume and
+delete, the model supplies the ID and version from
+the listing.
+Every destination the discovery lists is usable on a rule: discovery is limited by the
+folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
+is accepted, and the stored display name is shortened to the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) on save instead of being refused. A built-in folder
+from the list tool means its own action — the archive folder the archive action, the trash
+folder the trash action — while inbox and spam are refused with
+`provider_destination_not_movable`, not `rule_invalid`.
 The server saves the matching rule on the card, merges only the requested edits for an update
 and rechecks the locked row's scope and version on confirmation. A version conflict returns
 `409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.

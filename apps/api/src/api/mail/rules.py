@@ -69,12 +69,13 @@ async def prepare_rule_run(rule_id: str, expected_version: int, message_id: str,
 async def dispatch_rule_run(run, *, recover: bool = False):
     """Dispatch supported provider actions at most once for a prepared run."""
     from fastapi import HTTPException
-    from db.accessors import mail_account, mail_rule_run
+    from db.accessors import mail_account, mail_rule, mail_rule_run
     from api.mail import action_capabilities, actions, connector_write_results
 
     if run.status not in {"local_done", "unknown"}:
         return run
     states = json.loads(run.provider_results_json)
+    rule = await mail_rule.get(run.rule_id)
     for kind, state in states.items():
         if state == "dispatching":
             if recover:
@@ -94,11 +95,24 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             outcome = "skipped_permission" if error.status_code == 403 else "skipped_unsupported"
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result=outcome)
             continue
+        if kind in ("move", "label"):
+            # Resolve the stored destination against the live inventory before anything is sent:
+            # a missing folder or label is a proven skip, never an uncertain result.
+            try:
+                await actions.resolve_rule_destination(rule, account)
+            except Exception:
+                run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result="skipped_unsupported")
+                continue
         run, claimed = await mail_rule_run.record_action(run.id, kind, expected="pending", result="dispatching")
         if not claimed:
             continue
         try:
-            await actions.apply_action(run.message_id, kind)
+            if kind in ("move", "label"):
+                await actions.apply_rule_destination(run.message_id, rule, account, kind)
+            else:
+                await actions.apply_action(run.message_id, kind)
+        except actions.ActionUnsupportedError:
+            run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="skipped_unsupported")
         except actions.ActionPartialError as error:
             outcome = error.outcome + ("_permission" if error.error_code == connector_write_results.PERMISSION_MISSING else "")
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result=outcome)

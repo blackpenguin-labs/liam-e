@@ -283,7 +283,7 @@ test('a mail offers editable rule conditions and saves only the selected ones', 
   expect(screen.getByRole('switch', { name: 'Absenderdomain verwenden' }).getAttribute('aria-checked')).toBe('false')
   expect(create).not.toHaveBeenCalled()
   expect((screen.getByRole('button', { name: 'Regel anlegen' }) as HTMLButtonElement).disabled).toBe(true)
-  const targetHint = screen.getByText('Wähle einen Ordner oder ein Label, um die Regel anzulegen.')
+  const targetHint = screen.getByText('Wähle mindestens eine Aktion, um die Regel anzulegen.')
   expect(screen.getByRole('button', { name: 'Regel anlegen' }).getAttribute('aria-describedby')).toBe(targetHint.id)
   fireEvent.submit(screen.getByRole('button', { name: 'Regel anlegen' }).closest('form')!)
   expect(create).not.toHaveBeenCalled()
@@ -1258,7 +1258,7 @@ test('paused rules omit empty actions and editing explains the save requirement'
   const row = (await screen.findByRole('link', { name: 'Paused' })).closest('.le-rule-row') as HTMLElement
   expect(within(row).queryByText(/^Aktionen:/u)).toBeNull()
   await openRule()
-  const hint = screen.getByText('Wähle einen Ordner oder ein Label, um die Regel zu speichern.')
+  const hint = screen.getByText('Wähle mindestens eine Aktion, um die Regel zu speichern.')
   expect(screen.getByRole('button', { name: 'Speichern' }).getAttribute('aria-describedby')).toBe(hint.id)
 })
 
@@ -1291,6 +1291,90 @@ test('English rule editing uses the save hint and describes the label group', as
   expect(screen.getByRole('heading', { name: 'Edit rule' })).toBeTruthy()
   const group = screen.getByRole('group', { name: 'Labels' })
   expect(group.getAttribute('aria-describedby')).toBe(screen.getByText('You can choose more than one label.').id)
-  expect(screen.getByText('Choose a folder or label to save the rule.')).toBeTruthy()
+  expect(screen.getByText('Choose at least one action to save the rule.')).toBeTruthy()
   expect(screen.queryByText('Actions:')).toBeNull()
+})
+
+
+test('an archive-only rule can be created and the moving switches exclude each other', async () => {
+  const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule', name: 'Archiv' } } as never)
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  renderRules(client, '/settings/rules/new')
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Archiv' } })
+  fireEvent.change(screen.getByLabelText('Absenderdomain'), { target: { value: 'example.org' } })
+  const save = screen.getByRole('button', { name: 'Regel anlegen' }) as HTMLButtonElement
+  expect(save.disabled).toBe(true)
+  expect(screen.getByText('Wähle mindestens eine Aktion, um die Regel anzulegen.')).toBeTruthy()
+  const archive = screen.getByRole('switch', { name: 'Beim Anbieter archivieren' })
+  const trash = screen.getByRole('switch', { name: 'Beim Anbieter in den Papierkorb' })
+  const flag = screen.getByRole('switch', { name: 'Beim Anbieter markieren' })
+  fireEvent.click(archive)
+  expect(archive.getAttribute('aria-checked')).toBe('true')
+  // Archive alone is one action of any kind, so the rule can be saved.
+  expect(save.disabled).toBe(false)
+  fireEvent.click(trash)
+  expect(trash.getAttribute('aria-checked')).toBe('true')
+  expect(archive.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(archive)
+  expect(archive.getAttribute('aria-checked')).toBe('true')
+  expect(trash.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(flag)
+  expect(flag.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(save)
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Archiv', sender_domain: 'example.org', archive: true, trash: false, flag: true, provider_folder: null, provider_label_id: null })
+  // A new rule without an app destination leaves those fields out; the API defaults them to none.
+  expect(create.mock.calls[0]?.[0]?.body?.folder_id ?? null).toBeNull()
+  expect(create.mock.calls[0]?.[0]?.body?.label_ids ?? []).toEqual([])
+})
+
+
+test('provider destinations bind the rule to one account and follow its provider', async () => {
+  const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule', name: 'Regel' } } as never)
+  const capabilities = (over: Record<string, boolean>) => ({ archive: true, create_destination: true, flag: true, label: false, mark_read: true, mark_unread: true, move: false, restore: true, ...over })
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const path = new URL(req.url).pathname
+    if (path.endsWith('/provider-folders')) return Response.json([{ key: 'PROVIDER:proj-1', name: 'Projects' }])
+    if (path.endsWith('/provider-labels')) return Response.json([{ id: 'Label_1', name: 'Work' }])
+    if (path.endsWith('/accounts')) return Response.json([
+      { id: 'ms', display_name: 'Outlook', email_address: 'ms@example.org', provider: 'microsoft', auth_type: 'oauth2', action_capabilities: capabilities({ move: true }) },
+      { id: 'gm', display_name: 'Gmail', email_address: 'gm@example.org', provider: 'google', auth_type: 'oauth2', action_capabilities: capabilities({ label: true }) },
+    ])
+    return Response.json([])
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  renderRules(client, '/settings/rules/new')
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Regel' } })
+  fireEvent.change(screen.getByLabelText('Absenderdomain'), { target: { value: 'example.org' } })
+  // No account selected: no provider destination picker at all.
+  expect(screen.queryByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Gmail-Label: Keine Auswahl' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Konto: Alle Konten' }))
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Outlook' }))
+  // An Outlook account offers its named provider folders, not a Gmail label.
+  const folderPicker = await screen.findByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' })
+  expect(screen.queryByRole('button', { name: 'Gmail-Label: Keine Auswahl' })).toBeNull()
+  fireEvent.click(folderPicker)
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Projects' }))
+  expect(await screen.findByRole('button', { name: 'Ordner beim Anbieter: Projects' })).toBeTruthy()
+  // Choosing a moving switch clears the named folder destination.
+  fireEvent.click(screen.getByRole('switch', { name: 'Beim Anbieter archivieren' }))
+  expect(await screen.findByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' }))
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Projects' }))
+  expect(await screen.findByRole('button', { name: 'Ordner beim Anbieter: Projects' })).toBeTruthy()
+  // Switching the account clears the destination and offers the Gmail label picker instead.
+  fireEvent.click(screen.getByRole('button', { name: 'Konto: Outlook' }))
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Gmail' }))
+  expect(screen.queryByRole('button', { name: 'Ordner beim Anbieter: Keine Auswahl' })).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: 'Gmail-Label: Keine Auswahl' }))
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Work' }))
+  expect(await screen.findByRole('button', { name: 'Gmail-Label: Work' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ account_id: 'gm', provider_folder: null, provider_folder_name: '', provider_label_id: 'Label_1', provider_label_name: 'Work', archive: false })
 })

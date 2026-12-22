@@ -5,7 +5,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { mailFolderCreate, mailFolderDelete, mailFolderUpdate, mailRulesList, mailRuleCreate, mailRuleCreateFromMessage, mailRuleUpdate, mailRuleDelete, mailRulesPreview, mailRuleApply, mailRuleRunsList } from '../api/generated/sdk.gen'
 import type { ApplyOut, MailFolder, MailRule, RuleIn } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
-import { accountsQuery, messageQuery, MessageNotFoundError } from '../api/queries'
+import { accountsQuery, messageQuery, providerFoldersQuery, providerLabelsQuery, MessageNotFoundError } from '../api/queries'
 import { folderInventoryQuery, foldersQuery } from './mailQueries'
 import { Button, Chip, Icon, IconButton, Menu, Notice, Switch, Tag, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
@@ -115,11 +115,13 @@ export function forwardRuleSource({ search }: { search: { source_mail?: string }
   if (search.source_mail) throw redirect({ to: '/settings/rules/new', search: { source_mail: search.source_mail }, replace: true })
 }
 
-const ruleDraft = (row: MailRule): RuleIn => ({ name: row.name, account_id: row.account_id, sender_address: row.sender_address, sender_domain: row.sender_domain, subject_contains: row.subject_contains, recipient: row.recipient, folder_id: row.folder_id, label_ids: row.label_ids ?? [], mark_read: row.mark_read, mark_unread: row.mark_unread, archive: row.archive, position: row.position, is_active: row.is_active })
+const ruleDraft = (row: MailRule): RuleIn => ({ name: row.name, account_id: row.account_id, sender_address: row.sender_address, sender_domain: row.sender_domain, subject_contains: row.subject_contains, recipient: row.recipient, folder_id: row.folder_id, label_ids: row.label_ids ?? [], mark_read: row.mark_read, mark_unread: row.mark_unread, archive: row.archive, trash: row.trash, flag: row.flag, provider_folder: row.provider_folder ?? null, provider_folder_name: row.provider_folder_name ?? '', provider_label_id: row.provider_label_id ?? null, provider_label_name: row.provider_label_name ?? '', position: row.position, is_active: row.is_active })
 const emptyDraft = (): RuleIn => ({ name: '', is_active: true })
 // Opening a saved rule is not an edit: compare what the owner can change, with empty and missing values alike.
 const comparable = (draft: RuleIn) => JSON.stringify([draft.name, draft.account_id || '', draft.sender_address || '', draft.sender_domain || '', draft.subject_contains || '', draft.recipient || '', draft.folder_id || '',
-  [...(draft.label_ids ?? [])].sort(), Boolean(draft.mark_read), Boolean(draft.mark_unread), Boolean(draft.archive), draft.position ?? 0, draft.is_active ?? true])
+  [...(draft.label_ids ?? [])].sort(), Boolean(draft.mark_read), Boolean(draft.mark_unread), Boolean(draft.archive), Boolean(draft.trash), Boolean(draft.flag), draft.provider_folder || '', draft.provider_folder_name || '', draft.provider_label_id || '', draft.provider_label_name || '', draft.position ?? 0, draft.is_active ?? true])
+// A rule needs at least one action of any kind; an app folder or label is no longer mandatory.
+const hasAction = (draft: RuleIn) => Boolean(draft.folder_id || draft.label_ids?.length || draft.mark_read || draft.mark_unread || draft.archive || draft.trash || draft.flag || draft.provider_folder || draft.provider_label_id)
 
 /**
  * `/settings/rules` lists the rules first; `/settings/rules/new` and `/settings/rules/$ruleId` show the
@@ -199,6 +201,8 @@ function RuleSettingsForm() {
       sender_address: applying!.sender_address, sender_domain: applying!.sender_domain, subject_contains: applying!.subject_contains,
       recipient: applying!.recipient, folder_id: applying!.folder_id, label_ids: applying!.label_ids,
       mark_read: applying!.mark_read, mark_unread: applying!.mark_unread, archive: applying!.archive,
+      trash: applying!.trash, flag: applying!.flag, provider_folder: applying!.provider_folder, provider_folder_name: applying!.provider_folder_name,
+      provider_label_id: applying!.provider_label_id, provider_label_name: applying!.provider_label_name,
       position: applying!.position, is_active: applying!.is_active, saved_rule_id: applying!.id, expected_version: applying!.version }, throwOnError: true })),
   })
   const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rule-runs'] }) }
@@ -211,7 +215,7 @@ function RuleSettingsForm() {
   const cancel = () => { discard(); toList() }
   const execute = async (action: 'save' | 'preview' | 'apply' | 'delete') => {
     if (executing.current || sourceInitializing || (editorBlocked && (action === 'save' || action === 'preview'))) return
-    if (action === 'save' && !(draft.folder_id || draft.label_ids?.length)) return
+    if (action === 'save' && !hasAction(draft)) return
     if (action === 'save' && sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable)) return
     executing.current = true; setBusy(true); setError(false); setInactiveError(false)
     if (action === 'preview' || action === 'apply') { setQueued(undefined); setApplyConflict(false) }
@@ -277,13 +281,28 @@ function RuleSettingsForm() {
   const enabledDraft = prepared()
   const sourceAccountAvailable = Boolean(source.data && accounts.data?.some(account => account.id === source.data?.account_id))
   const saveBlocked = Boolean(sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable))
-  useSettingsSlice('mail-rule-form', { dirty, hideBar: true, canSave: Boolean(!editorBlocked && draft.name.trim() && (enabledDraft.account_id || enabledDraft.sender_address || enabledDraft.sender_domain || enabledDraft.subject_contains || enabledDraft.recipient) && (draft.folder_id || draft.label_ids?.length) && !saveBlocked), busy, save: () => execute('save'), discard })
+  useSettingsSlice('mail-rule-form', { dirty, hideBar: true, canSave: Boolean(!editorBlocked && draft.name.trim() && (enabledDraft.account_id || enabledDraft.sender_address || enabledDraft.sender_domain || enabledDraft.subject_contains || enabledDraft.recipient) && hasAction(draft) && !saveBlocked), busy, save: () => execute('save'), discard })
   const rows = sortDestinations(destinations.data ?? [], locale)
+  const selectedAccount = (accounts.data ?? []).find(account => account.id === draft.account_id)
+  // A provider destination is bound to one account, so its picker follows the chosen account:
+  // named folders for Outlook and IMAP, one Gmail label for a Gmail OAuth account.
+  const accountHasFolders = Boolean(selectedAccount && selectedAccount.provider !== 'google' && selectedAccount.action_capabilities?.move)
+  const accountHasLabels = Boolean(selectedAccount && selectedAccount.provider === 'google' && selectedAccount.action_capabilities?.label)
+  const providerFolders = useQuery({ ...providerFoldersQuery(selectedAccount?.id ?? ''), enabled: accountHasFolders })
+  const providerLabels = useQuery({ ...providerLabelsQuery(selectedAccount?.id ?? ''), enabled: accountHasLabels })
+  const clearProviderDestination = { provider_folder: null, provider_folder_name: '', provider_label_id: null, provider_label_name: '' } as const
   const choose = (key: 'account_id' | 'folder_id', label: string, options: { id?: string; name: string }[]) => {
     const selected = options.find(row => row.id === draft[key])?.name ?? (key === 'account_id' ? t.allAccounts : t.none)
     return <div className="le-field"><span className="le-label">{label}</span><Menu trigger={props => <Chip {...props} quiet aria-label={`${label}: ${selected}`}>{selected}<Icon name="chevron-down" size="sm" /></Chip>} items={[
-      { label: key === 'account_id' ? t.allAccounts : t.none, checked: !draft[key], onSelect: () => update({ [key]: null }) },
-      ...options.filter(row => row.id).map(row => ({ label: row.name, checked: row.id === draft[key], onSelect: () => update({ [key]: row.id }) })),
+      { label: key === 'account_id' ? t.allAccounts : t.none, checked: !draft[key], onSelect: () => update(key === 'account_id' ? { account_id: null, ...clearProviderDestination } : { [key]: null }) },
+      ...options.filter(row => row.id).map(row => ({ label: row.name, checked: row.id === draft[key], onSelect: () => update(key === 'account_id' ? { account_id: row.id, ...clearProviderDestination } : { [key]: row.id }) })),
+    ]} /></div>
+  }
+  const providerDestinationPicker = (label: string, hint: string | undefined, options: { key: string; name: string }[], selectedKey: string | null, onSelect: (key: string, name: string) => void) => {
+    const selected = options.find(option => option.key === selectedKey)?.name ?? t.none
+    return <div className="le-field"><span className="le-label">{label}</span>{hint && <span className="le-hint">{hint}</span>}<Menu trigger={props => <Chip {...props} quiet aria-label={`${label}: ${selected}`}>{selected}<Icon name="chevron-down" size="sm" /></Chip>} items={[
+      { label: t.none, checked: !selectedKey, onSelect: () => onSelect('', '') },
+      ...sortNamed(options.map(option => ({ id: option.key, name: option.name })), locale).map(option => ({ label: option.name, checked: option.id === selectedKey, onSelect: () => onSelect(option.id!, option.name) })),
     ]} /></div>
   }
   const ruleSummary = (row: MailRule, id: string) => {
@@ -291,24 +310,41 @@ function RuleSettingsForm() {
     const folder = rows.find(item => item.id === row.folder_id), labels = rows.filter(item => row.label_ids?.includes(item.id ?? ''))
     const conditions = [row.account_id && `${t.account}: ${account?.display_name || account?.email_address || t.none}`, row.sender_address && `${t.sender}: ${row.sender_address}`, row.sender_domain && `${t.domain}: ${row.sender_domain}`, row.subject_contains && `${t.subject}: ${row.subject_contains}`, row.recipient && `${t.recipient}: ${row.recipient}`].filter(Boolean)
     const actions = [folder && `${t.folder}: ${folder.name}`, ...labels.map(label => `${t.label}: ${label.name}`),
-      row.mark_read && t.markRead, row.mark_unread && t.markUnread, row.archive && t.archive].filter(Boolean)
+      row.mark_read && t.markRead, row.mark_unread && t.markUnread, row.archive && t.archive, row.trash && t.trash, row.flag && t.flag,
+      row.provider_folder && `${t.providerFolder}: ${row.provider_folder_name || row.provider_folder}`,
+      row.provider_label_id && `${t.providerLabel}: ${row.provider_label_name || row.provider_label_id}`].filter(Boolean)
     return <div id={id} className="le-filing-summary"><small>{t.conditions}: {conditions.join(' · ')}</small>{actions.length > 0 && <small>{t.targets}: {actions.join(' · ')}</small>}<small>{t.priority}: {row.position ?? 0}</small></div>
   }
-  const providerOutcomes = (value: string | undefined) => {
+  const providerOutcomes = (value: string | undefined, row: MailRule) => {
     try {
       const parsed: unknown = JSON.parse(value || '{}')
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return []
       return Object.entries(parsed).flatMap(([kind, status]) => {
-        const label = kind === 'mark_read' ? t.markRead : kind === 'mark_unread' ? t.markUnread : kind === 'archive' ? t.archive : null
+        const destination = kind === 'move' ? (row.provider_folder_name || row.provider_folder || '')
+          : kind === 'label' ? (row.provider_label_name || row.provider_label_id || '') : ''
+        const label = kind === 'mark_read' ? t.markRead : kind === 'mark_unread' ? t.markUnread : kind === 'archive' ? t.archive
+          : kind === 'trash' ? t.trash : kind === 'flag' ? t.flag
+          : kind === 'move' ? `${t.providerFolder}: ${destination}` : kind === 'label' ? `${t.providerLabel}: ${destination}` : null
         if (label && status === 'skipped_permission') return [`${label}: ${texts.errors.provider_permission_missing}`]
         if (label && (status === 'reconciled' || status === 'reconciled_permission' || status === 'partial' || status === 'partial_permission')) {
           const detail = status === 'reconciled' || status === 'reconciled_permission' ? t.providerReconciled : texts.errors.provider_partial
           const reason = status.endsWith('_permission') ? ` ${texts.errors.provider_permission_missing}` : ''
           return [`${label}: ${detail}${reason}`]
         }
-        return label && (status === 'skipped_unsupported' || status === 'unknown') ? [`${label}: ${status === 'unknown' ? t.unknown : t.skipped}`] : []
+        return label && (status === 'skipped_unsupported' || status === 'unknown' || status === 'overridden')
+          ? [`${label}: ${status === 'unknown' ? t.unknown : status === 'overridden' ? t.moveOverridden : t.skipped}`] : []
       })
     } catch { return [] }
+  }
+  // A run's results mark an overridden app folder with "_folder" and a moving provider action
+  // with its kind; the first matching rule in priority order decides where the mail moves.
+  const overriddenKind = (value: string | undefined) => {
+    try {
+      const parsed: unknown = JSON.parse(value || '{}')
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+      if ((parsed as Record<string, unknown>)['_folder'] === 'overridden') return 'folder' as const
+      return (['archive', 'trash', 'move'] as const).find(kind => (parsed as Record<string, unknown>)[kind] === 'overridden') ?? null
+    } catch { return null }
   }
   const runAccount = (accountId: string) => {
     const account = (accounts.data ?? []).find(item => item.id === accountId)
@@ -343,16 +379,22 @@ function RuleSettingsForm() {
         {(['sender_address', 'sender_domain', 'subject_contains', 'recipient'] as const).map((key, index) => <div key={key} className="le-rule-condition"><TextField label={[t.sender, t.domain, t.subject, t.recipient][index]!} value={draft[key] ?? ''} onChange={event => update({ [key]: event.target.value })} />{sourceActive && !editing && key !== 'recipient' && <Switch checked={sourceEnabled[key]} label={t.useCondition([t.sender, t.domain, t.subject][index]!)} onChange={next => { setSourceEnabled(old => ({ ...old, [key]: next })); setMatched(undefined) }} />}</div>)}
         {choose('folder_id', t.folder, rows.filter(row => row.kind === 'folder'))}
         <fieldset className="le-field le-rule-labels" aria-describedby={labelHintId}><legend className="le-label">{t.ruleLabels}</legend><span id={labelHintId} className="le-hint">{t.ruleLabelsHint}</span>{rows.filter(row => row.kind === 'label' && row.id).map(row => <label key={row.id}><input className="le-check" type="checkbox" checked={draft.label_ids?.includes(row.id!) ?? false} disabled={!draft.label_ids?.includes(row.id!) && (draft.label_ids?.length ?? 0) >= 20} onChange={event => update({ label_ids: event.target.checked ? [...(draft.label_ids ?? []), row.id!] : (draft.label_ids ?? []).filter(id => id !== row.id) })} /><span>{row.name}</span></label>)}</fieldset>
-        <div className="le-rule-switches">{([['mark_read', t.markRead], ['mark_unread', t.markUnread], ['archive', t.archive], ['is_active', t.active]] as const).map(([key, label]) => {
+        {accountHasFolders && providerDestinationPicker(t.providerFolder, t.providerFolderHint,
+          (providerFolders.data ?? []).map(folder => ({ key: folder.key, name: folder.name })), draft.provider_folder ?? null,
+          (key, name) => update({ provider_folder: key || null, provider_folder_name: name, archive: false, trash: false }))}
+        {accountHasLabels && providerDestinationPicker(t.providerLabel, t.providerLabelHint,
+          (providerLabels.data ?? []).map(label => ({ key: label.id, name: label.name })), draft.provider_label_id ?? null,
+          (key, name) => update({ provider_label_id: key || null, provider_label_name: name }))}
+        <div className="le-rule-switches">{([['mark_read', t.markRead], ['mark_unread', t.markUnread], ['archive', t.archive], ['trash', t.trash], ['flag', t.flag], ['is_active', t.active]] as const).map(([key, label]) => {
           const checked = key === 'is_active' ? draft.is_active ?? true : draft[key] ?? false
-          return <Switch key={key} checked={checked} label={label} onChange={next => update(key === 'mark_read' ? { mark_read: next, mark_unread: false } : key === 'mark_unread' ? { mark_unread: next, mark_read: false } : { [key]: next })} />
+          return <Switch key={key} checked={checked} label={label} onChange={next => update(key === 'mark_read' ? { mark_read: next, mark_unread: false } : key === 'mark_unread' ? { mark_unread: next, mark_read: false } : key === 'archive' ? { archive: next, trash: false, ...(next ? clearProviderDestination : {}) } : key === 'trash' ? { trash: next, archive: false, ...(next ? clearProviderDestination : {}) } : { [key]: next })} />
         })}</div>
         <TextField type="number" label={t.priority} value={draft.position ?? 0} onChange={event => update({ position: Number(event.target.value) })} />
         </fieldset>
-        <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-describedby={!draft.folder_id && !draft.label_ids?.length ? targetHintId : undefined} disabled={busy || sourceInitializing || editorBlocked || !draft.name.trim() || !(draft.folder_id || draft.label_ids?.length) || saveBlocked}>{editing ? t.save : t.addRule}</Button>
+        <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-describedby={!hasAction(draft) ? targetHintId : undefined} disabled={busy || sourceInitializing || editorBlocked || !draft.name.trim() || !hasAction(draft) || saveBlocked}>{editing ? t.save : t.addRule}</Button>
         <Button type="button" variant="secondary" disabled={busy || sourceInitializing || editorBlocked || !draft.name.trim()} onClick={() => { void execute('preview') }}>{t.preview}</Button>
         <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>{t.cancel}</Button></div>
-        {!draft.folder_id && !draft.label_ids?.length && <p id={targetHintId} className="le-hint">{editing ? t.ruleTargetRequiredEdit : t.ruleTargetRequired}</p>}
+        {!hasAction(draft) && <p id={targetHintId} className="le-hint">{editing ? t.ruleTargetRequiredEdit : t.ruleTargetRequired}</p>}
         {matched !== undefined && <div role="status"><p>{t.matches(matched.matched)}</p>{matched.already_filed > 0 && <p>{t.alreadyFiledMatches(matched.already_filed)}</p>}</div>}
       </form>}
     </section>
@@ -375,10 +417,10 @@ function RuleSettingsForm() {
         {runs.isPending && <p role="status">{t.loading}</p>}
         {runs.isError && <p role="alert">{t.error}</p>}
         {runs.data?.length === 0 && <p>{t.noRuns}</p>}
-        {runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : run.provider_results_json?.includes('overridden') ? t.folderOverridden : (run.provider_results_json?.includes('skipped_unsupported') || run.provider_results_json?.includes('skipped_permission')) ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
-          {run.status !== 'done' && run.provider_results_json?.includes('overridden') && <small>{t.folderOverridden}</small>}
+        {runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : overriddenKind(run.provider_results_json) ? (overriddenKind(run.provider_results_json) === 'folder' ? t.folderOverridden : t.moveOverridden) : (run.provider_results_json?.includes('skipped_unsupported') || run.provider_results_json?.includes('skipped_permission')) ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
+          {run.status !== 'done' && overriddenKind(run.provider_results_json) && <small>{overriddenKind(run.provider_results_json) === 'folder' ? t.folderOverridden : t.moveOverridden}</small>}
           {['done', 'local_done', 'unknown'].includes(run.status ?? '') && (!run.provider_results_json?.includes('overridden') || row.label_ids?.length) && <small>{t.localDone}</small>}
-          {providerOutcomes(run.provider_results_json).map(detail => <small key={detail}>{detail}</small>)}</div>)}
+          {providerOutcomes(run.provider_results_json, row).map(detail => <small key={detail}>{detail}</small>)}</div>)}
         </div>}
       </li>
     })}</ul>}

@@ -54,6 +54,10 @@ export function RuleProposal({ rule, reason, busy, error, stale, confirm, cancel
       {value.mark_read && <p>{t.markRead}</p>}
       {value.mark_unread && <p>{t.markUnread}</p>}
       {value.archive && <p>{t.archive}</p>}
+      {value.trash && <p>{t.trash}</p>}
+      {value.flag && <p>{t.flag}</p>}
+      {value.provider_folder && <p>{t.providerFolder}: {value.provider_folder_name || value.provider_folder}</p>}
+      {value.provider_label_id && <p>{t.providerLabel}: {value.provider_label_name || value.provider_label_id}</p>}
     </section>
   }
   return <section className="le-confirm le-rule-proposal">

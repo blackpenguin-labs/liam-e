@@ -56,11 +56,13 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
 async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
-    Only keys the index can store are returned: a folder whose own key is above the shared
-    byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered — but its child
-    folders are still traversed and listed when their keys fit. ``all_keys`` lifts the limit
-    for callers that need the complete live inventory (e.g. the duplicate check when creating
-    a destination), not for the choices offered for moving or viewing.
+    Only destinations a rule can use are returned: a folder whose own key is above the shared
+    byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered — but the child
+    folders of such a folder are still traversed and listed when their own keys fit. A display
+    path of any length stays listed; the name a rule stores is shortened to the shared name
+    bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
+    limit for callers that need the complete live inventory (e.g. the duplicate check when
+    creating a destination), not for the choices offered for moving or viewing.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -103,7 +105,9 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     path = prefix + item["displayName"]
                     if all_keys or folder_key_within_limit(PROVIDER_FOLDER + uid):
                         # The index cannot store a key above the shared byte limit; moves refuse
-                        # it and discovery hides the folder — but its children may still fit.
+                        # such a key and discovery hides the folder — but its children may still
+                        # fit. The display path has no limit here: a rule shortens a longer name
+                        # when it stores it.
                         folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if item.get("childFolderCount"):
                         pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))
