@@ -145,7 +145,9 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
     ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
     special-use designation (a destructive command) needs the complete picture: a dropped
-    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
+    ``\\Trash`` entry would hide which mailbox the server actually marks as trash. A line whose
+    attribute list is malformed but still mentions ``\\Trash`` is kept with that flag marked,
+    so the caller refuses it instead of falling back to the plain mailbox name.
     """
     entries = []
     for line in listing:
@@ -159,6 +161,11 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
         flags_match = re.match(rb"\(([^)]*)\)", line)
         flags = flags_match[1].decode("ascii", "replace").lower().split() if flags_match else []
         if not head:
+            # A line whose attribute list is malformed but still mentions \Trash must not be
+            # dropped: a destructive caller would otherwise miss the designation and fall back
+            # to the plain mailbox name. Mark it, so the caller refuses the unusable entry.
+            if "\\trash" not in flags and re.search(rb"\\trash\b", line, re.IGNORECASE):
+                flags = [*flags, "\\trash"]
             entries.append((flags, None, None))
             continue
         raw_delimiter = head[2]

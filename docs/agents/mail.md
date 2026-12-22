@@ -197,14 +197,18 @@ request, so no card is offered and a confirmation is refused with
 `409 provider_action_unsupported`. IMAP refuses permanent deletion without UIDPLUS — a
 mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
 identity without UIDVALIDITY, where a Message-ID alone is not enough to delete irreversibly.
-For the destructive commands IMAP asks for the special-use roles explicitly (`LIST ... RETURN
-(SPECIAL-USE)` with the SPECIAL-USE capability, `XLIST` on legacy servers; a rejected or failed
-role discovery refuses) and then resolves the trash mailbox as a positive rule: only the mailbox
-the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL delimiter
-or cannot be parsed refuses — and when the server marks none, the known trash name only if that
-mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`,
-`\Unmarked`, `\Noinferiors`, `\Subscribed`); any other flag refuses. The move paths keep their own,
-weaker name fallback.
+Before any destructive command IMAP refreshes the capabilities explicitly with `CAPABILITY`
+after the login (password and OAuth alike; older imaplib versions keep the pre-login set) and
+refuses when that refresh fails or answers nothing. It then asks for the special-use roles
+explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XLIST` on legacy
+servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
+failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
+mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
+delimiter or cannot be parsed refuses, and a LIST line whose attribute list is malformed but
+still mentions `\Trash` refuses too — and when the server marks none, the known trash name only
+if that mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`,
+`\Marked`, `\Unmarked`, `\Noinferiors`, `\Subscribed`); any other flag refuses. The move paths
+keep their own, weaker name fallback.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action

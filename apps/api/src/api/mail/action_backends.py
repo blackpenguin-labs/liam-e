@@ -569,25 +569,67 @@ def _trash_mailbox(listing: list) -> str:
     raise ActionUnsupportedError()
 
 
+def _capabilities_after_login(connection) -> set[str]:
+    """CAPABILITY asked again explicitly after authentication; refuses when the refresh fails.
+
+    Older imaplib versions keep the pre-login capability set in ``connection.capabilities``,
+    so the destructive path refreshes with CAPABILITY itself and uses that answer. Both login
+    kinds (password and OAuth) authenticate in ``_connection`` before this runs, so the refresh
+    sees the post-authentication set for either.
+    """
+    try:
+        status, data = connection.capability()
+    except Exception as error:
+        raise ActionUnsupportedError() from error
+    if status != "OK" or not isinstance(data, list):
+        raise ActionUnsupportedError()
+    words = [part for item in data if isinstance(item, bytes) for part in item.split()]
+    capabilities = {word.decode("ascii", "replace").upper() for word in words if word}
+    if not capabilities:
+        raise ActionUnsupportedError()
+    return capabilities
+
+
+def _send_command(connection, name: str, *args) -> tuple[str, list]:
+    """Send one command line directly and return its tagged ``(status, data)`` response.
+
+    ``imaplib`` only sends commands listed in its ``Commands`` table, which omits ``XLIST``,
+    so a legacy server's ``XLIST`` is sent through this raw interface and its response read
+    with ``_command_complete``.
+    """
+    tag = connection._new_tag()
+    line = tag + b" " + name.encode("ascii")
+    for arg in args:
+        if arg is None:
+            continue
+        line += b" " + (arg.encode("ascii") if isinstance(arg, str) else arg)
+    connection.send(line + b"\r\n")
+    return connection._command_complete(name, tag)
+
+
 def _role_aware_list(connection, capabilities: set[str]) -> list:
     """LIST with the special-use roles asked for explicitly where the server offers it.
 
     A plain LIST may omit roles, so before a destructive command the roles are requested with
-    ``LIST ... RETURN (SPECIAL-USE)`` (SPECIAL-USE capability) or ``XLIST`` on legacy servers.
-    A role discovery that fails or is rejected refuses the deletion.
+    ``LIST ... RETURN (SPECIAL-USE)`` (SPECIAL-USE capability) or ``XLIST`` on legacy servers,
+    which ``imaplib`` cannot send through ``_simple_command``. A role discovery that fails or
+    is rejected refuses the deletion.
     """
     if "SPECIAL-USE" in capabilities:
         command, arguments = "LIST", ('""', '"*"', "RETURN", "(SPECIAL-USE)")
     elif "XLIST" in capabilities:
         command, arguments = "XLIST", ('""', '"*"')
     else:
-        command, arguments = None, ('""', '"*"')
+        return _ok(connection.list('""', '"*"'))
     try:
-        if command is None:
-            return _ok(connection.list(*arguments))
-        status, data = connection._simple_command(command, *arguments)
-        listing = connection._untagged_response(status, data, command)
-        if status != "OK" or not isinstance(listing, list):
+        if command == "XLIST":
+            status, data = _send_command(connection, command, *arguments)
+        else:
+            status, data = connection._simple_command(command, *arguments)
+        # _untagged_response answers (status, data); the tuple's second half holds the
+        # untagged lines of this command.
+        typ, listing = connection._untagged_response(status, data, command)
+        if status != "OK" or typ != "OK" or not isinstance(listing, list):
             raise ActionUnsupportedError()
         return listing
     except ActionUnsupportedError:
@@ -836,7 +878,9 @@ class ImapBackend:
 
     def _delete_permanently(self, host: str, port: int, password: str, message: MailMessage) -> None:
         with self._connection(host, port, password) as connection:
-            capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
+            # The capabilities are refreshed explicitly after the login above, because older
+            # imaplib versions keep the pre-login set; a failed refresh refuses the deletion.
+            capabilities = _capabilities_after_login(connection)
             # The listing is read fresh here with the roles asked for explicitly, so a
             # special-use role that changed after the proposal is caught before any
             # destructive command; a rejected role discovery refuses the deletion.
