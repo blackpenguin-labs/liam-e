@@ -899,7 +899,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - `/settings/folders` manages global app folders and labels. Explain that a folder hides mail from
   liam-e's inbox, labels do not, and neither changes the provider. Deletion names the consequence
   and needs a confirmation dialog; a folder used by a rule cannot be deleted. Deleting a label
-  removes it from rules and pauses rules left without a folder or label.
+  removes it from rules and pauses rules left without any action.
   „Ordner anlegen“ and „Label anlegen“ open the form with its kind; the form takes the focus and
   gives it back to its opener after saving, „Abbrechen“ or Escape, and „Umbenennen“ opens the same
   form for a row. Search and the type filter apply to the complete inventory, with 20 rows per page;
@@ -919,8 +919,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   no draft. An unknown rule address explains that the rule no longer exists and leads back. Each rule can select up to 20 labels (the hint does not state the number) using clearly labelled checkboxes;
   label-group hint is linked as its accessible description; long names wrap without horizontal
   overflow, focus rings have space and label prefixes stay with names. Empty action summaries are
-  omitted, and the required-target hint distinguishes creating from editing. Rule summaries and
-  chat confirmation cards show every selected label. Preview counts current actionable provider-inbox
+  omitted, and the required-action hint distinguishes creating from editing. A rule needs at least
+  one action of any kind: an app folder or label, a read mark, archive, trash, flag, a named
+  provider folder or a Gmail label. Rule summaries and
+  chat confirmation cards show every selected label and every provider action with its destination. Preview counts current actionable provider-inbox
   matches and identifies already-filed mail whose folder stays while selected labels are added. A
   saved rule's editor preview evaluates its current draft in place of its saved copy. Applying to
   existing mail needs a separate dialog with a saved-rule preview: show counts separately, omit the
@@ -932,7 +934,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   draft without saving it. For a paused rule the apply entry in „Weitere Aktionen“ is disabled and carries
   the reason as its visible hint, which is part of its accessible name; the same reason is shown if a
   stale tab tries to apply a rule that has since been paused. Open run outcomes refresh while visible and identify skipped provider actions
-  and folder assignments overridden by a higher-priority rule.
+  and moving actions (archive, trash, move to a provider folder) overridden by a higher-priority
+  matching rule. The editor offers a named provider folder picker („Ordner beim Anbieter“) for a
+  selected Outlook or IMAP account with the move capability, and a Gmail label picker
+  („Gmail-Label“) for a selected Gmail OAuth account with the label capability; both list the
+  account's live provider inventory. A provider destination binds the rule to exactly that
+  account, so switching the account clears it. At most one moving action runs per rule: archive,
+  trash and a named provider folder exclude each other in the editor.
   Filing menus show shared assignments and identify partially assigned labels.
   Show unsupported provider actions as skipped and uncertain provider outcomes as unknown. Explain
   that rules wait for the next fetch while the app is idle. After an IMAP mailbox
@@ -966,7 +974,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   prefill. The menu opens `/settings/rules/new?source_mail=<id>`; the older `/settings/rules?source_mail=`
   forwards there. The sender
   suggests a name and the form has one Save
-  action. A folder or label is required, with a visible explanation until chosen. Leaving with edits
+  action. At least one action is required, with a visible explanation until chosen. Leaving with edits
   asks for confirmation. A missing source
   or duplicate name is explained, and unsaved rule edits use the settings leave guard.
   Destination choices and tags use locale-aware name order within each kind, ignoring case and

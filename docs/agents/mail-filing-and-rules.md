@@ -29,8 +29,8 @@ transaction; a missing source or duplicate name leaves no partial destination. T
 prefill account, sender, domain and subject from that mail, proposing a rule name from the sender.
 The form waits for source initialization before edits, permits cancellation during loading and
 falls back to an empty manual draft on failure.
-The form has one explicit save action; it explains the required folder or label before enabling
-save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
+The form has one explicit save action; it explains that at least one action is required before
+enabling save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
 the source and its account are rechecked under lock during creation, including verified aliases.
 List-header conditions are not supported. Unsaved rule edits use the settings leave guard.
 Each destination has a validated named colour or `none`; existing rows default to `none` on upgrade.
@@ -43,8 +43,9 @@ at most one app folder and any number of labels. The owner inbox hides foldered 
 filters include filed and unfiled mail. App filters include the indexed inbox and archive, while
 trash remains separate. Filing works across accounts regardless of provider capabilities.
 Deleting a destination requires confirmation; deleting a folder is blocked while a rule references it.
-Deleting a label removes it from rules and increments their versions; a rule with no remaining
-folder or labels is paused so it cannot run provider actions without a filing target. Rule creation,
+Deleting a label removes it from rules and increments their versions; a rule left without any
+action of any kind (no folder, label, read mark, archive, trash, flag or provider destination) is
+paused. Rule creation,
 updates and filing lock target destinations by ID. Rule updates take these locks before any rule
 row; deletion locks the destination before its affected rules. Workers lock multiple rule rows by ID, then evaluate them in priority order.
 Updates recheck the rule version after acquiring the destination locks. Removing
@@ -52,7 +53,20 @@ an account also removes rules scoped to it and their runs, without widening thos
 
 Rules match account, sender address or domain, subject and recipient, in ascending priority. The
 first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
-matching labels accumulate in stable order without duplicates. The generated migration carries each
+matching labels accumulate in stable order without duplicates. A rule needs at least one action of
+any kind: an app folder or labels, read marks, archive, trash, flag, a named provider folder or a
+Gmail label. Besides read marks, the provider actions are `archive`, `trash`, `flag`, `move` (to a
+named provider folder key `PROVIDER:<id>`, offered for Outlook and IMAP accounts) and `label` (one
+Gmail user label by id, for own-OAuth Gmail accounts). A provider destination belongs to exactly one
+account: it requires the rule's `account_id`, fits only its provider, and re-scoping the rule to
+another account while keeping the destination is refused. At most one moving action (`archive`,
+`trash`, `move`) runs per rule, and when several rules match one mail the first matching rule in
+priority order decides where it moves; the lower-priority matches record `overridden` in their run
+results without a claim and never dispatch. The claim identity is the action kind, not the
+destination, so changing a rule's destination does not re-handle mail it already handled. Before a
+`move` or `label` is dispatched, the stored destination is resolved against the account's live
+inventory; a missing folder or label is recorded as `skipped_unsupported` without anything being
+sent, and an explicit apply resolves it again. The generated migration carries each
 legacy `label_id` into that list, and refuses a downgrade that would discard extra labels. New-message jobs and their versioned
 rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
 actions pass through `require_action`, unsupported actions are recorded as skipped, and uncertain

@@ -29,7 +29,9 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         parameters=_params({"name": _S, "account_id": _S, "sender_address": _S, "sender_domain": _S,
                             "subject_contains": _S, "recipient": _S, "folder_id": _S, "label_ids": _A,
                             "mark_read": {"type": "boolean"}, "mark_unread": {"type": "boolean"},
-                            "archive": {"type": "boolean"}, "position": {"type": "integer"}, "reason": _S}, ["name", "reason"])),
+                            "archive": {"type": "boolean"}, "trash": {"type": "boolean"}, "flag": {"type": "boolean"},
+                            "provider_folder": _S, "provider_folder_name": _S, "provider_label_id": _S, "provider_label_name": _S,
+                            "position": {"type": "integer"}, "reason": _S}, ["name", "reason"])),
     RegisteredTool(
         name="propose_calendar_change",
         authorable=True,

@@ -4940,6 +4940,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -4986,6 +4991,38 @@
             "title": "Position",
             "type": "integer"
           },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
           "recipient": {
             "default": "",
             "title": "Recipient",
@@ -5005,6 +5042,11 @@
             "default": "",
             "title": "Subject Contains",
             "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           },
           "updated_at": {
             "format": "date-time",
@@ -5755,6 +5797,25 @@
           "name"
         ],
         "title": "NamedProviderFolderOut",
+        "type": "object"
+      },
+      "NamedProviderLabelOut": {
+        "description": "One user label at the provider; ``id`` is the provider's own label id.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "NamedProviderLabelOut",
         "type": "object"
       },
       "NewFilingDestination": {
@@ -7648,6 +7709,11 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -7694,6 +7760,42 @@
             "default": 0,
             "title": "Position",
             "type": "integer"
+          },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
           },
           "recipient": {
             "default": "",
@@ -7730,6 +7832,11 @@
             "maxLength": 200,
             "title": "Subject Contains",
             "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7757,6 +7864,11 @@
           "archive": {
             "default": false,
             "title": "Archive",
+            "type": "boolean"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
             "type": "boolean"
           },
           "folder_id": {
@@ -7806,6 +7918,42 @@
             "title": "Position",
             "type": "integer"
           },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
+          },
           "recipient": {
             "default": "",
             "maxLength": 320,
@@ -7829,6 +7977,11 @@
             "maxLength": 200,
             "title": "Subject Contains",
             "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7867,6 +8020,11 @@
               }
             ],
             "title": "Expected Version"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
           },
           "folder_id": {
             "anyOf": [
@@ -7920,6 +8078,42 @@
             "title": "Preview Draft",
             "type": "boolean"
           },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
+          },
           "recipient": {
             "default": "",
             "maxLength": 320,
@@ -7954,6 +8148,11 @@
             "maxLength": 200,
             "title": "Subject Contains",
             "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8012,6 +8211,11 @@
             "title": "Expected Version",
             "type": "integer"
           },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8059,6 +8263,42 @@
             "title": "Position",
             "type": "integer"
           },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Folder Name",
+            "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Provider Label Name",
+            "type": "string"
+          },
           "recipient": {
             "default": "",
             "maxLength": 320,
@@ -8082,6 +8322,11 @@
             "maxLength": 200,
             "title": "Subject Contains",
             "type": "string"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -14623,6 +14868,50 @@
           }
         },
         "summary": "List the named provider folders of one account"
+      }
+    },
+    "/api/v1/mail/accounts/{account_id}/provider-labels": {
+      "get": {
+        "description": "Read the account's user labels live from Gmail, for the rule editor's label choice.\n\nAnswers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only\nown-OAuth Gmail can), so the web shows no label list for it.",
+        "operationId": "mail_account_provider_labels_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamedProviderLabelOut"
+                  },
+                  "title": "Response Mail Account Provider Labels List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List the user labels of one Gmail account"
       }
     },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {

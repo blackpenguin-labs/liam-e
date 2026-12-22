@@ -1,4 +1,15 @@
-"""Versioned owner-defined mail classification rules."""
+"""Versioned owner-defined mail classification rules.
+
+Provider actions beyond read marks: ``trash`` moves to the provider trash, ``flag`` stars the mail,
+``provider_folder`` moves to a named provider folder (Outlook, IMAP; the key is
+``PROVIDER:`` + the provider's own folder id) and ``provider_label_id`` sets one Gmail label on a
+Gmail OAuth account. A rule with a provider folder or label is bound to exactly one account
+(``account_id``), because those destinations belong to that account. At most one moving action
+(``archive``, ``trash``, ``provider_folder``) per rule; with several matching rules the first in
+priority order decides where the mail moves. The durable action identity in ``mail_rule_action``
+is the action kind, not the destination: changing the destination never re-runs an action for mail
+the rule already handled.
+"""
 
 from datetime import datetime
 
@@ -24,6 +35,12 @@ class MailRule(SQLModel, table=True):
     mark_read: bool = False
     mark_unread: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     archive: bool = False
+    trash: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
+    flag: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
+    provider_folder: str | None = None
+    provider_folder_name: str = ""
+    provider_label_id: str | None = None
+    provider_label_name: str = ""
     position: int = 0
     is_active: bool = True
     version: int = 1

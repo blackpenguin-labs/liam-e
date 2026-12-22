@@ -2697,6 +2697,10 @@ export type MailRule = {
      */
     created_at?: string;
     /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -2729,6 +2733,22 @@ export type MailRule = {
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
     recipient?: string;
@@ -2744,6 +2764,10 @@ export type MailRule = {
      * Subject Contains
      */
     subject_contains?: string;
+    /**
+     * Trash
+     */
+    trash?: boolean;
     /**
      * Updated At
      */
@@ -3215,6 +3239,22 @@ export type NamedProviderFolderOut = {
      * Key
      */
     key: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * NamedProviderLabelOut
+ *
+ * One user label at the provider; ``id`` is the provider's own label id.
+ */
+export type NamedProviderLabelOut = {
+    /**
+     * Id
+     */
+    id: string;
     /**
      * Name
      */
@@ -4231,6 +4271,10 @@ export type RuleFromMessageIn = {
      */
     archive?: boolean;
     /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -4258,6 +4302,22 @@ export type RuleFromMessageIn = {
      * Position
      */
     position?: number;
+    /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
     /**
      * Recipient
      */
@@ -4282,6 +4342,10 @@ export type RuleFromMessageIn = {
      * Subject Contains
      */
     subject_contains?: string;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4296,6 +4360,10 @@ export type RuleIn = {
      * Archive
      */
     archive?: boolean;
+    /**
+     * Flag
+     */
+    flag?: boolean;
     /**
      * Folder Id
      */
@@ -4325,6 +4393,22 @@ export type RuleIn = {
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
     recipient?: string;
@@ -4340,6 +4424,10 @@ export type RuleIn = {
      * Subject Contains
      */
     subject_contains?: string;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4358,6 +4446,10 @@ export type RulePreviewIn = {
      * Expected Version
      */
     expected_version?: number | null;
+    /**
+     * Flag
+     */
+    flag?: boolean;
     /**
      * Folder Id
      */
@@ -4391,6 +4483,22 @@ export type RulePreviewIn = {
      */
     preview_draft?: boolean;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
     recipient?: string;
@@ -4410,6 +4518,10 @@ export type RulePreviewIn = {
      * Subject Contains
      */
     subject_contains?: string;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4447,6 +4559,10 @@ export type RuleUpdate = {
      */
     expected_version: number;
     /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -4475,6 +4591,22 @@ export type RuleUpdate = {
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
     recipient?: string;
@@ -4490,6 +4622,10 @@ export type RuleUpdate = {
      * Subject Contains
      */
     subject_contains?: string;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -8283,6 +8419,38 @@ export type MailAccountProviderFoldersListResponses = {
 };
 
 export type MailAccountProviderFoldersListResponse = MailAccountProviderFoldersListResponses[keyof MailAccountProviderFoldersListResponses];
+
+export type MailAccountProviderLabelsListData = {
+    body?: never;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/accounts/{account_id}/provider-labels';
+};
+
+export type MailAccountProviderLabelsListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailAccountProviderLabelsListError = MailAccountProviderLabelsListErrors[keyof MailAccountProviderLabelsListErrors];
+
+export type MailAccountProviderLabelsListResponses = {
+    /**
+     * Response Mail Account Provider Labels List
+     *
+     * Successful Response
+     */
+    200: Array<NamedProviderLabelOut>;
+};
+
+export type MailAccountProviderLabelsListResponse = MailAccountProviderLabelsListResponses[keyof MailAccountProviderLabelsListResponses];
 
 export type MailAccountRetryProviderActionsData = {
     body?: never;

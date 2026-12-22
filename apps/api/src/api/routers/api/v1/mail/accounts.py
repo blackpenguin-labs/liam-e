@@ -126,6 +126,29 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     ]
 
 
+class NamedProviderLabelOut(BaseModel):
+    """One user label at the provider; ``id`` is the provider's own label id."""
+
+    id: str
+    name: str
+
+
+@router.get("/{account_id}/provider-labels", operation_id="mail_account_provider_labels_list",
+            summary="List the user labels of one Gmail account")
+async def list_provider_labels(account_id: str) -> list[NamedProviderLabelOut]:
+    """Read the account's user labels live from Gmail, for the rule editor's label choice.
+
+    Answers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only
+    own-OAuth Gmail can), so the web shows no label list for it.
+    """
+    account = await account_access.get_account(account_id)
+    if account is None:
+        raise refuse(404, "account_not_found", "Das Konto ist nicht mehr da.")
+    await action_capabilities.require_action(account, "label")
+    labels = await action_backends.LabelBackend(account).list_user_labels()
+    return [NamedProviderLabelOut(id=label_id, name=name) for label_id, name in labels.items()]
+
+
 class AccountUpdateIn(BaseModel):
     display_name: str = Field(min_length=1, max_length=80)
 

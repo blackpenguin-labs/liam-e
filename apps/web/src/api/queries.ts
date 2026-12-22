@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query'
-import { promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
+import { promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailAccountProviderLabelsList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
 import { REFERENCE_LOCALE, type Locale } from '../i18n/locales'
 import type { SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
 import { calendarIndexCache, readCalendarIndex, refreshChangedIndexes, sourceScope } from '../calendar/cache'
@@ -39,6 +39,18 @@ export const providerFoldersQuery = (accountId: string) => queryOptions({
   retry: 1,
   queryFn: async () => {
     const result = await mailAccountProviderFoldersList({ path: { account_id: accountId } })
+    return result.response?.ok ? (result.data ?? []) : []
+  },
+})
+// Gmail user labels live at the provider and are read live per account, like the named folders
+// above. An account without label support answers 409, and the rule editor then shows no label
+// list for it.
+export const providerLabelsQuery = (accountId: string) => queryOptions({
+  queryKey: ['provider-labels', accountId],
+  staleTime: 5 * 60_000,
+  retry: 1,
+  queryFn: async () => {
+    const result = await mailAccountProviderLabelsList({ path: { account_id: accountId } })
     return result.response?.ok ? (result.data ?? []) : []
   },
 })

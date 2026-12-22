@@ -120,9 +120,12 @@ async def delete_destination(destination_id: str) -> None:
             from db.models._common import utcnow
             rules = (await session.scalars(select(MailRule).where(
                 MailRule.label_ids.contains([destination_id])).order_by(MailRule.id).with_for_update())).all()
+            from db.accessors import mail_rule
             for rule in rules:
                 rule.label_ids = [item for item in rule.label_ids if item != destination_id]
-                if not rule.folder_id and not rule.label_ids:
+                if not mail_rule.has_action(rule):
+                    # Only a rule without any action of any kind is paused; archive, trash, flag,
+                    # read marks and provider destinations keep it runnable.
                     rule.is_active = False
                 rule.version += 1
                 rule.updated_at = utcnow()

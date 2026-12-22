@@ -8,9 +8,29 @@ from pydantic import ValidationError
 import pytest
 
 
-def test_rule_requires_app_side_destination_even_with_provider_action():
+def test_rule_needs_one_action_of_any_kind_and_archive_alone_is_valid():
+    from pydantic import ValidationError
+    # No action at all is still refused.
     with pytest.raises(ValidationError):
-        RuleIn(name="Read", sender_domain="example.test", mark_read=True)
+        RuleIn(name="Empty", sender_domain="example.test")
+    # A rule whose only action is archive can be saved and runs (#212).
+    rule = RuleIn(name="Archive", sender_domain="example.test", archive=True)
+    assert rule.archive is True
+    with pytest.raises(ValidationError):
+        RuleIn(name="Read", sender_domain="example.test", archive=True, trash=True)
+
+
+def test_provider_destination_needs_one_account_and_one_move():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", provider_folder="PROVIDER:abc", provider_folder_name="Projects")
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", account_id="a", provider_folder="ARCHIVE")
+    with pytest.raises(ValidationError):
+        RuleIn(name="Move", sender_domain="example.test", account_id="a", archive=True, provider_folder="PROVIDER:abc")
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name="Projects")
+    assert rule.provider_folder == "PROVIDER:abc"
 
 
 def test_first_folder_wins_but_labels_accumulate_across_all_matches():

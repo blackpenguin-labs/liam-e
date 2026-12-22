@@ -187,6 +187,41 @@ async def apply_provider_labels(
     return action
 
 
+async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
+    """Resolve a rule's stored provider destination against the account's live inventory.
+
+    Returns the named provider folder, or the Gmail label id. Raises
+    :class:`ActionUnsupportedError` when the account has no such destination type or the
+    destination no longer exists at the provider; nothing has been sent in that case.
+    """
+    from api.mail import action_backends
+
+    if getattr(rule, "provider_folder", None):
+        backend = action_backends.folder_backend(account)
+        folder = next((item for item in await backend.list_folders() if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return folder
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return label_id
+    raise ActionUnsupportedError()
+
+
+async def apply_rule_destination(message_id: str, rule, account, kind: str) -> MailAction:
+    """Dispatch one destination action of a rule: move to its provider folder or set its Gmail label."""
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    destination = await resolve_rule_destination(rule, account)
+    if kind == "move":
+        return await apply_provider_move(message, account, destination)
+    return await apply_provider_labels(message, "label", add={destination}, remove=set())
+
+
 async def _apply_action(message: MailMessage, account: MailAccount, kind: ActionKind) -> MailAction:
     from api.mail import action_backends
 

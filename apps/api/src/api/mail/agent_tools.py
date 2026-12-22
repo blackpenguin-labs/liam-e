@@ -532,6 +532,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
         if (rule.folder_id and destinations.get(rule.folder_id) != 'folder') or any(destinations.get(label_id) != 'label' for label_id in rule.label_ids):
             return result({'error': 'rule_invalid'})
+        if rule.provider_folder or rule.provider_label_id:
+            # A provider destination is bound to the rule's one account and must fit its provider:
+            # named folders for Outlook and IMAP, a Gmail label for own-OAuth Gmail.
+            account = next((item for item in accounts if item.id == rule.account_id), None)
+            if account is None or (rule.provider_folder and account.provider not in (providers.MICROSOFT, providers.IMAP)) \
+                    or (rule.provider_label_id and (account.provider, account.auth_type) != (providers.GOOGLE, 'oauth2')):
+                return result({'error': 'rule_invalid'})
         return await _proposal(ctx, proposals.Proposal(kind='rule', reason=str(arguments.get('reason', ''))[:500], items=[], rule=rule))
     if name == 'propose_action':
         if arguments.get('kind') == 'send':
