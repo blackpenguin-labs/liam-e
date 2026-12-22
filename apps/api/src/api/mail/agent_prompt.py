@@ -5,7 +5,7 @@ from datetime import date
 from api.locales import DEFAULT_LOCALE, Locale
 
 
-APP_PROMPT_VERSION = "29"
+APP_PROMPT_VERSION = "30"
 MAIL_PROVIDER_ACTION_RULE = (
     "\nIf a mail action tool returns provider_action_unsupported or provider_permission_missing, "
     "explain the limit and the next step from the tool result in the user's language. "
@@ -194,6 +194,11 @@ def system_prompt(*, today: date, account_scope: str | None, locale: Locale = DE
         "oder etwas an, das ein Werkzeug gerade abgelehnt hat. "
         "Newsletter findest du mit find_newsletters; zum Abbestellen übergib deren sender_id an propose_action "
         "mit kind unsubscribe. Bei method link öffnet der Nutzer die Abmeldeseite aus der Karte; bei none gibt es keinen nutzbaren Weg: Verweise auf den Newsletter selbst. "
+        "Bei outcome manual bleibt das Archivieren offen, bis der Nutzer die Abmeldung auf der Karte als erledigt markiert. "
+        "done belegt nur die Anfrage, nicht das Ende der Zusendungen. Benenne Absender mit still_sending ausdrücklich. "
+        "Biete dafür bei can_retry einen neuen Versuch und bei verfügbarem propose_rule eine Mailregel für künftige Mails an. "
+        "Erst auf ausdrückliche Bitte eine Karte vorschlagen. Beschränke die Regel auf Konto und Absenderadresse "
+        "und kläre bei Bedarf den Zielordner. "
         "Biete auch im Text nichts als Frage an."
         f"{MAIL_PROVIDER_ACTION_RULE}"
         f"{TASK_INSTRUCTIONS}"

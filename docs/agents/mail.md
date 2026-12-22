@@ -156,6 +156,23 @@ to trash. IMAP binds that ID to the source UIDVALIDITY. Its sync cursor stores `
 The worker rechecks `\Deleted` deliveries in `IMAP_DELETED` rows until the flag clears, the UID
 disappears, or the mailbox generation changes.
 
+## Newsletter unsubscribe attempts
+
+Each selected sender gets a receipt before confirmation rechecks the route. An interrupted attempt
+can remain `pending`. A rejection is `failed`. For one-click and mailto, `done` means the request was
+accepted or sent. The sender may still deliver mail. A link stays `manual` until the owner uses the
+second button beside the link on the result card. The same confirmation endpoint takes
+`manual_attempt_id` and an empty selection. It rechecks the grant and context, claims the exact
+result and completes that attempt once, then archives the sender's verified inbox mail.
+Opening the page alone changes nothing.
+
+The chat newsletter list includes past attempts even when all mail was archived. It compares the
+latest verified inbox or archive mail date with the most recent completion for that account and
+sender, including after a later failed retry. Mail strictly more than `MAIL_UNSUBSCRIBE_GRACE_DAYS`
+days later (default 7) sets `still_sending`. Each answer keeps the snapshot from that lookup.
+The follow-up buttons send a contextual request for an unsubscribe or mail rule proposal.
+Both need explicit confirmation. Retry requires a currently usable inbox route.
+
 ## Drafts at the provider
 
 The send card offers „Als Entwurf speichern“ next to „Senden“ (#347).

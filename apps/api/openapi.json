@@ -1624,6 +1624,13 @@
             "title": "Model",
             "type": "string"
           },
+          "newsletters": {
+            "items": {
+              "$ref": "#/components/schemas/NewsletterView"
+            },
+            "title": "Newsletters",
+            "type": "array"
+          },
           "skill": {
             "anyOf": [
               {
@@ -5150,6 +5157,17 @@
       },
       "ManualStep": {
         "properties": {
+          "attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Id"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -5781,6 +5799,65 @@
           "kind"
         ],
         "title": "NewFilingDestination",
+        "type": "object"
+      },
+      "NewsletterView": {
+        "description": "Chat snapshot without unsubscribe URLs or mailto payloads.",
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "address": {
+            "title": "Address",
+            "type": "string"
+          },
+          "can_retry": {
+            "title": "Can Retry",
+            "type": "boolean"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "manual",
+                  "failed",
+                  "done"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "still_sending": {
+            "title": "Still Sending",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "account_id",
+          "address",
+          "outcome",
+          "still_sending",
+          "message_id",
+          "can_retry"
+        ],
+        "title": "NewsletterView",
         "type": "object"
       },
       "OAuthAuthorizeOut": {
@@ -6836,6 +6913,17 @@
               }
             ],
             "title": "Body"
+          },
+          "manual_attempt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manual Attempt Id"
           },
           "preference_decision": {
             "anyOf": [

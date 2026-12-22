@@ -891,6 +891,10 @@ export type ChatExtrasOut = {
      * Model
      */
     model?: string;
+    /**
+     * Newsletters
+     */
+    newsletters?: Array<NewsletterView>;
     skill?: SkillExecutionRef | null;
     /**
      * Suggestions
@@ -2841,6 +2845,10 @@ export type MailsEvent = {
  */
 export type ManualStep = {
     /**
+     * Attempt Id
+     */
+    attempt_id?: string | null;
+    /**
      * Id
      */
     id: string;
@@ -3233,6 +3241,38 @@ export type NewFilingDestination = {
      * Name
      */
     name: string;
+};
+
+/**
+ * NewsletterView
+ *
+ * Chat snapshot without unsubscribe URLs or mailto payloads.
+ */
+export type NewsletterView = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Address
+     */
+    address: string;
+    /**
+     * Can Retry
+     */
+    can_retry: boolean;
+    /**
+     * Message Id
+     */
+    message_id: string | null;
+    /**
+     * Outcome
+     */
+    outcome: 'pending' | 'manual' | 'failed' | 'done' | null;
+    /**
+     * Still Sending
+     */
+    still_sending: boolean;
 };
 
 /**
@@ -3787,6 +3827,10 @@ export type ProposalConfirmIn = {
      * Body
      */
     body?: string | null;
+    /**
+     * Manual Attempt Id
+     */
+    manual_attempt_id?: string | null;
     preference_decision?: PreferenceDecision | null;
     /**
      * Selected Ids

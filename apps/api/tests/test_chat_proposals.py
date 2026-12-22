@@ -49,7 +49,9 @@ async def store(fake_store, monkeypatch):
             if row.conversation_id == conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
 
-    async def update(id, **kwargs):
+    async def update(id, *, expected_statuses=None, **kwargs):
+        if expected_statuses and rows[id].proposal_status not in expected_statuses:
+            return None
         for key, value in kwargs.items():
             setattr(rows[id], key, value)
         return rows[id]
@@ -323,7 +325,7 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="link", link="https://newsletter.example.org/leave")))
     monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=[
         SimpleNamespace(status="done", archived_action_ids=["undo-1"]),
-        SimpleNamespace(status="manual", link="https://newsletter.example.org/leave", archived_action_ids=["undo-2"]),
+        SimpleNamespace(status="manual", link="https://newsletter.example.org/leave", archived_action_ids=[]),
         SimpleNamespace(status="failed", error_code="unsubscribe_failed"),
     ]))
     row = await proposals.create_proposal("chat", proposal)
@@ -333,7 +335,7 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     assert result.done == 1
     assert result.manual[0].id == "1"
     assert result.failed[0].code == "unsubscribe_failed"
-    assert result.undo_action_ids == ["undo-1", "undo-2"]
+    assert result.undo_action_ids == ["undo-1"]
 
 
 @pytest.mark.parametrize("old,new,changed", [
@@ -648,3 +650,62 @@ async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_n
     assert confirmed.proposal_status == "failed"
     assert proposals.proposal_view(confirmed).result.failed[0].code == "provider_label_changed"
     write.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method,failed", [("link", False), ("mailto", False), ("mailto", True)])
+async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake_store, monkeypatch, caplog, method, failed):
+    from api.mail import newsletters
+
+    address = "weekly@example.org"
+    target = "https://example.org/leave" if method == "link" else "mailto:leave@example.org"
+    sender_id = f"{store.id}|{address}"
+    sender = newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 1, 0, None, method, target)
+    monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    send = AsyncMock(side_effect=OSError(address) if failed else None)
+    monkeypatch.setattr(newsletters.send, "send_message", send)
+    ids = AsyncMock(return_value=["inbox"])
+    archive = AsyncMock(return_value=SimpleNamespace(id="undo"))
+    monkeypatch.setattr(newsletters.mail_message, "message_ids_from_sender", ids)
+    monkeypatch.setattr(newsletters.actions, "apply_action", archive)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method=method, target=target)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    assert not fake_store.attempts and card.proposal_status == "pending"
+    send.assert_not_awaited()
+    archive.assert_not_awaited()
+    await proposals.confirm(card.id, selected_ids=[sender_id])
+    attempt, = fake_store.attempts.values()
+    assert (attempt.account_id, attempt.sender_address, attempt.method) == (store.id, address, method)
+    result = proposals.proposal_view(card).result
+    if failed:
+        assert attempt.outcome == "failed" and result.failed[0].code == "unsubscribe_send_failed"
+        assert address not in caplog.text and target not in caplog.text
+        archive.assert_not_awaited()
+        return
+    if method == "link":
+        send.assert_not_awaited()
+        ids.assert_not_awaited()
+        archive.assert_not_awaited()
+        assert attempt.outcome == "manual" and result.done == 0 and not result.undo_action_ids
+        assert result.manual == [proposals.ManualStep(id=sender_id, link=target, attempt_id=attempt.id)]
+        async def claim_link(message, attempt_id, account_id, sender_address):
+            message.proposal_status = "running"
+            fake_store.attempts[attempt_id].outcome = "done"
+            return True
+
+        claim = AsyncMock(side_effect=claim_link)
+        monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim)
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(card.id, selected_ids=[], manual_attempt_id="different")
+        claim.assert_not_awaited()
+        archive.assert_not_awaited()
+        await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
+        claim.assert_awaited_once_with(card, attempt.id, store.id, address)
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
+        result = proposals.proposal_view(card).result
+    else:
+        send.assert_awaited_once()
+        assert attempt.outcome == "done"
+    assert attempt.outcome == "done" and result.done == 1 and not result.manual and result.undo_action_ids == ["undo"]
+    assert len(fake_store.attempts) == 1
+    archive.assert_awaited_once_with("inbox", "archive")

@@ -84,6 +84,7 @@ async def delete_account(account_id: str) -> bool:
     from db.models.mail_rule import MailRule
     from db.models.mail_rule_action import MailRuleAction
     from db.models.mail_rule_run import MailRuleRun
+    from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
     async with get_session_maker()() as session:
         await user_preference.lock(session)
         account = await session.get(MailAccount, account_id)
@@ -96,6 +97,8 @@ async def delete_account(account_id: str) -> bool:
         await session.execute(delete(MailRuleAction).where(MailRuleAction.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
+        await session.refresh(account, with_for_update=True)
+        await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
         await session.delete(account)
         await session.commit()
         return True
