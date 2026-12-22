@@ -78,6 +78,10 @@ Renaming and deleting a provider destination are the same kind of confirmed-only
 `propose_provider_destination_rename` and `propose_provider_destination_delete` resolve a live
 destination by name (exact, then case-insensitive) and need the capability flags
 `rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
+Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
+Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
+attributes and common German and English names after decoding the wire name, including on the
+last `LIST` before the write. These restrictions leave reading, moving and duplicate checks unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
@@ -174,16 +178,25 @@ Permanent deletion is a separate, irreversible step that only a confirmed propos
 there is deliberately no REST route for it, and it is never covered by a standing approval. The
 chat tools `propose_action` with `kind=delete` (trash mail only) and `propose_empty_trash` (one
 account's whole trash) create cards of their own kinds, `delete` and `empty_trash`, which older
-clients cannot confirm; the card marks the step as irreversible and offers no undo. Only mail
+clients cannot confirm: the confirmation payload must additionally acknowledge the kind
+(`acknowledge`), so the payload of an older client is refused with `422 acknowledge_required`.
+The card marks the step as irreversible and offers no undo. Only mail
 indexed in `TRASH` can be deleted — anything else is refused at proposal time and again at
-confirmation (`item_gone` when the mail left the trash meanwhile). At confirmation
-`actions.apply_delete` asks the provider (Gmail own-OAuth `users.messages.delete`, Graph
-`permanentDelete`, IMAP `\Deleted` plus `EXPUNGE` — UID EXPUNGE with UIDPLUS, otherwise a
-mailbox-wide EXPUNGE only while exactly this UID is flagged; the Studio Gmail connector has no
-delete tool and stays unsupported) and only after the provider confirms does
-`mail_message.delete_message` remove the index row with its insight, undo, filing and label rows
-under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+confirmation (`item_gone` when the mail left the trash meanwhile) — and right before deleting,
+the provider is asked again that the message is still in the trash (Gmail: the current `TRASH`
+label, Graph: membership in Deleted Items); a local index that still says trash does not make a
+message deletable. At confirmation
+`actions.apply_delete` asks the provider (Gmail own-OAuth `DELETE users.messages/{id}`, Graph
+`permanentDelete`, IMAP `\Deleted` plus `UID EXPUNGE`) and only after the provider confirms
+does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
+rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
 
+Gmail accounts (own OAuth and the Studio connector) report `delete` as unsupported in
+`action_capabilities`: permanent deletion needs the full mail OAuth scope, which the app does not
+request, so no card is offered and a confirmation is refused with
+`409 provider_action_unsupported`. IMAP refuses permanent deletion without UIDPLUS — a
+mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
+identity without UIDVALIDITY, where a Message-ID alone is not enough to delete irreversibly.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
@@ -191,6 +204,23 @@ records the exact departing inbox ID, including an undo that moves a restored me
 to trash. IMAP binds that ID to the source UIDVALIDITY. Its sync cursor stores `UIDVALIDITY:last_uid`.
 The worker rechecks `\Deleted` deliveries in `IMAP_DELETED` rows until the flag clears, the UID
 disappears, or the mailbox generation changes.
+
+## Newsletter unsubscribe attempts
+
+Each selected sender gets a receipt before confirmation rechecks the route. An interrupted attempt
+can remain `pending`. A rejection is `failed`. For one-click and mailto, `done` means the request was
+accepted or sent. The sender may still deliver mail. A link stays `manual` until the owner uses the
+second button beside the link on the result card. The same confirmation endpoint takes
+`manual_attempt_id` and an empty selection. It rechecks the grant and context, claims the exact
+result and completes that attempt once, then archives the sender's verified inbox mail.
+Opening the page alone changes nothing.
+
+The chat newsletter list includes past attempts even when all mail was archived. It compares the
+latest verified inbox or archive mail date with the most recent completion for that account and
+sender, including after a later failed retry. Mail strictly more than `MAIL_UNSUBSCRIBE_GRACE_DAYS`
+days later (default 7) sets `still_sending`. Each answer keeps the snapshot from that lookup.
+The follow-up buttons send a contextual request for an unsubscribe or mail rule proposal.
+Both need explicit confirmation. Retry requires a currently usable inbox route.
 
 ## Drafts at the provider
 

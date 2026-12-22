@@ -155,15 +155,24 @@ class LabelBackend:
             response.raise_for_status()
 
     async def delete_permanently(self, message: MailMessage) -> None:
-        """``users.messages.delete``: permanent at the provider, no undo; only for trash mail.
+        """``users.messages.delete`` (``DELETE /messages/{id}``): permanent, no undo; only trash mail.
 
-        The Studio connector offers no delete tool, so its accounts stay unsupported.
+        The Studio connector offers no delete tool, so its accounts stay unsupported. The TRASH
+        label is read at the provider right before deleting: a local index that still says trash
+        does not make a message deletable.
         """
         if self.connector:
             raise ActionUnsupportedError()
         headers = await _headers(self.account)
+        path = f"/messages/{quote(message.provider_uid, safe='')}"
         async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
-            response = await client.post(f"/messages/{quote(message.provider_uid, safe='')}/delete")
+            response = await client.get(path, params={"format": "minimal"})
+            if response.status_code == 404:
+                raise LookupError("Gmail message not found")
+            response.raise_for_status()
+            if "TRASH" not in response.json().get("labelIds", []):
+                raise ActionUnsupportedError()
+            response = await client.delete(path)
             if response.status_code == 404:
                 raise LookupError("Gmail message not found")
             response.raise_for_status()
@@ -325,8 +334,8 @@ class GraphBackend:
             status = response.json()["flag"]["flagStatus"].lower()
             return {"flagged": "flagged", "notflagged": "notFlagged", "complete": "complete"}[status]
 
-    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
-        return await graph_folders(await _headers(self.account), all_keys=all_keys)
+    async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+        return await graph_folders(await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only)
 
     async def create_folder(self, name: str) -> ProviderFolder:
         """``POST /me/mailFolders``; a taken display name is reported, never duplicated."""
@@ -449,10 +458,29 @@ class GraphBackend:
         return await self._change(message, flag_status=status)
 
     async def delete_permanently(self, message: MailMessage) -> None:
-        """``POST /me/messages/{id}/permanentDelete``: irreversible at the provider; only trash mail."""
+        """``POST /me/messages/{id}/permanentDelete``: irreversible at the provider; only trash mail.
+
+        Deleted Items membership is read at the provider right before deleting: a local index that
+        still says trash does not make a message deletable.
+        """
         headers = await _headers(self.account)
+        uid = quote(message.provider_uid, safe='')
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
-            response = await client.post(f"/me/messages/{quote(message.provider_uid, safe='')}/permanentDelete")
+            response = await client.get(f"/me/messages/{uid}", params={"$select": "parentFolderId"})
+            if response.status_code == 404:
+                raise LookupError("Graph message not found")
+            response.raise_for_status()
+            parent = response.json().get("parentFolderId")
+            trash_alias = GRAPH_FOLDERS["TRASH"]
+            if not (isinstance(parent, str) and parent and parent.casefold() == trash_alias):
+                # The well-known alias is the common answer; tenants may instead return the
+                # folder's real id, which this resolves once before comparing.
+                response = await client.get(f"/me/mailFolders/{trash_alias}", params={"$select": "id"})
+                response.raise_for_status()
+                trash_id = response.json().get("id")
+                if not isinstance(parent, str) or not parent or not isinstance(trash_id, str) or parent != trash_id:
+                    raise ActionUnsupportedError()
+            response = await client.post(f"/me/messages/{uid}/permanentDelete")
             if response.status_code == 404:
                 raise LookupError("Graph message not found")
             response.raise_for_status()
@@ -594,10 +622,10 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             return _flagged(connection, uid)
 
-    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
-        return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys)
+    async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+        return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys, mutable_only)
 
-    def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False) -> list[ProviderFolder]:
+    def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
         special = {}
@@ -606,7 +634,7 @@ class ImapBackend:
                 special[_folder(key, listing)] = key
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
-                   for _, name in imap_mailboxes(listing)]
+                   for _, name in imap_mailboxes(listing, mutable_only=mutable_only)]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. ``all_keys`` lifts the
         # limit for callers that need the complete live inventory (the duplicate check).
@@ -678,7 +706,7 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             if self._mailbox_taken(listing, name, new_wire):
                 raise DestinationExistsError(name)
-            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             status, _ = connection.rename(_quoted(wire), _quoted(new_wire))
             if status != "OK":
@@ -701,7 +729,7 @@ class ImapBackend:
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
-            if not any(entry == wire for _, entry in imap_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             if not deletes_mail:
                 # An unknown count refuses too: emptiness must be positively established, not assumed.
@@ -732,7 +760,7 @@ class ImapBackend:
         return await self._run(message, previous["folder"], previous["is_read"])
 
     async def delete_permanently(self, message: MailMessage) -> None:
-        """``\\Deleted`` plus ``EXPUNGE`` in the trash mailbox; UID EXPUNGE when UIDPLUS is there."""
+        """``\\Deleted`` plus ``UID EXPUNGE`` in the trash mailbox; UIDPLUS is required."""
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         return await asyncio.to_thread(self._delete_permanently, *await self._credentials(), message)
@@ -742,22 +770,20 @@ class ImapBackend:
             listing = _ok(connection.list('""', '"*"'))
             trash = _folder("TRASH", listing)
             capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
+            if "UIDPLUS" not in capabilities:
+                # Without UIDPLUS there is no UID EXPUNGE, and a mailbox-wide EXPUNGE could also
+                # remove another client's deletions, so permanent deletion is refused.
+                raise ActionUnsupportedError()
             _ok(connection.select(_quoted(trash)))
+            if ":" not in message.provider_uid:
+                # A Message-ID alone is not enough to delete irreversibly: the stored identity
+                # must carry the trash mailbox's UIDVALIDITY generation.
+                raise ActionUnsupportedError()
             uid = _message_uid(connection, message)
             if not uid.isdigit():
                 raise ActionUnsupportedError()
-            if "UIDPLUS" in capabilities:
-                _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
-                _ok(connection.uid("EXPUNGE", uid))
-            else:
-                # A mailbox-wide EXPUNGE would also remove another client's deletions, so it runs
-                # only while exactly this message is flagged — checked before and after STORE.
-                if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
-                    raise ActionUnsupportedError()
-                _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
-                if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
-                    raise RuntimeError("IMAP deleted set changed")
-                _ok(connection.expunge())
+            _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+            _ok(connection.uid("EXPUNGE", uid))
             if _ok(connection.uid("SEARCH", None, "UID", uid)) != [b""]:
                 raise RuntimeError("IMAP permanent delete unconfirmed")
 

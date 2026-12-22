@@ -52,6 +52,15 @@ def provider_action_state(account: "MailAccount", state: MailSyncState | None, a
         }:
             return "available"
         return "unsupported"
+    if action == "delete":
+        # Permanent deletion of trash mail: only a Graph or IMAP connection carries it out. Gmail
+        # would need the full mail OAuth scope, which the app does not request, so every Gmail
+        # account (own OAuth and Studio connector) reports the action unsupported.
+        if not getattr(account, "is_active", False):
+            return "unsupported"
+        return "available" if (account.provider, account.auth_type) in {
+            ("microsoft", "oauth2"), ("imap", "imap_password"),
+        } else "unsupported"
     if not gmail_studio(account):
         return "available"
     evidence = state.write_evidence() if state else None

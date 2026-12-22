@@ -263,6 +263,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         nonlocal saved
         if saved: return None
         extras = ChatExtrasOut(
+            newsletters=ctx.newsletter_views if ctx and not stopped else [],
             mails=mails,
             suggestions=suggestions,
             model=model,

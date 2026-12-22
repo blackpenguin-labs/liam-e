@@ -83,8 +83,26 @@ async def claim_proposal(message_id: str, *, required_accounts: Collection[str] 
         return message
 
 
+async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, account_id: str, address: str) -> bool:
+    """Claim the result and its exact waiting attempt together before any archive action."""
+    from db.accessors import mail_unsubscribe_attempt
+
+    async with get_session_maker()() as session:
+        claimed = await claim_proposal_in_session(session, message.id, manual_result=message.proposal_json)
+        if claimed is None:
+            return False
+        context = await session.get(ChatContext, claimed.context_id)
+        if account_id not in json.loads(context.account_scope_json)["account_ids"]:
+            raise chat_settings.AccountNotGranted
+        if not await mail_unsubscribe_attempt.complete_link(session, attempt_id, account_id, address):
+            return False
+        await session.commit()
+        return True
+
+
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
-                                    standing_kind: str | None = None) -> ChatMessage | None:
+                                    standing_kind: str | None = None,
+                                    manual_result: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
     The caller must keep claim, domain mutation and finish in one transaction.
@@ -96,10 +114,17 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
     turn-off committed before the claim leaves the card pending. The same UPDATE records
     ``standing_approval`` in the card, so a card recovered after an interrupted run keeps it.
     """
+    # A second owner click can consume a waiting unsubscribe link on a settled card.
+    # Compare the exact result so parallel clicks cannot overwrite one another's progress.
+    eligible = ChatMessage.proposal_status == "pending"
+    if manual_result is not None:
+        if standing_kind is not None:
+            return None
+        eligible = ChatMessage.proposal_status.in_(("done", "partial")) & (ChatMessage.proposal_json == manual_result)
     await user_preference.lock(session)
     context = (await session.execute(select(ChatContext).join(ChatMessage,
         (ChatMessage.context_id == ChatContext.id) & (ChatMessage.conversation_id == ChatContext.conversation_id)
-    ).where(ChatMessage.id == message_id, ChatMessage.proposal_status == "pending"))).scalar_one_or_none()
+    ).where(ChatMessage.id == message_id, eligible))).scalar_one_or_none()
     if not await chat_settings.permits_context(session, context):
         return None
     if not await chat_context.permits_skill_in_session(session, context):
@@ -116,7 +141,7 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
     result = await session.execute(
         update(ChatMessage).where(
             ChatMessage.id == message_id, ChatMessage.role == "proposal",
-            ChatMessage.proposal_status == "pending",
+            eligible,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),

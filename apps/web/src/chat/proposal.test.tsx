@@ -235,7 +235,7 @@ test('confirmation submits selected ids and replaces the card in history', async
   fireEvent.click(screen.getByRole('checkbox', { name: /Beta/ }))
   fireEvent.click(screen.getByRole('button', { name: '1 abbestellen und archivieren' }))
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a'], body: undefined }, throwOnError: true }))
-  expect(await screen.findByText('1 Newsletter abbestellt, 1 Mail archiviert.')).toBeTruthy()
+  expect(await screen.findByText('1 Abmeldung angefragt, 1 Mail archiviert.')).toBeTruthy()
   expect(screen.queryByRole('checkbox')).toBeNull()
   expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])?.[0]?.proposal_status).toBe('done')
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['messages'] })
@@ -308,7 +308,7 @@ test('running confirmation yields to the completed history row and stops polling
   expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
   await waitFor(() => expect([...timers.values()]).toContain(3000))
   view.rerender(card(message('done', { done: 1 })))
-  expect(screen.getByText('1 Newsletter abbestellt.')).toBeTruthy()
+  expect(screen.getByText('1 Abmeldung angefragt.')).toBeTruthy()
   expect([...timers.values()]).not.toContain(3000)
 })
 
@@ -373,7 +373,7 @@ test('a delayed timer cannot permit undo after the deadline', async () => {
 
 test.each(['done', 'partial'])('a %s history card has no undo without a local confirmation', async status => {
   setup(message(status, { done: 1, undo_action_ids: ['u'] }))
-  expect(await screen.findByText('1 Newsletter abbestellt, 1 Mail archiviert.')).toBeTruthy()
+  expect(await screen.findByText('1 Abmeldung angefragt, 1 Mail archiviert.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
@@ -460,7 +460,7 @@ test.each(['confirm', 'cancel'] as const)('%s conflict reloads the actual propos
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] })
   expect(loadHistory).toHaveBeenCalledTimes(1)
   await act(async () => { resolveHistory([message('done', { done: 1 })]) })
-  expect(await screen.findByText('1 Newsletter abbestellt.')).toBeTruthy()
+  expect(await screen.findByText('1 Abmeldung angefragt.')).toBeTruthy()
   expect(screen.queryByRole('checkbox')).toBeNull()
 })
 
@@ -485,7 +485,7 @@ test('partial archive names a missing mail', async () => {
 
 test('partial unsubscribe separates gone, changed and other failures', async () => {
   setup(message('partial', { done: 1, failed: [{ id: 'a', code: 'item_gone' }, { id: 'b', code: 'item_changed' }, { id: 'c', code: 'action_failed' }] }))
-  expect(await screen.findByText('1 Newsletter abbestellt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()
+  expect(await screen.findByText('1 Abmeldung angefragt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()
 })
 
 test('a send draft is editable and the edited body is confirmed', async () => {
@@ -524,7 +524,7 @@ test('a new draft without copy or quote shows neither', async () => {
 test.each([1, 2])('partial result uses the correct form for %i failures', async (count) => {
   setup(message('partial', { done: 1, failed: Array.from({ length: count }, (_, i) => ({ id: String(i), code: 'action_failed' })) }))
   const ending = count === 1 ? '1 ließ sich nicht abbestellen.' : '2 ließen sich nicht abbestellen.'
-  expect(await screen.findByText(`1 Newsletter abbestellt. ${ending}`)).toBeTruthy()
+  expect(await screen.findByText(`1 Abmeldung angefragt. ${ending}`)).toBeTruthy()
 })
 
 test('manual unsubscribe links have a large touch target', async () => {
@@ -536,7 +536,7 @@ test('manual unsubscribe links have a large touch target', async () => {
 
 test('unsubscribe without archived mail and unsafe manual link', async () => {
   setup(message('partial', { done: 1, failed: [], manual: [{ id: 'a', link: 'javascript:alert(1)' }, { id: 'b', link: 'https://example.org/unsubscribe' }], undo_action_ids: [] }))
-  expect(await screen.findByText('1 Newsletter abbestellt.')).toBeTruthy()
+  expect(await screen.findByText('1 Abmeldung angefragt.')).toBeTruthy()
   const links = screen.getAllByRole('link', { name: 'Abmeldeseite öffnen' })
   expect(links).toHaveLength(1)
   expect(links[0]?.getAttribute('href')).toBe('https://example.org/unsubscribe')
@@ -547,7 +547,7 @@ test('unsubscribe without archived mail and unsafe manual link', async () => {
 
 test('a manual unsubscribe without a link names the next step', async () => {
   setup(message('done', { done: 0, failed: [], manual: [{ id: 'b', link: null }], undo_action_ids: ['u1', 'u2'] }))
-  expect(await screen.findByText('Kein Newsletter abbestellt, 2 Mails archiviert.')).toBeTruthy()
+  expect(await screen.findByText('Keine Abmeldung angefragt, 2 Mails archiviert.')).toBeTruthy()
   expect(screen.getByText('Beta: Kein Abmeldelink bekannt. Öffne eine Mail dieses Newsletters und bestell ihn dort ab.')).toBeTruthy()
   expect(screen.queryByRole('link')).toBeNull()
 })
@@ -559,7 +559,7 @@ test('after confirming, the focus moves from the gone button to the result', asy
   button.focus(); fireEvent.click(button)
   await screen.findByRole('button', { name: 'Rückgängig' })
   await waitFor(() => expect(document.activeElement?.classList.contains('le-proposal-outcome')).toBe(true))
-  expect(document.activeElement?.textContent).toContain('2 Newsletter abbestellt')
+  expect(document.activeElement?.textContent).toContain('2 Abmeldungen angefragt')
 })
 
 test('after cancelling, the focus moves to the cancelled hint', async () => {
@@ -624,7 +624,7 @@ test('a confirmation that finishes after the card is gone does not take the focu
   view.unmount()
   await act(async () => { resolve({ data: message('done', { done: 2 }) }); await new Promise(done => setTimeout(done, 0)) })
   render(<QueryClientProvider client={client}><TestRouter><ProposalCard message={message('done', { done: 2 })} /></TestRouter></QueryClientProvider>)
-  await screen.findByText(/2 Newsletter abbestellt/)
+  await screen.findByText(/2 Abmeldungen angefragt/)
   expect(document.activeElement).toBe(document.body)
 })
 
@@ -640,13 +640,13 @@ test('a confirmation that finishes after the card shows another proposal does no
   await act(async () => { resolve({ data: message('done', { done: 2 }) }); await new Promise(done => setTimeout(done, 0)) })
   view.unmount()
   render(card(message('done', { done: 2 })))
-  await screen.findByText(/2 Newsletter abbestellt/)
+  await screen.findByText(/2 Abmeldungen angefragt/)
   expect(document.activeElement).toBe(document.body)
 })
 
 test('a settled card loaded from the history does not take the focus', async () => {
   setup(message('done', { done: 1 }))
-  await screen.findByText('1 Newsletter abbestellt.')
+  await screen.findByText('1 Abmeldung angefragt.')
   expect(document.activeElement).toBe(document.body)
 })
 
@@ -1105,6 +1105,28 @@ test('a stale provider move suggests requesting another proposal', async () => {
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
+test('opening a manual link leaves mail in place until the owner confirms this attempt', async () => {
+  const initial = message()
+  initial.proposal!.items = [{ id: 'b', kind: 'sender', title: 'Beta', subtitle: '2 Mails', method: 'link' }]
+  const step = { id: 'b', link: 'https://example.org/leave', attempt_id: 'attempt' }
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+    .mockResolvedValueOnce({ data: message('done', { done: 0, manual: [step] }) } as never)
+    .mockResolvedValueOnce({ data: message('done', { done: 1, manual: [], undo_action_ids: ['archive'] }) } as never)
+  setup(initial)
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl bestätigen' }))
+  const link = await screen.findByRole('link', { name: 'Abmeldeseite öffnen' })
+  expect(link.getAttribute('href')).toBe(step.link)
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  const done = screen.getByRole('button', { name: 'Bestätigen und archivieren' })
+  fireEvent.click(done)
+  fireEvent.click(done)
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(2)
+  expect(confirm.mock.calls[1]?.[0]?.body).toEqual({ selected_ids: [], manual_attempt_id: 'attempt' })
+  expect(screen.queryByRole('link', { name: 'Abmeldeseite öffnen' })).toBeNull()
+})
+
 test('app destination rename card names old and new name and confirms with an empty selection', async () => {
   const initial = message()
   initial.proposal = { kind: 'destination_rename', reason: 'Umbenennen', items: [], destination_rename: { destination_id: 'f', kind: 'folder', current_name: 'Projects', name: 'Projekte' } }
@@ -1302,7 +1324,8 @@ test('a permanent delete card warns it cannot be undone, confirms in danger tone
   const button = screen.getByRole('button', { name: '2 endgültig löschen' }) as HTMLButtonElement
   expect(button.className).toContain('le-btn--danger')
   fireEvent.click(button)
-  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined }, throwOnError: true }))
+  // The destructive kind is confirmed only with an explicit acknowledgement of that kind.
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined, acknowledge: 'delete' }, throwOnError: true }))
   expect(await screen.findByText('2 Mails endgültig gelöscht.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
@@ -1316,13 +1339,13 @@ test('an empty trash card lists every trash mail and confirms the permanent empt
   const button = screen.getByRole('button', { name: 'Papierkorb endgültig leeren' }) as HTMLButtonElement
   expect(button.className).toContain('le-btn--danger')
   fireEvent.click(button)
-  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined, acknowledge: 'empty_trash' }, throwOnError: true }))
   expect(await screen.findByText('Papierkorb geleert, 2 Mails endgültig gelöscht.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
-test('a settled delete card from history shows the result without an undo button', () => {
+test('a settled delete card from history shows the result without an undo button', async () => {
   setup(trashDeleteCard('delete', 'done', { done: 2, undo_action_ids: [] }))
-  expect(screen.getByText('2 Mails endgültig gelöscht.')).toBeTruthy()
+  expect(await screen.findByText('2 Mails endgültig gelöscht.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })

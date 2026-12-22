@@ -1848,6 +1848,79 @@ async def test_sender_authorization_uses_the_same_verified_listing_as_the_cards(
     assert True in calls  # the sender authorization resolved through the verified listing
 
 
+@pytest.mark.parametrize('days,grace,expected', [(None, 7, False), (7, 7, False), (8, 7, True), (2, 1, True)])
+async def test_newsletter_history_in_chat_and_view(store, monkeypatch, days, grace, expected):
+    from datetime import timedelta
+    from db.accessors.mail_message import NewsletterRow
+    from db.accessors.mail_unsubscribe_attempt import SenderHistory
+
+    completed = datetime(2026, 1, 1, tzinfo=UTC)
+    latest = completed + timedelta(days=days) if days is not None else None
+    address = 'news@example.org'
+    account_id = store.account.id
+    history = AsyncMock(return_value={
+        (account_id, address): SenderHistory('done', completed, latest, 'latest' if latest else None),
+        (account_id, 'failed@example.org'): SenderHistory('failed', None, latest, 'other'),
+        (account_id, 'link@example.org'): SenderHistory('manual', None, latest, 'link'),
+    })
+    monkeypatch.setattr(newsletters.attempts, 'history', history)
+    monkeypatch.setattr(newsletters.env, 'mail_unsubscribe_grace_days', grace)
+    # The sender stays visible even if the request archived all mail, or a later mail lacks headers.
+    rows = [NewsletterRow(account_id, address, 'News', 1, 0, None, '', '', '[]')] if latest else []
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))
+    await run(store, monkeypatch, [[chunk('find_newsletters', {})], ['Newsletter']])
+    history.assert_awaited_once_with([account_id])
+    tool = next(row for row in store.rows if row.role == 'tool')
+    senders = json.loads(tool.content)['untrusted_senders']
+    views = json.loads(store.rows[-1].extras_json)['newsletters']
+    for entries in (senders, views):
+        assert len(entries) == 3
+        assert {entry['address'] for entry in entries if entry['still_sending']} == ({address} if expected else set())
+        assert all(not entry['can_retry'] for entry in entries)
+    assert not store.mail.attempts and not store.mail.actions
+
+
+@pytest.mark.parametrize('kind', ['unsubscribe', 'rule'])
+async def test_still_sending_followups_wait_for_a_card_click(store, monkeypatch, kind):
+    from datetime import timedelta
+    from db.accessors import mail_filing, mail_rule
+    from db.accessors.mail_message import NewsletterRow
+    from db.accessors.mail_unsubscribe_attempt import SenderHistory
+    from api.mail import proposals
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    account = store.account.id
+    address = 'news@example.org'
+    now = datetime.now(UTC)
+    monkeypatch.setattr(newsletters.attempts, 'history', AsyncMock(return_value={
+        (account, address): SenderHistory('done', now - timedelta(days=8), now, 'latest'),
+    }))
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[
+        NewsletterRow(account, address, 'News', 1, 1, None, '<mailto:leave@example.org>', '', '[]'),
+    ]))
+    monkeypatch.setattr(mail_filing, 'list_destinations', AsyncMock(return_value=[NS(id='folder', kind='folder')]))
+    create = AsyncMock()
+    dispatch = AsyncMock()
+    monkeypatch.setattr(mail_rule, 'create', create)
+    monkeypatch.setattr(send, 'send_message', dispatch)
+    request = await chat_message.add_message(conversation_id='chat', context_id='context', role='user',
+        content='Propose a rule to file future mail from this sender.' if kind == 'rule' else 'Try unsubscribing again.')
+    ctx = TurnContext('chat', None, date.today(), [account], context_id='context', source_message_id=request.id)
+    listing = await execute_tool('find_newsletters', {}, ctx)
+    sender, = json.loads(listing.content)['untrusted_senders']
+    assert sender['still_sending'] and sender['can_retry']
+    if kind == 'unsubscribe':
+        card = await execute_tool('propose_action', {'kind': kind, 'sender_ids': [sender['sender_id']]}, ctx)
+    else:
+        card = await execute_tool('propose_rule', {'account_id': account, 'sender_address': address,
+                                                  'name': 'Weekly', 'folder_id': 'folder'}, ctx)
+    assert card.proposal_message.proposal_status == 'pending'
+    assert proposals.proposal_view(card.proposal_message).kind == kind
+    assert not store.mail.attempts
+    dispatch.assert_not_awaited()
+    create.assert_not_awaited()
+
+
 async def test_list_rules_returns_only_in_scope_untrusted_data_to_the_model(store, monkeypatch, client):
     from db.accessors import mail_rule
     from db.models.mail_rule import MailRule

@@ -6,13 +6,15 @@ import json
 import logging
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
-from db.accessors import mail_account, mail_message
+from db.accessors import mail_account, mail_message, mail_unsubscribe_attempt as attempts
 from db.models.mail_account import MailAccount
+from env.mail_unsubscribe_grace_days import env
+from pydantic import BaseModel
 
 from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, send
 from api.mail.seed_ids import is_seed_account
@@ -241,7 +243,8 @@ async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -
 
 
 async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                           sender_address: str | None = None, verify_one_click: bool = False) -> list[NewsletterSender]:
+                           sender_address: str | None = None, verify_one_click: bool = False,
+                           tracked: set[tuple[str, str]] | None = None) -> list[NewsletterSender]:
     rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only, sender_address=sender_address)
     accounts = {a.id: a for a in await mail_account.list_accounts()}
     connector_ids = {a.id for a in accounts.values() if a.auth_type == connectors.CONNECTOR}
@@ -255,7 +258,7 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             # The polling summary only counts senders; the header-derived route is listed as is.
             method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
             error_code = message_id = None
-        if not row.list_unsubscribe and method == 'none':
+        if not row.list_unsubscribe and method == 'none' and (not tracked or (row.account_id, row.sender_address) not in tracked):
             try:
                 labels = json.loads(row.labels_json)
             except (ValueError, TypeError):
@@ -266,6 +269,41 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             method, link = 'none', None
         result.append(NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, method, link, error_code, message_id))
     return result
+
+
+class NewsletterView(BaseModel):
+    """Chat snapshot without unsubscribe URLs or mailto payloads."""
+
+    account_id: str
+    address: str
+    outcome: Literal['pending', 'manual', 'failed', 'done'] | None
+    still_sending: bool
+    message_id: str | None
+    can_retry: bool
+
+
+async def newsletter_report(account_ids: list[str]) -> list[tuple[NewsletterSender, NewsletterView]]:
+    """Include past requests even when archiving emptied the inbox or new mail lacks headers."""
+    if not account_ids:
+        return []
+    history = await attempts.history(account_ids)
+    senders = await find_newsletters(account_ids=account_ids, chat_only=True, verify_one_click=True, tracked=set(history))
+    present = {(s.account_id, s.address) for s in senders}
+    for account, address in sorted(history.keys() - present):
+        senders.append(NewsletterSender(f'{account}|{address}', account, address, address, 0, 0, None, 'none', None))
+
+    grace = timedelta(days=env.mail_unsubscribe_grace_days)
+    rows = []
+    for sender in senders:
+        receipt = history.get((sender.account_id, sender.address))
+        still_sending = bool(receipt and receipt.completed_at and receipt.latest_mail_at
+                             and receipt.latest_mail_at - receipt.completed_at > grace)
+        view = NewsletterView(account_id=sender.account_id, address=sender.address,
+                              outcome=receipt.outcome if receipt else None, still_sending=still_sending,
+                              message_id=receipt.message_id if receipt else None,
+                              can_retry=route_usable(sender.method, sender.link))
+        rows.append((sender, view))
+    return sorted(rows, key=lambda row: not row[1].still_sending)
 
 
 async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> NewsletterSender | None:
@@ -329,11 +367,23 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     else:
         outcome.status = 'manual'
         outcome.link = sender.link if sender.method == 'link' else None
-    if outcome.status != 'failed':
-        for message_id in await mail_message.message_ids_from_sender(sender.account_id, sender.address):
-            try:
-                action = await actions.apply_action(message_id, 'archive')
-                outcome.archived_action_ids.append(action.id)
-            except Exception as error:
-                logger.warning('%s', type(error).__name__)
+    if outcome.status == 'done':
+        outcome.archived_action_ids = await archive_sender(sender.account_id, sender.address)
     return outcome
+
+
+async def archive_sender(account_id: str, address: str) -> list[str]:
+    # Archiving is best effort. A failure here does not undo a delivered unsubscribe request.
+    try:
+        messages = await mail_message.message_ids_from_sender(account_id, address)
+    except Exception as error:
+        logger.warning('%s', type(error).__name__)
+        return []
+    ids = []
+    for message_id in messages:
+        try:
+            action = await actions.apply_action(message_id, 'archive')
+            ids.append(action.id)
+        except Exception as error:
+            logger.warning('%s', type(error).__name__)
+    return ids
