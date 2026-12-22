@@ -2799,6 +2799,22 @@ export type MailRule = {
      */
     created_at?: string;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Flag
      */
     flag?: boolean;
@@ -2831,6 +2847,10 @@ export type MailRule = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -2853,19 +2873,19 @@ export type MailRule = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4441,6 +4461,22 @@ export type RuleCommand = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Flag
      */
     flag?: boolean;
@@ -4470,6 +4506,10 @@ export type RuleCommand = {
     name: string;
     new_destination?: NewFilingDestination | null;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4493,19 +4533,19 @@ export type RuleCommand = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4525,6 +4565,22 @@ export type RuleFromMessageIn = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Flag
      */
     flag?: boolean;
@@ -4553,6 +4609,10 @@ export type RuleFromMessageIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4575,15 +4635,15 @@ export type RuleFromMessageIn = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Source Account Id
      */
@@ -4595,7 +4655,7 @@ export type RuleFromMessageIn = {
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4615,6 +4675,22 @@ export type RuleIn = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Flag
      */
     flag?: boolean;
@@ -4643,6 +4719,10 @@ export type RuleIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4665,19 +4745,19 @@ export type RuleIn = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4696,6 +4776,22 @@ export type RulePreviewIn = {
      * Archive
      */
     archive?: boolean;
+    /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
     /**
      * Expected Version
      */
@@ -4729,6 +4825,10 @@ export type RulePreviewIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4755,7 +4855,7 @@ export type RulePreviewIn = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Saved Rule Id
      */
@@ -4763,15 +4863,15 @@ export type RulePreviewIn = {
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4811,6 +4911,22 @@ export type RuleSnapshot = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Flag
      */
     flag?: boolean;
@@ -4843,6 +4959,10 @@ export type RuleSnapshot = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4865,19 +4985,19 @@ export type RuleSnapshot = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */
@@ -4900,6 +5020,22 @@ export type RuleUpdate = {
      * Archive
      */
     archive?: boolean;
+    /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
     /**
      * Expected Version
      */
@@ -4933,6 +5069,10 @@ export type RuleUpdate = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4955,19 +5095,19 @@ export type RuleUpdate = {
     /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
     /**
      * Trash
      */

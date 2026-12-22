@@ -1,6 +1,7 @@
 """Deterministic classification of indexed mail."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import getaddresses
 
@@ -14,19 +15,28 @@ class Assignments:
     label_ids: list[str]
 
 
+def _accepts(choices: list[str], exceptions: list[str], test: Callable[[str], bool]) -> bool:
+    return (not choices or any(map(test, choices))) and not any(map(test, exceptions))
+
+
 def matches(rule: MailRule, message: MailMessage) -> bool:
     if not rule.is_active or message.folder != "INBOX":
         return False
     if rule.account_id and rule.account_id != message.account_id:
         return False
+    if rule.newsletter and not (message.list_unsubscribe or "").strip():
+        return False
     sender = message.sender_address.strip().casefold()
-    if rule.sender_address and sender != rule.sender_address.strip().casefold():
+    if not _accepts(rule.sender_address, rule.except_sender_address, lambda value: sender == value.strip().casefold()):
         return False
-    if rule.sender_domain and sender.rpartition("@")[2] != rule.sender_domain.strip().lstrip("@").casefold():
+    domain = sender.rpartition("@")[2]
+    if not _accepts(rule.sender_domain, rule.except_sender_domain, lambda value: domain == value.strip().lstrip("@").casefold()):
         return False
-    if rule.subject_contains and rule.subject_contains.strip().casefold() not in message.subject.casefold():
-        return False
-    if rule.recipient:
+    if rule.subject_contains or rule.except_subject_contains:
+        subject = message.subject.casefold()
+        if not _accepts(rule.subject_contains, rule.except_subject_contains, lambda value: value.strip().casefold() in subject):
+            return False
+    if rule.recipient or rule.except_recipient:
         values = []
         for raw in (message.recipients_json, message.cc_json):
             try:
@@ -36,8 +46,7 @@ def matches(rule: MailRule, message: MailMessage) -> bool:
             except (TypeError, ValueError):
                 pass
         addresses = {address.casefold() for _, address in getaddresses(values)}
-        if rule.recipient.strip().casefold() not in addresses:
-            return False
+        return _accepts(rule.recipient, rule.except_recipient, lambda value: value.strip().casefold() in addresses)
     return True
 
 

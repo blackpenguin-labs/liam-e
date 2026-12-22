@@ -22,7 +22,8 @@ from db import metadata as target_metadata
 from db.migrations import row_triggers  # noqa: F401 (register the model trigger comparator and renderer)
 from db.schema_filter import include_object
 from env.db import env
-from sqlalchemy import CheckConstraint, inspect, pool, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import CheckConstraint, String, inspect, pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -97,9 +98,36 @@ def backfill_rule_actions(context, revision, operation):
     return [operation, ops.ExecuteSQLOp(RULE_ACTION_BACKFILL)]
 
 
+RULE_CONDITIONS = ("sender_address", "sender_domain", "subject_contains", "recipient")
+
+
+@mail_downgrade.rewrites(ops.AlterColumnOp)
+def convert_rule_conditions(context, revision, operation):
+    """Keep each legacy literal intact and refuse a downgrade that changes a rule."""
+    key = operation.column_name
+    if operation.table_name != "mail_rule" or key not in RULE_CONDITIONS:
+        return operation
+    if isinstance(operation.existing_type, String) and isinstance(operation.modify_type, JSONB):
+        return ops.ExecuteSQLOp(f"""
+            ALTER TABLE mail_rule ALTER COLUMN {key} TYPE JSONB
+                USING CASE WHEN {key} = '' THEN '[]'::jsonb ELSE jsonb_build_array({key}) END,
+                ALTER COLUMN {key} SET DEFAULT '[]'::jsonb
+        """)
+    if isinstance(operation.existing_type, JSONB) and isinstance(operation.modify_type, String):
+        return [ops.ExecuteSQLOp("LOCK TABLE mail_rule IN ACCESS EXCLUSIVE MODE"),
+                ops.ExecuteSQLOp(f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM mail_rule WHERE jsonb_array_length({key}) > 1) THEN RAISE EXCEPTION 'Cannot downgrade rules with multiple values'; END IF; END $$"),
+                ops.ExecuteSQLOp(f"ALTER TABLE mail_rule ALTER COLUMN {key} DROP DEFAULT, ALTER COLUMN {key} TYPE VARCHAR USING COALESCE({key}->>0, '')")]
+    return operation
+
+
 @mail_downgrade.rewrites(ops.DropColumnOp)
 def rewrite_data_handoffs(context, revision, operation):
     """Generate data handoffs for rule labels and the IMAP downgrade."""
+    if operation.table_name == "mail_rule" and operation.column_name in {"newsletter", *("except_" + key for key in RULE_CONDITIONS)}:
+        key = operation.column_name
+        used = key if key == "newsletter" else f"jsonb_array_length({key}) > 0"
+        return [ops.ExecuteSQLOp("LOCK TABLE mail_rule IN ACCESS EXCLUSIVE MODE"),
+                ops.ExecuteSQLOp(f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM mail_rule WHERE {used}) THEN RAISE EXCEPTION 'Cannot downgrade rules with {key}'; END IF; END $$"), operation]
     if (operation.table_name, operation.column_name) == ("mail_rule", "label_id"):
         return [ops.ExecuteSQLOp("UPDATE mail_rule SET label_ids = jsonb_build_array(label_id) WHERE label_id IS NOT NULL"), operation]
     if (operation.table_name, operation.column_name) == ("mail_rule", "label_ids"):

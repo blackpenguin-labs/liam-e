@@ -8,7 +8,7 @@ from db.models._common import utcnow
 from db.models.mail_account import MailAccount
 from db.models.mail_folder import MailFolder
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
-from db.models.mail_rule import MailRule
+from db.models.mail_rule import CONDITION_FIELDS, MailRule
 
 
 class VersionConflict(Exception):
@@ -117,7 +117,11 @@ async def list_rules() -> list[MailRule]:
 
 
 async def update(rule_id: str, expected_version: int, *, session=None, permitted: list[str] | None = None, **values) -> MailRule:
-    allowed = {"name", "account_id", "sender_address", "sender_domain", "subject_contains", "recipient", "folder_id", "label_ids", "mark_read", "mark_unread", "archive", "trash", "flag", "provider_folder", "provider_folder_name", "provider_label_id", "provider_label_name", "position", "is_active"}
+    allowed = {
+        "name", "account_id", *CONDITION_FIELDS, *("except_" + key for key in CONDITION_FIELDS), "newsletter",
+        "folder_id", "label_ids", "mark_read", "mark_unread", "archive", "trash", "flag", "provider_folder",
+        "provider_folder_name", "provider_label_id", "provider_label_name", "position", "is_active",
+    }
     async with _writer(session) as session:
         previous = await session.get(MailRule, rule_id)
         if previous is None:

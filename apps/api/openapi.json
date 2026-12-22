@@ -5111,6 +5111,34 @@
             "title": "Created At",
             "type": "string"
           },
+          "except_recipient": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "flag": {
             "default": false,
             "title": "Flag",
@@ -5157,6 +5185,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -5195,24 +5228,32 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8039,6 +8080,42 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "flag": {
             "default": false,
             "title": "Flag",
@@ -8096,6 +8173,11 @@
               }
             ]
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8146,28 +8228,40 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8199,6 +8293,42 @@
             "default": false,
             "title": "Archive",
             "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
           },
           "flag": {
             "default": false,
@@ -8247,6 +8377,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8287,22 +8422,31 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "source_account_id": {
             "maxLength": 100,
@@ -8317,10 +8461,13 @@
             "type": "string"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8355,6 +8502,42 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "flag": {
             "default": false,
             "title": "Flag",
@@ -8402,6 +8585,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8442,28 +8630,40 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8495,6 +8695,42 @@
             "default": false,
             "title": "Archive",
             "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
           },
           "expected_version": {
             "anyOf": [
@@ -8555,6 +8791,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8600,10 +8841,13 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "saved_rule_id": {
             "anyOf": [
@@ -8617,22 +8861,31 @@
             "title": "Saved Rule Id"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8692,6 +8945,42 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "flag": {
             "default": false,
             "title": "Flag",
@@ -8744,6 +9033,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8784,28 +9078,40 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,
@@ -8844,6 +9150,42 @@
             "default": false,
             "title": "Archive",
             "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
           },
           "expected_version": {
             "minimum": 1.0,
@@ -8897,6 +9239,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8937,28 +9284,40 @@
             "type": "string"
           },
           "recipient": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Recipient",
-            "type": "string"
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
           },
           "trash": {
             "default": false,

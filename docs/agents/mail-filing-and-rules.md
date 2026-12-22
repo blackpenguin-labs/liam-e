@@ -32,7 +32,7 @@ falls back to an empty manual draft on failure.
 The form has one explicit save action; it explains that at least one action is required before
 enabling save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
 the source and its account are rechecked under lock during creation, including verified aliases.
-List-header conditions are not supported. Unsaved rule edits use the settings leave guard.
+Unsaved rule edits use the settings leave guard.
 Each destination has a validated named colour or `none`; existing rows default to `none` on upgrade.
 The fixed palette is local to liam-e and appears in filing tags in the inbox and reader, with kind
 icons and text retained. Rules inherit a label's appearance through assignment; they have no colour
@@ -51,8 +51,19 @@ row; deletion locks the destination before its affected rules. Workers lock mult
 Updates recheck the rule version after acquiring the destination locks. Removing
 an account also removes rules scoped to it and their runs, without widening those rules to other accounts.
 
-Rules match account, sender address or domain, subject and recipient, in ascending priority. The
-first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
+Rules run in ascending priority. Each rule needs a positive condition, which can be an account,
+a sender address, an exact sender domain, a subject substring, a recipient (To or Cc) or
+`newsletter`. Each text field accepts up to 20 values, one per line in the editor. Matching
+ignores case. Any value in a field suffices and all selected conditions must match. A match
+in any of the four corresponding `except_` fields skips every action of this rule. The
+newsletter switch requires a nonblank `List-Unsubscribe` header on the indexed mail itself.
+Gmail OAuth, Graph and IMAP supply it when present. Headerless Studio connector mail cannot
+match this condition. It never follows a link or looks at other mail from the sender.
+The migration preserves each old literal as one value, including commas, and maps empty
+fields to empty lists. Older proposal cards still accept scalar conditions. In `propose_rule`
+an array replaces just that field, and an empty array clears it.
+
+The first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
 matching labels accumulate in stable order without duplicates. A rule needs at least one action of
 any kind: an app folder or labels, read marks, archive, trash, flag, a named provider folder or a
 Gmail label. Besides read marks, the provider actions are `archive`, `trash`, `flag`, `move` (to a
