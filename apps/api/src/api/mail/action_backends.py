@@ -527,6 +527,25 @@ def _folder(folder: str, listing: list) -> str:
     raise ActionUnsupportedError()
 
 
+# Special-use roles that contradict the trash; flags arrive lowercased from imap_mailboxes.
+_TRASH_CONTRADICTING_ROLES = {"\\archive", "\\sent", "\\drafts", "\\junk", "\\all", "\\flagged", "\\inbox"}
+
+
+def _trash_mailbox(listing: list) -> str:
+    """Resolve the trash mailbox for a destructive command.
+
+    The move paths accept the name fallback alone, but a mailbox named ``Trash`` that the
+    server flags ``\\Archive`` (with no ``\\Trash`` mailbox) must never be expunged: before
+    any destructive command, a resolved mailbox whose special-use role contradicts the
+    trash is refused.
+    """
+    trash = _folder("TRASH", listing)
+    for flags, name in imap_mailboxes(listing):
+        if name == trash and _TRASH_CONTRADICTING_ROLES.intersection(flags):
+            raise ActionUnsupportedError()
+    return trash
+
+
 def _search(connection, message: MailMessage, uid: str | None = None) -> str:
     if not message.rfc_message_id:
         raise ActionUnsupportedError()
@@ -768,7 +787,9 @@ class ImapBackend:
     def _delete_permanently(self, host: str, port: int, password: str, message: MailMessage) -> None:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
-            trash = _folder("TRASH", listing)
+            # The listing is read fresh here, so a special-use role that changed after the
+            # proposal is caught before any destructive command.
+            trash = _trash_mailbox(listing)
             capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
             if "UIDPLUS" not in capabilities:
                 # Without UIDPLUS there is no UID EXPUNGE, and a mailbox-wide EXPUNGE could also

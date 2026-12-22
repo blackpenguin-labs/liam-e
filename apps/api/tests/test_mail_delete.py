@@ -204,6 +204,30 @@ async def test_imap_delete_permanently_refuses_an_unlocatable_row(imap):
     imap.uid.assert_not_called()
 
 
+async def test_imap_delete_permanently_refuses_a_trash_named_archive_mailbox(imap):
+    # No \Trash mailbox at all; the name fallback alone would resolve "Trash" and expunge it.
+    imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Archive) "/" "Trash"'])
+    imap.uid.side_effect = _trash_search()
+    with pytest.raises(ActionUnsupportedError):
+        await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
+    imap.select.assert_not_called()
+    imap.uid.assert_not_called()
+    imap.expunge.assert_not_called()
+
+
+async def test_imap_delete_permanently_refuses_a_trash_role_that_changed_after_the_proposal(imap):
+    # The proposal-time LIST answered \Trash on "Trash"; by the confirm the server has
+    # reassigned the role, and the delete re-lists so it sees the contradicting flag.
+    imap.list.side_effect = [("OK", [b'(\\Trash) "/" "Trash"']), ("OK", [b'(\\HasNoChildren \\Archive) "/" "Trash"'])]
+    imap.list('""', '"*"')
+    imap.uid.side_effect = _trash_search()
+    with pytest.raises(ActionUnsupportedError):
+        await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
+    imap.select.assert_not_called()
+    imap.uid.assert_not_called()
+    imap.expunge.assert_not_called()
+
+
 # --- apply_delete: capability, trash-only refusal, index removal ---------------
 
 
