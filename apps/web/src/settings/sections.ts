@@ -22,6 +22,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
       item('rules', '/settings/rules', 'list-filter'),
       item('calendar', '/settings/calendar', 'calendar'),
       item('tasks', '/settings/tasks', 'list-todo'),
+      item('notes', '/settings/notes', 'file-text'),
     ] },
     { id: 'assistant', label: n.groups.assistant, items: [
       item('models', '/settings/models', 'sliders-horizontal'),

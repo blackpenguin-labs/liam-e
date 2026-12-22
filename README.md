@@ -130,6 +130,37 @@ bun run dev:web
 The UI runs at [localhost:3001](http://localhost:3001) and reaches the API through its own `/api`
 proxy. The [health check](http://127.0.0.1:3000/api/health) is also available directly on the API.
 
+## Apple Notes setup
+
+Run these commands from the repository root on your Mac with Python 3 installed. The generator
+writes the unsigned property list. The Shortcuts command signs it for import.
+
+```bash
+python3 tools/generate_notes_shortcut.py 'liam-e Notes unsigned.shortcut'
+shortcuts sign --mode anyone --input 'liam-e Notes unsigned.shortcut' --output 'liam-e Notes.shortcut'
+```
+
+1. AirDrop `liam-e Notes.shortcut` to your iPhone and open it in Shortcuts.
+2. Tap **Add Shortcut** and keep the name `liam-e Notes`.
+3. Run it in Shortcuts and allow access to Notes when asked. With no input, the shortcut asks for
+   a request. Paste one of the JSON examples below. It also accepts the same JSON as text input.
+
+| Action | Example request |
+| --- | --- |
+| Create a note in the default Notes folder | `{"action":"create","data":{"text":"LIAM Notes sample\nFirst line"}}` |
+| Append plain text to a matching note | `{"action":"append","data":{"query":"LIAM Notes sample","text":"Second line with ä & text"}}` |
+| Find a note and copy its text | `{"action":"find","data":{"query":"LIAM Notes sample"}}` |
+
+`query` matches part of a title. The most recently edited matching note is selected. Use a unique
+title for your sample. Paste the result of a find from the clipboard where you want to use it.
+
+On the iPhone, run create, append and find in that order. Check that append adds a plain text line
+to the sample note without a note picker and that find copies both lines as text. If a picker opens
+while appending, cancel the run and record the picker as a failure. Repeat append and find with an
+unused title. Each should show “No note found”, leaving the notes and clipboard unchanged. Mac
+signing, iPhone import and these device checks are pending live verification for this definition
+(Refs #446).
+
 ## Deploy
 
 liam-e runs as an app in Mistral Studio. [`mistral.json`](mistral.json) describes the web module,

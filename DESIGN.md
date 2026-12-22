@@ -993,7 +993,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
   four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
-  Mailregeln, Kalender, Aufgaben), **Assistent** (Modell, Audio, Vorlagen,
+  Mailregeln, Kalender, Aufgaben, Apple Notizen), **Assistent** (Modell, Audio, Vorlagen,
   Skills, Präferenzen) and **Zugriff und Datenschutz** (Chat with its mail accounts and approvals, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
   are no placeholder destinations and no empty landing pages. Light and dark follow the device or the
@@ -1121,6 +1121,7 @@ Binding. `settingsGroups` matches this table in every entry, order, label and de
 | data | Konten und Daten | Accounts and data | rules | `/settings/rules` | Mailregeln | Mail rules | Neue Mails automatisch einordnen | File new mail automatically |
 | data | Konten und Daten | Accounts and data | calendar | `/settings/calendar` | Kalender | Calendar | Standardkalender, Google Kalender und Abos | Default calendar, Google Calendar and subscriptions |
 | data | Konten und Daten | Accounts and data | tasks | `/settings/tasks` | Aufgaben | Tasks | Aufgaben im Chat und Google Aufgaben | Tasks in chat and Google Tasks |
+| data | Konten und Daten | Accounts and data | notes | `/settings/notes` | Apple Notizen | Apple Notes | Kurzbefehl für deine Notizen installieren | Install the shortcut for your notes |
 | assistant | Assistent | Assistant | models | `/settings/models` | Modell | Model | Standardmodell für neue Chats | Default model for new chats |
 | assistant | Assistent | Assistant | audio | `/settings/audio` | Audio | Audio | Sprachmodus, Diktieren, Vorlesen und Stimmen | Voice mode, dictation, read-aloud and voices |
 | assistant | Assistent | Assistant | prompts | `/settings/prompts` | Vorlagen | Templates | Gespeicherte Anweisungen für den Chat | Saved instructions for the chat |
@@ -1150,6 +1151,8 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | tasks | `/settings/tasks` | Aufgaben im Chat | Tasks in chat |
 | tasks | `/settings/tasks` | Google Aufgaben | Google Tasks |
 | tasks | `/settings/tasks` | Diese Google-Listen siehst du in liam-e | Google lists you see in liam-e |
+| notes | `/settings/notes` | Kurzbefehl installieren | Install the shortcut |
+| notes | `/settings/notes` | Was der Kurzbefehl kann | What the shortcut can do |
 | models | `/settings/models` | Standardmodell für neue Chats | Default model for new chats |
 | audio | `/settings/audio` | Sprechen und Vorlesen | Speaking and reading aloud |
 | audio | `/settings/audio` | Mikrofon und Wiedergabe prüfen | Check microphone and playback |
