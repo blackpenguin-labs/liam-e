@@ -30,8 +30,9 @@ export const chatTaskSettingsQuery = () => queryOptions({ queryKey: ['chat-task-
 export const conversationsQuery = () => queryOptions({ queryKey: ['conversations'], refetchOnWindowFocus: 'always', queryFn: () => unwrap(chatConversationsList({ throwOnError: true })) })
 export const accountsQuery = () => queryOptions({ queryKey: ['accounts'], queryFn: () => unwrap(mailAccountsList({ throwOnError: true })) })
 // Named folders live at the provider and are read live per account. An account without folder
-// support answers 409 (or 404 once gone), and the mail view then shows no folder list for it;
-// a failed read shows none either, and the next stale refetch tries again.
+// support answers 409 (or 404 once gone), and the mail view then shows no folder list for it.
+// A failed live read still returns the folders that hold indexed mail, and the next stale
+// refetch tries the live list again.
 export const providerFoldersQuery = (accountId: string) => queryOptions({
   queryKey: ['provider-folders', accountId],
   staleTime: 5 * 60_000,

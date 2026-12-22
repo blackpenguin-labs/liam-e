@@ -1,4 +1,7 @@
 import pytest
+import asyncio
+
+import httpx
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
@@ -264,12 +267,39 @@ def test_provider_folders_inactive_account_shows_none(client, fake_store):
     assert r.json()['detail']['code'] == 'provider_action_unsupported'
 
 
-def test_provider_folders_provider_failure(client, fake_store, monkeypatch):
+def test_provider_folders_provider_failure_still_lists_stored_folders(client, fake_store, monkeypatch):
+    # Live discovery fails with a provider error: the answer still contains the folders that
+    # hold indexed mail, so that mail stays reachable from the picker.
     row = provider_account(fake_store)
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder="PROVIDER:kept")
+    fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, provider_uid="2", folder="INBOX")
     backend = Mock()
     backend.list_folders = AsyncMock(side_effect=RuntimeError('private host name'))
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
-    assert r.status_code == 502
-    assert r.json()['detail']['code'] == 'provider_failed'
+    assert r.status_code == 200
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
     assert 'private host name' not in r.text
+
+
+@pytest.mark.parametrize('timeout', [asyncio.TimeoutError(), httpx.ReadTimeout('test-only')], ids=['asyncio-timeout', 'httpx-timeout'])
+def test_provider_folders_discovery_timeout_still_lists_stored_folders(client, fake_store, monkeypatch, timeout):
+    # Timeout variant of the failure fallback: same answer, only the stored folders.
+    row = provider_account(fake_store)
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder="PROVIDER:kept")
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=timeout)
+    monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 200
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+
+
+def test_provider_folders_discovery_failure_without_stored_folders_is_empty(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=asyncio.TimeoutError())
+    monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
+    r = client.get(f'{BASE}/{row.id}/provider-folders')
+    assert r.status_code == 200
+    assert r.json() == []

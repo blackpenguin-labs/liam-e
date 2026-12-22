@@ -75,7 +75,9 @@ indexed under a longer key stays reachable, and every key just below the limit s
 filterable, however long an IMAP wire name is. The browser-only folder endpoint merges the
 live list with the stored keys that already hold indexed mail, so a folder whose key exceeds
 the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
-not offering it.
+not offering it. When live discovery fails for an account that supports folders (timeout or
+provider error), the answer still lists the folders that hold indexed mail, so that mail stays
+reachable from the picker; an account without folder support keeps its 409.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named

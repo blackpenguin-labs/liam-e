@@ -93,22 +93,28 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     (MAX_FOLDER_KEY_BYTES) cannot be indexed by a new move, so live discovery does not offer
     it — but a folder that already holds indexed mail under such a key stays listed, so the
     web keeps it selectable and the mail in it reachable; new moves to it remain refused.
-    Answers 409 ``provider_action_unsupported`` when the account has no folder support, so
-    the web shows no folder list for it.
+    When live discovery fails (timeout or provider error), the answer still lists the folders
+    that hold indexed mail, so that mail stays reachable from the picker. Answers 409
+    ``provider_action_unsupported`` when the account has no folder support, so the web shows
+    no folder list for it.
     """
     account = await account_access.get_account(account_id)
     if account is None:
         raise refuse(404, "account_not_found", "Das Konto ist nicht mehr da.")
     try:
         await action_capabilities.require_action(account, "move")
-        folders = await action_backends.folder_backend(account).list_folders()
+        backend = action_backends.folder_backend(account)
     except actions.ActionUnsupportedError:
         raise action_capabilities.unsupported() from None
+    try:
+        folders = await backend.list_folders()
     except HTTPException:
         raise
     except Exception as error:
+        # Live discovery failed (timeout or provider error): fall back to the stored keys, so the
+        # folders that hold indexed mail stay in the answer and that mail stays reachable.
         logger.warning("Provider folder listing failed: %s", type(error).__name__)
-        raise refuse(502, "provider_failed", "Die Ordner ließen sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
+        folders = []
     named = [folder for folder in folders if folder.special is None and folder_key_within_limit(folder.key)]
     listed = {folder.key for folder in named}
     # The byte limit guards new moves and discovery, not reading: merge in the stored keys the

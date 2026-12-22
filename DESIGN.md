@@ -497,7 +497,9 @@ Quoted German labels in this section are UI text.
   folder support adds no group, and while no account has a named folder the menu does not
   appear. A folder whose key the index cannot store (over 2048 bytes) is not offered by
   discovery and moving into it is refused — but a folder that already holds indexed mail under
-  such a key stays in the menu, so that mail remains reachable. In a named provider folder the
+  such a key stays in the menu, so that mail remains reachable. If the live folder read at the
+  provider fails (timeout or provider error), the menu still shows the folders that hold
+  indexed mail, so that mail stays reachable. In a named provider folder the
   list and the reader offer no
   archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
   stay. The top bar's heading and the `mobile` header title are one shared heading: the selected
