@@ -170,6 +170,21 @@ providers compare the exact message ID, Graph uses the recorded pre-move ID, and
 the current INBOX UID flags. An ambiguous Studio thread keeps its existing rows until the
 provider supplies message-specific evidence.
 
+Permanent deletion is a separate, irreversible step that only a confirmed proposal card may run —
+there is deliberately no REST route for it, and it is never covered by a standing approval. The
+chat tools `propose_action` with `kind=delete` (trash mail only) and `propose_empty_trash` (one
+account's whole trash) create cards of their own kinds, `delete` and `empty_trash`, which older
+clients cannot confirm; the card marks the step as irreversible and offers no undo. Only mail
+indexed in `TRASH` can be deleted — anything else is refused at proposal time and again at
+confirmation (`item_gone` when the mail left the trash meanwhile). At confirmation
+`actions.apply_delete` asks the provider (Gmail own-OAuth `users.messages.delete`, Graph
+`permanentDelete`, IMAP `\Deleted` plus `EXPUNGE` — UID EXPUNGE with UIDPLUS, otherwise a
+mailbox-wide EXPUNGE only while exactly this UID is flagged; the Studio Gmail connector has no
+delete tool and stays unsupported) and only after the provider confirms does
+`mail_message.delete_message` remove the index row with its insight, undo, filing and label rows
+under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+
+
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
 records the exact departing inbox ID, including an undo that moves a restored message back

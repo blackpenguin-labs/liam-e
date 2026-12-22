@@ -158,7 +158,7 @@ def test_gmail_studio_capabilities_block_mixed_bulk_and_legacy_undo(client, bulk
     action = MailAction(id='old-undo', account_id=account.id, message_id=target.id, kind='trash', previous_json='{}')
     store.actions[action.id] = action
     capabilities = {a['id']: a['action_capabilities'] for a in client.get('/api/v1/mail/accounts').json()}
-    assert capabilities[account.id] == dict.fromkeys(('archive','trash','restore','spam','mark_read','mark_unread','flag','unflag','move','label','create_destination','rename_destination','delete_destination'), False)
+    assert capabilities[account.id] == dict.fromkeys(('archive','trash','restore','spam','mark_read','mark_unread','flag','unflag','move','label','create_destination','rename_destination','delete_destination','delete'), False)
     assert capabilities['a']['trash']
     for path, body in [
         ('/api/v1/mail/messages/actions', {'message_ids': ['one', target.id], 'kind': 'trash'}),

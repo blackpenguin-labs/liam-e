@@ -895,3 +895,22 @@ async def delete_folder(account_id: str, folder: str, *, session: AsyncSession |
 async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMessage | None:
     async with get_session_maker()() as session:
         return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id).limit(1))).scalar_one_or_none()
+
+
+async def delete_message(message_id: str) -> bool:
+    """Remove one indexed message and its per-message rows after the provider confirmed its deletion.
+
+    The sync fence runs in the same commit, so a fetched but unpublished batch cannot re-add the
+    row. There is no undo: the deletion is irreversible and only runs through a confirmed proposal.
+    """
+    async with _writer(None) as session:
+        row = await get_message(message_id, session)
+        if row is None:
+            return False
+        await mail_sync_state.fence_folder_change(session, row.account_id)
+        await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
+        await session.execute(delete(MailAction).where(MailAction.message_id == message_id))
+        await session.execute(delete(MailFiling).where(MailFiling.message_id == message_id))
+        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == message_id))
+        await session.execute(delete(MailMessage).where(MailMessage.id == message_id))
+        return True

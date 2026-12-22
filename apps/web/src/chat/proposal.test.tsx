@@ -1281,3 +1281,48 @@ test('deleting a paused rule without a remaining label explains the consequence 
   expect(screen.getByText(/You can’t undo this deletion/)).toBeTruthy()
   expect((screen.getByRole('button', { name: 'Delete rule' }) as HTMLButtonElement).disabled).toBe(false)
 })
+
+function trashDeleteCard(kind: 'delete' | 'empty_trash', status = 'pending', result?: ProposalResult) {
+  const card = message(status, result)
+  card.proposal = { kind, reason: 'Papierkorb aufräumen', irreversible: true, items: [
+    { id: 'a', kind: 'mail', title: 'Alpha', subtitle: 'absender@example.org · ada@example.test' },
+    { id: 'b', kind: 'mail', title: 'Beta', subtitle: 'beta@example.org · ada@example.test' },
+  ], result }
+  return card
+}
+
+test('a permanent delete card warns it cannot be undone, confirms in danger tone and offers no undo', async () => {
+  const initial = trashDeleteCard('delete')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 2, undo_action_ids: [] } } } })) as never)
+  setup(initial)
+  expect(await screen.findByText('2 Mails endgültig löschen?')).toBeTruthy()
+  expect(screen.getByText('Endgültiges Löschen lässt sich nicht rückgängig machen.')).toBeTruthy()
+  // Irreversible kinds never offer a standing approval.
+  expect(screen.queryByText('Ab jetzt immer erlauben')).toBeNull()
+  const button = screen.getByRole('button', { name: '2 endgültig löschen' }) as HTMLButtonElement
+  expect(button.className).toContain('le-btn--danger')
+  fireEvent.click(button)
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined }, throwOnError: true }))
+  expect(await screen.findByText('2 Mails endgültig gelöscht.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test('an empty trash card lists every trash mail and confirms the permanent emptying', async () => {
+  const initial = trashDeleteCard('empty_trash')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 2, undo_action_ids: [] } } } })) as never)
+  setup(initial)
+  expect(await screen.findByText('Papierkorb mit 2 Mails leeren?')).toBeTruthy()
+  expect(screen.getByText('Endgültiges Löschen lässt sich nicht rückgängig machen.')).toBeTruthy()
+  const button = screen.getByRole('button', { name: 'Papierkorb endgültig leeren' }) as HTMLButtonElement
+  expect(button.className).toContain('le-btn--danger')
+  fireEvent.click(button)
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+  expect(await screen.findByText('Papierkorb geleert, 2 Mails endgültig gelöscht.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test('a settled delete card from history shows the result without an undo button', () => {
+  setup(trashDeleteCard('delete', 'done', { done: 2, undo_action_ids: [] }))
+  expect(screen.getByText('2 Mails endgültig gelöscht.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})

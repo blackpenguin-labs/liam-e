@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
                        "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag",
                        "provider_destination", "provider_destination_rename", "provider_destination_delete",
-                       "destination_rename", "destination_delete"]
+                       "destination_rename", "destination_delete", "delete", "empty_trash"]
 
 # One kind per provider destination action: a client that only knows "provider_destination" (create)
 # must not render a destructive card as a creation, so rename and delete carry their own kinds.
@@ -62,16 +62,24 @@ MAIL_ACTION_FOLDERS = {
     "mark_unread": ("INBOX", "ARCHIVE", "TRASH"), "label": ("INBOX", "ARCHIVE", "TRASH"), "move": ("INBOX",),
     "flag": ("INBOX", "ARCHIVE", "TRASH"), "unflag": ("INBOX", "ARCHIVE", "TRASH"),
 }
+# Permanent deletion of trash mail: its own kinds, so an older client that does not know them cannot
+# confirm the card. Irreversible and never covered by a standing approval.
+TRASH_DELETE_KINDS = frozenset({"delete", "empty_trash"})
+# The kinds propose_action accepts (unsubscribe is handled separately).
+PROPOSE_ACTION_KINDS = frozenset(MAIL_ACTION_FOLDERS) | {"delete"}
 
 ApprovableKind = Literal["archive", "trash", "mark_read", "mark_unread", "restore", "move", "label", "spam", "flag", "unflag",
                          "filing", "task", "google_task", "calendar"]
 # The kinds a standing approval may cover: the mail actions with undo, filing, and task, Google
-# Tasks and calendar changes. Never send, unsubscribe, rule, preference or skill.
+# Tasks and calendar changes. Never send, unsubscribe, permanent deletion, rule, preference or skill.
 APPROVABLE_KINDS: frozenset[str] = frozenset(MAIL_ACTION_FOLDERS) | {"filing", "task", "google_task", "calendar"}
 
 
 def acts_in_folder(kind: str, folder: str) -> bool:
     """Flags stay with the message, so named provider folders allow them too."""
+    if kind in TRASH_DELETE_KINDS:
+        # Permanent deletion acts only on mail already in the trash.
+        return folder == "TRASH"
     return folder in MAIL_ACTION_FOLDERS[kind] or (kind in actions.FLAG_ACTIONS and folder.startswith(PROVIDER_FOLDER))
 
 
@@ -272,7 +280,8 @@ class Proposal(BaseModel):
                 raise ValueError("a destination command cannot contain other actions")
         if self.kind in {"destination_rename", "destination_delete"} and self.items:
             raise ValueError("destination commands do not select mail items")
-        self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete") \
+        self.irreversible = self.kind in {"send", "unsubscribe"} or self.kind in TRASH_DELETE_KINDS \
+            or (self.calendar is not None and self.calendar.action == "delete") \
             or self.kind == "destination_delete" \
             or (self.provider_destination is not None and self.provider_destination.action == "delete" and self.provider_destination.deletes_mail)
         if self.rule and self.rule.action == "delete":
@@ -328,8 +337,8 @@ class StandingApprovalRefused(Exception):
 def standing_approval_allowed(proposal: Proposal) -> bool:
     """Whether a standing approval may ever confirm this card.
 
-    Only an approvable kind, and never a deletion that cannot be undone (a calendar or Google
-    Tasks ``delete``), whatever is stored as approved.
+    Only an approvable kind, and never a deletion that cannot be undone (permanent deletion of
+    trash mail, a calendar or Google Tasks ``delete``), whatever is stored as approved.
     """
     return proposal.kind in APPROVABLE_KINDS and not proposal.irreversible
 
@@ -731,6 +740,12 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                 fail("provider_label_changed")
                 return
             action = await actions.apply_provider_labels(mail, kind, add=set(change.add), remove=set(change.remove))
+        elif kind in TRASH_DELETE_KINDS:
+            # Irreversible: no undo record is kept and the index row goes only after the provider
+            # confirms. Mail that left the trash meanwhile is refused above by acts_in_folder.
+            await actions.apply_delete(mail.id)
+            result.done += 1
+            return
         else:
             action = await actions.apply_action(item.id, kind)
         result.undo_action_ids.append(action.id)

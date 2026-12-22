@@ -324,11 +324,13 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "list_provider_labels on each applicable account. A destination name that does not exist yet is created with "
             "propose_provider_destination first. Move adds the destination label and removes Inbox. "
             "Use destination for move, and add_labels or remove_labels for label. "
-            "flag marks mail as important (star or flag at the provider); unflag removes that mark."
+            "flag marks mail as important (star or flag at the provider); unflag removes that mark. "
+            "kind delete permanently deletes mail that is already in the trash; it is irreversible, has no undo and is "
+            "only offered where action_capabilities reports delete. Use propose_empty_trash to empty one account's trash."
         ),
         parameters=_params(
             {
-                "kind": {"type": "string", "enum": ["archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label", "unsubscribe", "flag", "unflag"]},
+                "kind": {"type": "string", "enum": ["archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label", "unsubscribe", "flag", "unflag", "delete"]},
                 "message_ids": _A,
                 "sender_ids": _A,
                 "destination": _S,
@@ -337,6 +339,24 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
                 "reason": _S,
             },
             ["kind", "reason"],
+        ),
+    ),
+    RegisteredTool(
+        name="propose_empty_trash",
+        authorable=True,
+        kind="propose",
+        status_code="preparing_proposal",
+        description=(
+            "Propose emptying one account's trash for confirmation on its own card: every mail currently in that "
+            "account's trash is permanently deleted at the provider and removed from the index. Irreversible, no undo, "
+            "never covered by a standing approval; only where action_capabilities reports delete. Never confirm it yourself."
+        ),
+        parameters=_params(
+            {
+                "account_id": _S,
+                "reason": _S,
+            },
+            ["account_id", "reason"],
         ),
     ),
     RegisteredTool(

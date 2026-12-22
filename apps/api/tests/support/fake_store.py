@@ -108,6 +108,17 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
 
+        async def delete_message(message_id):
+            """The permanent delete's index removal: row plus its per-message undo and insight rows."""
+            if message_id not in self.messages:
+                return False
+            del self.messages[message_id]
+            self.actions = {key: row for key, row in self.actions.items() if row.message_id != message_id}
+            self.insights.pop(message_id, None)
+            return True
+
+        monkeypatch.setattr(mail_message, "delete_message", delete_message)
+
         async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
             """The indexed PROVIDER: keys follow a renamed mailbox."""
             changed = 0

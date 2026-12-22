@@ -34,6 +34,7 @@ class ProviderBackend(Protocol):
     async def is_flagged(self, message: MailMessage) -> bool: ...
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict: ...
     async def revert(self, message: MailMessage, previous: dict) -> dict: ...
+    async def delete_permanently(self, message: MailMessage) -> None: ...
 
 
 def backend_for(account: MailAccount) -> ProviderBackend:
@@ -59,6 +60,10 @@ class IndexBackend:
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return {}
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        # Sample accounts never reach a provider: the caller removes the index row alone.
+        return None
 
 
 async def _headers(account: MailAccount) -> dict[str, str]:
@@ -147,6 +152,20 @@ class LabelBackend:
             response = await client.delete(f"/labels/{quote(label_id, safe='')}")
             if response.status_code == 404:
                 raise LookupError("Gmail label not found")
+            response.raise_for_status()
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``users.messages.delete``: permanent at the provider, no undo; only for trash mail.
+
+        The Studio connector offers no delete tool, so its accounts stay unsupported.
+        """
+        if self.connector:
+            raise ActionUnsupportedError()
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.post(f"/messages/{quote(message.provider_uid, safe='')}/delete")
+            if response.status_code == 404:
+                raise LookupError("Gmail message not found")
             response.raise_for_status()
 
     async def change_user_labels(
@@ -429,6 +448,15 @@ class GraphBackend:
     async def restore_flag(self, message: MailMessage, status: str) -> dict:
         return await self._change(message, flag_status=status)
 
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``POST /me/messages/{id}/permanentDelete``: irreversible at the provider; only trash mail."""
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.post(f"/me/messages/{quote(message.provider_uid, safe='')}/permanentDelete")
+            if response.status_code == 404:
+                raise LookupError("Graph message not found")
+            response.raise_for_status()
+
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         updates = await self._change(message, folder=previous["folder"], is_read=previous["is_read"])
         # An earlier move's snapshot ID is no longer valid, even for read-only undo.
@@ -702,6 +730,36 @@ class ImapBackend:
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
         return await self._run(message, previous["folder"], previous["is_read"])
+
+    async def delete_permanently(self, message: MailMessage) -> None:
+        """``\\Deleted`` plus ``EXPUNGE`` in the trash mailbox; UID EXPUNGE when UIDPLUS is there."""
+        if not imap_locatable(message):
+            raise ActionUnsupportedError()
+        return await asyncio.to_thread(self._delete_permanently, *await self._credentials(), message)
+
+    def _delete_permanently(self, host: str, port: int, password: str, message: MailMessage) -> None:
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+            trash = _folder("TRASH", listing)
+            capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
+            _ok(connection.select(_quoted(trash)))
+            uid = _message_uid(connection, message)
+            if not uid.isdigit():
+                raise ActionUnsupportedError()
+            if "UIDPLUS" in capabilities:
+                _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+                _ok(connection.uid("EXPUNGE", uid))
+            else:
+                # A mailbox-wide EXPUNGE would also remove another client's deletions, so it runs
+                # only while exactly this message is flagged — checked before and after STORE.
+                if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
+                    raise ActionUnsupportedError()
+                _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+                if _ok(connection.uid("SEARCH", None, "DELETED")) != [uid.encode()]:
+                    raise RuntimeError("IMAP deleted set changed")
+                _ok(connection.expunge())
+            if _ok(connection.uid("SEARCH", None, "UID", uid)) != [b""]:
+                raise RuntimeError("IMAP permanent delete unconfirmed")
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,
                    *, named: bool = False) -> dict:
