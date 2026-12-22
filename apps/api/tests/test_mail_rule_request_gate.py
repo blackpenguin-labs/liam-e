@@ -197,3 +197,48 @@ def test_system_prompt_restricts_propose_rule_to_an_explicit_request():
     prompt = system_prompt(today=date(2026, 12, 22), account_scope=None)
     assert "propose_rule nur auf, wenn der aktuelle Nutzerbeitrag ausdrücklich eine Regel verlangt" in prompt
     assert "ist keine Bitte" in prompt
+
+
+@pytest.mark.parametrize("fields,error", [
+    ({"action": "pause", "name": "Hidden edit"}, "rule_invalid"),
+    ({"action": "delete", "expected_version": None}, "rule_invalid"),
+    ({"action": "delete", "expected_version": True}, "rule_invalid"),
+    ({"action": "update", "expected_version": 2, "position": 3}, "rule_version_conflict"),
+    ({"action": "update", "account_id": "other"}, "account_out_of_scope"),
+    ({"action": "update", "account_id": None}, "account_out_of_scope"),
+    ({"action": "update", "previous": {"id": "other"}}, "rule_invalid"),
+    ({"action": "resume", "new_destination": {"kind": "label", "name": "Work"}}, "rule_invalid"),
+    ({"action": "apply"}, "rule_invalid"),
+])
+async def test_change_needs_a_current_version_and_cannot_widen_scope_or_smuggle_edits(
+    stored_user_message, monkeypatch, fields, error,
+):
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    row = MailRule(id="target", account_id=ACCOUNT_ID, name="Work", folder_id=FOLDER_ID, sender_domain="example.org")
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(return_value=row))
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", AsyncMock(return_value=[
+        SimpleNamespace(id=account_id, is_active=True) for account_id in (ACCOUNT_ID, "other")]))
+    args = {"rule_id": row.id, "expected_version": 1, "reason": "Test"} | fields
+    stored_user_message.content = "Summarize my mail"
+    denied = await execute_tool("propose_rule", args, _context())
+    assert json.loads(denied.content)["error"] == "explicit_rule_request_required"
+    stored_user_message.content = "Change the rule"
+    denied = await execute_tool("propose_rule", args, _context())
+    assert denied.proposal_message is None and json.loads(denied.content)["error"] == error
+
+
+async def test_global_rule_requires_all_active_accounts_and_a_live_turn(stored_user_message, monkeypatch):
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    shared = MailRule(name="Work", sender_domain="example.test", folder_id=FOLDER_ID)
+    monkeypatch.setattr("db.accessors.mail_rule.list_rules", AsyncMock(return_value=[shared]))
+    ctx = _context()
+    listed = await execute_tool("list_rules", {}, ctx)
+    assert json.loads(listed.content)["untrusted_rules"][0]["id"] == shared.id
+    ctx.account_ids = []
+    assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"untrusted_rules": []}
+    ctx.context_id = "revoked"
+    assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"error": "context_revoked"}

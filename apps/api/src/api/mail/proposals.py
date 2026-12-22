@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
-from typing import Annotated, Any, Coroutine, Literal, Sequence
+from typing import Any, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
 from db.accessors import chat_settings, mail_unsubscribe_attempt as attempts
@@ -23,7 +23,7 @@ from db.models.chat_message import ChatMessage
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from db.engine import get_session_maker
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
@@ -32,7 +32,7 @@ from api.mail import provider_destinations
 from api.mail.actions import DestinationExistsError
 from api.mail import attachments as attachments_module
 from api.mail import drafts
-from api.mail.rule_schemas import RuleIn
+from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
 from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
@@ -121,13 +121,6 @@ class SendDraft(BaseModel):
     draft_save_supported: bool = False
 
 
-class NewFilingDestination(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
-    kind: Literal["folder", "label"]
-
-
 class FilingCommand(BaseModel):
     folder_id: str | None = None
     set_folder: bool = True
@@ -193,7 +186,7 @@ class Proposal(BaseModel):
     preference: preference_candidates.PreferenceReference | None = None
     calendar: CalendarCommand | None = None
     filing: FilingCommand | None = None
-    rule: RuleIn | None = None
+    rule: RuleCommand | None = None
     skill: SkillDraft | None = None
     provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
     provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
@@ -232,6 +225,8 @@ class Proposal(BaseModel):
         ):
             raise ValueError("a provider destination cannot contain other actions")
         self.irreversible = self.kind in {"send", "unsubscribe"} or (self.calendar is not None and self.calendar.action == "delete")
+        if self.rule and self.rule.action == "delete":
+            self.irreversible = True
         if (self.kind == "google_task") != (self.google_task is not None):
             raise ValueError("google_task requires one typed command")
         if self.google_task:
@@ -822,7 +817,7 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
 
 
 async def _confirm_rule(message: ChatMessage) -> ChatMessage:
-    from db.accessors import mail_rule
+    from db.accessors import mail_filing, mail_rule
 
     async with get_session_maker()() as session:
         claimed = await message_access.claim_proposal_in_session(session, message.id)
@@ -837,13 +832,39 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
         if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
             raise ProposalContextRevokedError
         permitted = json.loads(context.account_scope_json)["account_ids"]
-        if not await mail_rule.scope_allows_rule(session, proposal.rule.account_id, permitted):
+        command = proposal.rule
+        if not await mail_rule.scope_allows_rule(session, command.account_id, permitted):
             raise ProposalContextRevokedError
+        previous = command.previous
         try:
-            rule = await mail_rule.create(session=session, **proposal.rule.model_dump())
-        except ValueError:
-            raise refuse(409, "rule_invalid", "Die Regel kann nicht mehr erstellt werden.") from None
-        proposal.result = ProposalResult(done=1, rule_id=rule.id)
+            if previous is None:
+                values = command.values()
+                if target := command.new_destination:
+                    destination = await mail_filing.create_destination(
+                        target.name, target.kind, session=session, reuse_existing=True)
+                    if target.kind == "folder":
+                        values["folder_id"] = destination.id
+                    elif destination.id not in values["label_ids"]:
+                        values["label_ids"].append(destination.id)
+                rule = await mail_rule.create(session=session, **RuleIn.model_validate(values).model_dump())
+                rule_id = rule.id
+            else:
+                rule_id = previous.id
+                if command.action == "delete":
+                    await mail_rule.delete_rule(rule_id, previous.version, session=session, permitted=permitted)
+                else:
+                    changes = command.values() if command.action == "update" else {"is_active": command.is_active}
+                    await mail_rule.update(rule_id, previous.version, session=session, permitted=permitted, **changes)
+            await session.flush()
+        except mail_rule.RuleOutOfScope:
+            raise ProposalContextRevokedError from None
+        except mail_rule.VersionConflict:
+            raise refuse(409, "rule_version_conflict", "Die Regel wurde inzwischen geändert.") from None
+        except LookupError:
+            raise refuse(404, "rule_not_found", "Die Regel ist nicht mehr da.") from None
+        except (ValueError, IntegrityError):
+            raise refuse(409, "rule_invalid", "Die Regel ist nicht mehr gültig.") from None
+        proposal.result = ProposalResult(done=1, rule_id=rule_id)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
         await session.commit()
         return updated
@@ -1167,7 +1188,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_filing(message, selected_ids, standing=standing)
     if proposal.kind == 'rule':
-        if selected_ids or body is not None or task_edit is not None:
+        if selected_ids or body is not None or task_edit is not None or attachment_ids:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_rule(message)
     if proposal.kind == 'provider_destination':
