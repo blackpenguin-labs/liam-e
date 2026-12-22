@@ -1120,8 +1120,8 @@ def test_saved_rule_editor_preview_replaces_its_saved_copy(pg_db):
         body = RulePreviewIn(name=rule.name, sender_domain=rule.sender_domain, subject_contains='New subject', folder_id=new_folder.id,
                              position=rule.position, saved_rule_id=rule.id, expected_version=rule.version, preview_draft=True)
         assert (await preview(body))['message_ids'] == [message.id]
-        assert (await preview(body.model_copy(update={'subject_contains': 'No match'})))['matched'] == 0
-        unchanged = body.model_copy(update={'subject_contains': '', 'folder_id': old_folder.id})
+        assert (await preview(body.model_copy(update={'subject_contains': ['No match']})))['matched'] == 0
+        unchanged = body.model_copy(update={'subject_contains': [], 'folder_id': old_folder.id})
         estimate = await preview(unchanged)
         result = await apply_rule(rule.id, ApplyIn(expected_version=rule.version, confirm_apply=True,
                                                    preview_message_ids=estimate['message_ids']))
@@ -1427,4 +1427,100 @@ def test_manual_batch_rolls_back_if_local_assignment_fails(pg_db, monkeypatch):
         for message in messages:
             assert not (await mail_filing.for_message(message.id)).label_ids
         assert await mail_rule_run.list_for_rule(rule.id) == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("unsupported", [
+    {"except_subject_contains": ["Payment"]},
+    {"newsletter": True},
+    {"sender_domain": ["example.org", "example.net"]},
+])
+def test_rule_condition_migration_preserves_literals_and_refuses_loss(pg_db, unsupported):
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from api.mail.rules import matches
+    from db.accessors import mail_rule
+    from db.engine import dispose_engine, get_session_maker
+    from db.models.mail_message import MailMessage
+
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / "alembic.ini"))
+    config.set_main_option("script_location", str(project / "src/db/migrations"))
+    previous = "b33c2135fc3b"
+
+    async def seed():
+        await mail_rule.create(name="Legacy", sender_address=["ada@example.org"], sender_domain=["example.org"],
+                               subject_contains=["Order, invoice"], archive=True)
+        await dispose_engine()
+
+    async def verify_legacy():
+        async with get_session_maker()() as session:
+            row = (await session.execute(text("SELECT sender_address, sender_domain, subject_contains, recipient FROM mail_rule"))).one()
+            assert tuple(row) == ("ada@example.org", "example.org", "Order, invoice", "")
+        await dispose_engine()
+
+    async def verify_upgraded():
+        rule, = await mail_rule.list_rules()
+        assert rule.recipient == [] and rule.subject_contains == ["Order, invoice"]
+        assert not rule.newsletter and not rule.except_sender_domain and rule.version == 1
+        mail = MailMessage(account_id="a", provider_uid="1", sender_address="ada@example.org", subject="Order, invoice")
+        assert matches(rule, mail)
+        mail.subject = "Order"
+        assert not matches(rule, mail)
+        await mail_rule.update(rule.id, 1, **unsupported)
+        await dispose_engine()
+
+    asyncio.run(seed())
+    command.downgrade(config, previous)
+    asyncio.run(verify_legacy())
+    command.upgrade(config, "heads")
+    asyncio.run(verify_upgraded())
+    with pytest.raises(DBAPIError, match="Cannot downgrade rules with"):
+        command.downgrade(config, previous)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_rule_exceptions_prevent_filing_and_provider_actions(pg_db, monkeypatch, automatic):
+    async def run():
+        from unittest.mock import AsyncMock
+        from api.mail import action_capabilities, actions, jobs
+        from api.mail.rule_schemas import RuleIn
+        from api.routers.api.v1.mail.rules import ApplyIn, RulePreviewIn, apply_rule, preview
+        from db.accessors import mail_filing, mail_job, mail_message, mail_rule
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
+
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="a", provider="imap", auth_type="imap_password", email_address="owner@example.test"))
+        folder = await mail_filing.create_destination("Offers", "folder")
+        fields = RuleIn(name="Shops", sender_address=["one@example.org", "two@example.org"], newsletter=True,
+                        except_subject_contains=["Receipt", "Invoice"], folder_id=folder.id, flag=True).values()
+        rule = await mail_rule.create(**fields)
+        messages = []
+        for uid, subject, header in [("1", "Offers", True), ("2", "Your invoice", True), ("3", "Offers", False)]:
+            messages.append(await mail_message.upsert_message(
+                account_id="a", folder="INBOX", provider_uid=uid, subject=subject, sender_address="two@example.org",
+                list_unsubscribe="<mailto:leave@example.org>" if header else ""))
+        draft = RulePreviewIn(**fields, saved_rule_id=rule.id, expected_version=1, preview_draft=True)
+        estimate = await preview(draft)
+        assert estimate["message_ids"] == [messages[0].id]
+        write = AsyncMock()
+        monkeypatch.setattr(action_capabilities, "require_action", AsyncMock())
+        monkeypatch.setattr(actions, "apply_action", write)
+        if automatic:
+            async with get_session_maker().begin() as session:
+                await mail_job.queue_mail_rules(session, "a", [mail.id for mail in messages])
+            for _ in messages:
+                assert await jobs.run_once()
+        else:
+            result = await apply_rule(rule.id, ApplyIn(expected_version=1, confirm_apply=True,
+                                                       preview_message_ids=estimate["message_ids"]))
+            assert result["matched"] == result["provider_queued"] == result["app_changed"] == 1
+            assert await jobs.run_once()
+        write.assert_awaited_once_with(messages[0].id, "flag")
+        assert [(await mail_filing.for_message(mail.id)).folder_id for mail in messages] == [folder.id, None, None]
+
     asyncio.run(run())

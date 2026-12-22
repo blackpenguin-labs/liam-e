@@ -927,7 +927,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   previous and next controls appear only with more than one page. Changing a search or filter returns to the first page; deletion cannot leave
   the user on an invalid page. Empty inventories and searches with no matches have distinct text.
 - `/settings/rules` manages ordered, versioned rules with account, sender, domain, subject and
-  recipient conditions. The list comes first: the heading with the primary „Regel anlegen“, the note
+  recipient conditions and a newsletter switch. Enter one value per line. Any value in a field
+  can match and all selected conditions must match. The exceptions group skips mail on any
+  matching value. The list and the chat card show the alternatives and exceptions separately.
+  The list starts with the heading and the primary „Regel anlegen“, the note
   on execution delay, then one `surface-soft` row per rule with its name, an „Aktiv“ or „Pausiert“
   tag, the conditions, targets and stored order. The whole row opens the rule's editor (the name's
   link stretches over it and names the tag and summary as its description); the row's „Weitere
@@ -1151,8 +1154,10 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |
+| rules | `/settings/rules/new` | Ausnahmen | Exceptions |
 | rules | `/settings/rules/new` | Labels | Labels |
 | rules | `/settings/rules/$ruleId` | Regel bearbeiten | Edit rule |
+| rules | `/settings/rules/$ruleId` | Ausnahmen | Exceptions |
 | rules | `/settings/rules/$ruleId` | Labels | Labels |
 | calendar | `/settings/calendar` | Standardkalender | Default calendar |
 | calendar | `/settings/calendar` | Google-Konto für Kalender | Google account for calendars |

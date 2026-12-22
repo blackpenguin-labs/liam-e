@@ -19,6 +19,19 @@ from sqlmodel import Field, SQLModel
 
 from db.models._common import new_id, utc_datetime_column, utcnow
 
+CONDITION_FIELDS = ("sender_address", "sender_domain", "subject_contains", "recipient")
+
+
+def condition_values(value):
+    """A legacy scalar is a single literal, even when it contains punctuation."""
+    if isinstance(value, str):
+        return [value] if value else []
+    return value
+
+
+def _list_field():
+    return Field(default_factory=list, sa_column=Column(JSONB, nullable=False, server_default=text("'[]'::jsonb")))
+
 
 class MailRule(SQLModel, table=True):
     __tablename__ = "mail_rule"
@@ -26,12 +39,17 @@ class MailRule(SQLModel, table=True):
     id: str = Field(default_factory=new_id, primary_key=True)
     name: str
     account_id: str | None = None
-    sender_address: str = ""
-    sender_domain: str = ""
-    subject_contains: str = ""
-    recipient: str = ""
+    sender_address: list[str] = _list_field()
+    sender_domain: list[str] = _list_field()
+    subject_contains: list[str] = _list_field()
+    recipient: list[str] = _list_field()
+    except_sender_address: list[str] = _list_field()
+    except_sender_domain: list[str] = _list_field()
+    except_subject_contains: list[str] = _list_field()
+    except_recipient: list[str] = _list_field()
+    newsletter: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     folder_id: str | None = None
-    label_ids: list[str] = Field(default_factory=list, sa_column=Column(JSONB, nullable=False, server_default=text("'[]'::jsonb")))
+    label_ids: list[str] = _list_field()
     mark_read: bool = False
     mark_unread: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     archive: bool = False
@@ -46,3 +64,10 @@ class MailRule(SQLModel, table=True):
     version: int = 1
     created_at: datetime = Field(default_factory=utcnow, sa_column=utc_datetime_column())
     updated_at: datetime = Field(default_factory=utcnow, sa_column=utc_datetime_column())
+
+    def model_post_init(self, context):
+        # SQLModel table construction bypasses Pydantic validators.
+        for key in CONDITION_FIELDS:
+            value = getattr(self, key)
+            if isinstance(value, str):
+                setattr(self, key, condition_values(value))

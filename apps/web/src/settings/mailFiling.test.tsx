@@ -300,7 +300,7 @@ test('a mail offers editable rule conditions and saves only the selected ones', 
   expect(screen.getByRole('button', { name: 'Regel anlegen' }).hasAttribute('aria-describedby')).toBe(false)
   fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ source_message_id: 'old-id', source_account_id: 'account', account_id: null, sender_address: '', sender_domain: 'example.org', subject_contains: 'Edited subject', folder_id: 'folder' })
+  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ source_message_id: 'old-id', source_account_id: 'account', account_id: null, sender_address: [], sender_domain: ['example.org'], subject_contains: ['Edited subject'], folder_id: 'folder' })
   // Saving returns to the list without the leave dialog and drops the mail reference.
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings/rules'))
   expect(router.state.location.search).toEqual({})
@@ -391,7 +391,7 @@ test('a saved rule opens from its row, and leaving it unchanged does not ask', a
     const path = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Later', kind: 'label' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', sender_domain: 'example.org', folder_id: 'folder', label_ids: ['label'], version: 2, is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', sender_domain: ['example.org'], folder_id: 'folder', label_ids: ['label'], version: 2, is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const router = renderRules(client)
@@ -437,7 +437,7 @@ test('applying a rule to existing mail requires confirmation', async () => {
     if (path.endsWith('/runs')) return Response.json([])
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', mark_read: true, is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: ['example.test'], folder_id: 'folder', mark_read: true, is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -470,7 +470,7 @@ test('a changed rule requires a fresh preview before applying', async () => {
     if (path.endsWith('/preview')) { previewVersions.push((await req.clone().json()).expected_version); return Response.json({ matched: 1, already_filed: 0, message_ids: ['synthetic-message'] }) }
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: ['example.test'], folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -496,7 +496,7 @@ test('an earlier apply result stays on the list and does not follow into the edi
     if (path.endsWith('/preview')) return Response.json({ matched: 1, already_filed: 0, message_ids: ['mail'] })
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: ['example.test'], folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -527,7 +527,7 @@ test('failed preview refresh hides cached counts and disables confirmation until
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', version: ++ruleReads === 1 ? 1 : 2, sender_domain: ['example.test'], folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -554,7 +554,7 @@ test('English apply preview omits zero filed mail and explains conflicts', async
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: ['example.test'], folder_id: 'folder', is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client, '/settings/rules', 'en')
@@ -573,7 +573,7 @@ test('paused rules show why manual application is disabled', async () => {
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
+    return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: ['example.test'], folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -600,7 +600,7 @@ test('a paused editor preview explains how to continue without referring to appl
     if (path.endsWith('/preview')) return Response.json({ detail: { code: 'rule_inactive' } }, { status: 409 })
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
+    return Response.json([{ id: 'rule', name: 'Paused', version: 1, sender_domain: ['example.test'], folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -619,7 +619,7 @@ test('reactivating a paused draft previews its active values without saving', as
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Paused', version: 2, sender_domain: 'example.test', folder_id: 'folder', is_active: false }])
+    return Response.json([{ id: 'rule', name: 'Paused', version: 2, sender_domain: ['example.test'], folder_id: 'folder', is_active: false }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -641,7 +641,7 @@ for (const stage of ['preview', 'apply'] as const) {
       if (path.endsWith('/preview')) return Response.json({ matched: 1, already_filed: 0, message_ids: ['synthetic-message'] })
       if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Filed', kind: 'folder' }])
       if (path.endsWith('/accounts')) return Response.json([])
-      return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: 'example.test', folder_id: 'folder', is_active: true }])
+      return Response.json([{ id: 'rule', name: 'Projects', version: 1, sender_domain: ['example.test'], folder_id: 'folder', is_active: true }])
     }) as typeof fetch
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     renderRules(client)
@@ -664,7 +664,7 @@ test('visible rule outcomes refresh after an initially empty result', async () =
     const path = new URL(req.url).pathname
     if (path.endsWith('/runs')) return Response.json(++runReads === 1 ? [] : [{ id: 'run', status: 'done', provider_results_json: '{"mark_read":"skipped_unsupported"}' }])
     if (path.endsWith('/folders') || path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: ['example.test'], is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -680,7 +680,7 @@ test('an overridden folder is not presented as a completed filing', async () => 
     const path = new URL(req.url).pathname
     if (path.endsWith('/runs')) return Response.json([{ id: 'run', status: 'done', provider_results_json: '{"_folder":"overridden"}' }])
     if (path.endsWith('/folders') || path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: ['example.test'], is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -700,7 +700,7 @@ test.each([
     if (path.endsWith('/runs')) return Response.json([{ id: 'run', account_id: 'account', status, provider_results_json: '{}' }])
     if (path.endsWith('/folders')) return Response.json([])
     if (path.endsWith('/accounts')) return Response.json([{ id: 'account', display_name: 'Work', email_address: 'work@example.test' }])
-    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: ['example.test'], is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -739,7 +739,7 @@ test('late source updates never replace an existing rule draft or its save', asy
   spyOn(sdk, 'mailMessageGet').mockImplementation((() => new Promise(resolve => { resolveSource = resolve })) as never)
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }] } as never)
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'account', display_name: 'Work' }] } as never)
-  spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Existing', version: 3, sender_domain: 'example.org', folder_id: 'folder', is_active: true }] } as never)
+  spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Existing', version: 3, sender_domain: ['example.org'], folder_id: 'folder', is_active: true }] } as never)
   const update = spyOn(sdk, 'mailRuleUpdate').mockResolvedValue({ data: { id: 'rule' } } as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client, '/settings/rules/new?source_mail=mail')
@@ -756,7 +756,7 @@ test('late source updates never replace an existing rule draft or its save', asy
   expect((screen.getByLabelText('Absenderdomain') as HTMLInputElement).value).toBe('example.org')
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
   await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
-  expect(update.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Edited existing', expected_version: 3, sender_domain: 'example.org', folder_id: 'folder' })
+  expect(update.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Edited existing', expected_version: 3, sender_domain: ['example.org'], folder_id: 'folder' })
 })
 
 test('source load failure unlocks an empty manual rule draft', async () => {
@@ -810,7 +810,7 @@ test('rule history describes reconciliation, partial writes and permission indep
       id: 'run', status: 'done', provider_results_json: '{"mark_read":"reconciled","archive":"partial_permission"}',
     }])
     if (path.endsWith('/folders') || path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: 'example.test', is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: ['example.test'], is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -829,7 +829,7 @@ test('rule editor saves multiple labels and lists their names', async () => {
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'one', name: 'Important', kind: 'label' }, { id: 'two', name: 'Work', kind: 'label' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'old', name: 'Existing', sender_domain: 'example.org', label_ids: ['one', 'two'], version: 1 }])
+    return Response.json([{ id: 'old', name: 'Existing', sender_domain: ['example.org'], label_ids: ['one', 'two'], version: 1 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -854,7 +854,7 @@ test('editing a rule restores all labels and saves the selected set', async () =
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'one', name: 'Important', kind: 'label' }, { id: 'two', name: 'Work', kind: 'label' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Example', sender_domain: 'example.org', label_ids: ['one', 'two'], version: 3 }])
+    return Response.json([{ id: 'rule', name: 'Example', sender_domain: ['example.org'], label_ids: ['one', 'two'], version: 3 }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -875,6 +875,8 @@ test('rule preview explains already-filed matches keep their folders', async () 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client, '/settings/rules/new')
   fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Example' } })
+  fireEvent.click(screen.getByRole('switch', { name: 'Nur Newsletter' }))
+  fireEvent.click(screen.getByRole('switch', { name: 'Beim Anbieter markieren' }))
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   expect(await screen.findByText('3 passende Mails')).toBeTruthy()
   expect(screen.getByText('2 bereits zugeordnet: Der Ordner bleibt erhalten.')).toBeTruthy()
@@ -888,7 +890,7 @@ test('previewing an edited saved rule sends its identity and current draft', asy
     const path = new URL(req.url).pathname
     if (path.endsWith('/folders')) return Response.json([{ id: 'folder', name: 'Projects', kind: 'folder' }])
     if (path.endsWith('/accounts')) return Response.json([])
-    return Response.json([{ id: 'rule', name: 'Example', sender_domain: 'example.org', folder_id: 'folder', version: 3, is_active: true }])
+    return Response.json([{ id: 'rule', name: 'Example', sender_domain: ['example.org'], folder_id: 'folder', version: 3, is_active: true }])
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
@@ -896,14 +898,14 @@ test('previewing an edited saved rule sends its identity and current draft', asy
   fireEvent.change(screen.getByLabelText('Betreff enthält'), { target: { value: 'Changed subject' } })
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }))
   await waitFor(() => expect(preview).toHaveBeenCalled())
-  expect(preview.mock.calls[0]?.[0]?.body).toMatchObject({ saved_rule_id: 'rule', expected_version: 3, preview_draft: true, subject_contains: 'Changed subject' })
+  expect(preview.mock.calls[0]?.[0]?.body).toMatchObject({ saved_rule_id: 'rule', expected_version: 3, preview_draft: true, subject_contains: ['Changed subject'] })
   expect(await screen.findByText('1 passende Mail')).toBeTruthy()
 })
 
 for (const stage of ['preview', 'save'] as const) {
   for (const choice of ['keep', 'discard'] as const) {
     test(`rule ${stage} conflict lets the owner ${choice} a draft against the latest version`, async () => {
-      let current = { id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }
+      let current = { id: 'rule', name: 'Original', sender_domain: ['example.org'], folder_id: 'folder', version: 1, is_active: true }
       spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: [current] })) as never)
       const preview = spyOn(sdk, 'mailRulesPreview').mockImplementation((async (options: { body: { expected_version: number } }) => {
         if (options.body.expected_version !== current.version) throw { detail: { code: 'rule_version_conflict' } }
@@ -941,7 +943,7 @@ for (const stage of ['preview', 'save'] as const) {
 
 test('a failed conflict reload preserves the draft and blocks save', async () => {
   let missing = false
-  spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: missing ? [] : [{ id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }] })) as never)
+  spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: missing ? [] : [{ id: 'rule', name: 'Original', sender_domain: ['example.org'], folder_id: 'folder', version: 1, is_active: true }] })) as never)
   spyOn(sdk, 'mailRulesPreview').mockRejectedValue({ detail: { code: 'rule_version_conflict' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -968,7 +970,7 @@ const ruleMissingText = 'Die Regel ist nicht mehr vorhanden. Dein Entwurf bleibt
 const genericRuleError = 'Die Änderung konnte nicht ausgeführt werden. Versuch es noch einmal.'
 
 function deletedRuleSetup(failure: unknown) {
-  const saved = { id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }
+  const saved = { id: 'rule', name: 'Original', sender_domain: ['example.org'], folder_id: 'folder', version: 1, is_active: true }
   const state = { deleted: false }
   spyOn(sdk, 'mailRulesList').mockImplementation((async () => ({ data: state.deleted ? [] : [saved] })) as never)
   const preview = spyOn(sdk, 'mailRulesPreview').mockImplementation((async () => {
@@ -1026,7 +1028,7 @@ for (const stage of ['preview', 'save'] as const) {
         fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
         await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
         const body = create.mock.calls[0]?.[0]?.body as Record<string, unknown>
-        expect(body).toMatchObject({ name: 'My draft', sender_domain: 'example.org', folder_id: 'folder' })
+        expect(body).toMatchObject({ name: 'My draft', sender_domain: ['example.org'], folder_id: 'folder' })
         expect(body).not.toHaveProperty('expected_version')
       }
       expect(update.mock.calls.length).toBe(updates)
@@ -1074,7 +1076,7 @@ test('negative case: other save failures keep the generic error and the edited r
 })
 
 test('the English conflict notice ties the replacement to keeping the draft', async () => {
-  spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Original', sender_domain: 'example.org', folder_id: 'folder', version: 1, is_active: true }] } as never)
+  spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [{ id: 'rule', name: 'Original', sender_domain: ['example.org'], folder_id: 'folder', version: 1, is_active: true }] } as never)
   spyOn(sdk, 'mailRulesPreview').mockRejectedValue({ detail: { code: 'rule_version_conflict' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1324,7 +1326,7 @@ test('an archive-only rule can be created and the moving switches exclude each o
   expect(flag.getAttribute('aria-checked')).toBe('true')
   fireEvent.click(save)
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Archiv', sender_domain: 'example.org', archive: true, trash: false, flag: true, provider_folder: null, provider_label_id: null })
+  expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ name: 'Archiv', sender_domain: ['example.org'], archive: true, trash: false, flag: true, provider_folder: null, provider_label_id: null })
   // A new rule without an app destination leaves those fields out; the API defaults them to none.
   expect(create.mock.calls[0]?.[0]?.body?.folder_id ?? null).toBeNull()
   expect(create.mock.calls[0]?.[0]?.body?.label_ids ?? []).toEqual([])
@@ -1377,4 +1379,50 @@ test('provider destinations bind the rule to one account and follow its provider
   fireEvent.click(screen.getByRole('button', { name: 'Regel anlegen' }))
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
   expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ account_id: 'gm', provider_folder: null, provider_folder_name: '', provider_label_id: 'Label_1', provider_label_name: 'Work', archive: false })
+})
+
+test('exceptions alone cannot be saved and preview uses the same values as creation', async () => {
+  const preview = spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 1, already_filed: 0 } } as never)
+  const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule' } } as never)
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  renderRules(new QueryClient(), '/settings/rules/new')
+  fireEvent.change(await screen.findByLabelText('Name der Regel'), { target: { value: 'Shops' } })
+  fireEvent.click(screen.getByRole('switch', { name: 'Beim Anbieter markieren' }))
+  fireEvent.change(screen.getByLabelText('Ausnahme – Betreff enthält'), { target: { value: 'Order, invoice\n\nReceipt' } })
+  const save = screen.getByRole('button', { name: 'Regel anlegen' }) as HTMLButtonElement
+  const show = screen.getByRole('button', { name: 'Vorschau' }) as HTMLButtonElement
+  expect(save.disabled).toBe(true)
+  expect(show.disabled).toBe(true)
+  fireEvent.submit(save.closest('form')!)
+  expect(create).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('switch', { name: 'Nur Newsletter' }))
+  expect(save.disabled).toBe(false)
+  fireEvent.change(screen.getByLabelText('Absenderadresse'), { target: { value: 'one@example.org\ntwo@example.org\n' } })
+  fireEvent.click(show)
+  await waitFor(() => expect(preview).toHaveBeenCalledTimes(1))
+  const body = preview.mock.calls[0]?.[0]?.body
+  expect(body).toMatchObject({ newsletter: true, sender_address: ['one@example.org', 'two@example.org'], except_subject_contains: ['Order, invoice', 'Receipt'] })
+  fireEvent.click(save)
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+  expect(create.mock.calls[0]?.[0]?.body).toEqual(body)
+})
+
+test('saved conditions are visible in the list and survive editing a different exception', async () => {
+  const rule = { id: 'rule', name: 'Shops', version: 3, newsletter: true, flag: true,
+    sender_domain: ['example.org', 'example.net'], except_recipient: ['work@example.org'], except_sender_domain: ['other.example'] }
+  spyOn(sdk, 'mailRulesList').mockResolvedValue({ data: [rule] } as never)
+  const update = spyOn(sdk, 'mailRuleUpdate').mockResolvedValue({ data: rule } as never)
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  renderRules(new QueryClient())
+  expect(await screen.findByText(/example.org oder example.net · Nur Newsletter/)).toBeTruthy()
+  expect(screen.getByText(/Ausnahmen: .*work@example.org/)).toBeTruthy()
+  await openRule()
+  expect((screen.getByLabelText('Absenderdomain') as HTMLTextAreaElement).value).toBe('example.org\nexample.net')
+  fireEvent.change(screen.getByLabelText('Ausnahme – Empfängeradresse'), { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
+  expect(update.mock.calls[0]?.[0]?.body).toMatchObject({ newsletter: true, expected_version: 3,
+    sender_domain: rule.sender_domain, except_recipient: [], except_sender_domain: rule.except_sender_domain })
 })
