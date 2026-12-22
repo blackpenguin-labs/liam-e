@@ -664,8 +664,10 @@ export const mailAccountUpdate = <ThrowOnError extends boolean = false>(options:
  * Read the account's folders live from the provider and return the named ones (#361).
  *
  * Special folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;
- * the web's built-in views cover them. Answers 409 ``provider_action_unsupported`` when the
- * account has no folder support, so the web shows no folder list for it.
+ * the web's built-in views cover them. A key above the shared byte limit
+ * (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered. Answers 409
+ * ``provider_action_unsupported`` when the account has no folder support, so the web shows
+ * no folder list for it.
  */
 export const mailAccountProviderFoldersList = <ThrowOnError extends boolean = false>(options: Options<MailAccountProviderFoldersListData, ThrowOnError>): RequestResult<MailAccountProviderFoldersListResponses, MailAccountProviderFoldersListErrors, ThrowOnError> => (options.client ?? client).get<MailAccountProviderFoldersListResponses, MailAccountProviderFoldersListErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/{account_id}/provider-folders', ...options });
 
