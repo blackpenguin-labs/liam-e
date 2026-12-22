@@ -33,6 +33,18 @@ _reread_backoff: dict[str, tuple[int, datetime]] = {}
 _html_reread_backoff: dict[str, tuple[int, datetime]] = {}
 
 
+# Gmail refuses an exhausted quota with 403, not only 429; the login is fine then.
+_QUOTA_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded"}
+
+
+def _quota_refusal(response: httpx.Response) -> bool:
+    try:
+        errors = response.json()["error"]["errors"]
+        return any(item["reason"] in _QUOTA_REASONS for item in errors)
+    except (httpx.ResponseNotRead, ValueError, KeyError, TypeError):
+        return False
+
+
 def _error_code(error: Exception) -> str:
     if isinstance(error, secrets.WorkspaceSecretNotFoundError):
         return "secret_not_found"
@@ -47,7 +59,7 @@ def _error_code(error: Exception) -> str:
     if isinstance(error, (service.CredentialError, connector_mailbox.MailboxUnavailable)):
         return "auth_expired"
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
-        return "auth_expired"
+        return "provider_error" if _quota_refusal(error.response) else "auth_expired"
     # A lookup that failed may pass on a retry; a host outside the allowlist or a non-public answer will not.
     if isinstance(error, netguard.ResolutionFailedError):
         return "unreachable"

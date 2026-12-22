@@ -98,6 +98,7 @@
 .le-app:has(.le-accounts-scroll), .le-app:has(.le-chat-view), .le-app:has(.le-inbox) { height: 100dvh; overflow: hidden; }
 .le-sheet:has(.le-accounts-scroll) { min-height: 0; }
 .le-accounts-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
+.le-accounts-scroll > .le-notice { margin-block-end: var(--space-4); }
 .le-accounts-layout { display: flex; flex-wrap: wrap; gap: var(--space-6); align-items: flex-start; max-width: 1180px; }
 .le-accounts-list { flex: 1 1 460px; min-width: 0; }
 .le-accounts-list > h2 { margin: 0 0 var(--space-5); }

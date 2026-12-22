@@ -1409,3 +1409,39 @@ async def test_imap_deleted_source_no_longer_belongs_to_inbox(monkeypatch):
     assert [row["provider_uid"] for row in page.upserts] == ["13"]
     flags = await imap_run(monkeypatch, server, cursor="7:13", known={"12": "old", "13": "other"})
     assert flags.moved_out == ["12"]
+
+
+@pytest.mark.anyio
+async def test_gmail_history_deletions_are_not_fetched(monkeypatch):
+    await token_setup(monkeypatch, sync_gmail)
+    fetched = []
+    def gmail(request):
+        if request.url.path.endswith("/history"):
+            return httpx.Response(200, json={"historyId": "9", "history": [
+                {"messagesAdded": [{"message": {"id": "gone"}}]},
+                {"messagesDeleted": [{"message": {"id": "gone"}}, {"message": {"id": "older"}}]},
+            ]})
+        fetched.append(request.url.path)
+        return httpx.Response(404)
+    mock_client(monkeypatch, sync_gmail, gmail)
+    result = await sync_gmail.fetch_changes(account("google", "oauth2"), cursor="7", folders=["INBOX"], limit=10, max_body_chars=100)
+    assert sorted(result.moved_out) == ["gone", "older"] and result.cursor == "9"
+    assert fetched == []
+
+
+def _status_error(status, reason):
+    request = httpx.Request("GET", "https://example.test/messages")
+    body = {"error": {"code": status, "errors": [{"reason": reason}]}} if reason else {}
+    return httpx.HTTPStatusError("test-only", request=request, response=httpx.Response(status, json=body, request=request))
+
+
+@pytest.mark.parametrize("status,reason,code", [
+    (403, "rateLimitExceeded", "provider_error"),
+    (403, "userRateLimitExceeded", "provider_error"),
+    (403, "dailyLimitExceeded", "provider_error"),
+    (403, "insufficientPermissions", "auth_expired"),
+    (403, "", "auth_expired"),
+    (401, "authError", "auth_expired"),
+])
+def test_a_quota_refusal_is_not_an_expired_login(status, reason, code):
+    assert sync._error_code(_status_error(status, reason)) == code
