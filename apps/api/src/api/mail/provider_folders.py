@@ -8,7 +8,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx
-from db.models.mail_message import PROVIDER_FOLDER
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from pydantic import BaseModel
 
 from api.mail import providers
@@ -34,8 +34,8 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
 async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
-    Every discovered folder is returned, however long its key: the index column and the list
-    filter carry no length limit, so a stored key always stays listed and filterable.
+    Only keys the index can store are returned: a key above the shared byte limit
+    (MAX_FOLDER_KEY_BYTES) cannot be indexed, so such a folder is not offered.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -66,6 +66,9 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
                     uid = item["id"]
                     if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
+                    if not folder_key_within_limit(PROVIDER_FOLDER + uid):
+                        # The index cannot store this key; moves refuse it and discovery hides it.
+                        continue
                     path = prefix + item["displayName"]
                     folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if item.get("childFolderCount"):

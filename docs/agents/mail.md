@@ -63,10 +63,14 @@ a named folder stays reachable without the chat. An account without folder suppo
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
 `mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
-the built-in folders keep working for them. Folder keys carry no length limit: an IMAP wire
-name is unbounded protocol-wise and the `folder` column is unbounded text, so discovery,
-confirmed moves and the list filter accept every key that can be stored, however long. The
-message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
+the built-in folders keep working for them. Folder keys share one byte limit
+(`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
+refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
+2048 is well above 1024 characters. A move to a longer key is refused before anything happens
+at the provider (422 `folder_key_too_long`), and such a folder is not offered in discovery;
+the list filter and discovery accept every key just below the limit, however long an IMAP
+wire name is.
+The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named
 folder. The web compares account and folder key together for the folder menu's checked

@@ -6,10 +6,12 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from db.models.mail_message import MailMessage
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage, folder_key_within_limit
+from fastapi import HTTPException
 
 from api.mail import action_backends, action_capabilities, actions, agent, agent_tools, proposals, providers, service, transport
 from api.mail.agent_tools import TurnContext, execute_tool
+from api.mail.provider_folders import ProviderFolder
 from test_chat_proposals import store  # noqa: F401
 
 pytestmark = pytest.mark.anyio
@@ -185,6 +187,86 @@ def mock_imap(monkeypatch, capabilities):
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "imap.example.test"}))
     monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="test-only"))
     return server
+
+
+@pytest.mark.parametrize("provider", ["microsoft", "imap"])
+async def test_move_to_folder_key_above_the_shared_limit_is_refused_before_any_provider_call(store, fake_store, monkeypatch, provider):
+    account, mail, ctx = await setup_mail(fake_store, provider)
+    # A destination whose key exceeds the shared byte limit can never be indexed.
+    folder = ProviderFolder(id="x" * MAX_FOLDER_KEY_BYTES, name="Zu lang")
+    assert not folder_key_within_limit(folder.key)
+
+    calls = []
+    real_client = httpx.AsyncClient
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"value": [], "id": "unused"})
+
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    opened = Mock(side_effect=AssertionError("the provider must not be called"))
+    monkeypatch.setattr(transport, "open_imap", opened)
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "imap.example.test"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="test-only"))
+
+    # The move itself refuses the over-long destination before the provider backend runs.
+    with pytest.raises(HTTPException) as error:
+        await actions.apply_provider_move(mail, account, folder)
+    assert error.value.status_code == 422
+    assert error.value.detail["code"] == "folder_key_too_long"
+    assert not calls and not opened.called
+
+    # A confirmed card with such a destination fails the same way, without any provider
+    # request — neither the destination re-list nor the move reaches the provider.
+    ctx.folder_lists[account.id] = [folder]
+    outcome = await propose(ctx, "Zu lang")
+    assert outcome.proposal_message
+    result = await confirm(outcome)
+    assert not result.done and result.failed[0].code == "folder_key_too_long"
+    assert not calls and not opened.called
+    assert mail.folder == "INBOX" and not fake_store.actions
+
+
+async def test_graph_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones(store, fake_store, monkeypatch):
+    account, mail, ctx = await setup_mail(fake_store, "microsoft")
+    below = "b" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
+    above = "a" * MAX_FOLDER_KEY_BYTES
+    assert folder_key_within_limit("PROVIDER:" + below)
+    assert not folder_key_within_limit("PROVIDER:" + above)
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        if path == "mailFolders":
+            return httpx.Response(200, json={"value": [
+                {"id": "inbox-id", "displayName": "Inbox"},
+                {"id": below, "displayName": "Long but storable"},
+                {"id": above, "displayName": "Too long to index"},
+            ]})
+        return httpx.Response(200, json={"id": path.split("/")[-1] + "-id"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert "Long but storable" in names and "Too long to index" not in names
+
+
+async def test_imap_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones(store, fake_store, monkeypatch):
+    # Long synthetic LIST entries go through the real IMAP parser: the mailbox whose wire name
+    # makes the key exactly MAX_FOLDER_KEY_BYTES long stays listed, a longer one does not.
+    account, mail, ctx = await setup_mail(fake_store, "imap")
+    server = mock_imap(monkeypatch, (b"MOVE", b"UIDPLUS"))
+    below = "b" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
+    above = "a" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:") + 1)
+    server.boxes[below] = set()
+    server.boxes[above] = set()
+    assert any(len(name.encode()) + len("PROVIDER:") >= MAX_FOLDER_KEY_BYTES for name in server.boxes)
+    listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert below in names and above not in names
 
 
 @pytest.mark.parametrize("capabilities", [(b"MOVE", b"UIDPLUS"), (b"MOVE",), (b"UIDPLUS",), ()])

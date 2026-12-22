@@ -79,6 +79,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'action_unsupported': return texts.proposalErrors.action_unsupported
     case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
     case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
+    case 'folder_key_too_long': return texts.proposalErrors.folder_key_too_long
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid

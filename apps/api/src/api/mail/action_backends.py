@@ -11,7 +11,7 @@ from urllib.parse import quote
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import (
@@ -442,8 +442,9 @@ class ImapBackend:
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
                    for _, name in imap_mailboxes(listing)]
-        # Every mailbox stays listed, however long its wire name: keys carry no length limit.
-        return folders
+        # Only mailboxes whose key the index can store stay listed: a longer key cannot be
+        # indexed, so moves refuse it and discovery does not offer it.
+        return [folder for folder in folders if folder_key_within_limit(folder.key)]
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         # Pin the LIST name even if the server reassigns a special-use flag.

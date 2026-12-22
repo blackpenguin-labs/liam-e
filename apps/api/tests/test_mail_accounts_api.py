@@ -1,5 +1,6 @@
 import pytest
 from db.models.mail_account import MailAccount
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES
 from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
 from unittest.mock import AsyncMock, Mock
 
@@ -198,22 +199,26 @@ def test_provider_folders_list_named_folders_only(client, fake_store, monkeypatc
     assert r.json() == [{'key': 'PROVIDER:child', 'name': 'Invoices/April'}]
 
 
-def test_provider_folders_list_keys_of_any_storable_length(client, fake_store, monkeypatch):
-    # IMAP wire names are unbounded and the index column is unbounded text, so discovery lists
-    # every key that can be stored, however long — a limit would hide storable mail.
+def test_provider_folders_list_only_keys_the_index_can_store(client, fake_store, monkeypatch):
+    # One shared byte limit (MAX_FOLDER_KEY_BYTES), safely below the Postgres B-tree row limit
+    # for the indexes on mail_message.folder: discovery offers a key just below it and hides a
+    # longer one, which no move can store anyway.
     row = provider_account(fake_store)
     backend = Mock()
-    long_id = "x" * 2000
-    assert len('PROVIDER:' + long_id) > 1024
+    below = "x" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
+    above = "y" * MAX_FOLDER_KEY_BYTES
+    assert len(("PROVIDER:" + below).encode()) == MAX_FOLDER_KEY_BYTES
+    assert len(("PROVIDER:" + above).encode()) > MAX_FOLDER_KEY_BYTES
     backend.list_folders = AsyncMock(return_value=[
         ProviderFolder(id='child', name='Invoices/April'),
-        ProviderFolder(id=long_id, name='Long mailbox'),
+        ProviderFolder(id=below, name='Long but storable mailbox'),
+        ProviderFolder(id=above, name='Too long to index'),
     ])
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
     keys = {entry['key'] for entry in r.json()}
-    assert keys == {'PROVIDER:child', 'PROVIDER:' + long_id}
+    assert keys == {'PROVIDER:child', 'PROVIDER:' + below}
 
 
 def test_provider_folders_without_folder_support_show_none(client, fake_store):

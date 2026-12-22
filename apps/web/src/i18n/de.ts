@@ -1016,6 +1016,7 @@ export const de = {
   },
   proposalErrors: {
     provider_folder_changed: 'Die Mail liegt inzwischen woanders oder der Zielordner hat sich geändert. Lass dir einen neuen Vorschlag machen.',
+    folder_key_too_long: 'Der Zielordnername ist zu lang zum Speichern. Wähle einen kürzeren Ordner.',
     provider_label_changed: 'Ein Gmail-Label wurde geändert oder entfernt. Lass dir einen neuen Vorschlag machen.',
     item_gone: 'Die Mail ist nicht mehr da.', sender_gone: 'Diesen Absender gibt es in deinen Mails nicht mehr.', action_unsupported: 'Das geht bei dieser Mail nicht.',
     item_changed: 'Der Absender hat seinen Abmeldeweg geändert. Lass dir einen neuen Vorschlag machen.',

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from db.accessors import agent_access
-from db.models.mail_message import MailMessage
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 
 from api.routers.api.v1.mail import messages
 
@@ -56,14 +56,36 @@ def test_messages_list_accepts_named_provider_folder(client, access):
     access.page.assert_awaited_once_with(folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
-def test_messages_list_accepts_long_named_folder_key(client, access):
-    # IMAP wire names have no protocol length limit and the index column is unbounded text, so
-    # the filter and discovery carry no length limit either: every storable key stays listable.
-    folder = "PROVIDER:" + "x" * 2000
-    assert len(folder) > 1024
+def test_messages_list_accepts_folder_key_just_below_the_shared_limit(client, access):
+    # One shared byte limit (MAX_FOLDER_KEY_BYTES) below the Postgres B-tree row limit: every key
+    # just below it stays filterable, however long an IMAP wire name is.
+    folder = "PROVIDER:" + "x" * (MAX_FOLDER_KEY_BYTES - len("PROVIDER:"))
+    assert len(folder.encode()) == MAX_FOLDER_KEY_BYTES
     response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
     assert response.status_code == 200
     assert access.page.await_args.kwargs["folder"] == folder
+
+
+def test_messages_list_limit_counts_bytes_not_characters(client, access):
+    # The limit is a byte limit: 1025 two-byte characters exceed it although they are fewer
+    # than MAX_FOLDER_KEY_BYTES characters.
+    folder = "PROVIDER:" + "ä" * 1025
+    assert len(folder) < MAX_FOLDER_KEY_BYTES < len(folder.encode())
+    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_invalid"
+    access.page.assert_not_awaited()
+
+
+def test_messages_list_rejects_folder_key_above_the_shared_limit(client, access):
+    # A key above the shared byte limit can never be stored (moves refuse it before the
+    # provider), so the filter rejects it instead of hiding storable mail.
+    folder = "PROVIDER:" + "x" * MAX_FOLDER_KEY_BYTES
+    assert len(folder.encode()) > MAX_FOLDER_KEY_BYTES
+    response = client.get("/api/v1/mail/messages", params=[("folder", folder), ("account_id", "a1")])
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "folder_invalid"
+    access.page.assert_not_awaited()
 
 
 @pytest.mark.parametrize("account_ids", [[], ["a1", "a2"]])
