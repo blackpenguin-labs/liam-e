@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from db.models.mail_account import MailAccount
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, PROVIDER_FOLDER
 
 from api.mail import action_backends, action_capabilities, agent, agent_tools, proposals, provider_destinations, providers, service, transport
 from api.mail.actions import ActionUnsupportedError, DestinationExistsError
@@ -268,6 +269,76 @@ async def test_graph_conflict_after_create_matches_case_insensitively(store, fak
     assert not result.done and result.failed[0].code == "destination_exists"
     assert len([call for call in graph_http if call[0] == "POST"]) == 1
     assert sum(folder["displayName"].casefold() == "schon da" for folder in graph_http.folders) == 1
+
+
+async def test_graph_over_limit_folder_name_is_taken(store, fake_store, graph_http):
+    """A folder whose key exceeds the move limit still counts as an existing name (#366).
+
+    The duplicate check reads the complete live inventory; the limit applies only to the
+    choices offered for moving and viewing.
+    """
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    over_limit_id = "x" * 2100  # "PROVIDER:" + id is above MAX_FOLDER_KEY_BYTES
+    assert len((PROVIDER_FOLDER + over_limit_id).encode("utf-8")) > MAX_FOLDER_KEY_BYTES
+    graph_http.folders.append({"id": over_limit_id, "displayName": "Riesig", "childFolderCount": 0})
+    assert "Riesig" in await provider_destinations.existing_names(row)
+    backend = action_backends.GraphBackend(row)
+    assert [folder.name for folder in await backend.list_folders()] == ["Bestehend"]
+    assert "Riesig" in [folder.name for folder in await backend.list_folders(all_keys=True)]
+    outcome = await execute_tool("propose_provider_destination", propose_args(row.id, "Riesig"), ctx)
+    assert json.loads(outcome.content) == {"error": "provider_destination_exists", "name": "Riesig"}
+    assert outcome.proposal_message is None
+    assert not any(call[0] == "POST" for call in graph_http)
+
+
+async def test_graph_409_for_over_limit_folder_is_destination_exists(store, fake_store, monkeypatch):
+    """A Graph 409 whose name exists only under an over-limit key is still destination_exists."""
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    calls = []
+    over_limit_id = "y" * 2100
+    folders = [{"id": "f1", "displayName": "Bestehend", "childFolderCount": 0}]
+
+    def handle(request):
+        calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
+        path = "/me/" + request.url.path.split("/me/")[-1]
+        if request.method == "GET" and path == "/me/mailFolders":
+            return httpx.Response(200, json={"value": folders})
+        if request.method == "GET" and path.startswith("/me/mailFolders/"):
+            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]})
+        if request.method == "POST" and path == "/me/mailFolders":
+            body = json.loads(request.content)
+            if body["displayName"] == "Riesig":
+                # The tenant refuses the create; the name now exists under an over-limit key.
+                folders.append({"id": over_limit_id, "displayName": "Riesig", "childFolderCount": 0})
+                return httpx.Response(409, json={"error": {"code": "NameInUse", "message": "already exists"}})
+            folder = {"id": "folder-9", "displayName": body["displayName"], "childFolderCount": 0}
+            folders.append(folder)
+            return httpx.Response(201, json=folder)
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination", reason="Neu", items=[],
+        provider_destination=provider_destinations.ProviderDestination(account_id=row.id, name="Riesig", kind="folder")))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    assert not result.done and result.failed[0].code == "destination_exists"
+    assert len([call for call in calls if call[0] == "POST"]) == 1  # refused, nothing duplicated
+    assert sum(folder["displayName"] == "Riesig" for folder in folders) == 1
+
+
+async def test_imap_over_limit_mailbox_is_in_the_complete_inventory(store, fake_store, monkeypatch):
+    """The IMAP duplicate check also reads the complete LIST, over-limit mailboxes included."""
+    server = ImapServer()
+    server.boxes.add("z" * 2100)
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    backend = action_backends.ImapBackend(row)
+    assert "z" * 2100 not in [folder.name for folder in await backend.list_folders()]
+    assert "z" * 2100 in [folder.name for folder in await backend.list_folders(all_keys=True)]
+    assert "z" * 2100 in await provider_destinations.existing_names(row)
 
 
 async def test_graph_provider_refusal_is_a_clear_error(store, fake_store, graph_http):

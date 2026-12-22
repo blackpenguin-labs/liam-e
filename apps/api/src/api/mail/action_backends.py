@@ -274,8 +274,8 @@ class GraphBackend:
             status = response.json()["flag"]["flagStatus"].lower()
             return {"flagged": "flagged", "notflagged": "notFlagged", "complete": "complete"}[status]
 
-    async def list_folders(self) -> list[ProviderFolder]:
-        return await graph_folders(await _headers(self.account))
+    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
+        return await graph_folders(await _headers(self.account), all_keys=all_keys)
 
     async def create_folder(self, name: str) -> ProviderFolder:
         """``POST /me/mailFolders``; a taken display name is reported, never duplicated."""
@@ -284,8 +284,10 @@ class GraphBackend:
             response = await client.post("/me/mailFolders", json={"displayName": name})
             if response.status_code in (400, 409):
                 # Tenants answer a taken display name with 409 or 400; the live list decides,
-                # case-insensitively, because Graph treats display names that way.
-                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
+                # case-insensitively, because Graph treats display names that way. The check
+                # reads the complete inventory: a folder whose key is above the byte limit is
+                # not offered for moves, but its name is still taken.
+                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers, all_keys=True)):
                     raise DestinationExistsError(name)
             response.raise_for_status()
             folder = response.json()
@@ -475,10 +477,10 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             return _flagged(connection, uid)
 
-    async def list_folders(self) -> list[ProviderFolder]:
-        return await asyncio.to_thread(self._list_folders, *await self._credentials())
+    async def list_folders(self, *, all_keys: bool = False) -> list[ProviderFolder]:
+        return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys)
 
-    def _list_folders(self, host: str, port: int, password: str) -> list[ProviderFolder]:
+    def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False) -> list[ProviderFolder]:
         with self._connection(host, port, password) as connection:
             listing = _ok(connection.list('""', '"*"'))
         special = {}
@@ -489,7 +491,10 @@ class ImapBackend:
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
                    for _, name in imap_mailboxes(listing)]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
-        # indexed, so moves refuse it and discovery does not offer it.
+        # indexed, so moves refuse it and discovery does not offer it. ``all_keys`` lifts the
+        # limit for callers that need the complete live inventory (the duplicate check).
+        if all_keys:
+            return folders
         return [folder for folder in folders if folder_key_within_limit(folder.key)]
 
     async def create_folder(self, name: str) -> ProviderFolder:

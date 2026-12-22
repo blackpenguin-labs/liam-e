@@ -66,7 +66,11 @@ nothing locally, and the kind is never covered by a standing approval. There is 
 REST route for it: creation happens only through the confirmed proposal card. After the card is
 confirmed, a following `move` or `label` proposal can use the new name, because the live lists
 see it. The duplicate check reads all live label names on Gmail, system labels (`INBOX`, ...)
-included, while the move and label inventory keeps its user-only list; an IMAP name containing
+included, while the move and label inventory keeps its user-only list; on Graph and IMAP the
+check reads the complete live folder inventory, including folders whose key is above the
+shared byte limit — the limit applies only to the choices offered for moving and viewing, not
+to whether a name is taken — so such a name is still reported as taken, also when Graph
+answers a refused create (400/409) for it; an IMAP name containing
 the server's hierarchy delimiter from `LIST` is refused before `CREATE`, and a Graph name
 conflict found after a refused create is matched case-insensitively.
 

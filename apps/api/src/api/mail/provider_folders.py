@@ -31,12 +31,14 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     return matches[0] if len(matches) == 1 else None
 
 
-async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
+async def graph_folders(headers: dict[str, str], *, all_keys: bool = False) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
     Only keys the index can store are returned: a folder whose own key is above the shared
     byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered — but its child
-    folders are still traversed and listed when their keys fit.
+    folders are still traversed and listed when their keys fit. ``all_keys`` lifts the limit
+    for callers that need the complete live inventory (e.g. the duplicate check when creating
+    a destination), not for the choices offered for moving or viewing.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -68,7 +70,7 @@ async def graph_folders(headers: dict[str, str]) -> list[ProviderFolder]:
                     if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
                     path = prefix + item["displayName"]
-                    if folder_key_within_limit(PROVIDER_FOLDER + uid):
+                    if all_keys or folder_key_within_limit(PROVIDER_FOLDER + uid):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # it and discovery hides the folder — but its children may still fit.
                         folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
