@@ -155,7 +155,9 @@ The first two columns contain German UI terms and alternatives.
 - **Confirmations:** question with count and object („5 Newsletter abbestellen?“), one sentence
   of justification, explicitly state irreversible consequences.
 - **Greeting:** brief and without time of day („Hallo, was kann ich für dich tun?“), followed by
-  one status line („47 ungelesene Mails in 4 Konten“).
+  one status line („47 ungelesene Mails in 4 Konten“). The line and the mail quick actions count only
+  the chat's accounts; if other accounts could be added, it ends with a link to Settings → Chat
+  („2 Konten nicht freigegeben“).
 - **Placeholders:** an invitation or example („Frag etwas zu deinen Mails …“), not instructions.
 - **Assistant answers:** start with the result, without introduction or closing formula. Rules from
   §2.2 to §2.5 apply here too; the system prompt in `apps/api/src/api/mail/agent_prompt.py` contains them.

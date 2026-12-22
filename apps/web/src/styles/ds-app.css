@@ -47,12 +47,11 @@
   .le-composer-options-toggle { display: grid; place-items: center; width: var(--control-height-lg); height: var(--control-height-lg); border: 0; border-radius: 50%; background: transparent; color: var(--ink); }
   .le-composer-options-items { display: none; }
   .le-composer:has(.le-audio-status:not(.le-voice-status):not(:empty)) { display: block; }
-  .le-composer:has(.le-audio-status:not(.le-voice-status):not(:empty)) .le-composer-bar { flex-wrap: wrap; }
   .le-voice-status:not(:empty) { position: absolute; right: 0; bottom: calc(100% + var(--space-1)); padding: var(--space-2); background: var(--surface); border-radius: var(--radius-sm); box-shadow: var(--shadow-overlay); }
   .le-composer-spacer { min-width: 0; }
   .le-composer-bar > .le-audio-controls, .le-composer-bar > :last-child { flex: none; }
-  .le-composer-bar > .le-audio-controls:has(.le-audio-status:not(.le-voice-status):not(:empty)) { flex: 1 1 100%; min-width: 0; }
-  .le-composer-bar .le-audio-controls .le-audio-status:not(:empty) { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+  .le-composer-bar > .le-audio-controls:has(.le-audio-status:not(.le-voice-status):not(:empty)) { flex: 1 1 0; flex-wrap: nowrap; min-width: 0; }
+  .le-composer-bar .le-audio-controls .le-audio-status:not(:empty) { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; margin-inline-start: calc(var(--space-4) - var(--space-1)); }
 }
 .le-audio-status { font-size: var(--font-size-small); color: var(--ink-muted); }
 .le-audio-status:empty { display: none; }
@@ -114,6 +113,7 @@
 /* On phones only a visible button („Erneut anmelden“) moves the actions below the content; „Weitere Aktionen“ alone stays beside it. */
 @media (max-width: 639px) { .le-account:has(.le-account-actions .le-btn) { grid-template-columns: auto minmax(0, 1fr); } .le-account-actions:has(.le-btn) { grid-column: 2; flex-direction: row; } }
 @media (pointer: coarse) { .le-accounts-refresh, .le-account-actions .le-btn, .le-account-rename .le-btn, .le-dialog-actions .le-btn, .le-connect-option, .le-connect-actions .le-btn { min-height: var(--control-height-lg); } .le-notice .le-link { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-height-lg); min-height: var(--control-height-lg); margin-block: calc((1lh - var(--control-height-lg)) / 2); } }
+@media (pointer: coarse) { .le-chat-start .le-hint .le-link { display: inline-flex; align-items: center; min-height: var(--control-height-lg); margin-block: calc((1lh - var(--control-height-lg)) / 2); } }
 /* The negative block margin keeps that 44 px hit area out of the layout: the link takes one text line, so its label stays on the notice text's line (DESIGN.md §7.2). */
 .le-connect-options, .le-imap-form, .le-connect-detail { display: flex; flex-direction: column; gap: var(--space-3); }
 .le-connect-options { margin-top: var(--space-4); }
@@ -186,7 +186,8 @@
 @media (min-width: 640px) and (max-width: 1023px) { .le-side { flex: 0 0 auto; } }
 @media (max-width: 639px) { .le-app > .le-side { display: none; } }
 /* On a phone the main sheet fills the screen: no frame around it, no rounding, no shadow. */
-@media (max-width: 639px) { .le-app { --shell-inset: 0px; gap: 0; } .le-sheet { border-radius: 0; box-shadow: none; } }
+/* On a phone the sheet fills the screen, so the safe areas around it take its colour. */
+@media (max-width: 639px) { .le-app { --shell-inset: 0px; gap: 0; background: var(--surface); } .le-sheet { border-radius: 0; box-shadow: none; } }
 
 /* Keep controls inside the display cutout and home indicator, including in landscape. */
 .le-app, .le-drawer {

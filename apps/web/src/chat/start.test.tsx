@@ -16,6 +16,7 @@ function setup(accounts = true, path = '/', unread = 3, lastSync: string | null 
   window.matchMedia = ((query: string) => ({ matches: query !== '(max-width: 639px)', addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   globalThis.fetch = ((_url: unknown, init: RequestInit) => { request = JSON.parse(String(init.body)) as Record<string, unknown>; return Promise.resolve(new Response(new ReadableStream({ start() {} }))) }) as typeof fetch
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: null } } as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { mail_scope_version: 7, accounts: accounts ? [{ id: 'a', display_name: displayName, provider: 'gmail', email_address: 'a@example.com', color_index: 0, state: 'ok' }] : [], unread_total: unread, newsletter_senders: 2, last_sync_at: lastSync } })) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 7, account_ids: accounts ? ['a'] : [] } } as never)
@@ -42,6 +43,14 @@ test('greeting, status and four quick actions show summary counts', async () => 
   expect(await screen.findByText('3 ungelesene Mails in 1 Konto')).toBeTruthy()
   for (const text of ['Ungelesenes zusammenfassen', '3 Mails', 'Priorisieren', 'Was wartet auf dich?', 'Newsletter aufräumen', '2 Absender', 'Heute fällig', 'Mailfristen']) expect(screen.getByText(text)).toBeTruthy()
   expect(screen.getByText('Standardmodell')).toBeTruthy()
+})
+
+test('the status line counts accounts left out of chat and links to sharing them', async () => {
+  const router = setup()
+  const account = (id: string, extra: Record<string, unknown>) => ({ id, display_name: id, provider: 'imap', email_address: `${id}@example.com`, is_active: true, chat_eligibility: 'eligible', ...extra })
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [account('a', {}), account('Zweitkonto', {}), account('Drittkonto', {}), account('Stillgelegt', { is_active: false }), account('Posteingang', { chat_eligibility: 'inbox_only' })] } as never)
+  fireEvent.click(await screen.findByRole('link', { name: de.chat.notShared(2) }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/chat'))
 })
 
 test('status uses singular and leaves the sync time to the sidebar', async () => {

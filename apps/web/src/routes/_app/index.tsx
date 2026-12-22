@@ -1,8 +1,8 @@
 import { oldSource } from '../../calendar/state'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { createFileRoute, redirect, useNavigate, useSearch } from '@tanstack/react-router'
+import { createFileRoute, Link, redirect, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { chatCalendarSourcesQuery, chatMailReferenceQuery, MessageNotFoundError, modelsQuery, skillsQuery, summaryQuery } from '../../api/queries'
+import { accountsQuery, chatCalendarSourcesQuery, chatMailReferenceQuery, MessageNotFoundError, modelsQuery, skillsQuery, summaryQuery } from '../../api/queries'
 import { CalendarReference, readableCalendar } from '../../chat/CalendarContext'
 import { ChatComposer } from '../../chat/Conversation'
 import { ModelMenu } from '../../chat/ModelMenu'
@@ -13,6 +13,7 @@ import { Button as ActionButton, IconButton, MailReference, Notice, QuickAction 
 import { staleAccount } from '../../ds/accountStale'
 import { providerLabel } from '../../ds/providerLabel'
 import { useI18n } from '../../i18n/I18n'
+import { useHydrated } from '../../shell/useHydrated'
 export const Route = createFileRoute('/_app/')({
   staticData: { landing: true },
   validateSearch: (search: Record<string, unknown>): { about?: string; calendarAbout?: string; chatAccount?: string } => ({ chatAccount: typeof search.chatAccount === 'string' ? search.chatAccount : undefined, about: typeof search.about === 'string' ? search.about : undefined, calendarAbout: typeof search.calendarAbout === 'string' ? search.calendarAbout : undefined }),
@@ -35,6 +36,8 @@ function Greeting() {
   const about = typeof search.about === 'string' ? search.about : undefined
   const summary = useQuery(summaryQuery(true))
   const calendars = useQuery(chatCalendarSourcesQuery())
+  const connected = useQuery(accountsQuery())
+  const hydrated = useHydrated()
   const reference = useQuery(chatMailReferenceQuery(about ?? '', summary.data?.mail_scope_version))
   const [started, setStarted] = useState(false)
   const [voiceActive, setVoiceActive] = useState(false)
@@ -99,6 +102,10 @@ function Greeting() {
   const unreachableAccounts = effectiveAccounts.filter(item => item.state === 'auth_expired' || item.state === 'error')
   const incompleteAccounts = effectiveAccounts.filter(item => item.state === 'never' || item.state === 'syncing')
   const allAccountsUnreachable = effectiveAccounts.length > 0 && unreachableAccounts.length === effectiveAccounts.length
+  // Counts and quick actions only cover the chat's accounts (#80), so name the ones that could be added.
+  const unsharedAccounts = hydrated && data?.accounts.length && !focusedId
+    ? (connected.data ?? []).filter(item => item.is_active && item.chat_eligibility === 'eligible' && !data.accounts.some(shared => shared.id === item.id))
+    : []
   const unavailableCalendars = calendars.data?.filter(source => !readableCalendar(source)) ?? []
   const pausedCalendars = unavailableCalendars.filter(source => source.chat_access === 'paused')
   const disconnectedCalendars = unavailableCalendars.filter(source => source.chat_access === 'disconnected')
@@ -132,7 +139,8 @@ function Greeting() {
       {summary.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void summary.refetch() } }}>{texts.chat.summaryError}</Notice>}
       {!about && data && (data.accounts.length === 0
         ? <><Notice tone="info">{texts.chatAccounts.empty}</Notice><ActionButton variant="primary" onClick={() => { void navigate({ to: '/settings/chat' }) }}>{texts.chatAccounts.section}</ActionButton></>
-        : <p className="le-hint">{texts.chat.stand(data.unread_total, data.accounts.length)}</p>)}
+        : <p className="le-hint"><span>{texts.chat.stand(data.unread_total, data.accounts.length)}</span>
+          {unsharedAccounts.length > 0 && <> · <Link to="/settings/chat" className="le-link">{texts.chat.notShared(unsharedAccounts.length)}</Link></>}</p>)}
       {!about && unreachableAccounts.length > 0 && <Notice tone="danger" action={{ label: texts.shell.accounts, onClick: () => { void navigate({ to: '/accounts' }) } }}>{allAccountsUnreachable ? texts.chat.allAccountsUnreachable(unreachableAccounts.map(accountLabel).join(', '), unreachableAccounts.length) : texts.errors.accountUnavailable(unreachableAccounts.map(accountLabel).join(', '))}</Notice>}
       {started && busy && <div className="le-working" role="status">{texts.status.thinking}</div>}
       {!about && (data || calendars.isSuccess) && tasks.ready && <div className="le-chat-quick-actions">

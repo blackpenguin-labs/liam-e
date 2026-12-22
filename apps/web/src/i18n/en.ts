@@ -820,6 +820,7 @@ export const en = {
     modelError: 'The model couldn’t be changed. Try again in a moment.', modelUnknown: 'This model is no longer available. Choose another.',
     stand: (unread, count) => plural(unread, { zero: 'No unread emails', one: '# unread email', other: '# unread emails' }) + ' in ' + accounts(count),
     allAccountsUnreachable: (names, count) => count === 1 ? `${names} can’t be reached right now. Email deadlines can’t be checked.` : `${names} can’t be reached right now. Email deadlines can’t be checked.`,
+    notShared: count => plural(count, { one: '# account not shared', other: '# accounts not shared' }),
     mailStale: (names, count) => count === 1 ? `${names} hasn’t been fetched for more than a day.` : `${names} haven’t been fetched for more than a day.`,
   },
   status: {
