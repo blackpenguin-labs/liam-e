@@ -138,6 +138,47 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
+def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None]]:
+    """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name)``.
+
+    Unlike :func:`imap_mailboxes` this also keeps non-selectable mailboxes, NIL delimiters
+    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
+    ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
+    special-use designation (a destructive command) needs the complete picture: a dropped
+    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
+    """
+    entries = []
+    for line in listing:
+        literal = None
+        if isinstance(line, tuple):
+            line, literal = line
+        if not isinstance(line, bytes):
+            entries.append(([], None, None))
+            continue
+        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        flags_match = re.match(rb"\(([^)]*)\)", line)
+        flags = flags_match[1].decode("ascii", "replace").lower().split() if flags_match else []
+        if not head:
+            entries.append((flags, None, None))
+            continue
+        raw_delimiter = head[2]
+        if raw_delimiter == b"NIL":
+            delimiter = None
+        elif raw_delimiter.startswith(b'"') and raw_delimiter.endswith(b'"'):
+            delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
+        else:
+            delimiter = None
+        raw = literal if literal is not None else head[3]
+        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb"\\(.)", rb"\1", raw[1:-1])
+        try:
+            name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
+        except UnicodeDecodeError:
+            name = None
+        entries.append((flags, delimiter, name))
+    return entries
+
+
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []

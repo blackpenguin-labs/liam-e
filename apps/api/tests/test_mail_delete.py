@@ -8,6 +8,7 @@ refused. Gmail accounts report the action unsupported: permanent deletion needs 
 scope, which the app does not request.
 """
 
+import imaplib
 import json
 from datetime import date
 from unittest.mock import AsyncMock, Mock, call
@@ -249,6 +250,120 @@ async def test_imap_destructive_commands_refuse_every_contradicting_trash_role(i
     imap.select.assert_not_called()
     assert not any(invocation.args[0] in ("STORE", "EXPUNGE") for invocation in imap.uid.call_args_list)
     imap.expunge.assert_not_called()
+
+
+# --- fourth round: role discovery, unfiltered parsing, flag allowlist ----------------
+
+
+async def _assert_refused(imap, fake_store, via_empty_trash):
+    """Run the permanent delete through one path; nothing destructive may be sent."""
+    if via_empty_trash:
+        account_ = account()
+        fake_store.accounts[account_.id] = account_
+        fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+        with pytest.raises(ActionUnsupportedError):
+            await apply_delete("m")
+        assert "m" in fake_store.messages
+    else:
+        with pytest.raises(ActionUnsupportedError):
+            await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
+    imap.select.assert_not_called()
+    assert not any(invocation.args[0] in ("STORE", "EXPUNGE") for invocation in imap.uid.call_args_list)
+    imap.expunge.assert_not_called()
+
+
+def _run_delete(imap, fake_store, via_empty_trash):
+    if via_empty_trash:
+        account_ = account()
+        fake_store.accounts[account_.id] = account_
+        fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+        return apply_delete("m")
+    return backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_ask_for_the_roles_with_return_special_use(imap, fake_store, via_empty_trash):
+    # SPECIAL-USE capability: the roles are asked for explicitly, a plain LIST would omit them.
+    imap.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"SPECIAL-USE")
+    imap._simple_command.return_value = ("OK", [])
+    imap._untagged_response.side_effect = lambda typ, dat, name: [b'(\\Trash) "/" "Bin"']
+    imap.uid.side_effect = _trash_search()
+    await _run_delete(imap, fake_store, via_empty_trash)
+    imap._simple_command.assert_any_call("LIST", '""', '"*"', "RETURN", "(SPECIAL-USE)")
+    imap.list.assert_not_called()
+    imap.select.assert_any_call('"Bin"')
+    imap.uid.assert_any_call("STORE", "12", "+FLAGS", "(\\Deleted)")
+    imap.uid.assert_any_call("EXPUNGE", "12")
+    assert not imap.expunge.called
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_ask_for_the_roles_with_xlist_on_legacy_servers(imap, fake_store, via_empty_trash):
+    imap.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"XLIST")
+    imap._simple_command.return_value = ("OK", [])
+    imap._untagged_response.side_effect = lambda typ, dat, name: [b'(\\Trash) "/" "Bin"']
+    imap.uid.side_effect = _trash_search()
+    await _run_delete(imap, fake_store, via_empty_trash)
+    imap._simple_command.assert_any_call("XLIST", '""', '"*"')
+    imap.list.assert_not_called()
+    imap.select.assert_any_call('"Bin"')
+    imap.uid.assert_any_call("STORE", "12", "+FLAGS", "(\\Deleted)")
+    imap.uid.assert_any_call("EXPUNGE", "12")
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_refuse_a_rejected_role_discovery(imap, fake_store, via_empty_trash):
+    imap.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"SPECIAL-USE")
+    imap._simple_command.return_value = ("NO", [b"RETURN is not supported"])
+    imap.uid.side_effect = _trash_search()
+    await _assert_refused(imap, fake_store, via_empty_trash)
+    imap._simple_command.assert_any_call("LIST", '""', '"*"', "RETURN", "(SPECIAL-USE)")
+    imap.list.assert_not_called()
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_refuse_a_failed_role_discovery(imap, fake_store, via_empty_trash):
+    imap.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"XLIST")
+    imap._simple_command.side_effect = imaplib.IMAP4.error("BAD")
+    imap.uid.side_effect = _trash_search()
+    await _assert_refused(imap, fake_store, via_empty_trash)
+    imap._simple_command.assert_any_call("XLIST", '""', '"*"')
+    imap.list.assert_not_called()
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+@pytest.mark.parametrize("listing", [
+    # Not selectable, NIL delimiter or unparseable: a \\Trash designation that cannot be used
+    # must refuse, never fall back to the benignly named second mailbox.
+    [b'(\\Noselect \\Trash) "/" "Trash"', b'(\\HasNoChildren) "/" "Papierkorb"'],
+    [b'(\\Trash) NIL "Trash"', b'(\\HasNoChildren) "/" "Papierkorb"'],
+    [b'(\\Trash) "Trash"', b'(\\HasNoChildren) "/" "Papierkorb"'],
+])
+async def test_imap_destructive_commands_refuse_an_unusable_trash_designation(imap, fake_store, listing, via_empty_trash):
+    imap.list.return_value = ("OK", listing)
+    imap.uid.side_effect = _trash_search()
+    await _assert_refused(imap, fake_store, via_empty_trash)
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+@pytest.mark.parametrize("flag", ["\\Snoozed", "\\Recent"])
+async def test_imap_destructive_commands_refuse_a_name_fallback_flag_outside_the_allowlist(imap, fake_store, flag, via_empty_trash):
+    # The name fallback allows only plain non-role attributes; \\Snoozed is in no list of the code.
+    imap.list.return_value = ("OK", [f'(\\HasNoChildren {flag}) "/" "Trash"'.encode()])
+    imap.uid.side_effect = _trash_search()
+    await _assert_refused(imap, fake_store, via_empty_trash)
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+async def test_imap_destructive_commands_allow_a_name_fallback_with_plain_flags_only(imap, fake_store, via_empty_trash):
+    # No \\Trash designation, a known trash name and nothing but non-role attributes: allowed.
+    imap.list.return_value = ("OK", [b'(\\HasNoChildren \\Subscribed) "/" "Papierkorb"'])
+    imap.uid.side_effect = _trash_search()
+    await _run_delete(imap, fake_store, via_empty_trash)
+    imap.select.assert_any_call('"Papierkorb"')
+    imap.uid.assert_any_call("STORE", "12", "+FLAGS", "(\\Deleted)")
+    imap.uid.assert_any_call("EXPUNGE", "12")
+    assert not imap.expunge.called
 
 
 # --- apply_delete: capability, trash-only refusal, index removal ---------------

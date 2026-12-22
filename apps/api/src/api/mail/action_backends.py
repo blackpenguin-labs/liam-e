@@ -18,7 +18,7 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import _IMAP_SPECIAL_USE, GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -504,6 +504,16 @@ def _ok(result):
     return data
 
 
+# Well-known mailbox names used as a fallback when the server assigns no special-use flag.
+# "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
+_FOLDER_NAME_FALLBACKS = {
+    "ARCHIVE": ("Archive", "Archiv"),
+    "TRASH": ("Trash", "Papierkorb", "Deleted Items"),
+    "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
+    "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts"),
+}
+
+
 def _folder(folder: str, listing: list) -> str:
     if folder == "INBOX":
         return "INBOX"
@@ -519,33 +529,71 @@ def _folder(folder: str, listing: list) -> str:
     for flags, name in parsed:
         if special in flags:
             return name
-    for fallback in {"ARCHIVE": ("Archive", "Archiv"), "TRASH": ("Trash", "Papierkorb", "Deleted Items"), "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
-                     # "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
-                     "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts")}[folder]:
+    for fallback in _FOLDER_NAME_FALLBACKS[folder]:
         if any(name == fallback for _, name in parsed):
             return fallback
     raise ActionUnsupportedError()
 
 
-# Every special-use role except \\trash contradicts a destructive trash command, plus \\inbox.
-# Derived from the complete set in provider_folders so no role can be missed; flags arrive
-# lowercased from imap_mailboxes.
-_TRASH_CONTRADICTING_ROLES = (_IMAP_SPECIAL_USE - {"\\trash"}) | {"\\inbox"}
+# Non-role attributes a LIST answer may carry on a mailbox. The trash-name fallback for a
+# destructive command is allowed only when the mailbox carries nothing else: any other flag
+# refuses, even one no list in the code knows.
+_TRASH_NAME_PLAIN_FLAGS = frozenset({
+    "\\haschildren", "\\hasnochildren", "\\marked", "\\unmarked", "\\noinferiors", "\\subscribed",
+})
 
 
 def _trash_mailbox(listing: list) -> str:
-    """Resolve the trash mailbox for a destructive command.
+    """Resolve the trash mailbox for a destructive command as a positive rule.
 
-    The move paths accept the name fallback alone, but a mailbox named ``Trash`` that the
-    server flags ``\\Archive`` (with no ``\\Trash`` mailbox) must never be expunged: before
-    any destructive command, a resolved mailbox whose special-use role contradicts the
-    trash is refused.
+    Permanent delete and empty trash run only in the mailbox the server marks ``\\Trash``.
+    The listing is parsed without dropping entries, so a ``\\Trash`` entry that is not
+    selectable, has a NIL delimiter or cannot be parsed leads to a refusal, never to the
+    name fallback. When the server marks none, the known trash name is used only if that
+    mailbox carries nothing but non-role attributes; everything else is refused. The move
+    paths keep their own, weaker name fallback.
     """
-    trash = _folder("TRASH", listing)
-    for flags, name in imap_mailboxes(listing):
-        if name == trash and _TRASH_CONTRADICTING_ROLES.intersection(flags):
+    entries = imap_listing_entries(listing)
+    designated = [entry for entry in entries if "\\trash" in entry[0]]
+    for flags, delimiter, name in designated:
+        if delimiter is None or not name or {"\\noselect", "\\nonexistent"}.intersection(flags):
             raise ActionUnsupportedError()
-    return trash
+    if designated:
+        return designated[0][2]
+    for fallback in _FOLDER_NAME_FALLBACKS["TRASH"]:
+        for flags, _delimiter, name in entries:
+            if name == fallback:
+                if not set(flags).issubset(_TRASH_NAME_PLAIN_FLAGS):
+                    raise ActionUnsupportedError()
+                return name
+    raise ActionUnsupportedError()
+
+
+def _role_aware_list(connection, capabilities: set[str]) -> list:
+    """LIST with the special-use roles asked for explicitly where the server offers it.
+
+    A plain LIST may omit roles, so before a destructive command the roles are requested with
+    ``LIST ... RETURN (SPECIAL-USE)`` (SPECIAL-USE capability) or ``XLIST`` on legacy servers.
+    A role discovery that fails or is rejected refuses the deletion.
+    """
+    if "SPECIAL-USE" in capabilities:
+        command, arguments = "LIST", ('""', '"*"', "RETURN", "(SPECIAL-USE)")
+    elif "XLIST" in capabilities:
+        command, arguments = "XLIST", ('""', '"*"')
+    else:
+        command, arguments = None, ('""', '"*"')
+    try:
+        if command is None:
+            return _ok(connection.list(*arguments))
+        status, data = connection._simple_command(command, *arguments)
+        listing = connection._untagged_response(status, data, command)
+        if status != "OK" or not isinstance(listing, list):
+            raise ActionUnsupportedError()
+        return listing
+    except ActionUnsupportedError:
+        raise
+    except Exception as error:
+        raise ActionUnsupportedError() from error
 
 
 def _search(connection, message: MailMessage, uid: str | None = None) -> str:
@@ -788,11 +836,12 @@ class ImapBackend:
 
     def _delete_permanently(self, host: str, port: int, password: str, message: MailMessage) -> None:
         with self._connection(host, port, password) as connection:
-            listing = _ok(connection.list('""', '"*"'))
-            # The listing is read fresh here, so a special-use role that changed after the
-            # proposal is caught before any destructive command.
-            trash = _trash_mailbox(listing)
             capabilities = {value.decode().upper() if isinstance(value, bytes) else value.upper() for value in connection.capabilities}
+            # The listing is read fresh here with the roles asked for explicitly, so a
+            # special-use role that changed after the proposal is caught before any
+            # destructive command; a rejected role discovery refuses the deletion.
+            listing = _role_aware_list(connection, capabilities)
+            trash = _trash_mailbox(listing)
             if "UIDPLUS" not in capabilities:
                 # Without UIDPLUS there is no UID EXPUNGE, and a mailbox-wide EXPUNGE could also
                 # remove another client's deletions, so permanent deletion is refused.
