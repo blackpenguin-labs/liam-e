@@ -74,14 +74,20 @@ def test_existing_rule_proposal_keeps_its_label():
     assert proposal_view(card).rule.label_ids == ["legacy"]
 
 
-def test_a_listed_folder_path_longer_than_255_chars_fits_a_rule_but_the_bound_stays():
-    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS
+def test_a_listed_folder_path_of_any_length_is_stored_shortened_to_the_shared_bound():
+    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, stored_provider_destination_name
     long_path = "Archive/" + "p" * 300
     assert len(long_path) > 255
     rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
                   provider_folder="PROVIDER:abc", provider_folder_name=long_path)
     assert rule.provider_folder_name == long_path
-    with pytest.raises(ValidationError):
-        RuleIn(name="Move", sender_domain="example.test", account_id="a",
-               provider_folder="PROVIDER:abc",
-               provider_folder_name="x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1))
+    # A name above the shared bound is shortened when stored, never refused: no listed destination
+    # is unsaveable because of its name length.
+    too_long = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
+    rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
+                  provider_folder="PROVIDER:abc", provider_folder_name=too_long)
+    assert rule.provider_folder_name == stored_provider_destination_name(too_long)
+    assert len(rule.provider_folder_name) == MAX_PROVIDER_DESTINATION_NAME_CHARS
+    rule = RuleIn(name="Label", sender_domain="example.test", account_id="a",
+                  provider_label_id="Label_1", provider_label_name=too_long)
+    assert rule.provider_label_name == stored_provider_destination_name(too_long)

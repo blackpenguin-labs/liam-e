@@ -11,7 +11,7 @@ from urllib.parse import quote
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit, provider_name_within_limit
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import (
@@ -579,14 +579,13 @@ class ImapBackend:
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
                    for _, name in imap_mailboxes(listing, mutable_only=mutable_only)]
-        # Only mailboxes whose key the index can store and whose display name a rule can store
-        # stay listed: a longer key cannot be indexed and a longer name cannot be saved on a
-        # rule, so moves refuse them and discovery does not offer them. ``all_keys`` lifts the
-        # limit for callers that need the complete live inventory (the duplicate check).
+        # Only mailboxes whose key the index can store stay listed: a longer key cannot be
+        # indexed, so moves refuse it and discovery does not offer it. The display name has no
+        # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the
+        # key limit for callers that need the complete live inventory (the duplicate check).
         if all_keys:
             return folders
-        return [folder for folder in folders
-                if folder_key_within_limit(folder.key) and provider_name_within_limit(folder.name)]
+        return [folder for folder in folders if folder_key_within_limit(folder.key)]
 
     async def create_folder(self, name: str) -> ProviderFolder:
         """One IMAP ``CREATE``; an existing mailbox is reported, never duplicated."""

@@ -8,7 +8,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import httpx
-from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit, provider_name_within_limit
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from pydantic import BaseModel
 
 from api.mail import providers
@@ -57,12 +57,12 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
     Only destinations a rule can use are returned: a folder whose own key is above the shared
-    byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, and a display path above the shared
-    name limit (MAX_PROVIDER_DESTINATION_NAME_CHARS) cannot be stored on a rule, so neither is
-    offered — but the child folders of such a folder are still traversed and listed when they
-    fit. ``all_keys`` lifts both limits for callers that need the complete live inventory
-    (e.g. the duplicate check when creating a destination), not for the choices offered for
-    moving or viewing.
+    byte limit (MAX_FOLDER_KEY_BYTES) cannot be indexed, so it is not offered — but the child
+    folders of such a folder are still traversed and listed when their own keys fit. A display
+    path of any length stays listed; the name a rule stores is shortened to the shared name
+    bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
+    limit for callers that need the complete live inventory (e.g. the duplicate check when
+    creating a destination), not for the choices offered for moving or viewing.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -103,11 +103,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
                     path = prefix + item["displayName"]
-                    if all_keys or (folder_key_within_limit(PROVIDER_FOLDER + uid)
-                                    and provider_name_within_limit(path)):
-                        # The index cannot store a key above the shared byte limit and a rule
-                        # cannot store a path above the shared name limit; moves refuse both
-                        # and discovery hides the folder — but its children may still fit.
+                    if all_keys or folder_key_within_limit(PROVIDER_FOLDER + uid):
+                        # The index cannot store a key above the shared byte limit; moves refuse
+                        # such a key and discovery hides the folder — but its children may still
+                        # fit. The display path has no limit here: a rule shortens a longer name
+                        # when it stores it.
                         folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if item.get("childFolderCount"):
                         pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))

@@ -141,9 +141,13 @@ destination, and choosing another moving action (archive, trash or a provider fo
 update replaces the stored move instead of surviving next to it. For update, pause, resume and
 delete, the model supplies the ID and version from
 the listing.
-Every destination the discovery lists is usable on a rule: a listed folder path or label name
-fits the shared name bound (`MAX_PROVIDER_DESTINATION_NAME_CHARS`), and a longer path is not
-offered, the same way a folder key above the shared byte limit is not offered.
+Every destination the discovery lists is usable on a rule: discovery is limited by the
+folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
+is accepted, and the stored display name is shortened to the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) on save instead of being refused. A built-in folder
+from the list tool means its own action — the archive folder the archive action, the trash
+folder the trash action — while inbox and spam are refused with
+`provider_destination_not_movable`, not `rule_invalid`.
 The server saves the matching rule on the card, merges only the requested edits for an update
 and rechecks the locked row's scope and version on confirmation. A version conflict returns
 `409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.

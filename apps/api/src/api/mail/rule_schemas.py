@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, PROVIDER_FOLDER, folder_key_within_limit
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit, stored_provider_destination_name
 
 
 class NewFilingDestination(BaseModel):
@@ -30,13 +30,13 @@ class RuleFields(BaseModel):
     trash: bool = False
     flag: bool = False
     # A named provider folder (Outlook, IMAP) as its key, and one Gmail label by id; each binds the
-    # rule to exactly one account.
+    # rule to exactly one account. The display names carry no length limit here: they are
+    # shortened to the shared bound (MAX_PROVIDER_DESTINATION_NAME_CHARS) when the rule is stored,
+    # so no destination is unsaveable because of its name length.
     provider_folder: str | None = Field(default=None, max_length=2100)
-    # Every folder the discovery lists fits this bound (MAX_PROVIDER_DESTINATION_NAME_CHARS), so a
-    # listed Outlook folder path can be saved no matter how long the path is.
-    provider_folder_name: str = Field(default="", max_length=MAX_PROVIDER_DESTINATION_NAME_CHARS)
+    provider_folder_name: str = ""
     provider_label_id: str | None = Field(default=None, max_length=100)
-    provider_label_name: str = Field(default="", max_length=255)
+    provider_label_name: str = ""
     position: int = 0
     is_active: bool = True
 
@@ -48,8 +48,8 @@ class RuleFields(BaseModel):
         self.sender_domain = self.sender_domain.strip().lstrip("@").casefold()
         self.subject_contains = self.subject_contains.strip()
         self.recipient = self.recipient.strip().casefold()
-        self.provider_folder_name = self.provider_folder_name.strip()
-        self.provider_label_name = self.provider_label_name.strip()
+        self.provider_folder_name = stored_provider_destination_name(self.provider_folder_name.strip())
+        self.provider_label_name = stored_provider_destination_name(self.provider_label_name.strip())
         if not self.name or not any((self.account_id, self.sender_address, self.sender_domain, self.subject_contains, self.recipient)):
             raise ValueError("A name and at least one condition are required")
         if self.mark_read and self.mark_unread:

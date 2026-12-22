@@ -274,12 +274,13 @@ async def test_chat_rule_with_provider_actions_must_fit_the_account(
 
 
 def _fake_folder_inventory(monkeypatch, folders):
-    """A folder backend whose live inventory carries ``folders`` as (id, name)."""
+    """A folder backend whose live inventory carries ``folders`` as (id, name[, special])."""
     from unittest.mock import AsyncMock
     from api.mail.provider_folders import ProviderFolder
 
-    backend = SimpleNamespace(list_folders=AsyncMock(return_value=[ProviderFolder(id=folder_id, name=name)
-                                                                  for folder_id, name in folders]))
+    backend = SimpleNamespace(list_folders=AsyncMock(return_value=[
+        ProviderFolder(id=folder[0], name=folder[1], special=folder[2] if len(folder) > 2 else None)
+        for folder in folders]))
     monkeypatch.setattr("api.mail.action_backends.folder_backend", lambda account: backend)
 
 

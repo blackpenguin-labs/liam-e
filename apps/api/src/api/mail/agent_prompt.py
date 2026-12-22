@@ -181,6 +181,7 @@ def system_prompt(*, today: date, account_scope: str | None, locale: Locale = DE
         "Übernimm für bestehende Regeln ID und Version aus list_rules; Anbieter-Ziele stehen dort nur mit ihrem Namen, niemals mit Schlüssel oder ID. Für eine neue Regel mit fehlendem App-Ordner oder Label nutze new_destination. "
         "Übergib für ein Anbieter-Ziel nur den Namen: provider_folder_name mit dem genauen Ordnerpfad aus list_provider_folders (Outlook, IMAP) oder provider_label_name mit dem genauen Label-Namen aus list_provider_labels (Gmail mit eigener Anmeldung). "
         "Die App löst den Namen gegen das Live-Inventar des Regel-Kontos auf und lehnt unbekannte oder mehrdeutige Namen ab; übergib niemals selbst einen Schlüssel oder eine ID eines Anbieter-Ziels. "
+        "Der Archiv-Ordner aus list_provider_folders meint die Archiv-Aktion, der Papierkorb-Ordner die Lösch-Aktion; Posteingang und Spam lehnt die App mit eigenem Fehlercode ab. "
         "Jede Regelkarte braucht einen eigenen Klick. Wende Regeln nie auf vorhandene Mails an. "
         "Eine bloße Frage nach Regeln oder eine Ablehnung wie „Erstelle keine Regel“ ist keine Bitte. "
         "Verändern und Senden darfst du nur über propose_action, propose_filing, propose_provider_destination, propose_provider_destination_rename, propose_provider_destination_delete, propose_destination_rename, propose_destination_delete, propose_rule, create_draft, propose_task, propose_google_task und propose_calendar_change "

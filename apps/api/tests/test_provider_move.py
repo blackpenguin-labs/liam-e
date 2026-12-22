@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MAX_PROVIDER_DESTINATION_NAME_CHARS, MailMessage, folder_key_within_limit, provider_name_within_limit
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MAX_PROVIDER_DESTINATION_NAME_CHARS, MailMessage, folder_key_within_limit
 from fastapi import HTTPException
 
 from api.mail import action_backends, action_capabilities, actions, agent, agent_tools, proposals, providers, service, transport
@@ -291,21 +291,18 @@ async def test_graph_discovery_traverses_children_of_a_folder_with_an_over_long_
 
 
 
-async def test_graph_discovery_lists_long_paths_up_to_the_name_bound_and_hides_longer_ones(
+async def test_graph_discovery_lists_paths_of_any_length_and_limits_only_the_key(
     store, fake_store, monkeypatch,
 ):
-    # A folder whose path exceeds the shared name bound cannot be stored on a rule, so discovery
-    # does not offer it — but a path longer than 255 characters that still fits stays listed, and
-    # its children are traversed and listed when their own paths fit.
+    # No folder is hidden because its display path is long: discovery is limited by the key only,
+    # and a rule shortens a longer name when it stores it. A path longer than 255 characters and
+    # even one above the shared name bound stay listed, and their children are traversed and listed
+    # too, as long as their own keys fit.
     account, mail, ctx = await setup_mail(fake_store, "microsoft")
     long_but_fits = "p" * 1000
-    over_bound = "q" * (MAX_PROVIDER_DESTINATION_NAME_CHARS - 500)
+    over_bound = "q" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 100)
     child_fits = "ok"
-    child_over = "c" * 1100
-    assert provider_name_within_limit(long_but_fits)
-    assert not provider_name_within_limit(long_but_fits + "/" + over_bound)
-    assert provider_name_within_limit(long_but_fits + "/" + child_fits)
-    assert not provider_name_within_limit(long_but_fits + "/" + child_over)
+    child_over = "c" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 200)
 
     def handle(request):
         path = request.url.path.split("/me/")[1]
@@ -313,6 +310,7 @@ async def test_graph_discovery_lists_long_paths_up_to_the_name_bound_and_hides_l
             return httpx.Response(200, json={"value": [
                 {"id": "inbox-id", "displayName": "Inbox"},
                 {"id": "long-id", "displayName": long_but_fits, "childFolderCount": 2},
+                {"id": "over-id", "displayName": over_bound},
             ]})
         if path == "mailFolders/long-id/childFolders":
             return httpx.Response(200, json={"value": [
@@ -327,9 +325,9 @@ async def test_graph_discovery_lists_long_paths_up_to_the_name_bound_and_hides_l
     listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
     names = json.loads(listed.content)["untrusted_folders"]
     assert long_but_fits in names
+    assert over_bound in names
     assert f"{long_but_fits}/{child_fits}" in names
-    assert f"{long_but_fits}/{child_over}" not in names
-    assert not any(len(name) > MAX_PROVIDER_DESTINATION_NAME_CHARS for name in names)
+    assert f"{long_but_fits}/{child_over}" in names
 
 async def test_imap_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones(store, fake_store, monkeypatch):
     # Long synthetic LIST entries go through the real IMAP parser: the mailbox whose wire name

@@ -51,8 +51,10 @@ async def _resolve_supplied_destination(fields: dict, scope: set[str | None], fo
 
     The model names the destination (the list tools return names only); the server stores the
     inventory's key or id with the inventory's name and refuses an unknown or ambiguous name.
-    An explicit null or empty name clears that destination. Provider keys are never accepted
-    from chat.
+    A built-in folder from the list tool means its own action — the archive folder means the
+    archive action, the trash folder the trash action — while inbox and spam are refused with
+    their own code. An explicit null or empty name clears that destination. Provider keys are
+    never accepted from chat.
     """
     for name in (folder_name, label_name):
         if name is not _ABSENT and name is not None and not isinstance(name, str):
@@ -84,6 +86,9 @@ async def _resolve_supplied_destination(fields: dict, scope: set[str | None], fo
     try:
         fields.update(await actions.resolve_named_rule_destination(
             account, folder_name=folder_name or "", label_name=label_name or ""))
+    except actions.DestinationNotMovableError:
+        # A built-in folder from the list tool that no rule can move mail to (inbox, spam).
+        raise RuleRefused("provider_destination_not_movable") from None
     except actions.DestinationAmbiguousError:
         raise RuleRefused("provider_destination_ambiguous") from None
     except actions.ActionUnsupportedError:

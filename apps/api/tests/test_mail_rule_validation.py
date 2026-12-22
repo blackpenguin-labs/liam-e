@@ -23,15 +23,30 @@ def test_rule_creation_requires_one_action_on_both_routes():
     # schema-level checks above run before any database access.
 
 
-def test_browser_route_accepts_the_shared_name_bound_on_provider_folder_names():
+def test_browser_route_shortens_a_provider_folder_name_above_the_shared_bound(monkeypatch):
+    """The rule editor posts the picked folder's key and name; a name above the shared bound is
+    shortened on save, not refused — no listed folder is unsaveable because of its name."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from db.models.mail_rule import MailRule
     from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS
+    from api.routers.api.v1.mail import rules as rules_router
 
     app = FastAPI()
-    app.include_router(router, prefix="/rules")
+    app.include_router(rules_router.router, prefix="/rules")
     client = TestClient(app)
+    saved = {}
+
+    async def fake_create(**values):
+        saved.update(values)
+        return MailRule(**values)
+
+    monkeypatch.setattr(rules_router, "_resolve_destination_names", AsyncMock())
+    monkeypatch.setattr(rules_router.mail_rule, "create", fake_create)
     body = {"name": "Example", "sender_domain": "example.org", "account_id": "a", "provider_folder": "PROVIDER:abc"}
-    # A path above the shared bound is rejected by the schema before any database access.
     too_long = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
     response = client.post("/rules", json=body | {"provider_folder_name": too_long})
-    assert response.status_code == 422
-    assert any(error["loc"][-1] == "provider_folder_name" for error in response.json()["detail"])
+    assert response.status_code == 200
+    assert saved["provider_folder_name"] == "x" * MAX_PROVIDER_DESTINATION_NAME_CHARS
+    assert response.json()["provider_folder_name"] == "x" * MAX_PROVIDER_DESTINATION_NAME_CHARS
