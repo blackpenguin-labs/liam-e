@@ -52,6 +52,10 @@ class ActionUnsupportedError(RuntimeError):
     """The action is not supported for this message or provider."""
 
 
+class DestinationExistsError(RuntimeError):
+    """The provider already has a folder or label with that name; nothing was created."""
+
+
 @dataclass
 class UndoResult:
     restored: list[str] = field(default_factory=list)

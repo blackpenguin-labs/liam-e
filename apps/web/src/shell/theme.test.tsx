@@ -89,7 +89,9 @@ test('the root keeps the page on the stored choice and follows other tabs withou
 })
 
 test('the root document runs the theme script in the head before anything else', async () => {
-  const root = await Bun.file(new URL('../routes/__root.tsx', import.meta.url)).text()
-  expect(root).toMatch(/const RootDocument = [^]*?useThemeSync\(\);[^]*?<html/u)
+  // The document lives in its own module so tests can read and render it directly; the root route
+  // (routes/__root.tsx, which loads without Vite) renders it as its shellComponent.
+  const root = await Bun.file(new URL('./RootDocument.tsx', import.meta.url)).text()
+  expect(root).toMatch(/export function RootDocument[^]*?useThemeSync\(\)[^]*?<html/u)
   expect(root).toMatch(/<head>\s*\{\/\*[^]*?\*\/\}\s*<script dangerouslySetInnerHTML=\{\{ __html: themeScript \}\} \/>\s*<HeadContent \/>/u)
 })

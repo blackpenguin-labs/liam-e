@@ -15,10 +15,10 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
 from api.mail import connectors, providers, service, transport
 from api.mail.actions import (
-    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, write_connector_labels,
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_mailboxes
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -88,6 +88,34 @@ class LabelBackend:
             response.raise_for_status()
             return {label["id"]: label["name"] for label in response.json()["labels"]
                     if label["type"] == "user"}
+
+    async def list_label_names(self) -> list[str]:
+        """All label names including system labels (INBOX, TRASH, ...); duplicate checks only.
+
+        The move and label inventory keeps using :meth:`list_user_labels`, which stays user-only.
+        """
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.get("/labels")
+            response.raise_for_status()
+            return [label["name"] for label in response.json()["labels"]]
+
+    async def create_user_label(self, name: str) -> dict:
+        """``users.labels.create`` for own-OAuth Gmail; the Studio connector offers no such tool."""
+        if self.connector:
+            raise ActionUnsupportedError()
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            response = await client.post("/labels", json={
+                "name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"})
+            if response.status_code == 409:
+                raise DestinationExistsError(name)
+            response.raise_for_status()
+            label = response.json()
+            label_id = label.get("id")
+            if not isinstance(label_id, str) or not label_id:
+                raise RuntimeError("Gmail label creation unconfirmed")
+            return {"id": label_id, "name": label.get("name") or name}
 
     async def change_user_labels(
         self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,
@@ -248,6 +276,24 @@ class GraphBackend:
 
     async def list_folders(self) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account))
+
+    async def create_folder(self, name: str) -> ProviderFolder:
+        """``POST /me/mailFolders``; a taken display name is reported, never duplicated."""
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            response = await client.post("/me/mailFolders", json={"displayName": name})
+            if response.status_code in (400, 409):
+                # Tenants answer a taken display name with 409 or 400; the live list decides,
+                # case-insensitively, because Graph treats display names that way.
+                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
+                    raise DestinationExistsError(name)
+            response.raise_for_status()
+            folder = response.json()
+            folder_id = folder.get("id")
+            display = folder.get("displayName")
+            if not isinstance(folder_id, str) or not folder_id or not isinstance(display, str) or not display:
+                raise RuntimeError("Graph folder creation unconfirmed")
+            return ProviderFolder(id=folder_id, name=display)
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         return await self._change(message, folder=folder, target_id=target_id)
@@ -442,6 +488,37 @@ class ImapBackend:
         return [ProviderFolder(id=name, name=imap_display_name(name),
                                special="INBOX" if name.upper() == "INBOX" else special.get(name))
                 for _, name in imap_mailboxes(listing)]
+
+    async def create_folder(self, name: str) -> ProviderFolder:
+        """One IMAP ``CREATE``; an existing mailbox is reported, never duplicated."""
+        return await asyncio.to_thread(self._create_folder, *await self._credentials(), name)
+
+    def _create_folder(self, host: str, port: int, password: str, name: str) -> ProviderFolder:
+        wire = imap_wire_name(name)
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+            delimiter = imap_hierarchy_delimiter(listing)
+            if delimiter and (delimiter in name or delimiter in wire):
+                # The server's delimiter would split the name into a hierarchy, creating more
+                # than one mailbox; refuse before CREATE so nothing is created at all.
+                raise ActionUnsupportedError()
+            if self._mailbox_taken(listing, name, wire):
+                raise DestinationExistsError(name)
+            status, _ = connection.create(_quoted(wire))
+            if status != "OK":
+                # CREATE answers NO both for a taken name and for a refusal; the list decides.
+                if self._mailbox_taken(_ok(connection.list('""', '"*"')), name, wire):
+                    raise DestinationExistsError(name)
+                raise RuntimeError("IMAP CREATE failed")
+            if not self._mailbox_taken(_ok(connection.list('""', '"*"')), name, wire):
+                raise RuntimeError("IMAP folder creation unconfirmed")
+        return ProviderFolder(id=wire, name=imap_display_name(wire))
+
+    @staticmethod
+    def _mailbox_taken(listing, name: str, wire: str) -> bool:
+        names = {imap_display_name(entry) for _, entry in imap_mailboxes(listing)}
+        wires = {entry for _, entry in imap_mailboxes(listing)}
+        return name in names or wire in wires or name.casefold() in {entry.casefold() for entry in names}
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         # Pin the LIST name even if the server reassigns a special-use flag.

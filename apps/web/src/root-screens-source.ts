@@ -7,8 +7,10 @@ import { plainRootScreens } from "./root-screens";
  * and plain. The directory holds that module and nothing else: a second one fails the app at start
  * (a registry test keeps it to one capability).
  *
- * Only `router.tsx` and `routes/__root.tsx` import this module: `import.meta.glob` is Vite's, and
- * bun's test runner has no such thing, so tests provide `RootScreensContext` themselves.
+ * Only `router.tsx` imports this module: `import.meta.glob` is Vite's, and bun's test runner has
+ * no such thing. `routes/__root.tsx` reads the contributed screens from the router context
+ * (`RouterContext.rootScreens`), which `router.tsx` fills from here, so the route module itself
+ * stays loadable without Vite; tests provide `RootScreensContext` themselves.
  */
 const modules = import.meta.glob<{ default: RootScreens }>(
   ["./root-screens/*.{ts,tsx}", "!./root-screens/*.test.{ts,tsx}"],

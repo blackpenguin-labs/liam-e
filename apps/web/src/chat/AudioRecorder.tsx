@@ -6,6 +6,7 @@ import { IconButton } from '../ds'
 import type { IconName } from '../ds/Icon'
 import { useI18n } from '../i18n/I18n'
 import { providerText } from '../audio/provider-text'
+import { setAudioSessionType } from '../audio/session'
 import { useAudioCapabilities } from './audio-capabilities'
 
 type Phase = 'idle' | 'permission' | 'recording' | 'ready' | 'uploading'
@@ -22,6 +23,8 @@ type Capture = {
 
 function stopMedia(capture: Capture) {
   clearTimeout(capture.timer)
+  // The microphone is released; other apps' audio may play again.
+  setAudioSessionType('ambient')
   try {
     if (capture.recorder && capture.recorder.state !== 'inactive') capture.recorder.stop()
   } finally {
@@ -67,6 +70,7 @@ export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, 
     const current = active.current
     if (!current) return
     active.current = null
+    setAudioSessionType('ambient')
     current.upload?.abort()
     stopMedia(current)
     current.chunks.length = 0
@@ -132,6 +136,9 @@ export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, 
     setNotice('')
     setPhase('permission')
     try {
+      // Dictation takes the audio session only now, for the microphone, and gives it back on every
+      // stop, end, error and abort path (stopMedia and clear above).
+      setAudioSessionType('play-and-record')
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       if (active.current !== capture || document.hidden) {
         stream.getTracks().forEach(track => track.stop())

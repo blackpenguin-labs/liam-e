@@ -213,3 +213,22 @@ apply to the next request.
   `AUDIO_LIVE_TEST_ORIGIN`, `AUDIO_LIVE_TEST_UNTIL`, `AUDIO_STT_VERIFICATION` and
   `AUDIO_TTS_VERIFICATION` are ignored if still set in Studio and can be deleted there.
   `AUDIO_STUDIO_OWNER`, `AUDIO_STT_MODEL` and `AUDIO_TTS_MODEL` stay.
+
+## Audio session in the web app
+
+A Home Screen web app (standalone PWA) must not interrupt other apps' audio at launch, and only an
+explicit audio action may take the audio session. `apps/web/src/audio/session.ts` wraps the W3C
+Audio Session API (`navigator.audioSession.type`) and does nothing where the API is missing or
+refuses a type. The root route's document (`shell/RootDocument.tsx`, rendered by `routes/__root.tsx`
+as its `shellComponent`) sets `ambient` at app start, before any audio
+code runs. Dictation (`chat/AudioRecorder.tsx`) and voice mode (`chat/LiveVoice.tsx`) set
+`play-and-record` before `getUserMedia`; read-aloud (`chat/SpeechPlayback.tsx`) and the voice sample
+in the settings (`settings/LanguageSettings.tsx`) set `playback` before `play()`. Every stop, end,
+error, abort and `visibilitychange` cleanup path sets `ambient` again, so other apps' audio can
+play once the action is over. The behavior on a real iPhone is not covered by CI; the unit tests
+use a fake `navigator.audioSession`. The startup test (`audio/session.test.tsx`) imports the
+production `Route` from `routes/__root.tsx` and renders its `shellComponent`, so unwiring the shell
+or the `initAudioSession()` call fails it. That is why `routes/__root.tsx` and `shell/RootDocument.tsx`
+load without Vite: the service worker's and the stylesheet's bundled URLs are imported lazily where
+they are used, and the contributed root screens reach the root route through `RouterContext.rootScreens`
+(`router.tsx` fills it from `root-screens-source.ts`, whose `import.meta.glob` is Vite-only).

@@ -4748,6 +4748,10 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "create_destination": {
+            "title": "Create Destination",
+            "type": "boolean"
+          },
           "flag": {
             "title": "Flag",
             "type": "boolean"
@@ -4795,7 +4799,8 @@
           "flag",
           "unflag",
           "move",
-          "label"
+          "label",
+          "create_destination"
         ],
         "title": "MailActionCapabilities",
         "type": "object"
@@ -6649,7 +6654,8 @@
               "rule",
               "skill",
               "flag",
-              "unflag"
+              "unflag",
+              "provider_destination"
             ],
             "title": "Kind",
             "type": "string"
@@ -6670,6 +6676,16 @@
             },
             "title": "Provider Changes",
             "type": "object"
+          },
+          "provider_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderDestination"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "provider_folders": {
             "additionalProperties": {
@@ -6882,6 +6898,17 @@
               }
             ],
             "title": "Last Read At"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
           },
           "method": {
             "anyOf": [
@@ -7103,6 +7130,48 @@
           }
         },
         "title": "ProposalSaveDraftIn",
+        "type": "object"
+      },
+      "ProviderDestination": {
+        "description": "A folder or label to create at one account's provider.",
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^/\\x00-\\x1f\\x7f]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "name",
+          "kind"
+        ],
+        "title": "ProviderDestination",
         "type": "object"
       },
       "ProviderFolder": {

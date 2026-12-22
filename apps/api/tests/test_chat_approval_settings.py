@@ -29,7 +29,7 @@ from test_agent_access_switch import BINDING, HEADERS, IDENTITY, ORGANIZATION, O
 
 PATH = "/api/v1/settings/chat/approvals"
 CHANGED = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
-NEVER_APPROVABLE = ["send", "unsubscribe", "rule", "preference", "skill"]
+NEVER_APPROVABLE = ["send", "unsubscribe", "rule", "preference", "skill", "provider_destination"]
 # All a turn-off answers, whatever is stored.
 WITHDRAWN_ARCHIVE = {"kind": "archive", "approved": False}
 

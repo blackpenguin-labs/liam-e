@@ -2571,6 +2571,10 @@ export type MailActionCapabilities = {
      */
     archive: boolean;
     /**
+     * Create Destination
+     */
+    create_destination: boolean;
+    /**
      * Flag
      */
     flag: boolean;
@@ -3703,7 +3707,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -3711,6 +3715,7 @@ export type Proposal = {
     provider_changes?: {
         [key: string]: ProviderLabelChange;
     };
+    provider_destination?: ProviderDestination | null;
     /**
      * Provider Folders
      */
@@ -3794,6 +3799,10 @@ export type ProposalItem = {
      * Last Read At
      */
     last_read_at?: string | null;
+    /**
+     * Message Id
+     */
+    message_id?: string | null;
     /**
      * Method
      */
@@ -3891,6 +3900,30 @@ export type ProposalSaveDraftIn = {
      * Body
      */
     body?: string | null;
+};
+
+/**
+ * ProviderDestination
+ *
+ * A folder or label to create at one account's provider.
+ */
+export type ProviderDestination = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Id
+     */
+    id?: string | null;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
