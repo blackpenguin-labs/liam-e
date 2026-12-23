@@ -51,11 +51,13 @@ test('the next due date comes from its own open read, not from the first history
   await waitFor(() => expect(posts).toEqual([{ path: '/api/v1/tasks/occurrences/o1/complete', body: { version: 2 } }]))
 })
 
-test('another history period keeps the same next due date', async () => {
+test('changing the history period updates the shown range and keeps the same next due date', async () => {
   const { reads } = setup([due('o1', '2027-03-04')])
   await within(await nextBlock()).findByText(formatTaskDue('2027-03-04'))
   fireEvent.click(screen.getByRole('button', { name: de.tasks.previousPeriod }))
-  await waitFor(() => expect(reads.filter(params => !params.get('status')).length).toBeGreaterThan(1))
+  const earlier = taskWindow(new Date(), -1)
+  await screen.findByText(de.tasks.duePeriod(formatTaskDue(earlier.due_from), formatTaskDue(earlier.due_to)))
+  expect(reads.some(params => !params.get('status') && params.get('due_from') === earlier.due_from)).toBe(true)
   expect(within(await nextBlock()).getByText(formatTaskDue('2027-03-04'))).toBeTruthy()
   expect(new Set(reads.filter(params => params.get('status') === 'open').map(params => params.get('due_from'))).size).toBe(1)
 })

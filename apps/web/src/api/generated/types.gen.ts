@@ -6287,6 +6287,22 @@ export type TaskCreated = {
 };
 
 /**
+ * TaskNoteIn
+ */
+export type TaskNoteIn = {
+    /**
+     * Description
+     *
+     * Note for the whole series; an empty string clears it.
+     */
+    description: string;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+};
+
+/**
  * TaskPatch
  */
 export type TaskPatch = {
@@ -11480,3 +11496,39 @@ export type TasksArchiveResponses = {
 };
 
 export type TasksArchiveResponse = TasksArchiveResponses[keyof TasksArchiveResponses];
+
+export type TasksNoteUpdateData = {
+    body: TaskNoteIn;
+    path: {
+        /**
+         * Series Id
+         */
+        series_id: string;
+    };
+    query?: never;
+    url: '/api/v1/tasks/{series_id}/note';
+};
+
+export type TasksNoteUpdateErrors = {
+    /**
+     * Task series not found
+     */
+    404: unknown;
+    /**
+     * Task series version changed
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type TasksNoteUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type TasksNoteUpdateResponse = TasksNoteUpdateResponses[keyof TasksNoteUpdateResponses];

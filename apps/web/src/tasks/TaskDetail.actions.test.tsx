@@ -9,10 +9,10 @@ import { TaskDetail } from './TaskDetail'
 const originalFetch = globalThis.fetch, originalConfig = api.getConfig()
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
-function setup(conflict = false) {
+function setup({ skipConflict = false, noteConflict = false, description = '' } = {}) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const calls: { method: string; path: string; body?: unknown }[] = []
-  let series = { id: 'series', title: 'Aufgabe', description: '', source_message_id: null, source_account_id: null, version: 7, archived: false, complete: true, schedule: { id: 'rev', version: 1, start_local: '2027-01-01', timezone: 'UTC', rrule: null } }
+  let series = { id: 'series', title: 'Aufgabe', description, source_message_id: null, source_account_id: null, version: 7, archived: false, complete: true, schedule: { id: 'rev', version: 1, start_local: '2027-01-01', timezone: 'UTC', rrule: null } }
   let occurrence = { id: 'occ', series_id: 'series', revision_id: 'rev', occurrence_key: '2027-01-01', due_local: '2027-01-01', due_at: null, status: 'open', version: 4 }
   let deleted = false
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -21,11 +21,17 @@ function setup(conflict = false) {
     calls.push({ method: req.method, path: url.pathname, body })
     if (url.pathname.endsWith('/reconcile')) return Response.json({ revision_id: 'rev', cursor: 'cursor', target: '2027-01-01T00:00:00Z', complete: true })
     if (req.method === 'POST' && url.pathname.endsWith('/skip')) {
-      if (conflict) { occurrence = { ...occurrence, version: 5, status: 'completed' }; return Response.json({ detail: { code: 'task_version_conflict' } }, { status: 409 }) }
+      if (skipConflict) { occurrence = { ...occurrence, version: 5, status: 'completed' }; return Response.json({ detail: { code: 'task_version_conflict' } }, { status: 409 }) }
       occurrence = { ...occurrence, version: 5, status: 'skipped' }; return Response.json(occurrence)
     }
     if (req.method === 'POST' && url.pathname.endsWith('/reopen')) { occurrence = { ...occurrence, version: 6, status: 'open' }; return Response.json(occurrence) }
     if (req.method === 'POST' && url.pathname.endsWith('/archive')) { series = { ...series, archived: true, version: 8 }; return Response.json(series) }
+    if (req.method === 'PATCH' && url.pathname.endsWith('/note')) {
+      if (noteConflict && series.version === 7) series = { ...series, description: 'Anderswo gespeichert', version: 8 }
+      if (body.expected_version !== series.version) return Response.json({ detail: { code: 'task_version_conflict' } }, { status: 409 })
+      series = { ...series, description: body.description, version: series.version + 1 }
+      return new Response(null, { status: 204 })
+    }
     if (req.method === 'DELETE') { deleted = true; return new Response(null, { status: 204 }) }
     if (deleted) return Response.json({ detail: { code: 'task_not_found' } }, { status: 404 })
     const status = url.searchParams.get('status')
@@ -76,7 +82,7 @@ test('confirmed deletion sends the version and history confirmation, then naviga
 })
 
 test('skip conflict keeps the detail open and reloads the current occurrence on request', async () => {
-  const { calls, router } = setup(true)
+  const { calls, router } = setup({ skipConflict: true })
   fireEvent.click(await screen.findByRole('button', { name: 'Überspringen' }))
   await screen.findByText('Die Aufgabe wurde inzwischen geändert. Prüfe den aktuellen Stand.')
   expect(router.state.location.pathname).toBe('/tasks/series')
@@ -86,4 +92,53 @@ test('skip conflict keeps the detail open and reloads the current occurrence on 
   await screen.findByText(/Erledigt/)
   await waitFor(() => expect(calls.filter(call => call.method === 'GET').length).toBeGreaterThan(reads))
   expect(screen.queryByText('Die Aufgabe wurde inzwischen geändert. Prüfe den aktuellen Stand.')).toBeNull()
+})
+
+function saveNote(text: string) {
+  fireEvent.change(screen.getByRole('textbox', { name: 'Notiz' }), { target: { value: text } })
+  fireEvent.click(screen.getByRole('button', { name: 'Notiz speichern' }))
+}
+
+test('a task without a note offers to add one and shows the saved value', async () => {
+  const { calls } = setup()
+  fireEvent.click(await screen.findByRole('button', { name: 'Notiz schreiben' }))
+  expect(screen.getByRole('textbox', { name: 'Notiz' }).getAttribute('maxlength')).toBe('10000')
+  saveNote('Unterlagen mitbringen')
+  await screen.findByText('Unterlagen mitbringen')
+  expect(calls.find(call => call.method === 'PATCH')).toMatchObject({
+    path: '/api/v1/tasks/series/note', body: { expected_version: 7, description: 'Unterlagen mitbringen' },
+  })
+})
+
+test('an existing note can be edited and cleared using the refreshed version', async () => {
+  const { calls } = setup({ description: 'Erste Notiz' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Notiz bearbeiten' }))
+  expect((screen.getByRole('textbox', { name: 'Notiz' }) as HTMLTextAreaElement).value).toBe('Erste Notiz')
+  saveNote('Zweite Notiz')
+  await screen.findByText('Zweite Notiz')
+  fireEvent.click(screen.getByRole('button', { name: 'Notiz bearbeiten' }))
+  saveNote('')
+  await screen.findByRole('button', { name: 'Notiz schreiben' })
+  expect(calls.filter(call => call.method === 'PATCH').map(call => call.body)).toEqual([
+    { expected_version: 7, description: 'Zweite Notiz' },
+    { expected_version: 8, description: '' },
+  ])
+})
+
+test('a note conflict retains the draft and requires review before saving again', async () => {
+  const { calls } = setup({ description: 'Erste Notiz', noteConflict: true })
+  fireEvent.click(await screen.findByRole('button', { name: 'Notiz bearbeiten' }))
+  saveNote('Mein Entwurf')
+  await screen.findByText('Die Aufgabe wurde inzwischen geändert. Prüfe den aktuellen Stand.')
+  const editor = screen.getByRole('textbox', { name: 'Notiz' }) as HTMLTextAreaElement
+  const save = screen.getByRole('button', { name: 'Notiz speichern' }) as HTMLButtonElement
+  expect(editor.value).toBe('Mein Entwurf')
+  expect(save.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: 'Aktuellen Stand laden' }))
+  await screen.findByText('Anderswo gespeichert')
+  expect(editor.value).toBe('Mein Entwurf')
+  expect(calls.filter(call => call.method === 'PATCH')).toHaveLength(1)
+  fireEvent.click(save)
+  await screen.findByText('Mein Entwurf')
+  expect(calls.filter(call => call.method === 'PATCH').at(-1)?.body).toEqual({ expected_version: 8, description: 'Mein Entwurf' })
 })

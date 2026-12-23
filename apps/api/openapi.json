@@ -11513,6 +11513,28 @@
         "title": "TaskCreated",
         "type": "object"
       },
+      "TaskNoteIn": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "Note for the whole series; an empty string clears it.",
+            "maxLength": 10000,
+            "title": "Description",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version",
+          "description"
+        ],
+        "title": "TaskNoteIn",
+        "type": "object"
+      },
       "TaskPatch": {
         "additionalProperties": false,
         "properties": {
@@ -19471,6 +19493,47 @@
           }
         },
         "summary": "Archive a task and cancel open future occurrences"
+      }
+    },
+    "/api/v1/tasks/{series_id}/note": {
+      "patch": {
+        "operationId": "tasks_note_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "series_id",
+            "required": true,
+            "schema": {
+              "title": "Series Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskNoteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Task series not found"
+          },
+          "409": {
+            "description": "Task series version changed"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Change the note for a task series"
       }
     }
   }
