@@ -23,9 +23,9 @@ individual changes and new schedule revisions.
 
 `PATCH /tasks/{series_id}` requires the series version `expected_version`, the selected
 `occurrence_id`, its `expected_occurrence_version`, `scope` and the new local start `start`.
-The current schema edits due dates, not titles or notes; text fields are rejected so historical
-occurrences are not implicitly renamed. `scope=occurrence` moves only one open occurrence and
-retains its original key; precision (date/time), timezone and rule remain unchanged. Both
+The schema accepts only schedule fields and leaves the title and note intact.
+`scope=occurrence` moves only one open occurrence and retains its original key. Precision
+(date/time), timezone and rule remain unchanged. Both
 versions increase. `scope=this_and_following` selects a future open occurrence of the current
 revision; its actual due date and original key must both still be in the future. Already due
 occurrences are not used as split points. Stored fetch progress must prove completeness of the
@@ -41,6 +41,14 @@ materialization, including outside the first fetch page; they return `409 task_r
 without changing tasks. Other version/state conflicts return `409 task_version_conflict`. All
 changes and the first new reconcile page are in the caller's transaction; old revision cursors
 are rejected.
+
+`PATCH /tasks/{series_id}/note` (`tasks_note_update`) sets the note (`description`) for the whole
+series, including archived series. It accepts up to 10,000 characters, with an empty string
+clearing the note. The update requires `expected_version` and advances the series version
+atomically. A stale version returns `409 task_version_conflict` and a missing series returns
+404. Schedules and occurrences retain their versions. The detail editor keeps the draft on
+conflict and uses an explicit refresh to review the saved value before another save. The write
+is browser-only.
 
 Archiving and permanent deletion require the series `expected_version`. Archiving blocks new
 materialization and cancels only open future occurrences in a conditional update; date-only tasks

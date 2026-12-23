@@ -1,4 +1,4 @@
-"""Versioned archive and final deletion in a caller-owned transaction."""
+"""Versioned series changes in a caller-owned transaction."""
 
 from datetime import UTC, datetime
 
@@ -11,6 +11,15 @@ from api.tasks.state import StateConflict, StateNotFound
 
 class DeleteConfirmationRequired(ValueError):
     """The request did not explicitly acknowledge permanent history loss."""
+
+
+async def update_note(session: AsyncSession, series_id: str, *, expected_version: int,
+                      description: str) -> None:
+    if await task_series.update_note(session, 'app', series_id, expected_version, description):
+        return
+    if await task_series.get(session, 'app', series_id) is None:
+        raise StateNotFound('series not found')
+    raise StateConflict('series version changed')
 
 
 async def archive(session: AsyncSession, series_id: str, *, expected_version: int,

@@ -83,7 +83,7 @@ def test_task_operations_document_quiet_validation_errors():
                   for path, methods in spec['paths'].items()
                   for method, operation in methods.items()
                   if operation.get('operationId', '').startswith('tasks_')]
-    assert len(operations) == 12
+    assert len(operations) == 13
     for method, path, operation in operations:
         assert 'HTTPValidationError' not in json.dumps(operation['responses']['422']), (method, path)
 

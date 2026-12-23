@@ -623,16 +623,21 @@ Quoted German labels in this section are UI text.
   text of „Offen“ and „Erledigt“ names the same dates.
 - On `mobile` the header names the page, so the heading is for screen readers only; „Aufgabe
   anlegen“ stays in the list. The source label sits above its menu, from `tablet` beside it.
-- The detail opens with „Zurück zu Aufgaben“, the title (with an „Archiviert“ tag) and „Weitere
-  Aktionen“ holding „Archivieren“ and „Endgültig löschen“ (danger; it still asks in a dialog).
-  Below, labelled facts: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs
-  from the device's, and „Quellmail“. The block „Nächste Fälligkeit“ on `surface-soft` shows the
+- The detail opens with „Zurück zu Aufgaben“ close above the title (with an „Archiviert“ tag).
+  „Weitere Aktionen“ stays beside the title's first line and holds „Archivieren“ and „Endgültig
+  löschen“ (danger; it still asks in a dialog). Labelled facts align with the first line of their
+  values: „Wiederholung“ („Einmalig“ without one), „Zeitzone“ only when it differs from the device's,
+  and „Quellmail“. „Notiz“ shows the saved text with „Notiz bearbeiten“ or offers „Notiz schreiben“.
+  The editor saves explicitly with „Notiz speichern“, accepts empty text, and keeps the draft if
+  saving conflicts. „Aktuellen Stand laden“ shows any changed saved note alongside the draft.
+  The block „Nächste Fälligkeit“ on `surface-soft` shows the
   earliest open due date in the window of „Offen“, whatever history page or period is shown, with
-  „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“ (ghost, not for archived tasks).
+  „Erledigen“ (primary), „Überspringen“ and „Fälligkeit ändern“ (both secondary, with the latter
+  available for active tasks).
   Without one it names the dates it checked („Keine offene Fälligkeit im Zeitraum …“); while due
   dates are still being added it says only that. „Fälligkeiten und Verlauf“ lists every due date with its state:
   later open ones put the same three actions in their own „Weitere Aktionen“ menu, completed and
-  skipped ones offer „Wieder öffnen“.
+  skipped ones offer „Wieder öffnen“. The period controls name the history's date range as on the list.
 
 ### 7.8 Accounts
 
