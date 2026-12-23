@@ -49,7 +49,7 @@ def test_exchange_sends_the_verifier_behind_the_s256_challenge(client, fake_stor
 
 def test_gmail_reconnect_enables_delete_only_when_google_grants_full_mail(client, fake_store, oauth):
     state, query = start(client)
-    assert 'https://mail.google.com/' in query['scope'][0].split()
+    assert providers.GMAIL_FULL_MAIL_SCOPE in query['scope'][0].split()
     assert query['prompt'] == ['consent']
     oauth.return_value = {**oauth.return_value, 'scope': 'https://www.googleapis.com/auth/gmail.modify'}
     assert callback(client, state).headers['location'].startswith('/accounts?connected=')
