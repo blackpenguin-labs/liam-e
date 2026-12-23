@@ -41,10 +41,10 @@ async def test_move_scope_and_unknown_folder_before_any_provider_request(store, 
     account, mail, ctx = await setup_mail(fake_store, provider)
     backend = Mock()
     monkeypatch.setattr(action_backends, "folder_backend", backend)
-    capabilities = action_capabilities.for_account(account)
+    capabilities = await action_capabilities.for_account(account)
     assert capabilities.move and not capabilities.label
-    assert not action_capabilities.for_account(account.model_copy(update={"is_active": False})).move
-    assert not action_capabilities.for_account(account.model_copy(update={"auth_type": "mistral_connector"})).move
+    assert not (await action_capabilities.for_account(account.model_copy(update={"is_active": False}))).move
+    assert not (await action_capabilities.for_account(account.model_copy(update={"auth_type": "mistral_connector"}))).move
     _, allowed = await agent._turn_scope_note(ctx)
     tools = {tool["function"]["name"] for tool in agent_tools.tools_for_context(ctx, allowed)}
     assert "list_provider_folders" in tools and "list_provider_labels" not in tools

@@ -87,7 +87,8 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'item_gone': return kind === 'unsubscribe' ? texts.proposalErrors.sender_gone : texts.proposalErrors.item_gone
     case 'item_changed': return texts.proposalErrors.item_changed
     case 'action_unsupported': return texts.proposalErrors.action_unsupported
-    case 'provider_action_unsupported': return texts.errors.provider_action_unsupported
+    case 'provider_action_unsupported': return kind === 'delete' || kind === 'empty_trash'
+      ? texts.proposalErrors.delete_unsupported : texts.errors.provider_action_unsupported
     case 'provider_folder_changed': return texts.proposalErrors.provider_folder_changed
     case 'folder_key_too_long': return texts.proposalErrors.folder_key_too_long
     case 'provider_label_changed': return texts.proposalErrors.provider_label_changed

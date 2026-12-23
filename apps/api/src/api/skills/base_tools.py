@@ -377,8 +377,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         kind="propose",
         status_code="preparing_proposal",
         description=(
-            "Propose emptying one account's trash for confirmation on its own card: every mail currently in that "
-            "account's trash is permanently deleted at the provider and removed from the index. Irreversible, no undo, "
+            "Propose emptying one account's indexed trash for confirmation on its own card. The selected mail is "
+            "permanently deleted at the provider if it is still in the trash, then removed from the index. Irreversible, no undo, "
             "never covered by a standing approval; only where action_capabilities reports delete. Never confirm it yourself."
         ),
         parameters=_params(

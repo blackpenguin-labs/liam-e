@@ -137,7 +137,7 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
         issues: list[str] = []
         for account in accounts:
             sync_state = await mail_sync_state.get_state(account.id)
-            capabilities = action_capabilities.for_account(account, sync_state)
+            capabilities = await action_capabilities.for_account(account, sync_state)
             available_actions.update(action for action, allowed in capabilities.model_dump().items() if allowed)
             if capabilities.move and not capabilities.label:
                 available_actions.add('provider_folders')

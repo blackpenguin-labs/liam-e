@@ -1424,6 +1424,18 @@ test('a settled delete card from history shows the result without an undo button
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
+test('a Gmail trash card reports a refused confirmation when the account loses full access', async () => {
+  const initial = trashDeleteCard('empty_trash')
+  const failed = { ...initial, proposal_status: 'failed', proposal: { ...initial.proposal,
+    result: { done: 0, failed: [{ id: 'a', code: 'provider_action_unsupported' }, { id: 'b', code: 'provider_action_unsupported' }] } } }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: failed } as never)
+  setup(initial)
+  fireEvent.click(await screen.findByRole('button', { name: 'Papierkorb endgültig leeren' }))
+  expect(await screen.findByText('Endgültiges Löschen ist für dieses Konto nicht verfügbar.')).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
 test('rule update card separates alternatives, newsletter and exceptions on both versions', async () => {
   const initial = message()
   const previous = { id: 'rule', version: 1, name: 'Shops', flag: true, sender_domain: ['example.org'], except_subject_contains: ['Receipt'] }

@@ -177,7 +177,7 @@ provider supplies message-specific evidence.
 Permanent deletion is a separate, irreversible step that only a confirmed proposal card may run —
 there is deliberately no REST route for it, and it is never covered by a standing approval. The
 chat tools `propose_action` with `kind=delete` (trash mail only) and `propose_empty_trash` (one
-account's whole trash) create cards of their own kinds, `delete` and `empty_trash`, which older
+account's indexed trash) create cards of their own kinds, `delete` and `empty_trash`, which older
 clients cannot confirm: the confirmation payload must additionally acknowledge the kind
 (`acknowledge`), so the payload of an older client is refused with `422 acknowledge_required`.
 The card marks the step as irreversible and offers no undo. Only mail
@@ -191,10 +191,14 @@ message deletable. At confirmation
 does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
 rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
 
-Gmail accounts (own OAuth and the Studio connector) report `delete` as unsupported in
-`action_capabilities`: permanent deletion needs the full mail OAuth scope, which the app does not
-request, so no card is offered and a confirmation is refused with
-`409 provider_action_unsupported`. IMAP refuses permanent deletion without UIDPLUS — a
+Gmail OAuth requests the full mailbox scope (`https://mail.google.com/`). The `delete` capability
+requires that exact scope in the encrypted OAuth grant. Existing accounts can grant it through
+“Sign in again” on the account page. Without the scope, the account keeps its other capabilities,
+the destructive tools offer no card for that account, and a pending card refuses the affected
+items with `provider_action_unsupported`. The backend also checks the scope on the token it will
+use, after any refresh. The Studio connector reports `delete` as unsupported.
+
+IMAP refuses permanent deletion without UIDPLUS — a
 mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
 identity without UIDVALIDITY, where a Message-ID alone is not enough to delete irreversibly.
 Before any destructive command IMAP refreshes the capabilities explicitly with `CAPABILITY`

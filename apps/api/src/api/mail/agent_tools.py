@@ -303,6 +303,7 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
         sync_state = await mail_sync_state.get_state(account.id)
         open_job = await mail_job.latest_for_account(account.id, kind='sync', open_only=True)
         account_state = state.account_status(account, sync_state, open_job)
+        capabilities = await action_capabilities.for_account(account, sync_state)
         statuses.append({
             'id': account.id,
             'display_name': account.display_name,
@@ -312,7 +313,7 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
             'state': account_state.state,
             'error_code': account_state.error_code,
             'last_sync_at': account_state.last_sync_at,
-            'action_capabilities': action_capabilities.for_account(account, sync_state).model_dump(),
+            'action_capabilities': capabilities.model_dump(),
         })
     return statuses
 

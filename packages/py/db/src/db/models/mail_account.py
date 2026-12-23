@@ -32,7 +32,9 @@ def gmail_studio(account: "MailAccount") -> bool:
     return account.auth_type == "mistral_connector" and account.provider in {"gmail", "google_mail"}
 
 
-def provider_action_state(account: "MailAccount", state: MailSyncState | None, action: str) -> str:
+def provider_action_state(
+    account: "MailAccount", state: MailSyncState | None, action: str, *, gmail_full_mail: bool = False,
+) -> str:
     if action in {"create_destination", "rename_destination", "delete_destination"}:
         # Creating, renaming or deleting a folder or label at the provider: own-OAuth Gmail
         # (label), Graph and IMAP. The Studio Gmail connector has no such tool, so it stays
@@ -53,11 +55,10 @@ def provider_action_state(account: "MailAccount", state: MailSyncState | None, a
             return "available"
         return "unsupported"
     if action == "delete":
-        # Permanent deletion of trash mail: only a Graph or IMAP connection carries it out. Gmail
-        # would need the full mail OAuth scope, which the app does not request, so every Gmail
-        # account (own OAuth and Studio connector) reports the action unsupported.
         if not getattr(account, "is_active", False):
             return "unsupported"
+        if (account.provider, account.auth_type) == ("google", "oauth2"):
+            return "available" if gmail_full_mail else "unsupported"
         return "available" if (account.provider, account.auth_type) in {
             ("microsoft", "oauth2"), ("imap", "imap_password"),
         } else "unsupported"
