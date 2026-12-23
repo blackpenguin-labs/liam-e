@@ -3960,6 +3960,7 @@ export type Proposal = {
     reason: string;
     result?: ProposalResult | null;
     rule?: RuleCommand | null;
+    search?: ProposalSearch | null;
     skill?: SkillDraft | null;
     /**
      * Standing Approval
@@ -4118,6 +4119,7 @@ export type ProposalResult = {
      * Rule Id
      */
     rule_id?: string | null;
+    search_progress?: SearchProgress | null;
     /**
      * Skill Id
      */
@@ -4148,6 +4150,40 @@ export type ProposalSaveDraftIn = {
      * Body
      */
     body?: string | null;
+};
+
+/**
+ * ProposalSearch
+ *
+ * The resolved search and its preview, stored on the card.
+ */
+export type ProposalSearch = {
+    /**
+     * Accounts
+     */
+    accounts: {
+        [key: string]: string;
+    };
+    /**
+     * Folder
+     */
+    folder: string;
+    /**
+     * Match Count
+     */
+    match_count: number;
+    /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Query
+     */
+    query: string;
+    /**
+     * Sender Address
+     */
+    sender_address?: string | null;
 };
 
 /**
@@ -5158,6 +5194,24 @@ export type ScheduleOut = {
      * Version
      */
     version: number;
+};
+
+/**
+ * SearchProgress
+ */
+export type SearchProgress = {
+    /**
+     * Processed
+     */
+    processed?: number;
+    /**
+     * Skipped
+     */
+    skipped?: number;
+    /**
+     * Total
+     */
+    total: number;
 };
 
 /**

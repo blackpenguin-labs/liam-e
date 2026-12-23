@@ -7130,6 +7130,16 @@
               }
             ]
           },
+          "search": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalSearch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "skill": {
             "anyOf": [
               {
@@ -7514,6 +7524,16 @@
             ],
             "title": "Rule Id"
           },
+          "search_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "skill_id": {
             "anyOf": [
               {
@@ -7576,6 +7596,65 @@
           }
         },
         "title": "ProposalSaveDraftIn",
+        "type": "object"
+      },
+      "ProposalSearch": {
+        "description": "The resolved search and its preview, stored on the card.",
+        "properties": {
+          "accounts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "minProperties": 1,
+            "title": "Accounts",
+            "type": "object"
+          },
+          "folder": {
+            "title": "Folder",
+            "type": "string"
+          },
+          "match_count": {
+            "minimum": 0.0,
+            "title": "Match Count",
+            "type": "integer"
+          },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "query": {
+            "maxLength": 500,
+            "title": "Query",
+            "type": "string"
+          },
+          "sender_address": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Address"
+          }
+        },
+        "required": [
+          "query",
+          "folder",
+          "accounts",
+          "match_count"
+        ],
+        "title": "ProposalSearch",
         "type": "object"
       },
       "ProviderDestination": {
@@ -9431,6 +9510,29 @@
           "reconcile_cursor"
         ],
         "title": "ScheduleOut",
+        "type": "object"
+      },
+      "SearchProgress": {
+        "properties": {
+          "processed": {
+            "default": 0,
+            "title": "Processed",
+            "type": "integer"
+          },
+          "skipped": {
+            "default": 0,
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "title": "SearchProgress",
         "type": "object"
       },
       "SearchResult": {
@@ -14924,7 +15026,7 @@
     },
     "/api/v1/chat/proposals/{proposal_id}/confirm": {
       "post": {
-        "description": "F\u00fchrt die ausgew\u00e4hlten Eintr\u00e4ge eines offenen Vorschlags nach Best\u00e4tigung aus.",
+        "description": "F\u00fchrt nach Best\u00e4tigung die ausgew\u00e4hlten Eintr\u00e4ge oder die aktuellen Treffer der gespeicherten Suche aus.",
         "operationId": "chat_proposal_confirm",
         "parameters": [
           {

@@ -4,19 +4,20 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import get_args
+from typing import Annotated, Literal, get_args
 
 from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
 from db.models.mail_folder import DestinationColor
 from fastapi import HTTPException
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
+from api.mail.seed_ids import is_seed_account
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
 from api.skills.types import ToolOutcome
@@ -340,7 +341,7 @@ async def _proposal(ctx, proposal):
     # A kind the owner approved once for all runs through the confirm path right away; any other
     # card, and one whose claim was refused, stays pending for the owner's click.
     row = await proposals.confirm_by_standing_approval(row)
-    payload: dict[str, str | bool | list[str]] = {
+    payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
     # other than pending alone never does.
@@ -352,6 +353,8 @@ async def _proposal(ctx, proposal):
                            'The card shows the outcome; report it and do not ask the owner to confirm.')
     if proposal.excluded_accounts:
         payload['excluded_accounts'] = proposal.excluded_accounts
+    if proposal.search is not None:
+        payload['match_count'] = proposal.search.match_count
     return result(payload, proposal_message=row)
 
 
@@ -386,7 +389,10 @@ def _valid_action(arguments: dict) -> bool:
     kind = arguments.get('kind')
     if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.PROPOSE_ACTION_KINDS):
         return False
-    target = 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
+    by_search = 'search' in arguments
+    if by_search and kind not in proposals.MAIL_ACTION_FOLDERS:
+        return False
+    target = 'search' if by_search else 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
     allowed = {'kind', 'reason', target}
     if kind == 'move':
         allowed.add('destination')
@@ -398,20 +404,136 @@ def _valid_action(arguments: dict) -> bool:
         add, remove = arguments.get('add_labels', []), arguments.get('remove_labels', [])
         if not (_strings(add, 100) and _strings(remove, 100) and (add or remove)) or set(add) & set(remove):
             return False
-    return (arguments.keys() <= allowed and _strings(arguments.get(target), 100)
+    return (arguments.keys() <= allowed
+            and (isinstance(arguments[target], dict) if by_search else _strings(arguments.get(target), 100))
             and isinstance(arguments.get('reason', ''), str))
+
+
+class SearchArguments(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ''
+    sender_address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)] | None = None
+    account_id: str | None = None
+    folder: Literal['INBOX', 'ARCHIVE', 'TRASH'] | None = None
+    provider_folder: str | None = None
+
+
+async def _unavailable_action_accounts(accounts, kind):
+    unavailable = {}
+    for account in accounts:
+        try:
+            await action_capabilities.require_action(account, kind)
+        except HTTPException as error:
+            unavailable[account.id] = error
+    return unavailable
+
+
+async def _provider_label_change(account, arguments) -> proposals.ProviderLabelChange | ToolOutcome:
+    try:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+    except Exception:
+        return result({'error': 'provider_labels_unavailable'})
+    ids_by_name = {name: id for id, name in live.items()}
+    add = [arguments['destination']] if arguments['kind'] == 'move' else arguments.get('add_labels', [])
+    remove = arguments.get('remove_labels', [])
+    if any(name not in ids_by_name for name in add + remove):
+        return result({'error': 'provider_label_not_found', 'account_id': account.id})
+    return proposals.ProviderLabelChange(
+        add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
+
+
+def _native_move_target(account, ctx, destination) -> provider_folders.ProviderFolder | ToolOutcome:
+    if account.id not in ctx.folder_lists:
+        return result({'error': 'list_provider_folders_first', 'account_id': account.id})
+    folder = provider_folders.resolve(ctx.folder_lists[account.id], destination)
+    return folder if folder is not None else result({'error': 'provider_folder_not_found', 'account_id': account.id})
+
+
+def _unavailable_action_result(accounts, unavailable):
+    error = next(iter(unavailable.values()))
+    note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else (
+        action_capabilities.AGENT_NOTE if any(a.auth_type == 'mistral_connector' for a in accounts.values())
+        else 'This action is unavailable for the selected mail accounts.')
+    return result({'error': error.detail['code'], 'note': note,
+                   'excluded_accounts': [accounts[id].email_address for id in unavailable]})
+
+
+def _mail_item(mail, subtitle, ctx, *, source_folder=None):
+    return proposals.ProposalItem(source_folder=source_folder, id=mail.id, kind='mail',
+        title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'), subtitle=subtitle)
+
+
+async def _propose_search(arguments, ctx, *, filing: proposals.FilingCommand | None = None):
+    try:
+        target = SearchArguments.model_validate(arguments['search'])
+    except ValidationError:
+        return result({'error': 'invalid_arguments'})
+    account_id = target.account_id if target.account_id is not None else ctx.account_id
+    if account_id is not None and account_id not in ctx.account_ids:
+        return result({'error': 'account_out_of_scope'})
+    folder = target.folder or 'INBOX'
+    if target.provider_folder is not None:
+        if not account_id or target.folder is not None:
+            return result({'error': 'invalid_arguments'})
+        source = provider_folders.resolve(ctx.folder_lists.get(account_id, []), target.provider_folder)
+        if source is None:
+            return result({'error': 'provider_folder_not_found'})
+        folder = source.key
+    kind = 'filing' if filing is not None else arguments['kind']
+    if kind not in proposals.SEARCH_PROPOSAL_KINDS:
+        return result({'error': 'invalid_arguments'})
+    scoped = {account_id} if account_id else set(ctx.account_ids)
+    accounts = {a.id: a for a in await mail_account.list_accounts()
+                if a.id in scoped and a.is_active and not is_seed_account(a.id)}
+    if kind != 'filing':
+        accounts = {id: a for id, a in accounts.items() if (
+            actions.move_source(folder) if kind == 'move' and a.provider != providers.GOOGLE
+            else proposals.acts_in_folder(kind, folder)
+        )}
+    unavailable = await _unavailable_action_accounts(accounts.values(), kind) if kind != 'filing' else {}
+    eligible = {id: a for id, a in accounts.items() if id not in unavailable}
+    folders, changes = {}, {}
+    if kind == 'move':
+        for id, account in list(eligible.items()):
+            if account.provider == providers.GOOGLE:
+                continue
+            destination = _native_move_target(account, ctx, arguments['destination'])
+            if isinstance(destination, ToolOutcome):
+                return destination
+            if destination.key == folder:
+                del eligible[id]
+            else:
+                folders[id] = destination
+    if kind in action_capabilities.DESTINATION_ACTIONS:
+        for id, account in eligible.items():
+            if id in folders:
+                continue
+            change = await _provider_label_change(account, arguments)
+            if isinstance(change, ToolOutcome):
+                return change
+            changes[id] = change
+    if not eligible:
+        return _unavailable_action_result(accounts, unavailable) if unavailable else result({'error': 'no_valid_items'})
+    search = proposals.ProposalSearch(query=target.query, sender_address=target.sender_address,
+        folder=folder, provider_folder=target.provider_folder, accounts={id: a.email_address for id, a in eligible.items()},
+        match_count=0)
+    count, sample = await mail_message.proposal_search_preview(search.filters(kind), limit=proposals.SEARCH_SAMPLE_SIZE)
+    if not count:
+        return result({'error': 'no_valid_items'})
+    search.match_count = count
+    items = [_mail_item(mail, f'{headers.sender_name(mail.sender)} · {eligible[mail.account_id].email_address}', ctx)
+             for mail in sample]
+    return await _proposal(ctx, proposals.Proposal(
+        kind=kind, reason=arguments.get('reason', '')[:500], items=items, search=search, filing=filing,
+        provider_changes=changes, provider_folders=folders, excluded_accounts=[accounts[id].email_address for id in unavailable]))
 
 
 async def _propose_mail_action(arguments, ctx, messages):
     kind = arguments['kind']
     targets = {mail.account_id for mail in messages.values()}
     accounts = {a.id: a for a in await mail_account.list_accounts() if a.id in targets}
-    unavailable = {}
-    for account in accounts.values():
-        try:
-            await action_capabilities.require_action(account, kind)
-        except HTTPException as error:
-            unavailable[account.id] = error
+    unavailable = await _unavailable_action_accounts(accounts.values(), kind)
     excluded = [accounts[id].email_address for id in unavailable]
     folders = {}
     if kind == 'move':
@@ -419,11 +541,9 @@ async def _propose_mail_action(arguments, ctx, messages):
         for account in accounts.values():
             if account.id in unavailable or account.provider == providers.GOOGLE:
                 continue
-            if account.id not in ctx.folder_lists:
-                return result({'error': 'list_provider_folders_first', 'account_id': account.id})
-            folder = provider_folders.resolve(ctx.folder_lists[account.id], arguments['destination'])
-            if folder is None:
-                return result({'error': 'provider_folder_not_found', 'account_id': account.id})
+            folder = _native_move_target(account, ctx, arguments['destination'])
+            if isinstance(folder, ToolOutcome):
+                return folder
             folders[account.id] = folder
     items = []
     changes = {}
@@ -445,30 +565,17 @@ async def _propose_mail_action(arguments, ctx, messages):
         if mail.folder == 'INBOX' and ((kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged)):
             continue
         if folder is None and kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
-            try:
-                live = await action_backends.LabelBackend(account).list_user_labels()
-            except Exception:
-                return result({'error': 'provider_labels_unavailable'})
-            ids_by_name = {name: id for id, name in live.items()}
-            add = [arguments['destination']] if kind == 'move' else arguments.get('add_labels', [])
-            remove = arguments.get('remove_labels', [])
-            if any(name not in ids_by_name for name in add + remove):
-                return result({'error': 'provider_label_not_found', 'account_id': account.id})
-            changes[account.id] = proposals.ProviderLabelChange(
-                add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
-        items.append(proposals.ProposalItem(
-            source_folder=mail.folder if folder else None,
-            id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
-            subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}'))
+            change = await _provider_label_change(account, arguments)
+            if isinstance(change, ToolOutcome):
+                return change
+            changes[account.id] = change
+        items.append(_mail_item(mail, f'{headers.sender_name(mail.sender)} · {account.email_address}', ctx,
+                                source_folder=mail.folder if folder else None))
         if len(items) == 50:
             break
     if not items:
         if unavailable:
-            error = next(iter(unavailable.values()))
-            note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else (
-                action_capabilities.AGENT_NOTE if any(a.auth_type == 'mistral_connector' for a in accounts.values())
-                else 'This action is unavailable for the selected mail accounts.')
-            return result({'error': error.detail['code'], 'note': note, 'excluded_accounts': excluded})
+            return _unavailable_action_result(accounts, unavailable)
         return result({'error': 'no_valid_items'})
     return await _proposal(ctx, proposals.Proposal(
         kind=kind, reason=arguments.get('reason', ''), items=items, provider_changes=changes,
@@ -601,12 +708,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         message_ids = arguments.get('message_ids')
         add_labels = arguments.get('add_labels', [])
         remove_labels = arguments.get('remove_labels', [])
-        if (not isinstance(message_ids, list) or not 1 <= len(message_ids) <= 50
-                or any(not isinstance(value, str) or not value for value in message_ids)
+        if ('search' in arguments and ('message_ids' in arguments or not isinstance(arguments['search'], dict))
+                or 'search' not in arguments and (not _strings(message_ids, 50) or not message_ids)
                 or any(not isinstance(values, list) or len(values) > 100 or any(not isinstance(value, str) or not value for value in values)
                        for values in (add_labels, remove_labels))
                 or (arguments.get('folder_id') is not None and not isinstance(arguments['folder_id'], str))
                 or ('set_folder' in arguments and not isinstance(arguments['set_folder'], bool))
+                or not isinstance(arguments.get('reason', ''), str)
                 or set(add_labels) & set(remove_labels)):
             return result({'error': 'filing_invalid'})
     scope = ctx.account_ids
@@ -790,6 +898,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
             if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
                 return result({'error': 'filing_invalid'})
+        if 'search' in arguments:
+            return await _propose_search(arguments, ctx, filing=command)
         items = []
         for message_id in dict.fromkeys(arguments.get('message_ids', [])[:50]):
             mail = verified_messages.get(message_id)
@@ -872,6 +982,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             for s, view in rows
         ]})
     if name == 'propose_action':
+        if 'search' in arguments:
+            return await _propose_search(arguments, ctx)
         if arguments['kind'] != 'unsubscribe':
             return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})
         items = []

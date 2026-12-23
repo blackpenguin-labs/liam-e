@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,7 +13,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.mail import connectors, proposals, service, transport
+from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.chat_schemas import to_message_out
+from api.mail.connector_mailbox import encode
+from api.mail.seed_ids import seed_id
 from api.routers.api.v1.chat.proposals import router
 
 pytestmark = pytest.mark.anyio
@@ -60,6 +64,180 @@ async def store(fake_store, monkeypatch):
         monkeypatch.setattr(proposals.message_access, name, fn)
     account = await fake_store.create_account(provider="gmail", auth_type=connectors.CONNECTOR, email_address="mira@example.org")
     return account
+
+
+@pytest.fixture
+def search_index(fake_store, monkeypatch):
+    def matching(filters):
+        return sorted(
+            (row for row in fake_store.messages.values()
+             if row.account_id in filters.account_ids and not row.unverified_connector
+             and row.folder == filters.folder and filters.query.casefold() in row.subject.casefold()
+             and (filters.sender_address is None or row.sender_address.lower() == filters.sender_address.lower())),
+            key=lambda row: row.id,
+        )
+
+    async def preview(filters, *, limit):
+        rows = matching(filters)
+        return len(rows), rows[:limit]
+
+    async def ids(filters, *, ids=None, session=None):
+        return [row.id for row in matching(filters) if ids is None or row.id in ids]
+
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_preview", preview)
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", ids)
+    return ids
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_search_proposal_applies_confirmation_matches_in_batches(store, fake_store, search_index, monkeypatch, fails):
+    await fake_store.save_state(account_id=store.id, connector_verified=True,
+                                connector_cursor=encode(("named", "anchor", "proof"), ""))
+    seed = seed_id("account", "privat")
+    fake_store.accounts[seed] = store.model_copy(update={"id": seed, "email_address": "sample@example.org"})
+    other = await fake_store.create_account(provider="imap", auth_type="imap_password", email_address="other@example.org")
+
+    def add(id, **overrides):
+        fields = {"account_id": store.id, "subject": "Monthly statement", "sender_address": "billing@example.org", **overrides}
+        fake_store.messages[id] = MailMessage(id=id, provider_uid=id, **fields)
+
+    for index in range(267):
+        add(f"mail-{index:03}")
+    add("seed-mail", account_id=seed)
+    add("outside-mail", account_id=other.id)
+    add("unverified-mail", unverified_connector=True)
+    add("wrong-sender", sender_address="other@example.org")
+    add("wrong-folder", folder="ARCHIVE")
+    applied, batches = [], []
+
+    async def match_ids(filters, *, ids=None):
+        assert filters.account_ids == [store.id]
+        if ids is not None:
+            batches.append(len(ids))
+            if fails and len(batches) == 2:
+                raise RuntimeError("Index temporarily unavailable")
+        return await search_index(filters, ids=ids)
+
+    async def archive(id, kind):
+        assert kind == "archive"
+        applied.append(id)
+        fake_store.messages[id].folder = "ARCHIVE"
+        if len(applied) == 1:
+            # One arrival after the confirmation snapshot and one change before its batch.
+            add("during-run")
+            fake_store.messages["mail-260"].subject = "Different subject"
+        return SimpleNamespace(id=f"undo-{id}")
+
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", match_ids)
+    monkeypatch.setattr(proposals.actions, "apply_action", archive)
+    turn = TurnContext("chat", None, date.today(), account_ids=[store.id, seed], context_id="live")
+    outcome = await execute_tool("propose_action", {
+        "kind": "archive", "search": {"query": "statement", "folder": "INBOX", "sender_address": "Billing@example.org"},
+        "reason": "Archive monthly statements",
+    }, turn)
+    row = outcome.proposal_message
+    assert row is not None and row.proposal_status == "pending", outcome.content
+    card = proposals.proposal_view(row)
+    assert card.search.match_count == json.loads(outcome.content)["match_count"] == 267
+    assert len(card.items) == 5 and not applied
+    assert not proposals.standing_approval_allowed(card)
+    with pytest.raises(proposals.StandingApprovalRefused):
+        await proposals.confirm(row.id, selected_ids=[], acknowledge="search", standing=True)
+
+    fake_store.messages["mail-000"].folder = "ARCHIVE"
+    fake_store.messages["mail-001"].subject = "Different subject"
+    add("before-confirm")
+    checkpoints = []
+    set_proposal = proposals.message_access.set_proposal
+
+    async def capture(id, **fields):
+        updated = await set_proposal(id, **fields)
+        if fields["proposal_status"] == "running":
+            checkpoints.append(proposals.proposal_view(updated).result.search_progress.processed)
+        return updated
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", capture)
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    with TestClient(app) as client:
+        path = f"/proposals/{row.id}/confirm"
+        assert client.post(path, json={"selected_ids": [card.items[0].id]}).status_code == 422
+        assert not applied
+        confirmed = client.post(path, json={"selected_ids": [], "acknowledge": "search"})
+        assert confirmed.status_code == 200
+        assert client.post(path, json={"selected_ids": [], "acknowledge": "search"}).status_code == 409
+    payload = confirmed.json()
+    assert payload["proposal_status"] == ("partial" if fails else "done")
+    assert payload["proposal"]["search"]["match_count"] == 267
+    assert checkpoints == [0, 50, 100, 150, 200, 250, 266]
+    assert batches == [50, 50, 50, 50, 50, 16]
+    result = payload["proposal"]["result"]
+    assert result["search_progress"] == {"total": 266, "processed": 266, "skipped": 1}
+    assert len(result["failed"]) == (50 if fails else 0)
+    assert result["done"] == len(result["undo_action_ids"]) == len(set(applied)) == (215 if fails else 265)
+    assert "before-confirm" in applied
+    assert not ({"during-run", "mail-000", "mail-001", "mail-260", "seed-mail", "outside-mail",
+                 "unverified-mail", "wrong-sender", "wrong-folder"} & set(applied))
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("propose_action", {"kind": "delete"}),
+    ("propose_action", {"kind": "empty_trash"}),
+    ("propose_empty_trash", {}),
+])
+async def test_search_cannot_permanently_delete_or_empty_trash(store, monkeypatch, tool, arguments):
+    preview = AsyncMock()
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_preview", preview)
+    turn = TurnContext("chat", store.id, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool(tool, {**arguments, "search": {"folder": "TRASH"}}, turn)
+    assert json.loads(outcome.content)["error"] == "invalid_arguments"
+    assert outcome.proposal_message is None
+    preview.assert_not_awaited()
+
+
+async def test_search_filing_keeps_the_destination_and_reports_uncommitted_batch(store, fake_store, search_index, monkeypatch):
+    from db.accessors import mail_filing
+    from db.models.mail_folder import MailFolder
+
+    for index in range(126):
+        id = f"receipt-{index:03}"
+        fake_store.messages[id] = MailMessage(id=id, provider_uid=id, account_id=store.id, subject="Receipt")
+    destination = MailFolder(name="Receipts", kind="label")
+    create = AsyncMock(return_value=destination)
+    assign = AsyncMock(side_effect=[RuntimeError("Could not file this batch"), None])
+    monkeypatch.setattr(mail_filing, "create_and_assign", create)
+    monkeypatch.setattr(mail_filing, "assign", assign)
+    monkeypatch.setattr(mail_filing.user_preference, "lock", AsyncMock())
+    monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
+    session = MagicMock(commit=AsyncMock())
+    manager = MagicMock()
+    manager.__aenter__.return_value = session
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: manager)
+
+    async def set_in_session(current_session, id, **fields):
+        assert current_session is session
+        return await proposals.message_access.set_proposal(id, **fields)
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", set_in_session)
+    turn = TurnContext("chat", store.id, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_filing", {
+        "search": {"query": "receipt"}, "new_destination": {"name": destination.name, "kind": destination.kind},
+        "reason": "File receipts",
+    }, turn)
+    row = outcome.proposal_message
+    assert row is not None and row.proposal_status == "pending"
+    assert proposals.proposal_view(row).search.match_count == 126
+    create.assert_not_awaited()
+    assign.assert_not_awaited()
+    updated = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    result = proposals.proposal_view(updated).result
+    assert updated.proposal_status == "partial" and result.done == 76 and len(result.failed) == 50
+    assert result.search_progress.processed == 126
+    assert session.commit.await_count == 2
+    create.assert_awaited_once()
+    assert len(create.await_args.args[0]) == 50
+    assert [len(call.args[0]) for call in assign.await_args_list] == [50, 26]
+    assert all(call.kwargs["add_labels"] == [destination.id] for call in assign.await_args_list)
 
 
 def draft(account):

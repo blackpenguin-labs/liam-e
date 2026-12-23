@@ -46,6 +46,57 @@ function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout:
 }
 afterEach(() => { cleanup(); mock.restore() })
 
+test('a search card shows the preview, polls for progress and reports a partial result', async () => {
+  const initial: ChatMessageOut = {
+    ...message(), proposal: {
+      kind: 'archive', reason: 'Monatliche Abrechnungen',
+      search: { accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: 'Abrechnung', match_count: 270 },
+      items: [{ id: 'preview', kind: 'mail', title: 'Abrechnung im März', subtitle: 'Mailversand' }],
+    },
+  }
+  const running: ChatMessageOut = {
+    ...initial, proposal_status: 'running',
+    proposal: { ...initial.proposal!, result: { done: 50, search_progress: { processed: 50, total: 272, skipped: 0 } } },
+  }
+  const done: ChatMessageOut = {
+    ...initial, proposal_status: 'partial',
+    proposal: { ...initial.proposal!, result: {
+      done: 220, failed: Array.from({ length: 50 }, (_, index) => ({ id: String(index), code: 'action_failed' })),
+      search_progress: { processed: 272, total: 272, skipped: 2 },
+      undo_action_ids: Array.from({ length: 220 }, (_, index) => `action-${index}`),
+    } },
+  }
+  let history = initial
+  let poll: (() => void) | undefined
+  let finish: (value: { data: ChatMessageOut }) => void = () => {}
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((() => new Promise(resolve => { finish = resolve })) as never)
+  const undo = spyOn(sdk, 'mailActionsUndo').mockResolvedValue({ data: { expired: [], failed: [], skipped: [] } } as never)
+  const clock = {
+    now: () => 0,
+    setTimeout: (callback: () => void, delay: number): ReturnType<typeof setTimeout> => {
+      if (delay === 3_000) poll = callback
+      return 1 as unknown as ReturnType<typeof setTimeout>
+    },
+    clearTimeout: () => {},
+  }
+  setup(initial, clock, async () => [history])
+  expect(await screen.findByRole('heading', { name: '270 Mails archivieren?' })).toBeTruthy()
+  expect(screen.getByText('Abrechnung im März')).toBeTruthy()
+  expect(screen.getByText('Suchtext „Abrechnung“')).toBeTruthy()
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Auf alle Treffer anwenden' }))
+  expect(confirm.mock.calls[0]?.[0]?.body).toEqual({ selected_ids: [], acknowledge: 'search' })
+  expect(poll).toBeDefined()
+  history = running
+  await act(async () => { poll?.() })
+  expect((await screen.findByRole('status')).textContent).toContain('50 von 272 bearbeitet')
+  history = done
+  await act(async () => { finish({ data: done }) })
+  expect(await screen.findByText(/220 Mails archiviert.*50 ließen sich nicht archivieren.*2 Mails passten/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(undo.mock.calls.map(([call]) => call?.body?.action_ids.length)).toEqual([200, 20]))
+})
+
 async function setupConfirmed(done: ChatMessageOut, clock?: Parameters<typeof setup>[1]) {
   spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: done })) as never)
   const client = setup(message(), clock)

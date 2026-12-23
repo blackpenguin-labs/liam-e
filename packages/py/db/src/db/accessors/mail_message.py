@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
-from sqlalchemy.orm import aliased, undefer
+from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state
@@ -294,6 +294,60 @@ def _listed_folder(folder: str):
     return MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)) if folder == "ARCHIVE" else MailMessage.folder == folder
 
 
+def _text_matches(query: str):
+    return MailMessage.search_tsv.op("@@")(func.websearch_to_tsquery("german", query))
+
+
+@dataclass(frozen=True)
+class ProposalSearchFilters:
+    account_ids: list[str]
+    folder: str
+    query: str
+    sender_address: str | None
+    include_retired: bool
+    is_read: bool | None = None
+    is_flagged: bool | None = None
+
+    def conditions(self):
+        yield _listed_folder(self.folder)
+        yield MailMessage.account_id.in_(self.account_ids)
+        yield MailMessage.unverified_connector.is_(False)
+        yield exists(select(MailAccount.id).where(MailAccount.id == MailMessage.account_id, MailAccount.is_active.is_(True)))
+        if not self.include_retired:
+            yield MailMessage.folder != IMAP_RETIRED
+        if self.query:
+            yield _text_matches(self.query)
+        if self.sender_address is not None:
+            yield func.lower(MailMessage.sender_address) == self.sender_address.lower()
+        if self.is_read is not None:
+            yield MailMessage.is_read.is_(self.is_read)
+        if self.is_flagged is not None:
+            yield MailMessage.is_flagged.is_(self.is_flagged)
+
+
+async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[int, list[MailMessage]]:
+    """Count and sample the same index snapshot."""
+    statement = (select(MailMessage, func.count().over())
+                 .options(load_only(MailMessage.id, MailMessage.account_id, MailMessage.subject, MailMessage.sender))
+                 .where(*filters.conditions())
+                 .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc()).limit(limit))
+    async with get_session_maker()() as session:
+        rows = (await session.execute(statement)).all()
+    return (rows[0][1] if rows else 0), [mail for mail, _ in rows]
+
+
+async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection[str] | None = None,
+                              session: AsyncSession | None = None) -> list[str]:
+    """Freeze the candidates at confirmation, or recheck exact IDs before acting on them."""
+    statement = select(MailMessage.id).where(*filters.conditions()).order_by(MailMessage.id)
+    if ids is not None:
+        statement = statement.where(MailMessage.id.in_(ids))
+    if session is not None:
+        return list((await session.scalars(statement.with_for_update())).all())
+    async with get_session_maker()() as owned:
+        return list((await owned.scalars(statement)).all())
+
+
 async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
     date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
     # App classifications span the locally indexed inbox and archive; trash remains separate.
@@ -318,7 +372,7 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
     if query:
-        stmt = stmt.where(MailMessage.search_tsv.op("@@")(func.websearch_to_tsquery("german", query)))
+        stmt = stmt.where(_text_matches(query))
     if before is not None:
         stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or datetime(1970, 1, 1, tzinfo=UTC), before[1]))
     stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)

@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
+from itertools import batched
 from typing import Annotated, Any, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
@@ -20,7 +21,7 @@ from db.accessors import mail_draft_attachment as draft_attachment_access
 from db.accessors import mail_message as mail_access
 from db.models.mail_account import ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models.chat_message import ChatMessage
-from db.models.mail_folder import DestinationColor
+from db.models.mail_folder import DestinationColor, MailFolder
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from db.engine import get_session_maker
 from fastapi import HTTPException
@@ -31,6 +32,7 @@ from api.mail import action_capabilities
 from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
 from api.mail import provider_destinations
 from api.mail.actions import DestinationExistsError
+from api.mail.seed_ids import is_seed_account
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
@@ -67,6 +69,9 @@ MAIL_ACTION_FOLDERS = {
 TRASH_DELETE_KINDS = frozenset({"delete", "empty_trash"})
 # The kinds propose_action accepts (unsubscribe is handled separately).
 PROPOSE_ACTION_KINDS = frozenset(MAIL_ACTION_FOLDERS) | {"delete"}
+SEARCH_PROPOSAL_KINDS = frozenset(MAIL_ACTION_FOLDERS) | {"filing"}
+SEARCH_SAMPLE_SIZE = 5
+SEARCH_BATCH_SIZE = 50
 
 ApprovableKind = Literal["archive", "trash", "mark_read", "mark_unread", "restore", "move", "label", "spam", "flag", "unflag",
                          "filing", "task", "google_task", "calendar"]
@@ -197,6 +202,34 @@ class ManualStep(BaseModel):
     link: str | None
 
 
+class ProposalSearch(BaseModel):
+    """The resolved search and its preview, stored on the card."""
+
+    query: str = Field(max_length=500)
+    sender_address: str | None = Field(default=None, min_length=1, max_length=320)
+    folder: str
+    provider_folder: str | None = None
+    accounts: dict[str, str] = Field(min_length=1)
+    match_count: int = Field(ge=0)
+
+    def filters(self, kind: str) -> mail_access.ProposalSearchFilters:
+        return mail_access.ProposalSearchFilters(
+            account_ids=[account_id for account_id in self.accounts if not is_seed_account(account_id)],
+            folder=self.folder,
+            query=self.query,
+            sender_address=self.sender_address,
+            include_retired=kind == "filing",
+            is_read={"mark_read": False, "mark_unread": True}.get(kind),
+            is_flagged={"flag": False, "unflag": True}.get(kind) if self.folder == "INBOX" else None,
+        )
+
+
+class SearchProgress(BaseModel):
+    total: int
+    processed: int = 0
+    skipped: int = 0
+
+
 class ProposalResult(BaseModel):
     done: int = 0
     failed: list[ItemProblem] = Field(default_factory=list)
@@ -215,12 +248,14 @@ class ProposalResult(BaseModel):
     # A deleted app destination: how many mail assignments became unassigned and which rules were disabled.
     unassigned: int = 0
     disabled_rules: list[str] = Field(default_factory=list)
+    search_progress: SearchProgress | None = None
 
 
 class Proposal(BaseModel):
     kind: ProposalKind
     reason: str
     items: list[ProposalItem]
+    search: ProposalSearch | None = None
     draft: SendDraft | None = None
     google_task: google_chat.GoogleTaskProposal | None = None
     task: task_proposals.TaskProposal | None = None
@@ -242,6 +277,13 @@ class Proposal(BaseModel):
 
     @model_validator(mode="after")
     def validate_kind(self):
+        if self.search is not None and (
+            self.kind not in SEARCH_PROPOSAL_KINDS or not self.search.match_count or len(self.items) > SEARCH_SAMPLE_SIZE
+            or any(is_seed_account(account_id) for account_id in self.search.accounts)
+            or (self.kind in action_capabilities.DESTINATION_ACTIONS
+                and self.search.accounts.keys() != self.provider_changes.keys() | self.provider_folders.keys())
+        ):
+            raise ValueError("invalid action or scope for a search proposal")
         if self.provider_folders and (self.kind != "move" or self.provider_folders.keys() & self.provider_changes.keys()):
             raise ValueError("provider folders require a move and one destination per account")
         if (self.kind in action_capabilities.DESTINATION_ACTIONS) != bool(self.provider_changes or self.provider_folders):
@@ -341,7 +383,7 @@ def standing_approval_allowed(proposal: Proposal) -> bool:
     Only an approvable kind, and never a deletion that cannot be undone (permanent deletion of
     trash mail, a calendar or Google Tasks ``delete``), whatever is stored as approved.
     """
-    return proposal.kind in APPROVABLE_KINDS and not proposal.irreversible
+    return proposal.kind in APPROVABLE_KINDS and not proposal.irreversible and proposal.search is None
 
 
 def _claim_options(kind: str, standing: bool) -> dict[str, str]:
@@ -728,6 +770,11 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         if mail is None:
             fail("item_gone")
             return
+        if proposal.search is not None and (
+            mail.id != item.id or mail.folder != proposal.search.folder or mail.account_id not in proposal.search.accounts
+        ):
+            fail("item_gone")
+            return
         if mail.id in mail_targets:
             item.selected = False
             return
@@ -842,8 +889,6 @@ async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCom
 
 
 async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, standing: bool = False) -> ChatMessage:
-    from db.accessors import mail_filing
-
     async with get_session_maker()() as session:
         claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("filing", standing))
         if claimed is None:
@@ -861,17 +906,8 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
         if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
             raise ProposalContextRevokedError
         permitted = json.loads(context.account_scope_json)["account_ids"]
-        command = proposal.filing
-        kwargs = {"add_labels": command.add_labels, "remove_labels": command.remove_labels}
-        if command.set_folder:
-            kwargs["folder_id"] = command.folder_id
         try:
-            if command.new_destination is not None:
-                target = command.new_destination
-                await mail_filing.create_and_assign(list(selected), target.name, target.kind,
-                                                    session=session, account_ids=permitted, reuse_existing=True)
-            else:
-                await mail_filing.assign(list(selected), session=session, account_ids=permitted, **kwargs)
+            await _assign_filing(proposal.filing, list(selected), session=session, permitted=permitted)
         except LookupError:
             raise ProposalContextRevokedError from None
         except ValueError:
@@ -880,6 +916,19 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
         await session.commit()
         return updated
+
+
+async def _assign_filing(command: FilingCommand, ids: list[str], *, session, permitted: list[str]) -> MailFolder | None:
+    from db.accessors import mail_filing
+
+    if target := command.new_destination:
+        return await mail_filing.create_and_assign(ids, target.name, target.kind, session=session,
+                                                   account_ids=permitted, reuse_existing=True)
+    kwargs = {"add_labels": command.add_labels, "remove_labels": command.remove_labels}
+    if command.set_folder:
+        kwargs["folder_id"] = command.folder_id
+    await mail_filing.assign(ids, session=session, account_ids=permitted, **kwargs)
+    return None
 
 
 async def _confirm_destination_rename(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
@@ -1303,6 +1352,112 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
     return await _store_calendar(message, proposal, outcome)
 
 
+async def _claim_mail_card(proposal_id: str, **targets) -> None:
+    try:
+        claimed = await message_access.claim_proposal(proposal_id, **targets)
+    except ProviderActionPermissionMissing:
+        raise action_capabilities.permission_missing() from None
+    except ProviderActionUnsupported:
+        raise action_capabilities.unsupported() from None
+    except chat_settings.AccountNotGranted:
+        raise ProposalContextRevokedError from None
+    if claimed is None:
+        current = await message_access.get_message(proposal_id)
+        if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+            raise ProposalContextRevokedError
+        raise ProposalStateError
+
+
+async def _file_search_batch(proposal_id: str, proposal: Proposal, command: FilingCommand,
+                             filters: mail_access.ProposalSearchFilters, batch: tuple[str, ...]) -> FilingCommand:
+    from db.accessors import user_preference
+
+    result = proposal.result
+    assert result is not None and result.search_progress is not None
+    progress = result.search_progress
+    async with get_session_maker()() as session:
+        await user_preference.lock(session)
+        matches = await mail_access.proposal_search_ids(filters, ids=batch, session=session)
+        destination = await _assign_filing(command, matches, session=session, permitted=filters.account_ids) if matches else None
+        updated = result.model_copy(update={"done": result.done + len(matches), "search_progress": progress.model_copy(update={
+            "processed": progress.processed + len(batch), "skipped": progress.skipped + len(batch) - len(matches),
+        })})
+        await message_access.set_proposal_in_session(
+            session, proposal_id, proposal_json=proposal.model_copy(update={"result": updated}).model_dump_json(),
+            proposal_status="running", expected_statuses=("running",),
+        )
+        await session.commit()
+    proposal.result = updated
+    if destination is not None:
+        if destination.kind == "folder":
+            return FilingCommand(folder_id=destination.id)
+        return FilingCommand(set_folder=False, add_labels=[destination.id])
+    return command
+
+
+async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
+    search = proposal.search
+    assert search is not None
+    filters = search.filters(proposal.kind)
+    await _claim_mail_card(proposal_id, required_accounts=filters.account_ids)
+    # Freeze membership at confirmation, then recheck it in each batch. Moving a message
+    # out of the source cannot shift the next page, and arrivals during execution are left alone.
+    progress = SearchProgress(total=0)
+    result = proposal.result = ProposalResult(search_progress=progress)
+    try:
+        ids = await mail_access.proposal_search_ids(filters)
+        progress.total = len(ids)
+        if ids:
+            await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                              proposal_status="running", expected_statuses=("running",))
+    except Exception as error:
+        logger.warning("proposal_search_failed %s", type(error).__name__)
+        result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
+        ids = []
+    command = proposal.filing
+    label_lists: dict[str, dict[str, str]] = {}
+    folder_lists: dict[str, list[ProviderFolder]] = {}
+    for batch in batched(ids, SEARCH_BATCH_SIZE):
+        result = proposal.result
+        assert result is not None and result.search_progress is not None
+        progress = result.search_progress
+        if command is not None:
+            try:
+                command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
+                continue
+            except Exception as error:
+                logger.warning("proposal_search_batch_failed %s", type(error).__name__)
+                code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
+                result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
+        else:
+            try:
+                matches = await mail_access.proposal_search_ids(filters, ids=batch)
+            except Exception as error:
+                logger.warning("proposal_search_batch_failed %s", type(error).__name__)
+                result.failed.extend(ItemProblem(id=id, code="search_failed") for id in batch)
+            else:
+                progress.skipped += len(batch) - len(matches)
+                mail_targets: set[str] = set()
+                for id in matches:
+                    item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+                    await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+        progress.processed += len(batch)
+        try:
+            await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                              proposal_status="running", expected_statuses=("running",))
+        except Exception as error:
+            logger.warning("proposal_search_checkpoint_failed %s", type(error).__name__)
+            result.failed.extend(ItemProblem(id=id, code="interrupted") for id in ids[progress.processed:])
+            break
+    result = proposal.result
+    assert result is not None
+    status = "done" if not result.failed else "partial" if result.done or any(item.outcome for item in result.failed) else "failed"
+    updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                               proposal_status=status, expected_statuses=("running",))
+    assert updated is not None
+    return updated
+
+
 async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None = None,
                   task_edit: task_proposals.TaskCreateCommand | None = None,
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
@@ -1317,6 +1472,12 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     assert proposal is not None
     if standing and not standing_approval_allowed(proposal):
         raise StandingApprovalRefused
+    if proposal.search is not None:
+        if (acknowledge != "search" or selected_ids or body is not None or task_edit is not None
+                or preference_decision is not None or skill_edit is not None or attachment_ids or manual_attempt_id is not None):
+            raise ProposalSelectionError("selection_invalid")
+        # A dropped confirmation response must not interrupt provider writes or lose their results.
+        return await _uninterrupted(_confirm_search(proposal_id, proposal))
     if proposal.kind in TRASH_DELETE_KINDS:
         # A destructive kind needs an explicit acknowledgement of that kind, so the confirmation
         # payload of an older client that does not know the kind is refused here.
@@ -1393,20 +1554,9 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         required_accounts.update(id.partition('|')[0] for id in selected)
     else:
         mail_ids = selected
-    try:
-        claimed = await message_access.claim_proposal(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
-            label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None, **_claim_options(proposal.kind, standing))
-    except ProviderActionPermissionMissing:
-        raise action_capabilities.permission_missing() from None
-    except ProviderActionUnsupported:
-        raise action_capabilities.unsupported() from None
-    except chat_settings.AccountNotGranted:
-        raise ProposalContextRevokedError from None
-    if claimed is None:
-        current = await message_access.get_message(proposal_id)
-        if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
-            raise ProposalContextRevokedError
-        raise ProposalStateError
+    await _claim_mail_card(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
+                           label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None,
+                           **_claim_options(proposal.kind, standing))
     result = ProposalResult()
     proposal.result = result
     proposal.standing_approval = standing

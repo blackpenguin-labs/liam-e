@@ -706,6 +706,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - The card names count and object, gives a one-sentence reason, preselects everything and lets
   individual entries be deselected. Irreversible consequences are a sentence in the card, not only
   in the tooltip.
+- A search card shows the match count at proposal time, the search criteria and a read-only
+  sample. Its confirm button applies the action to the current matches, so the count can change.
+  The card reports progress and the number changed, skipped or failed. These cards always need
+  a click. Permanent deletion and emptying the trash keep their separate cards.
 - A provider action card shows each mail with its account. A Gmail move names the target label
   and that the mail leaves Gmail's inbox. A label change names each label being added or removed.
   An Outlook or IMAP move names the destination folder at the provider, including its parent path.

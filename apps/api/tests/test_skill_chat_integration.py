@@ -881,7 +881,7 @@ async def test_skill_cannot_bypass_tools_or_confirmation_and_revocation_blocks_c
             pass
 
     monkeypatch.setattr(proposals, "get_session_maker", lambda: FakeAsyncSession)
-    monkeypatch.setattr(proposals, "proposal_view", lambda row: NS(kind="task", task=object()))
+    monkeypatch.setattr(proposals, "proposal_view", lambda row: NS(kind="task", task=object(), search=None))
     confirm_res = client.post(
         f"/api/v1/chat/proposals/{proposal_msg['id']}/confirm",
         json={"selected_ids": []},

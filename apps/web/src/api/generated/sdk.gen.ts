@@ -406,7 +406,7 @@ export const chatProposalCheck = <ThrowOnError extends boolean = false>(options:
 /**
  * Confirm
  *
- * Führt die ausgewählten Einträge eines offenen Vorschlags nach Bestätigung aus.
+ * Führt nach Bestätigung die ausgewählten Einträge oder die aktuellen Treffer der gespeicherten Suche aus.
  */
 export const chatProposalConfirm = <ThrowOnError extends boolean = false>(options: Options<ChatProposalConfirmData, ThrowOnError>): RequestResult<ChatProposalConfirmResponses, ChatProposalConfirmErrors, ThrowOnError> => (options.client ?? client).post<ChatProposalConfirmResponses, ChatProposalConfirmErrors, ThrowOnError>({
     url: '/api/v1/chat/proposals/{proposal_id}/confirm',

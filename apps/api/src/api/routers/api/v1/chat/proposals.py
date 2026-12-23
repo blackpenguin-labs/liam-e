@@ -55,8 +55,7 @@ class ProposalConfirmIn(BaseModel):
     task_edit: TaskCreateCommand | None = None
     skill_edit: SkillEdit | None = None
     attachment_ids: list[str] = []
-    # Required for the irreversible delete kinds: the payload must acknowledge the kind explicitly,
-    # so a confirmation payload of an older client that does not know the kind is refused.
+    # Delete cards acknowledge their kind. Search cards acknowledge "search" and send no IDs.
     acknowledge: str | None = None
 
 
@@ -97,7 +96,8 @@ def _refuse(error: Exception):
     raise error
 
 
-@router.post("/{proposal_id}/confirm", operation_id="chat_proposal_confirm", description="Führt die ausgewählten Einträge eines offenen Vorschlags nach Bestätigung aus.")
+@router.post("/{proposal_id}/confirm", operation_id="chat_proposal_confirm",
+             description="Führt nach Bestätigung die ausgewählten Einträge oder die aktuellen Treffer der gespeicherten Suche aus.")
 async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
     try:
         return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
