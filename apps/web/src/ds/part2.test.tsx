@@ -214,6 +214,62 @@ test('input and composer show the standard 2 px focus ring instead of their own 
   expect(rule('.le-composer:focus-within, .le-composer.is-focus')).toContain('border-color: var(--control-border)')
 })
 
+function withPointer(coarse: boolean, run: () => void | Promise<void>) {
+  const original = window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: coarse && query === '(pointer: coarse)', addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  return Promise.resolve().then(run).finally(() => { window.matchMedia = original })
+}
+const composer = <Composer value="" onChange={() => {}} onSubmit={() => {}} onStop={() => {}} busy={false} placeholder="Frage" autoFocus />
+
+test('the composer takes focus by itself with a mouse, never on a touch screen', async () => {
+  await withPointer(false, () => { render(composer); expect(document.activeElement).toBe(screen.getByRole('textbox')) })
+  cleanup()
+  await withPointer(true, () => { render(composer); expect(document.activeElement).toBe(document.body) })
+})
+
+test('a page the keyboard left shifted returns to the top once no field has focus', async () => {
+  const originalScrollTo = window.scrollTo, scrollTo = mock(() => {})
+  window.scrollTo = scrollTo as unknown as typeof window.scrollTo
+  Object.defineProperty(window, 'scrollY', { configurable: true, value: 336 })
+  const later = () => act(() => new Promise<void>(resolve => setTimeout(resolve, 150)))
+  try {
+    await withPointer(true, async () => {
+      render(composer)
+      const field = screen.getByRole('textbox')
+      await later(); scrollTo.mockClear()
+      field.focus(); await later()
+      fireEvent.focusOut(field); await later()
+      expect(scrollTo).not.toHaveBeenCalled()
+      field.blur(); await later()
+      expect(scrollTo).toHaveBeenCalledWith(0, 0)
+    })
+  } finally {
+    window.scrollTo = originalScrollTo
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+  }
+})
+
+test('a keyboard resize returns a shifted viewport to the top, but leaves a pinch zoom alone', async () => {
+  const originalScrollTo = window.scrollTo, originalViewport = window.visualViewport, scrollTo = mock(() => {})
+  const viewport = Object.assign(new window.EventTarget(), { scale: 2, offsetTop: 336 })
+  window.scrollTo = scrollTo as unknown as typeof window.scrollTo
+  Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport })
+  const resize = () => act(async () => { viewport.dispatchEvent(new window.Event('resize')); await new Promise<void>(resolve => setTimeout(resolve, 150)) })
+  try {
+    await withPointer(true, async () => {
+      render(composer)
+      await resize()
+      expect(scrollTo).not.toHaveBeenCalled()
+      viewport.scale = 1
+      await resize()
+      expect(scrollTo).toHaveBeenCalledWith(0, 0)
+    })
+  } finally {
+    window.scrollTo = originalScrollTo
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: originalViewport })
+  }
+})
+
 test('mobile composer options are portaled and return focus on Escape', async () => {
   const original = window.matchMedia
   window.matchMedia = (() => ({ matches: true, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
