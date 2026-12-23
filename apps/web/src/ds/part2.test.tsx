@@ -249,6 +249,27 @@ test('a page the keyboard left shifted returns to the top once no field has focu
   }
 })
 
+test('a keyboard resize returns a shifted viewport to the top, but leaves a pinch zoom alone', async () => {
+  const originalScrollTo = window.scrollTo, originalViewport = window.visualViewport, scrollTo = mock(() => {})
+  const viewport = Object.assign(new window.EventTarget(), { scale: 2, offsetTop: 336 })
+  window.scrollTo = scrollTo as unknown as typeof window.scrollTo
+  Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport })
+  const resize = () => act(async () => { viewport.dispatchEvent(new window.Event('resize')); await new Promise<void>(resolve => setTimeout(resolve, 150)) })
+  try {
+    await withPointer(true, async () => {
+      render(composer)
+      await resize()
+      expect(scrollTo).not.toHaveBeenCalled()
+      viewport.scale = 1
+      await resize()
+      expect(scrollTo).toHaveBeenCalledWith(0, 0)
+    })
+  } finally {
+    window.scrollTo = originalScrollTo
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: originalViewport })
+  }
+})
+
 test('mobile composer options are portaled and return focus on Escape', async () => {
   const original = window.matchMedia
   window.matchMedia = (() => ({ matches: true, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
