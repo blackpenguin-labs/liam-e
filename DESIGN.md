@@ -882,6 +882,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   conversation is waiting for an answer or streaming one. Each answer shows the model reported by
   its own turn. Older streams or messages without this information omit the model label.
 - **Composer:** the text field grows to 200 px high. Enter sends, Shift+Enter starts a new line.
+  On a touch screen the field never takes focus by itself, and once no field has focus the page
+  returns to the top, so a closed keyboard leaves no blank strip below the composer.
   Skills and saved personal templates live directly inside the composer rather than as a separate header
   template button: typing `/` searches active skills alongside personal templates and their stored
   revisions in a floating menu (`body` portal), favorite skills first with the tag „Favorit“.

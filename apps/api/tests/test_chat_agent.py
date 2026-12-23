@@ -223,6 +223,27 @@ async def test_tool_round_emits_status_then_continues(store, monkeypatch):
     assert events[-1].event == 'done'
 
 
+FOLLOW_UP = ('suggest_followups', {'steps': [{'text': 'Mehr', 'tool': 'search_messages'}]})
+
+
+async def test_an_answer_closed_by_follow_up_steps_ends_without_another_model_call(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Antwort', chunk(*FOLLOW_UP)], ['Nachsatz']])
+    assert len(fake.requests) == 1
+    assert [e.text for e in events if e.event == 'delta'] == ['Antwort']
+    assert [e.event for e in events[-2:]] == ['suggestions', 'done']
+    assert [(r.role, r.content) for r in store.rows if r.role == 'assistant'][-1] == ('assistant', 'Antwort')
+
+
+@pytest.mark.parametrize('round_', [
+    [chunk(*FOLLOW_UP)],
+    ['Moment.', chunk('search_messages', {}), chunk(*FOLLOW_UP, 'call2', 1)],
+    ['Moment.', chunk('show_mails', {'message_ids': []})],
+], ids=['no-text-yet', 'still-working', 'display-tool-only'])
+async def test_a_round_that_does_not_close_the_answer_continues(store, monkeypatch, round_):
+    events, fake = await run(store, monkeypatch, [round_, ['Antwort']])
+    assert len(fake.requests) == 2 and events[-1].event == 'done'
+
+
 async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypatch):
     m = MailMessage(account_id=store.account.id, provider_uid='1', subject='Hallo')
     store.mail.messages[m.id] = m

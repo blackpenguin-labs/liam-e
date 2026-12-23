@@ -46,6 +46,18 @@ VOICE_SELECTED_CATALOG_TIMEOUT = 10
 VOICE_CHAT_CATALOG_TIMEOUT = 2
 
 
+# Tools that only decorate a finished answer. A round that writes text, offers follow-up steps and
+# calls nothing else ends the turn: another model call adds nothing, and until it returns the chat
+# still shows the finished answer as running.
+CLOSING_TOOL = 'suggest_followups'
+DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
+
+
+def _closes_answer(text: str, calls: list[dict]) -> bool:
+    names = {call['function']['name'] for call in calls}
+    return bool(text.strip()) and CLOSING_TOOL in names and names <= DISPLAY_TOOLS
+
+
 class _ModelCallFailed(Exception):
     """The model call or its stream failed; the SDK's error is the ``__cause__``."""
 
@@ -279,6 +291,36 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         saved = True
         return row
 
+    async def finish():
+        """Save the answer and report what belongs to it, ending with ``done``."""
+        if not await chat_context.is_live(snapshot.id):
+            if all_text: await save(True)
+            yield ErrorEvent(code='context_revoked')
+            return
+        answer = await save(False)
+        await conversation_access.touch_conversation(conversation)
+        if mails:
+            accounts = await mail_account.list_accounts()
+            colors = state.color_indexes(accounts)
+            insight_map = await mail_insight.get_for_messages(mails)
+            refs = []
+            for id in mails:
+                m = await mail_message.get_message(id)
+                if m and m.account_id in scope_ids and not m.unverified_connector:
+                    insight = insight_map.get(id)
+                    refs.append(MailRefOut(id=m.id, account_id=m.account_id, color_index=colors.get(m.account_id, 0), subject=m.subject, sender_name=headers.sender_name(m.sender), snippet=m.snippet, internal_date=m.internal_date, deadline=insight.deadline if insight else None, is_flagged=m.is_flagged))
+            if refs: yield MailsEvent(mails=refs)
+        if calendars:
+            yield CalendarsEvent(calendars=calendars)
+        if proposal_id:
+            proposal = await message_access.get_message(proposal_id)
+            if proposal:
+                card = to_message_out(proposal)
+                card.context = ContextOut.model_validate(snapshot, from_attributes=True)
+                yield ProposalEvent(message=card)
+        if suggestions: yield SuggestionsEvent(items=suggestions)
+        yield DoneEvent(conversation_id=conversation.id, message_id=answer.id, stopped=False)
+
     try:
         yield StartEvent(conversation_id=conversation.id, user_message_id=user.id, model=model)
         yield StatusEvent(code='thinking')
@@ -444,33 +486,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     voice_metrics.model_ms += (time.monotonic() - model_started) * 1000
                     voice_metrics.model_started = None
             if not calls:
-                if not await chat_context.is_live(snapshot.id):
-                    if all_text: await save(True)
-                    yield ErrorEvent(code='context_revoked')
-                    return
-                answer = await save(False)
-                await conversation_access.touch_conversation(conversation)
-                if mails:
-                    accounts = await mail_account.list_accounts()
-                    colors = state.color_indexes(accounts)
-                    insight_map = await mail_insight.get_for_messages(mails)
-                    refs = []
-                    for id in mails:
-                        m = await mail_message.get_message(id)
-                        if m and m.account_id in scope_ids and not m.unverified_connector:
-                            insight = insight_map.get(id)
-                            refs.append(MailRefOut(id=m.id, account_id=m.account_id, color_index=colors.get(m.account_id, 0), subject=m.subject, sender_name=headers.sender_name(m.sender), snippet=m.snippet, internal_date=m.internal_date, deadline=insight.deadline if insight else None, is_flagged=m.is_flagged))
-                    if refs: yield MailsEvent(mails=refs)
-                if calendars:
-                    yield CalendarsEvent(calendars=calendars)
-                if proposal_id:
-                    proposal = await message_access.get_message(proposal_id)
-                    if proposal:
-                        card = to_message_out(proposal)
-                        card.context = ContextOut.model_validate(snapshot, from_attributes=True)
-                        yield ProposalEvent(message=card)
-                if suggestions: yield SuggestionsEvent(items=suggestions)
-                yield DoneEvent(conversation_id=conversation.id, message_id=answer.id, stopped=False)
+                async with aclosing(finish()) as closing_events:
+                    async for event in closing_events:
+                        yield event
                 return
             payload = calls
             if voice_metrics is not None:
@@ -555,6 +573,11 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         content = json.dumps({'error':'tool_failed'})
                 await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=content)
                 messages.append({'role':'tool', 'name':name, 'tool_call_id':call['id'], 'content':content})
+            if _closes_answer(round_text, payload):
+                async with aclosing(finish()) as closing_events:
+                    async for event in closing_events:
+                        yield event
+                return
             yield StatusEvent(code='thinking')
     except (asyncio.CancelledError, GeneratorExit):
         if not saved:
