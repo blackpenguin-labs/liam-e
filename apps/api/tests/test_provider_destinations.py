@@ -40,18 +40,18 @@ def propose_args(account_id, name="Rechnungen", reason="Neu anlegen"):
     ("google_mail", "mistral_connector", False),
     ("google", "oauth2", False),  # inactive, parametrized below
 ])
-async def test_capability_flag_per_provider(provider, auth_type, expected):
+async def test_capability_flag_per_provider(fake_store, provider, auth_type, expected):
     row = account(provider, auth_type)
     if provider == "google" and expected is False:
         row.is_active = False
-    assert action_capabilities.for_account(row).create_destination is expected
+    assert (await action_capabilities.for_account(row)).create_destination is expected
 
 
 async def test_seed_account_never_creates_at_a_provider():
     from api.mail.seed_ids import SEED_ACCOUNT_IDS
 
     row = account("google", "oauth2", id=next(iter(SEED_ACCOUNT_IDS)))
-    assert not action_capabilities.for_account(row).create_destination
+    assert not (await action_capabilities.for_account(row)).create_destination
     with pytest.raises(Exception):
         await action_capabilities.require_action(row, "create_destination")
 

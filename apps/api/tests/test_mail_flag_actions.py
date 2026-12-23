@@ -12,7 +12,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
 
-from api.mail import action_backends, action_capabilities, connector_mailbox, connectors, providers, transport
+from api.mail import action_backends, connector_mailbox, connectors, providers, transport
 from api.routers.api.v1.mail import messages
 
 
@@ -302,7 +302,7 @@ def studio_gmail(fake_store):
     {'content': [{'type': 'text', 'text': 'Label STARRED is not supported.'}]},
 ])
 def test_connector_refusing_starred_stops_offering_flags(client, fake_store, monkeypatch, answer):
-    account, state = studio_gmail(fake_store)
+    _, state = studio_gmail(fake_store)
     fake_store.messages['one'] = MailMessage(id='one', account_id='a', provider_uid='uid', thread_id='thread',
                                              folder='INBOX', labels_json='["INBOX"]')
     post = AsyncMock(return_value=answer)
@@ -315,15 +315,15 @@ def test_connector_refusing_starred_stops_offering_flags(client, fake_store, mon
         state.connector_write_evidence = f"{':'.join(state.write_evidence())}:noflag"
 
     monkeypatch.setattr(mail_sync_state, 'record_flag_refusal', refuse_flags)
-    assert action_capabilities.for_account(account, state).flag
+    assert client.get('/api/v1/mail/accounts').json()[0]['action_capabilities']['flag']
 
     response = client.post('/api/v1/mail/messages/one/actions', json={'kind': 'flag'})
 
     assert response.status_code == 409
     assert response.json()['detail']['code'] == 'provider_action_unsupported'
     assert not fake_store.messages['one'].is_flagged and not fake_store.actions
-    capabilities = action_capabilities.for_account(account, state)
-    assert not capabilities.flag and not capabilities.unflag and capabilities.mark_read
+    capabilities = client.get('/api/v1/mail/accounts').json()[0]['action_capabilities']
+    assert not capabilities['flag'] and not capabilities['unflag'] and capabilities['mark_read']
     assert client.post('/api/v1/mail/messages/one/actions', json={'kind': 'unflag'}).status_code == 409
     post.assert_awaited_once()
 

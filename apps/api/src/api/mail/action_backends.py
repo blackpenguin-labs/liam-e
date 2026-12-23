@@ -13,7 +13,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
-from api.mail import connectors, providers, service, transport
+from api.mail import action_capabilities, connectors, providers, service, transport
 from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
@@ -163,19 +163,26 @@ class LabelBackend:
         """
         if self.connector:
             raise ActionUnsupportedError()
-        headers = await _headers(self.account)
+        credentials = await service.load_credentials(self.account)
+        token = await service.valid_access_token(self.account, credentials)
+        if not providers.gmail_full_mail_granted(credentials):
+            raise action_capabilities.unsupported()
         path = f"/messages/{quote(message.provider_uid, safe='')}"
-        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API,
+                                     headers={"Authorization": f"Bearer {token}"}, trust_env=False) as client:
             response = await client.get(path, params={"format": "minimal"})
             if response.status_code == 404:
                 raise LookupError("Gmail message not found")
             response.raise_for_status()
-            if "TRASH" not in response.json().get("labelIds", []):
+            labels = response.json().get("labelIds")
+            if not isinstance(labels, list) or "TRASH" not in labels:
                 raise ActionUnsupportedError()
             response = await client.delete(path)
             if response.status_code == 404:
                 raise LookupError("Gmail message not found")
             response.raise_for_status()
+            if response.status_code not in (200, 204):
+                raise RuntimeError("Gmail permanent delete unconfirmed")
 
     async def change_user_labels(
         self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,

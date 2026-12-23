@@ -4,8 +4,7 @@ Deletion runs only through a confirmed proposal (never a direct route), refuses 
 not in the trash — at the index and again at the provider right before deleting — and records no
 undo action: the index row goes only after the provider confirms. The confirmation of the two
 destructive kinds needs an explicit acknowledgement of the kind, so an older client's payload is
-refused. Gmail accounts report the action unsupported: permanent deletion needs the full mail OAuth
-scope, which the app does not request.
+refused. Gmail OAuth requires a grant for the full mailbox scope.
 """
 
 import imaplib
@@ -14,6 +13,7 @@ import socket
 import threading
 from contextlib import suppress
 from datetime import date
+from time import time
 from unittest.mock import AsyncMock, Mock, call
 
 import httpx
@@ -24,7 +24,7 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from api.mail import action_backends as backends, connectors, proposals, provider_folders, service, transport
+from api.mail import action_backends as backends, connectors, crypto, proposals, provider_folders, providers, service, transport
 from api.mail.actions import ActionFailedError, ActionUnsupportedError, apply_delete
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.chat.proposals import router
@@ -68,7 +68,7 @@ def imap(monkeypatch):
     return connection
 
 
-def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder-id", status=200):
+def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder-id", status=200, delete_status=204):
     """A provider fake that answers the live trash read as configured and records every call."""
     calls = []
 
@@ -77,16 +77,19 @@ def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder
         if request.method == "GET" and "/messages/" in request.url.path:
             if status != 200:
                 return httpx.Response(status)
-            return httpx.Response(200, json=message_json or {"labelIds": ["TRASH"], "parentFolderId": "deleteditems"})
+            if request.url.path.startswith("/gmail/"):
+                assert request.url.params["format"] == "minimal"
+            payload = {"labelIds": ["TRASH"], "parentFolderId": "deleteditems"} if message_json is None else message_json
+            return httpx.Response(200, json=payload)
         if request.method == "GET" and request.url.path.endswith("/mailFolders/deleteditems"):
             return httpx.Response(200, json={"id": trash_folder_id})
+        if request.method == "DELETE":
+            return httpx.Response(delete_status)
         return httpx.Response(status, json={})
 
     client = httpx.AsyncClient
     monkeypatch.setattr(backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
     monkeypatch.setattr(backends, "_headers", AsyncMock(return_value={}))
-    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
-    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value=""))
     return calls
 
 
@@ -100,29 +103,40 @@ def http_with_status(monkeypatch, status):
     monkeypatch.setattr(backends.httpx, "AsyncClient",
                         lambda **kw: client(transport=httpx.MockTransport(lambda request: httpx.Response(status)), **kw))
     monkeypatch.setattr(backends, "_headers", AsyncMock(return_value={}))
-    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
-    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value=""))
+
+
+@pytest.fixture
+async def gmail(fake_store, monkeypatch):
+    monkeypatch.setattr(crypto.mail_env, "mail_token_encryption_key", crypto.new_key())
+    row = account("google", "oauth2")
+    fake_store.accounts[row.id] = row
+    await service.save_tokens(row, {
+        "access_token": "test-only", "expires_at": int(time()) + 3600,
+        "scope": f"openid {providers.GMAIL_FULL_MAIL_SCOPE}",
+    })
+    return row
 
 
 # --- provider wire contracts -------------------------------------------------
 
 
-async def test_gmail_delete_permanently_checks_the_trash_label_then_deletes(http):
-    await backends.backend_for(account("google", "oauth2")).delete_permanently(message(folder="TRASH"))
+async def test_gmail_delete_permanently_checks_the_trash_label_then_deletes(gmail, http):
+    await backends.backend_for(gmail).delete_permanently(message(folder="TRASH"))
     assert http == [("GET", "/gmail/v1/users/me/messages/12", None), ("DELETE", "/gmail/v1/users/me/messages/12", None)]
 
 
-async def test_gmail_delete_permanently_refuses_when_the_provider_no_longer_has_trash(monkeypatch):
-    calls = http_router(monkeypatch, message_json={"labelIds": ["INBOX"]})
+@pytest.mark.parametrize("labels", [["INBOX"], "NOT_TRASH"])
+async def test_gmail_delete_permanently_requires_an_exact_trash_label(gmail, monkeypatch, labels):
+    calls = http_router(monkeypatch, message_json={"labelIds": labels})
     with pytest.raises(ActionUnsupportedError):
-        await backends.backend_for(account("google", "oauth2")).delete_permanently(message(folder="TRASH"))
+        await backends.backend_for(gmail).delete_permanently(message(folder="TRASH"))
     assert calls == [("GET", "/gmail/v1/users/me/messages/12", None)]
 
 
-async def test_gmail_delete_permanently_404_on_the_read_is_a_lookup_error(monkeypatch):
+async def test_gmail_delete_permanently_404_on_the_read_is_a_lookup_error(gmail, monkeypatch):
     http_with_status(monkeypatch, 404)
     with pytest.raises(LookupError):
-        await backends.backend_for(account("google", "oauth2")).delete_permanently(message(folder="TRASH"))
+        await backends.backend_for(gmail).delete_permanently(message(folder="TRASH"))
 
 
 async def test_graph_delete_permanently_checks_deleted_items_then_posts_permanent_delete(http):
@@ -727,7 +741,7 @@ async def test_apply_delete_on_a_connector_account_is_unsupported(fake_store, ht
     assert "m" in fake_store.messages
 
 
-async def test_apply_delete_on_a_gmail_oauth_account_is_unsupported(fake_store, http):
+async def test_apply_delete_on_a_gmail_oauth_account_without_the_scope_is_unsupported(fake_store, http):
     gmail = account("google", "oauth2")
     fake_store.accounts[gmail.id] = gmail
     fake_store.messages["m"] = message(folder="TRASH")
@@ -848,6 +862,63 @@ async def test_delete_card_confirm_removes_index_rows_end_to_end(store, fake_sto
     ]
 
 
+@pytest.mark.parametrize("kind", ["delete", "empty_trash"])
+@pytest.mark.parametrize("outcome", ["deleted", "untrashed", "provider_failure", "unconfirmed", "scope_lost", "scope_lost_on_refresh"])
+async def test_gmail_trash_proposal_rechecks_grant_and_live_trash_before_removing_index(
+    store, fake_store, gmail, monkeypatch, kind, outcome,  # noqa: F811
+):
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    mail = message(folder="TRASH")
+    rows = [mail]
+    if kind == "empty_trash" and outcome == "deleted":
+        rows.append(message(id="m2", provider_uid="13", folder="TRASH"))
+    fake_store.messages.update({row.id: row for row in rows})
+    monkeypatch.setattr(mail_message, "list_page", AsyncMock(return_value=rows))
+    calls = http_router(monkeypatch, message_json={"labelIds": ["INBOX" if outcome == "untrashed" else "TRASH"]},
+                        delete_status={"provider_failure": 500, "unconfirmed": 202}.get(outcome, 204))
+    ctx = TurnContext("chat", None, date.today(), account_ids=[gmail.id])
+    tool, arguments = (
+        ("propose_action", {"kind": "delete", "message_ids": [mail.id]})
+        if kind == "delete" else ("propose_empty_trash", {"account_id": gmail.id})
+    )
+    proposed = await execute_tool(tool, {**arguments, "reason": "Clean up"}, ctx)
+    row = proposed.proposal_message
+    assert row is not None and row.proposal_status == "pending"
+    assert proposals.proposal_view(row).kind == kind
+    assert calls == [] and mail.id in fake_store.messages
+
+    if outcome.startswith("scope_lost"):
+        tokens = await service.load_credentials(gmail)
+        if outcome == "scope_lost":
+            await service.save_tokens(gmail, {**tokens, "scope": "openid"})
+        else:
+            await service.save_tokens(gmail, {**tokens, "expires_at": 0, "refresh_token": "test-only"})
+            monkeypatch.setattr(providers, "refresh_access_token", AsyncMock(return_value={**tokens, "scope": "openid"}))
+
+    confirmed = await proposals.confirm(row.id, selected_ids=[mail.id for mail in rows], acknowledge=kind)
+    result = proposals.proposal_view(confirmed).result
+    assert not result.undo_action_ids and not fake_store.actions
+    path = "/gmail/v1/users/me/messages/12"
+    if outcome == "deleted":
+        assert confirmed.proposal_status == "done" and result.done == len(rows)
+        assert not fake_store.messages
+        assert calls == [(method, f"/gmail/v1/users/me/messages/{mail.provider_uid}", None)
+                         for mail in rows for method in ("GET", "DELETE")]
+    else:
+        assert confirmed.proposal_status == "failed" and result.done == 0
+        assert mail.id in fake_store.messages
+        code, methods = {
+            "untrashed": ("action_unsupported", ["GET"]),
+            "provider_failure": ("action_failed", ["GET", "DELETE"]),
+            "unconfirmed": ("action_failed", ["GET", "DELETE"]),
+            "scope_lost": ("provider_action_unsupported", []),
+            "scope_lost_on_refresh": ("provider_action_unsupported", []),
+        }[outcome]
+        assert [problem.code for problem in result.failed] == [code]
+        assert calls == [(method, path, None) for method in methods]
+
+
 async def test_delete_card_refuses_mail_that_left_the_trash(store, fake_store, monkeypatch):  # noqa: F811
     account_ = await fake_store.create_account(provider="microsoft", auth_type="oauth2", email_address="work@example.org")
     fake_store.messages["inbox"] = MailMessage(id="inbox", account_id=account_.id, folder="INBOX", provider_uid="inBOX")
@@ -899,7 +970,7 @@ async def test_propose_action_delete_cards_only_trash_mail(store, fake_store):  
     assert json.loads(outcome.content)["status"] == "pending"
 
 
-async def test_propose_action_delete_on_a_gmail_account_is_refused(store, fake_store):  # noqa: F811
+async def test_propose_action_delete_on_a_gmail_account_without_the_scope_is_refused(store, fake_store):  # noqa: F811
     from api.mail.agent_tools import TurnContext, execute_tool
 
     gmail = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
@@ -952,7 +1023,7 @@ async def test_propose_empty_trash_refuses_a_studio_connector(store):  # noqa: F
     assert json.loads(outcome.content)["error"] == "provider_action_unsupported"
 
 
-async def test_propose_empty_trash_refuses_a_gmail_oauth_account(store, fake_store):  # noqa: F811
+async def test_propose_empty_trash_refuses_a_gmail_oauth_account_without_the_scope(store, fake_store):  # noqa: F811
     from api.mail.agent_tools import TurnContext, execute_tool
 
     gmail = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
@@ -976,7 +1047,7 @@ async def test_propose_empty_trash_rejects_bad_arguments(store, arguments):  # n
     assert json.loads(outcome.content) == {"error": "invalid_arguments"}
 
 
-async def test_delete_tools_are_offered_only_where_the_account_supports_delete(store, fake_store):  # noqa: F811
+async def test_delete_tools_are_offered_only_where_the_account_supports_delete(store, fake_store, gmail):  # noqa: F811
     from api.mail.agent import _turn_scope_note
     from api.mail.agent_tools import TurnContext, tools_for_context
 
@@ -988,9 +1059,8 @@ async def test_delete_tools_are_offered_only_where_the_account_supports_delete(s
 
     # The Studio connector account offers neither.
     assert await offered(store.id) == (False, False)
-    # A Gmail account with own OAuth reports delete unsupported too: permanent deletion needs the
-    # full mail OAuth scope, which the app does not request, so no card is offered.
-    gmail = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
-    assert await offered(store.id, gmail.id) == (False, False)
+    limited = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    assert await offered(store.id, limited.id) == (False, False)
+    assert await offered(gmail.id) == (True, True)
     outlook = await fake_store.create_account(provider="microsoft", auth_type="oauth2", email_address="out@example.org")
-    assert await offered(store.id, gmail.id, outlook.id) == (True, True)
+    assert await offered(store.id, limited.id, outlook.id) == (True, True)

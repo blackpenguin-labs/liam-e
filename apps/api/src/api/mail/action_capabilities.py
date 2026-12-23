@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 from api.errors import refuse
+from api.mail import crypto, providers, service
 from api.mail.connector_write_results import PERMISSION_MISSING
 from api.mail.seed_ids import is_seed_account
 
@@ -40,10 +41,21 @@ class MailActionCapabilities(BaseModel):
     delete: bool
 
 
-def for_account(account: mail_account.MailAccount, state: MailSyncState | None = None) -> MailActionCapabilities:
+async def _gmail_full_mail(account: mail_account.MailAccount) -> bool:
+    if (account.provider, account.auth_type) != (providers.GOOGLE, "oauth2") or not account.is_active or is_seed_account(account.id):
+        return False
+    try:
+        tokens = await service.load_credentials(account)
+    except (service.CredentialError, crypto.TokenEncryptionNotConfiguredError, ValueError):
+        return False
+    return providers.gmail_full_mail_granted(tokens)
+
+
+async def for_account(account: mail_account.MailAccount, state: MailSyncState | None = None) -> MailActionCapabilities:
+    gmail_full_mail = await _gmail_full_mail(account)
     return MailActionCapabilities(**{
         action: (action not in PROVIDER_ONLY_ACTIONS or not is_seed_account(account.id))
-        and mail_account.provider_action_state(account, state, action) == "available"
+        and mail_account.provider_action_state(account, state, action, gmail_full_mail=gmail_full_mail) == "available"
         for action in MailActionCapabilities.model_fields
     })
 
@@ -65,7 +77,8 @@ async def require_action(account, action: str) -> MailSyncState | None:
     if action in PROVIDER_ONLY_ACTIONS and is_seed_account(account.id):
         raise unsupported()
     state = await mail_sync_state.get_state(account.id) if mail_account.gmail_studio(account) else None
-    outcome = mail_account.provider_action_state(account, state, action)
+    gmail_full_mail = action == DELETE_ACTION and await _gmail_full_mail(account)
+    outcome = mail_account.provider_action_state(account, state, action, gmail_full_mail=gmail_full_mail)
     if outcome == "blocked":
         raise permission_missing()
     if outcome == "unsupported":

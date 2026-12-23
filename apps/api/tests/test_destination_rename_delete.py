@@ -592,9 +592,9 @@ def test_provider_destination_kind_must_match_the_action():
     ("gmail", "mistral_connector", False),
     ("google_mail", "mistral_connector", False),
 ])
-async def test_rename_delete_capability_flag_per_provider(provider, auth_type, expected):
+async def test_rename_delete_capability_flag_per_provider(fake_store, provider, auth_type, expected):
     row = MailAccount(id="a", provider=provider, auth_type=auth_type, email_address="work@example.org")
-    caps = action_capabilities.for_account(row)
+    caps = await action_capabilities.for_account(row)
     assert caps.rename_destination is expected and caps.delete_destination is expected
 
 
@@ -602,10 +602,10 @@ async def test_rename_delete_capability_off_for_inactive_and_seed_accounts():
     from api.mail.seed_ids import SEED_ACCOUNT_IDS
 
     inactive = MailAccount(id="a", provider="google", auth_type="oauth2", email_address="work@example.org", is_active=False)
-    caps = action_capabilities.for_account(inactive)
+    caps = await action_capabilities.for_account(inactive)
     assert not caps.rename_destination and not caps.delete_destination
     seed = MailAccount(id=next(iter(SEED_ACCOUNT_IDS)), provider="google", auth_type="oauth2", email_address="seed@example.org")
-    caps = action_capabilities.for_account(seed)
+    caps = await action_capabilities.for_account(seed)
     assert not caps.rename_destination and not caps.delete_destination
 
 

@@ -102,7 +102,12 @@ export function AccountsPage() {
       {accounts.data?.length === 0 && <p className="le-hint">{texts.accounts.empty}</p>}
       <div className="le-accounts-layout">
         {(accounts.isPending || Boolean(accounts.data?.length)) && <section className="le-accounts-list"><h2 className="heading" id="accounts-heading" ref={listHeading} tabIndex={-1}>{texts.accounts.connectedAccounts}</h2>
-          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}><AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />{gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}</li>)}</ul>}
+          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}>
+            <AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />
+            {gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}
+            {account.is_active && account.provider === 'google' && account.connection === 'oauth' && account.action_capabilities.delete === false &&
+              <Notice tone="info">{texts.accounts.gmailDeleteUnavailable}</Notice>}
+          </li>)}</ul>}
           {Boolean(accounts.data?.length) && <p className="small le-muted le-accounts-note">{texts.accounts.removeNote}</p>}
         </section>}
         <ConnectPanel headingRef={connectHeading} reconnect={imapReconnect} onConnected={account => { setNotice({ tone: 'success', text: texts.accounts.connected }); invalidate(); void sync(account.id) }} />

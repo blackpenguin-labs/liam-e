@@ -609,3 +609,15 @@ test('a permission pause gives Gmail reconnection instructions and an explicit l
   expect((client.getQueryData<AccountOut[]>(['accounts']) ?? [])[0]?.provider_actions_blocked).toBe(false)
   expect(await screen.findByText('Mail-Aktionen wieder erlaubt.')).toBeTruthy()
 })
+
+test('Gmail OAuth explains how to unlock permanent deletion until full access is granted', async () => {
+  const gmail: AccountOut = { ...account, provider: 'google', connection: 'oauth', auth_type: 'oauth2',
+    state: 'ok', action_capabilities: { ...mailCapabilities(), delete: false } }
+  const { client } = setup('row', '/accounts', gmail)
+  const notice = /Endgültiges Löschen und das Leeren des Papierkorbs brauchen vollen Gmail-Zugriff/u
+  expect(await screen.findByText(notice)).toBeTruthy()
+  fireEvent.click(await screen.findByRole('button', { name: 'Weitere Aktionen zu Privat' }))
+  expect(screen.getByRole('menuitem', { name: 'Erneut anmelden' })).toBeTruthy()
+  act(() => { client.setQueryData(['accounts'], [{ ...gmail, action_capabilities: { ...gmail.action_capabilities, delete: true } }]) })
+  await waitFor(() => expect(screen.queryByText(notice)).toBeNull())
+})
