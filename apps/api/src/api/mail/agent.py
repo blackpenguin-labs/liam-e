@@ -46,16 +46,25 @@ VOICE_SELECTED_CATALOG_TIMEOUT = 10
 VOICE_CHAT_CATALOG_TIMEOUT = 2
 
 
-# Tools that only decorate a finished answer. A round that writes text, offers follow-up steps and
-# calls nothing else ends the turn: another model call adds nothing, and until it returns the chat
-# still shows the finished answer as running.
+# Tools that only decorate an answer. A round that writes text, calls nothing else and says through
+# ``suggest_followups`` that the answer is complete ends the turn: another model call adds nothing,
+# and until it returns the chat still shows the finished answer as running. Without that signal the
+# text may only be an introduction, so the model gets its next round.
 CLOSING_TOOL = 'suggest_followups'
 DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
 
 
 def _closes_answer(text: str, calls: list[dict]) -> bool:
-    names = {call['function']['name'] for call in calls}
-    return bool(text.strip()) and CLOSING_TOOL in names and names <= DISPLAY_TOOLS
+    if not text.strip() or any(call['function']['name'] not in DISPLAY_TOOLS for call in calls):
+        return False
+    return any(_says_complete(call) for call in calls if call['function']['name'] == CLOSING_TOOL)
+
+
+def _says_complete(call: dict) -> bool:
+    try:
+        return json.loads(call['function']['arguments']).get('answer_complete') is True
+    except (ValueError, RecursionError, AttributeError):
+        return False
 
 
 class _ModelCallFailed(Exception):
@@ -976,9 +985,12 @@ def keep_valid_followup_steps(calls: list[dict]) -> None:
         steps = values.get('steps')
         kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
                 and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
+        cleaned = {'steps': kept}
+        if isinstance(values.get('answer_complete'), bool):
+            cleaned['answer_complete'] = values['answer_complete']
         # Well-formed arguments keep their exact text; only a changed value is rewritten.
-        if {'steps': kept} != values:
-            call['function']['arguments'] = json.dumps({'steps': kept}, ensure_ascii=False)
+        if cleaned != values:
+            call['function']['arguments'] = json.dumps(cleaned, ensure_ascii=False)
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:

@@ -426,8 +426,10 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         description=(
             "Offer up to three short next steps as buttons. A clicked one is sent back to you as the user's next "
             "message, so each step names the tool of this chat that carries it out; a step without one is dropped. "
-            "No questions."
+            "No questions. Set answer_complete to true only when your answer text is finished and you have nothing "
+            "left to write or look up; the turn then ends with this call."
         ),
-        parameters=_params({"steps": {"type": "array", "items": _params({"text": {"type": "string"}, "tool": {"type": "string"}}, ["text", "tool"])}}, ["steps"]),
+        parameters=_params({"steps": {"type": "array", "items": _params({"text": {"type": "string"}, "tool": {"type": "string"}}, ["text", "tool"])},
+                            "answer_complete": {"type": "boolean"}}, ["steps", "answer_complete"]),
     ),
 )
