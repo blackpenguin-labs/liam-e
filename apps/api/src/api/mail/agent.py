@@ -370,7 +370,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
                           active_skill_revision_id=active_skill.revision_id if active_skill else None,
-                          unattended=unattended, account_limit=account_scope.get('limit') if unattended else None,
+                          unattended=unattended,
                           calendar_source_limit=_routine_calendar_limit(conversation, routine_row) if unattended else None)
         history = await message_access.list_messages(conversation.id)
         context_ids = {row.context_id for row in history if row.context_id}

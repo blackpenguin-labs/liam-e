@@ -22,10 +22,10 @@ _ABSENT = object()
 async def _scope(account_ids: list[str], every_account: bool = True) -> set[str | None]:
     """A rule with no account affects every active account, including those outside chat.
 
-    ``every_account=False`` is the turn of a routine limited to some accounts. Whether its accounts
-    are every active one depends on the accounts outside its limit, which do not exist for that
-    turn, so the accounts are not read: it never lists, changes or proposes a rule for every
-    account (#304).
+    ``every_account=False`` is the turn of a routine run, whether the routine stores accounts or
+    follows the whole chat grant. Whether its accounts are every active one depends on the accounts
+    outside them, which do not exist for that turn, so the accounts are not read: it never lists,
+    changes or proposes a rule for every account (#304).
     """
     permitted: set[str | None] = set(account_ids)
     if not every_account:

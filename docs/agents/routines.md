@@ -52,12 +52,22 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
     `propose_destination_rename` and `propose_destination_delete` answer `destination_not_found`,
     and `propose_filing` answers `no_valid_items` before a destination id is read.
   - A rule without an account applies to every active account, so the rule tools offer it only
-    while the turn's accounts are all the active ones (`rule_tools._scope`). For a routine with
-    stored `account_ids` that would depend on the accounts outside its limit. Such a turn
-    (`TurnContext.account_limit`, the `limit` of its account scope) therefore never lists, changes
-    or proposes a rule for every account, and does not read the accounts to decide it: `list_rules`
+    while the turn's accounts are all the active ones (`rule_tools._scope`). For a routine run that
+    would depend on the accounts outside its own: outside the stored `account_ids`, and outside
+    the chat grant for a routine that follows the whole grant (`null`), because the grant need not
+    hold every active account. No routine turn (`TurnContext.unattended`) therefore lists, changes
+    or proposes a rule for every account, and none reads the accounts to decide it: `list_rules`
     leaves those rules out, and `propose_rule` answers `rule_not_found` or `account_out_of_scope`.
-    A routine that follows the whole grant gets what the owner's own turn gets.
+    Only the owner's own turn reaches such a rule.
+  - Nothing else in a run depends on whether a stored scope list is `null`, beyond what the list
+    itself selects. `account_ids`: `null` selects the granted accounts, a list the granted ones
+    within it, and every lookup reads through the resulting accounts; the `limit` in the account
+    scope only tells `permits_context` which granted accounts the turn must still hold, and a
+    stored list with no granted account left fails the run where `null` with an empty grant runs
+    without mail. Both read the grant and nothing outside it. `calendar_source_ids`: there is no
+    grant for calendars, so `null` stores every calendar of the installation and no calendar is
+    outside it; the counts, names and write default a `null` routine learns are those of
+    calendars it follows.
   - Every other lookup a routine turn can reach already answers for excluded data as for missing
     data, because it reads through the turn's accounts, calendars and task scope and has one code
     for both: mail and senders (`message_not_found`, `sender_not_found`), an account id the model
@@ -204,7 +214,8 @@ notification, the scope ceiling, the refused standing claim and retention are in
 default of a proposed appointment, the calendar names recognized in the prompt, and the lookup of
 an appointment to update or delete) and `test_routines_worker.py` (through the lane with one read
 of the routine, and the app folders and filing of a turn without a mail account). The rules for
-every account are covered in `test_mail_rule_request_gate.py` and through the lane, the two
-scoped accessors live in `test_routine_pg.py`. The narrowed calendar scope, the account limit and the
-calendar list that is still loading or failed in the web app are covered in
-`apps/web/src/chat/conversation.test.tsx`.
+every account are covered in `test_mail_rule_request_gate.py` (with and without an active account
+outside the turn's accounts) and through the lane (for a routine with stored accounts and for one
+that follows the whole grant), the two scoped accessors live in `test_routine_pg.py`. The narrowed
+calendar scope, the account limit and the calendar list that is still loading or failed in the web
+app are covered in `apps/web/src/chat/conversation.test.tsx`.

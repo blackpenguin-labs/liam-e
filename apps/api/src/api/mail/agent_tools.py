@@ -47,9 +47,6 @@ class TurnContext:
     # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
     # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
     calendar_source_limit: list[str] | None = None
-    # The accounts the routine of an unattended turn stores (``limit`` of its account scope). None
-    # outside a routine, and for one that follows the whole chat grant.
-    account_limit: list[str] | None = None
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
@@ -704,9 +701,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
-        # A routine limited to some accounts never reads or proposes a rule for every account:
-        # whether it could would say whether an active account exists outside its limit (#304).
-        every_account = not (ctx.unattended and ctx.account_limit is not None)
+        # A routine run never reads or proposes a rule for every account: whether it could would
+        # say whether an active account exists outside its accounts. That holds for a routine
+        # that follows the whole chat grant too, because the grant need not hold every active
+        # account (#304).
+        every_account = not ctx.unattended
         if name == 'list_rules':
             return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids, every_account=every_account)})
         try:

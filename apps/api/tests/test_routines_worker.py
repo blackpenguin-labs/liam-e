@@ -294,14 +294,16 @@ def test_a_routine_turn_without_the_row_of_its_own_routine_learns_about_no_calen
 
 
 @pytest.mark.parametrize("limited", [True, False])
-async def test_a_routine_limited_to_some_accounts_is_told_no_rule_for_every_account(lane, monkeypatch, limited):
-    """Through the lane: the ``limit`` of the turn's account scope reaches the rule tools."""
+async def test_a_routine_run_is_told_no_rule_for_every_account(lane, monkeypatch, limited):
+    """Through the lane: the marker of the run reaches the rule tools, whether the routine stores
+    accounts or follows the whole chat grant."""
     from db.accessors import mail_rule
     from db.models.mail_rule import MailRule
 
     account_id = lane.chat.account.id
     monkeypatch.setattr(mail_rule, "list_rules", AsyncMock(return_value=[
-        MailRule(id="shared", name="Alle Konten", sender_domain="example.test", folder_id="f1")]))
+        MailRule(id="shared", name="Alle Konten", sender_domain="example.test", folder_id="f1"),
+        MailRule(id="own", account_id=account_id, name="Eigenes Konto", sender_domain="example.org", folder_id="f1")]))
     row = daily(lane, account_ids=[account_id] if limited else None)
     resolve = context_resolver.resolve_context
 
@@ -321,9 +323,10 @@ async def test_a_routine_limited_to_some_accounts_is_told_no_rule_for_every_acco
     run, = lane.routines.runs.values()
     assert (run.status, run.error_code) == ("done", "")
     told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
-    # The limited routine reads the same whether or not another active account exists; the routine
-    # that follows the whole grant reads what the owner's own turn reads.
-    assert [rule["id"] for rule in told["untrusted_rules"]] == ([] if limited else ["shared"])
+    # Here the turn's account is the only active one, so the owner's own turn would be told the
+    # rule for every account. No routine run is: with another active account outside the grant
+    # it would not be told either, and the two answers must not differ.
+    assert [rule["id"] for rule in told["untrusted_rules"]] == ["own"]
 
 
 async def test_a_routine_turn_without_a_mail_account_cannot_tell_an_app_folder_from_a_missing_one(lane, monkeypatch):
