@@ -25,6 +25,7 @@ class RoutineStore:
             monkeypatch.setattr(routine, name, getattr(self, name))
         for name in ("claim_next", "set_conversation", "finish", "defer", "fail_stale", "list_for_routine", "latest_by_routine", "cleanup"):
             monkeypatch.setattr(routine_run, name, getattr(self, name))
+        monkeypatch.setattr(routine_run, "get", self.get_run)
         monkeypatch.setattr(chat_conversation, "delete_routine_conversation", self.delete_routine_conversation)
         monkeypatch.setattr(chat_conversation, "delete_routine_conversations", self.delete_routine_conversations)
 
@@ -115,6 +116,9 @@ class RoutineStore:
     def _claimed(self, run_id, attempt) -> RoutineRun | None:
         run = self.runs.get(run_id)
         return run if run is not None and run.status == "running" and run.attempts == attempt else None
+
+    async def get_run(self, run_id):
+        return self.runs.get(run_id)
 
     async def claim_next(self, now):
         queued = sorted((run for run in self.runs.values() if run.status == "queued"), key=lambda run: (run.planned_at, run.id))

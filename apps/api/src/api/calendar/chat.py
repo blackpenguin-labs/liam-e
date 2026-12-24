@@ -72,7 +72,9 @@ async def _create_source(arguments, ctx):
         chosen = (await calendar_settings.get()).default_source_id
         if source_id and source_id != chosen:
             raise writes.WriteError("calendar_name_required", 422)
-        if not chosen:
+        limit = getattr(ctx, "calendar_source_limit", None)
+        # A default outside the calendars a routine stores does not exist for its turn (#304).
+        if not chosen or (limit is not None and chosen not in limit and chosen not in ctx.calendar_source_ids):
             raise writes.WriteError("calendar_default_missing", 422)
         if chosen not in ctx.calendar_source_ids:
             raise writes.WriteError("calendar_default_unavailable", 409)

@@ -218,6 +218,75 @@ async def test_a_routine_turn_gets_no_preference_or_google_tasks_tool_and_no_ext
     assert UNATTENDED_EXCLUDED_TOOLS <= attended
 
 
+def unreadable_calendars(monkeypatch, *, default):
+    """Three calendars the chat cannot read. The lane's resolver gives the turn no readable one."""
+    from db.models.calendar_source import CalendarSource
+
+    from api.mail import calendar_tools
+
+    def source(id, **fields):
+        values = {"provider": "ics", "connection_ref": "test-only", "external_id": id, "name": f"Name {id}", "timezone": "UTC",
+                  "capabilities_json": '["read"]', **fields}
+        return CalendarSource(id=id, **values), None
+
+    catalog = [source("paused-own", is_active=False), source("paused-other", is_active=False), source("cut-other", connection_ref="")]
+    monkeypatch.setattr(calendar_tools.calendar_source, "catalog", AsyncMock(return_value=catalog))
+    monkeypatch.setattr(calendar_tools.calendar_settings, "get", AsyncMock(return_value=NS(default_source_id=default)))
+
+
+@pytest.mark.parametrize("stored,counts,default", [
+    (["paused-own"], {"paused": 1}, "missing"),
+    # Zero selected calendars: the turn learns nothing about the installation's calendars.
+    ([], {}, "missing"),
+    # Negative case: a routine that follows every calendar reads what the owner's own turn reads.
+    (None, {"paused": 2, "disconnected": 1}, "unavailable"),
+])
+async def test_a_routine_turn_learns_nothing_about_calendars_its_routine_does_not_store(lane, monkeypatch, stored, counts, default):
+    unreadable_calendars(monkeypatch, default="paused-other")
+    row = daily(lane, calendar_source_ids=stored)
+    fake = lane.model([[chunk("search_calendar", {"from": "2027-03-26", "to": "2027-03-27"})], ["Keine Termine."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "")
+    told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
+    assert (told["source_count"], told["unavailable_source_counts"]) == (0, counts)
+    assert (told["write_default_status"], told["write_default_source_id"]) == (default, None)
+    # Nothing the model is sent names a calendar outside the stored selection.
+    assert "-other" not in json.dumps(fake.requests[-1]["messages"])
+
+
+async def test_a_run_or_routine_that_is_gone_leaves_no_calendar_to_learn_about(lane):
+    row = daily(lane, calendar_source_ids=["c"])
+    run = await lane.routines.run_now(row.id, now=lane.now)
+    assert await agent._routine_calendar_limit(run.id) == ["c"]
+    row.calendar_source_ids = None
+    assert await agent._routine_calendar_limit(run.id) is None
+    del lane.routines.routines[row.id]
+    # Not None: without the routine nothing says the turn may learn about every calendar.
+    assert await agent._routine_calendar_limit(run.id) == []
+    assert await agent._routine_calendar_limit("unknown-run") == []
+
+
+async def test_a_routine_turn_without_a_mail_account_learns_no_app_folder_or_label(lane, monkeypatch):
+    """App folders and labels belong to no account, so the account scope alone does not hide them."""
+    from db.accessors import mail_filing
+
+    listing = AsyncMock(return_value=[NS(id="f1", name="Steuer", kind="folder")])
+    monkeypatch.setattr(mail_filing, "list_destinations", listing)
+    day = date(2027, 3, 26)
+    ctx = TurnContext("chat", None, day, unattended=True, context_id="context")
+    assert json.loads((await execute_tool("list_folders", {}, ctx)).content) == {"untrusted_folders": [], "mail_scope_empty": True}
+    for name, arguments in (("propose_destination_rename", {"destination_id": "f1", "name": "Neu"}), ("propose_destination_delete", {"destination_id": "f1"})):
+        assert json.loads((await execute_tool(name, arguments, ctx)).content) == {"error": "destination_not_found"}
+    listing.assert_not_awaited()
+    # Negative cases: with a mail account in scope the app-wide folders are part of what it reads,
+    # and the owner's own turn is unchanged.
+    for other in (TurnContext("chat", None, day, unattended=True, account_ids=[lane.chat.account.id]), TurnContext("chat", None, day)):
+        assert json.loads((await execute_tool("list_folders", {}, other)).content) == {"untrusted_folders": [{"id": "f1", "name": "Steuer", "kind": "folder"}]}
+
+
 @pytest.mark.parametrize("code,target", [("chat_account_not_granted", "/settings/chat"), ("skill_disabled", "/settings/skills")])
 async def test_a_run_whose_scope_is_gone_fails_with_the_code_and_calls_no_model(lane, code, target):
     row = daily(lane, account_ids=["revoked"])

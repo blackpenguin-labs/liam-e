@@ -383,10 +383,13 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   // or accounts under the routine's own limit) cannot be continued here: a typed turn reads the
   // whole selection, and the server refuses that change (`conversation_scope_change_requires_new`).
   // Its references and cards stay usable; a follow-up needs a new conversation.
-  const routineScoped = !oldGrant && messages.some(message => message.context?.routine_run_id != null &&
-    (accountScopeLimited(message.context.account_scope_json) ||
-      (sources.isSuccess && !calendarScopeAvailable(message.context.calendar_scope_json, readable, true))))
-  const followUps = !oldGrant && !routineScoped
+  const routineContexts = messages.flatMap(message => message.context?.routine_run_id != null ? [message.context] : [])
+  const routineScoped = !oldGrant && routineContexts.some(context => accountScopeLimited(context.account_scope_json) ||
+    (sources.isSuccess && !calendarScopeAvailable(context.calendar_scope_json, readable, true)))
+  // The calendar comparison needs the readable calendars. While they are loading, or could not be
+  // loaded, nothing says whether the server would take a typed turn here, so none is offered yet.
+  const routineScopeUnknown = !oldGrant && !routineScoped && routineContexts.length > 0 && !sources.isSuccess
+  const followUps = !oldGrant && !routineScoped && !routineScopeUnknown
   const isSkillRevokedOnly = (context: ChatMessageOut['context'] | null | undefined) => Boolean(
     context?.revoked
     && context.skill_revision_id
@@ -521,5 +524,5 @@ export function Conversation({ conversationId }: { conversationId: string }) {
       {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{followUps && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
     </div>}
     <div className="le-sr" aria-live="polite">{state.conversationId === conversationId && state.phase === 'done' ? state.text : ''}</div>
-  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : routineScoped ? <Notice tone="info" action={restartAction}>{texts.taskChat.scopeConflict}</Notice> : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
+  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : routineScoped ? <Notice tone="info" action={restartAction}>{texts.taskChat.scopeConflict}</Notice> : routineScopeUnknown ? (sources.isError ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice> : <p role="status">{texts.calendar.loading}</p>) : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
 }

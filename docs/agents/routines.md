@@ -28,9 +28,21 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
     the stored accounts is granted any more, the run fails with `chat_account_not_granted`. It
     never falls back to other accounts.
   - `calendar_source_ids`: stored calendars that are no longer readable are left out (`null` means
-    every readable calendar).
+    every readable calendar). The stored selection also bounds what the turn learns about calendars
+    it cannot read (`TurnContext.calendar_source_limit`, read from the routine when the turn
+    starts; a run or routine that is gone leaves nothing). `search_calendar`,
+    `get_calendar_occurrence` and `collect_daily_briefing` count a paused, disconnected or
+    unreadable calendar only if the routine stores it, and a write default outside the selection
+    reads as not set (`write_default_status: missing`, `calendar_default_missing`). With zero
+    stored calendars the turn learns nothing about the installation's calendars. A routine that
+    follows every calendar gets what the owner's own turn gets.
   - `task_source` and `task_source_account_id`: the local task scope of a turn (`none`, `all`,
     `unlinked`, `account`); a task account outside the run's accounts fails the run.
+  - App folders and labels belong to no account, so the account scope does not cover them: a
+    routine turn without a mail account gets no name from `list_folders`, and
+    `propose_destination_rename` and `propose_destination_delete` answer `destination_not_found`.
+    Every other count or name a tool returns (account states, mail, newsletter senders, rules,
+    tasks) is already read through the turn's accounts and task scope.
   - A change of the grant, a calendar or the skill while the run is under way revokes its context
     like any other turn's, and the run fails with `context_revoked`.
 - **No tools that need the owner.** Google Tasks needs the bound owner's session, so a routine
@@ -54,7 +66,10 @@ new conversation for anything else. The web app does not offer what the server w
 still open and a pending card can still be confirmed or cancelled, while the composer, the
 follow-up chips and the reply draft button of a cited mail are gone. In place of the composer a
 notice offers a new conversation. It reads the two conditions from the history: `limit` in the
-turn's `account_scope_json`, and a calendar scope smaller than the readable calendars.
+turn's `account_scope_json`, and a calendar scope smaller than the readable calendars. The second
+needs the list of readable calendars. While that list is loading or could not be loaded
+(`routineScopeUnknown`), the same three are withheld, and the place of the composer shows the
+loading state or the error with a retry; a conversation without a routine turn is not affected.
 
 The history marks the turn of a routine run (`ContextOut.routine_run_id`). The web app needs that
 to read the turn's calendar scope: a typed turn reads every readable calendar, so any other set
@@ -162,5 +177,9 @@ controlled clock, in-memory accessors in `support/routine_store.py`) and `test_r
 (the routes, and both chat reads for an agent caller with outside access on);
 the live contracts for planning (with the version check), claiming, settling together with the
 notification, the scope ceiling, the refused standing claim and retention are in
-`packages/py/db/tests/test_routine_pg.py`. The narrowed calendar scope and the account limit in
-the web app are covered in `apps/web/src/chat/conversation.test.tsx`.
+`packages/py/db/tests/test_routine_pg.py`. The calendar ceiling of a routine turn is covered in
+`test_calendar_chat_tools.py` (counts, write default, briefing), `test_calendar_proposals.py` (the
+default of a proposed appointment) and `test_routines_worker.py` (through the lane, and the app
+folders of a turn without a mail account). The narrowed calendar scope, the account limit and the
+calendar list that is still loading or failed in the web app are covered in
+`apps/web/src/chat/conversation.test.tsx`.

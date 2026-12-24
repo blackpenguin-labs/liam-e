@@ -395,6 +395,35 @@ async def test_title_text_is_not_a_calendar_destination(monkeypatch):
     assert (await chat.prepare({**args, 'title': 'Review'}, explicit)).source_id == 'work'
 
 
+async def test_a_write_default_outside_a_routines_calendars_does_not_exist_for_its_turn(monkeypatch):
+    """A routine turn learns nothing about a calendar its routine does not store (#304)."""
+    from dataclasses import replace
+    from db.accessors import calendar_settings, calendar_source
+    from db.models.calendar_source import CalendarSource
+    from unittest.mock import AsyncMock
+
+    work = CalendarSource(id='work', name='Work', provider='google', connection_ref='test', external_id='work',
+                          capabilities_json='["read","write"]', timezone='UTC')
+    async def catalog(*, ids):
+        return [(work, None)] if 'work' in ids else []
+    monkeypatch.setattr(calendar_source, 'catalog', catalog)
+    monkeypatch.setattr(calendar_settings, 'get', AsyncMock(return_value=SimpleNamespace(default_source_id='personal')))
+    ctx = TurnContext('synthetic', None, date(2026, 11, 20), calendar_source_ids=['work'],
+                      user_text='Create a reminder titled Review for tomorrow at ten')
+    args = {'action': 'create', 'title': 'Review', 'start_date': '2026-11-21', 'end_date': '2026-11-22'}
+    # The owner's own turn may know that a default exists and cannot be used here.
+    with pytest.raises(writes.WriteError, match='calendar_default_unavailable'):
+        await chat.prepare(args, ctx)
+    # The routine stores only "work": a default elsewhere reads like no default at all.
+    with pytest.raises(writes.WriteError, match='calendar_default_missing'):
+        await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work']))
+    with pytest.raises(writes.WriteError, match='calendar_default_missing'):
+        await chat.prepare(args, replace(ctx, unattended=True, calendar_source_ids=[], calendar_source_limit=[]))
+    # Negative case: a default the routine stores but cannot read now stays "unavailable".
+    with pytest.raises(writes.WriteError, match='calendar_default_unavailable'):
+        await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work', 'personal']))
+
+
 async def test_duplicate_calendar_needs_an_identifier_in_the_owner_request(monkeypatch):
     from dataclasses import replace
     from db.accessors import calendar_source

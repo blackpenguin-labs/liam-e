@@ -44,6 +44,9 @@ class TurnContext:
     active_skill_revision_id: str | None = None
     # The turn of a routine run: nobody is present, so nothing runs without a click (#304).
     unattended: bool = False
+    # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
+    # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
+    calendar_source_limit: list[str] | None = None
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
@@ -683,7 +686,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='task', reason=str(arguments.get('reason', ''))[:500], items=[], task=command))
     if name in ('search_calendar', 'get_calendar_occurrence'):
         from api.mail.calendar_tools import read_calendar
-        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone)
+        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone, ctx.calendar_source_limit)
         return result(value, calendars=refs)
     if name in ('list_rules', 'propose_rule'):
         from api.mail import rule_tools
@@ -897,6 +900,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # cannot mistake a destructive card for a creation.
         return await _proposal(ctx, proposals.Proposal(
             kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+    if ctx.unattended and not scope and name in ('list_folders', 'propose_destination_rename', 'propose_destination_delete'):
+        # App folders and labels belong to no account, so nothing above scopes them. A routine
+        # that may read no mail account learns no mail folder or label name either (#304).
+        return result({'untrusted_folders': [], 'mail_scope_empty': True} if name == 'list_folders' else {'error': 'destination_not_found'})
     if name in ('propose_destination_rename', 'propose_destination_delete'):
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):

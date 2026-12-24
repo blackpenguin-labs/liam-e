@@ -77,6 +77,7 @@ async def collect_daily_briefing(arguments: dict[str, Any], ctx: Any) -> ToolOut
         {"from": target.isoformat(), "to": (target + timedelta(days=1)).isoformat()},
         list(getattr(ctx, "calendar_source_ids", []) or []),
         ctx.calendar_timezone,
+        getattr(ctx, "calendar_source_limit", None),
     )
     if calendar_raw.get("error") == "calendar_scope_revoked":
         return _json_outcome({"error": "calendar_scope_revoked"})

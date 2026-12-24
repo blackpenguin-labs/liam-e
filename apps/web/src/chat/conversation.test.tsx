@@ -810,6 +810,69 @@ test('negative case: a routine result that read everything the chat can read is 
   expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
 })
 
+// Whether a typed turn is possible depends on the readable calendars. Until they are known, the
+// server might refuse the turn, so nothing that sends one is offered.
+async function showWhileCalendarsLoad(context: object) {
+  spyOn(sdk, 'chatMailReferenceGet').mockImplementation((async () => ({ data: { id: 'cited-mail', account_id: 'a', color_index: 0, sender_name: 'Absender', subject: 'Zitierte Mail', internal_date: null, deadline: null, is_flagged: false } })) as never)
+  const { client } = setup('/chat/c')
+  await screen.findByRole('button', { name: 'Senden' })
+  let fail!: (error: Error) => void
+  const list = spyOn(sdk, 'calendarSourcesList').mockImplementation((() => new Promise((_resolve, reject) => { fail = reject })) as never)
+  history = [routineAnswer(context)]
+  act(() => {
+    client.setQueryData(['history', 'c'], history)
+    void client.resetQueries({ queryKey: ['calendar', 'sources'] })
+  })
+  await waitFor(() => expect(list).toHaveBeenCalled())
+  return { list, fail: () => act(async () => { fail(new Error('synthetic failure')) }) }
+}
+
+test('a routine result offers no typed turn while its calendar scope is loading or could not be loaded', async () => {
+  const { list, fail } = await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '["home","work"]', routine_run_id: 'run' })
+  const nothingToSend = () => {
+    expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+    expect(screen.queryByPlaceholderText('Frag etwas zu deinen Mails …')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+    expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(true)
+  }
+  // Loading: the cited mail still opens, and nothing claims the scope changed.
+  expect(await screen.findByText(de.calendar.loading)).toBeTruthy()
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  nothingToSend()
+  expect(screen.queryByText(de.taskChat.scopeConflict)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+  // Failed: still nothing to send, and the list can be loaded again.
+  await fail()
+  const notice = (await screen.findByText(de.calendar.error)).closest('[role="status"], [role="alert"]') as HTMLElement
+  nothingToSend()
+  list.mockResolvedValue({ data: twoCalendars } as never)
+  fireEvent.click(within(notice).getByRole('button', { name: de.calendar.retry }))
+  // Known and equal to what the chat reads: the conversation is continued like any other.
+  expect(await screen.findByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(false)
+  expect(screen.queryByText(de.calendar.error)).toBeNull()
+})
+
+test('a routine result whose calendar scope turns out narrower stays closed after loading', async () => {
+  const { list, fail } = await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' })
+  await fail()
+  const notice = (await screen.findByText(de.calendar.error)).closest('[role="status"], [role="alert"]') as HTMLElement
+  list.mockResolvedValue({ data: twoCalendars } as never)
+  fireEvent.click(within(notice).getByRole('button', { name: de.calendar.retry }))
+  expect(await screen.findByText(de.taskChat.scopeConflict)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+})
+
+test('negative case: a typed conversation keeps its composer while the calendars load', async () => {
+  await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '[]' })
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect(screen.queryByText(de.calendar.loading)).toBeNull()
+})
+
 test.each([
   ['a typed turn with fewer calendars than the chat can read', { ...currentContext, calendar_scope_json: '["work"]' }, twoCalendars],
   ['a routine result whose own calendar is gone', { ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' }, twoCalendars.slice(1)],
