@@ -352,7 +352,8 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
             409, "account_exists",
             "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.",
         ) from error
-    await credential_access.store_credential(
+    # The login was just checked: storing its password also ends an expired sign-in, in one commit.
+    await credential_access.store_sign_in(
         account_id=account.id,
         kind="imap_password",
         encrypted_payload=encrypted_payload,
@@ -451,9 +452,10 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
             account = await upsert_account(provider=provider, auth_type="oauth2", email_address=email_address)
         except AccountConflictError:
             return redirect("error", "account_exists")
-    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in.
+    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in. Both
+    # ways in (a new connection and the reconnect of one account) end an expired sign-in with it.
     async with token_gate(account.id):
-        await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
+        await credential_access.store_sign_in(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
     await jobs.enqueue_sync(account.id)
     return redirect("connected", account.id)
 

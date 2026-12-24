@@ -15,6 +15,7 @@ import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppAccountsRouteImport } from './routes/_app/accounts'
 import { Route as AppCalendarRouteImport } from './routes/_app/calendar'
 import { Route as AppMailRouteImport } from './routes/_app/mail'
+import { Route as AppNotificationsRouteImport } from './routes/_app/notifications'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppTasksRouteImport } from './routes/_app/tasks'
 import { Route as AppCalendarIndexRouteImport } from './routes/_app/calendar/index'
@@ -73,6 +74,11 @@ const AppCalendarRoute = AppCalendarRouteImport.update({
 const AppMailRoute = AppMailRouteImport.update({
   id: '/mail',
   path: '/mail',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppNotificationsRoute = AppNotificationsRouteImport.update({
+  id: '/notifications',
+  path: '/notifications',
   getParentRoute: () => AppRoute,
 } as any)
 const AppSettingsRoute = AppSettingsRouteImport.update({
@@ -239,6 +245,7 @@ export interface FileRoutesByFullPath {
   '/accounts': typeof AppAccountsRoute
   '/calendar': typeof AppCalendarRouteWithChildren
   '/mail': typeof AppMailRouteWithChildren
+  '/notifications': typeof AppNotificationsRoute
   '/settings': typeof AppSettingsRouteWithChildren
   '/tasks': typeof AppTasksRouteWithChildren
   '/settings/rules': typeof AppSettingsRulesRouteRouteWithChildren
@@ -273,6 +280,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/audio-device-test': typeof AudioDeviceTestRoute
   '/accounts': typeof AppAccountsRoute
+  '/notifications': typeof AppNotificationsRoute
   '/tasks': typeof AppTasksRouteWithChildren
   '/': typeof AppIndexRoute
   '/calendar/$occurrenceId': typeof AppCalendarOccurrenceIdRoute
@@ -310,6 +318,7 @@ export interface FileRoutesById {
   '/_app/accounts': typeof AppAccountsRoute
   '/_app/calendar': typeof AppCalendarRouteWithChildren
   '/_app/mail': typeof AppMailRouteWithChildren
+  '/_app/notifications': typeof AppNotificationsRoute
   '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/tasks': typeof AppTasksRouteWithChildren
   '/_app/': typeof AppIndexRoute
@@ -350,6 +359,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/calendar'
     | '/mail'
+    | '/notifications'
     | '/settings'
     | '/tasks'
     | '/settings/rules'
@@ -384,6 +394,7 @@ export interface FileRouteTypes {
   to:
     | '/audio-device-test'
     | '/accounts'
+    | '/notifications'
     | '/tasks'
     | '/'
     | '/calendar/$occurrenceId'
@@ -420,6 +431,7 @@ export interface FileRouteTypes {
     | '/_app/accounts'
     | '/_app/calendar'
     | '/_app/mail'
+    | '/_app/notifications'
     | '/_app/settings'
     | '/_app/tasks'
     | '/_app/'
@@ -500,6 +512,13 @@ declare module '@tanstack/react-router' {
       path: '/mail'
       fullPath: '/mail'
       preLoaderRoute: typeof AppMailRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/notifications': {
+      id: '/_app/notifications'
+      path: '/notifications'
+      fullPath: '/notifications'
+      preLoaderRoute: typeof AppNotificationsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/settings': {
@@ -824,6 +843,7 @@ interface AppRouteChildren {
   AppAccountsRoute: typeof AppAccountsRoute
   AppCalendarRoute: typeof AppCalendarRouteWithChildren
   AppMailRoute: typeof AppMailRouteWithChildren
+  AppNotificationsRoute: typeof AppNotificationsRoute
   AppSettingsRoute: typeof AppSettingsRouteWithChildren
   AppTasksRoute: typeof AppTasksRouteWithChildren
   AppIndexRoute: typeof AppIndexRoute
@@ -834,6 +854,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAccountsRoute: AppAccountsRoute,
   AppCalendarRoute: AppCalendarRouteWithChildren,
   AppMailRoute: AppMailRouteWithChildren,
+  AppNotificationsRoute: AppNotificationsRoute,
   AppSettingsRoute: AppSettingsRouteWithChildren,
   AppTasksRoute: AppTasksRouteWithChildren,
   AppIndexRoute: AppIndexRoute,

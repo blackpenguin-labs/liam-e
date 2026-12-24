@@ -1,6 +1,6 @@
 import { Link, useLocation } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { conversationsQuery, summaryQuery } from '../api/queries'
+import { conversationsQuery, notificationsQuery, summaryQuery } from '../api/queries'
 import { BrandMark, NavButton, NavItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate, formatStand } from '../i18n/format'
@@ -15,6 +15,7 @@ export function Conversations({ onNavigate }: { onNavigate?: () => void }) {
 export function Sidebar({ collapsed = false, hideBrand = false, onConversations, onNavigate }: { collapsed?: boolean; hideBrand?: boolean; onConversations?: () => void; onNavigate?: () => void }) {
   const { texts, locale } = useI18n()
   const { data } = useQuery(summaryQuery())
+  const unreadNotifications = useQuery(notificationsQuery()).data?.unread_count
   const path = useLocation({ select: location => location.pathname })
   const count = data?.accounts.length ?? 0
   return <div className="le-shell-sidebar" onClick={event => { if ((event.target as HTMLElement).closest('a')) onNavigate?.() }}>
@@ -23,6 +24,7 @@ export function Sidebar({ collapsed = false, hideBrand = false, onConversations,
     <NavItem to="/mail" icon="inbox" label={texts.shell.inbox} tip={texts.shell.inboxTip} badge={data?.unread_total || undefined} badgeLabel={data?.unread_total ? texts.shell.unread(data.unread_total) : undefined} collapsed={collapsed} />
     <NavItem to="/calendar" icon="calendar" label={texts.calendar.title} tip={texts.calendar.tip} collapsed={collapsed} current={path.startsWith('/calendar')} />
     <NavItem to="/tasks" icon="check" label={texts.tasks.title} tip={texts.tasks.tip} collapsed={collapsed} current={path === '/tasks' || path.startsWith('/tasks/')} />
+    <NavItem to="/notifications" icon="bell" label={texts.notifications.title} tip={texts.notifications.tip} badge={unreadNotifications || undefined} badgeLabel={unreadNotifications ? texts.shell.unread(unreadNotifications) : undefined} collapsed={collapsed} />
     <NavItem to="/accounts" icon="at-sign" label={texts.shell.accounts} tip={texts.shell.accountsTip} collapsed={collapsed} />
     <NavItem to="/settings" icon="settings" label={texts.prompts.settings} tip={texts.prompts.settingsTip} collapsed={collapsed} current={path.startsWith('/settings')} />
     {collapsed ? <NavButton icon="messages-square" label={texts.shell.conversations} tip={texts.shell.conversationsTip} collapsed onClick={onConversations} /> :<div className="le-shell-conversations"><Conversations onNavigate={onNavigate} /></div>}

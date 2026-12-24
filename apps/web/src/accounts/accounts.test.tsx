@@ -220,6 +220,8 @@ test('rename selects the current name and saves trimmed input on Enter', async (
   expect(update.mock.calls[0]?.[0]).toMatchObject({ path: { account_id: 'a1' }, body: { display_name: 'Arbeit' } })
   await waitFor(() => expect(screen.getByText('Arbeit')).toBeTruthy())
   expect(client.getQueryData<AccountOut[]>(['accounts'])?.[0]?.display_name).toBe('Arbeit'); expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toContainEqual(['summary'])
+  // A notification about this account reads with the new name at once, not after the next poll.
+  expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toContainEqual(['notifications'])
   expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Weitere Aktionen zu Arbeit' }))
 })
 
@@ -288,6 +290,7 @@ test('remove focuses the remaining accounts heading and invalidates related quer
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Verbundene Konten' }))
   expect(screen.getByText('Arbeit')).toBeTruthy(); expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toContainEqual(['summary']); expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toContainEqual(['messages'])
+  expect(invalidate.mock.calls.map(call => call[0]?.queryKey)).toContainEqual(['notifications'])
 })
 
 test('remove failure keeps the dialog open with a notice', async () => {

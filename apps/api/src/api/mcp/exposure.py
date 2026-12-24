@@ -108,6 +108,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "calendar_google_account_get",  # Self-hosted Google sign-in state (#259).
         "calendar_google_account_callback",
         "agent_access_get",  # Owner switch state is browser-only.
+        "notifications_list",  # The owner's notifications name accounts; browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.
         "mail_folders_list",  # Private owner-managed folder and label names.

@@ -1,0 +1,62 @@
+"""In-app notifications: the one producer function and the text-free rendering of an entry.
+
+Every producer calls :func:`notify`. It never raises: a failure while storing an entry must not
+fail the job or request that produced it, so it is logged by cause class only and reported as
+``False``. A producer that must not lose an entry to such a failure calls again later with the
+same key, as ``api.mail.expiry`` does. Stored parameters hold IDs and counts, never mail text;
+:func:`subjects_of` reads the current data when the list is built, so an entry about a removed
+mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
+renders the sentence from the entry kind and the subject in the German or English catalogue.
+"""
+
+import logging
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from db.accessors import mail_account, notification
+
+_LOG = logging.getLogger(__name__)
+
+ACCOUNT_AUTH_EXPIRED = "account_auth_expired"
+# A target is an in-app path the entry opens; anything else would leave the app.
+_MAX_TARGET = 200
+
+
+def _valid_target(target: str) -> bool:
+    return 0 < len(target) <= _MAX_TARGET and target.startswith("/") and not target.startswith("//") and "\\" not in target
+
+
+async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str) -> bool:
+    """Store one notification once per ``dedupe_key``; ``True`` only when a new entry was written."""
+    if not kind or not dedupe_key or not _valid_target(target):
+        _LOG.warning("notification=refused reason=invalid")
+        return False
+    try:
+        return await notification.create(kind, params, target, dedupe_key) is not None
+    except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
+        _LOG.warning("notification=failed cause=%s", type(error).__name__)
+        return False
+
+
+async def cleanup(now: datetime | None = None) -> int:
+    """Remove entries past retention, except the rows that guard an event that is still going on.
+
+    The producers name those rows. If one of them cannot answer, this raises before anything is
+    removed, and the worker tries again at its next cleanup.
+    """
+    from api.mail import expiry
+
+    return await notification.cleanup(now, keep_keys=await expiry.held_keys())
+
+
+async def subjects_of(rows: Sequence[Any]) -> dict[str, str | None]:
+    """By entry ID, the current name of what each entry is about; ``None`` once that is gone or unknown."""
+    wanted = {row.id: (row.params_json or {}).get("account_id") for row in rows if row.kind == ACCOUNT_AUTH_EXPIRED}
+    accounts = {account.id: account for account in await mail_account.list_accounts()} if wanted else {}
+    subjects: dict[str, str | None] = {row.id: None for row in rows}
+    for row_id, account_id in wanted.items():
+        account = accounts.get(account_id) if isinstance(account_id, str) else None
+        if account is not None:
+            subjects[row_id] = account.display_name or account.email_address or None
+    return subjects

@@ -6,7 +6,6 @@ from sqlalchemy import select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.accessors import mail_message, user_preference
-from db.models._common import utcnow
 from db.accessors.prompt_template import StaleVersion
 from db.engine import get_session_maker
 from db.models.chat_context import ChatContext
@@ -14,7 +13,7 @@ from db.models.chat_settings import ChatSettings
 from db.models.mail_account import MailAccount, inbox_only
 from db.models.mail_message import MailMessage
 from db.models.mail_insight import MailInsight
-from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
+from db.models.mail_sync_state import AUTH_EXPIRED, CONNECTOR_CURSOR_PREFIX, MailSyncState
 from db.models.prompt_template import OWNER_SCOPE
 
 
@@ -139,8 +138,7 @@ async def invalidate_connector(account_id: str, generation: int | None = None, *
             state.connector_proof_revision += 1
             state.connector_deferred_threads = []
             state.connector_verified = False
-            state.status, state.last_error = "error", "auth_expired"
-            state.last_sync_at = state.updated_at = utcnow()
+            state.record_error(AUTH_EXPIRED)
             await session.execute(sql_update(MailMessage).where(MailMessage.account_id == account_id).values(
                 unverified_connector=True, connector_alias_ids=[]))
         await remove_account(session, account_id)

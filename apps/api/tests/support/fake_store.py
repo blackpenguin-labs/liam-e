@@ -2,9 +2,11 @@
 
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
-from db.accessors import mail_unsubscribe_attempt
+from db.accessors import mail_unsubscribe_attempt, notification
+from db.models.notification import Notification
 from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
@@ -36,6 +38,78 @@ class FakeStore:
         async def history(account_ids):
             return {}
 
+        self.notifications = {}
+        self.notification_failure = None
+
+        async def create_notification(kind, params, target, dedupe_key, *, now=None):
+            """The unique dedupe key keeps one row per key, as the table's constraint does."""
+            if self.notification_failure is not None:
+                raise self.notification_failure
+            if dedupe_key in self.notifications:
+                return None
+            row = Notification(kind=kind, params_json=params, target=target, dedupe_key=dedupe_key)
+            self.notifications[dedupe_key] = row
+            return row
+
+        def listed():
+            return sorted((row for row in self.notifications.values() if row.dismissed_at is None),
+                          key=lambda row: (row.created_at, row.id), reverse=True)
+
+        async def list_notifications(cursor, limit, *, now=None):
+            """One page, whether more follow, and the unread count, like the accessor's one snapshot."""
+            shown_from = (now or datetime.now(UTC)) - notification.RETENTION
+            rows = [row for row in listed() if (row.read_at is None or row.read_at > shown_from)
+                    and (cursor is None or (row.created_at, row.id) < cursor)]
+            return rows[:limit], len(rows) > limit, sum(row.read_at is None for row in listed())
+
+        async def mark_notification_read(notification_id, *, now=None):
+            row = next((row for row in listed() if row.id == notification_id), None)
+            if row is not None and row.read_at is None:
+                row.read_at = now or datetime.now(UTC)
+            return row is not None
+
+        async def mark_all_notifications_read(*, now=None):
+            unread = [row for row in listed() if row.read_at is None]
+            for row in unread:
+                row.read_at = now or datetime.now(UTC)
+            return len(unread)
+
+        async def cleanup_notifications(now=None, *, keep_keys=()):
+            limit = (now or datetime.now(UTC)) - notification.RETENTION
+            gone = [key for key, row in self.notifications.items()
+                    if row.read_at is not None and row.read_at <= limit and key not in keep_keys]
+            for key in gone:
+                del self.notifications[key]
+            return len(gone)
+
+        async def sign_in_epochs(*, expired_only=False, account_id=None):
+            return {state.account_id: state.auth_epoch for state in self.states.values()
+                    if state.account_id in self.accounts and account_id in (None, state.account_id)
+                    and (not expired_only or state.sign_in_expired or state.last_error == mail_sync_state.AUTH_EXPIRED)}
+
+        async def renew_sign_in(account_id):
+            """``end_sign_in_episode`` as the accessor commits it."""
+            state = self.states.get(account_id)
+            if state is not None:
+                # A copy, so a poll that still holds the row it claimed is stale, as its row lock would find.
+                state = self.states[account_id] = state.model_copy(update={"connector_generation": state.connector_generation + 1})
+                state.start_sign_in_episode()
+                if state.status == "syncing" or state.last_error == mail_sync_state.AUTH_EXPIRED:
+                    state.status, state.last_error = "idle", ""
+
+        async def store_sign_in(*, account_id, kind, encrypted_payload):
+            """One step, as the accessor's one commit: the credential and the ended sign-in episode."""
+            await renew_sign_in(account_id)
+            self.credentials[account_id, kind] = encrypted_payload
+
+        monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
+        monkeypatch.setattr(mail_sync_state, "renew_sign_in", renew_sign_in)
+        monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
+        monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
+        monkeypatch.setattr(notification, "create", create_notification)
+        monkeypatch.setattr(notification, "listing", list_notifications)
+        monkeypatch.setattr(notification, "mark_read", mark_notification_read)
+        monkeypatch.setattr(notification, "mark_all_read", mark_all_notifications_read)
         monkeypatch.setattr(mail_unsubscribe_attempt, "begin", begin)
         monkeypatch.setattr(mail_unsubscribe_attempt, "finish", finish)
         monkeypatch.setattr(mail_unsubscribe_attempt, "history", history)
@@ -410,12 +484,12 @@ class FakeStore:
     async def fail_poll(self, account_id, previous, code):
         current = self.states.get(account_id)
         if current and mail_sync_state.same_connector_attempt(current, previous):
-            current.status, current.last_error = "error", code
+            current.record_error(code)
 
     async def save_state(self, *, account_id, **kwargs):
         claim_poll = kwargs.pop("claim_poll", False)
         previous = self.states.get(account_id)
-        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor"):
+        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor", "auth_epoch", "sign_in_expired"):
             if kwargs.get(key) is None:
                 kwargs.pop(key, None)
                 if previous:

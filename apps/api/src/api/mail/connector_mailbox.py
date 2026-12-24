@@ -1,6 +1,7 @@
 """Keep connector reads and writes on the same provider mailbox as its local index."""
 import base64
 import json
+import logging
 from contextlib import asynccontextmanager
 from email.utils import parseaddr
 from urllib.parse import quote
@@ -10,6 +11,8 @@ from db.accessors import chat_settings, mail_sync_state
 from db.models.mail_account import inbox_only
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX
 from api.mail import connectors
+
+logger = logging.getLogger(__name__)
 
 
 class MailboxUnproven(ValueError):
@@ -133,6 +136,35 @@ async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool =
             await verify_bound_mailbox(account, binding, generation=generation, observed=observed)
     finally:
         connectors.mailbox_credential.reset(token)
+
+
+async def sync_sign_in_works(account) -> bool:
+    """Whether the credential a sync of this account uses reads the account's own mailbox right now.
+
+    A sync stays on the credential pinned in its verified cursor and otherwise pins the connector's
+    default one, exactly as :func:`bound_mailbox` selects it; a read on any other credential says
+    nothing about that sync. Unlike :func:`bound_mailbox` this only reads: a failed proof changes
+    nothing here, and the next sync records it. An account that never synced has nothing to prove.
+    """
+    state = await mail_sync_state.get_state(account.id)
+    if state is None:
+        return False
+    try:
+        if state.connector_verified and state.connector_cursor.startswith(CONNECTOR_CURSOR_PREFIX):
+            (credential, thread_id, message_id), _ = decode(state.connector_cursor)
+        else:
+            credential, thread_id, message_id = await _credential(account.provider), '', ''
+        token = connectors.mailbox_credential.set(credential)
+        try:
+            if not thread_id:
+                thread_id, message_id = await _anchor(account)
+            await _verify(account, thread_id, message_id)
+        finally:
+            connectors.mailbox_credential.reset(token)
+    except Exception as error:  # noqa: BLE001 — no proof, whatever the cause; nothing of it is logged
+        logger.debug("Sync credential not proven: %s", type(error).__name__)
+        return False
+    return True
 
 
 @asynccontextmanager

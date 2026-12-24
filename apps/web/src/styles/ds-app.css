@@ -103,6 +103,14 @@
 .le-accounts-list { flex: 1 1 460px; min-width: 0; }
 .le-accounts-list > h2 { margin: 0 0 var(--space-5); }
 .le-accounts-list ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+/* Notifications: one row per entry, the whole row leads to its target. */
+.le-notifications { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-2); max-width: 720px; }
+.le-notification { display: flex; align-items: center; gap: var(--space-3); min-height: 44px; padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); color: inherit; text-decoration: none; transition: background-color var(--le-dur) ease; }
+.le-notification:hover { background: var(--accent-soft); }
+.le-notification-mark { display: inline-block; width: 8px; height: 8px; flex: none; }
+.le-notification-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.le-notification--unread .le-notification-text { font-weight: 600; }
+.le-notifications-more { margin-block-start: var(--space-4); max-width: 720px; }
 .le-accounts-note { margin: var(--space-4) var(--space-1) 0; }
 .le-accounts-connect { flex: 1 1 400px; min-width: 0; max-width: 520px; background: var(--surface-soft); border-radius: var(--radius-lg); padding: calc(var(--space-4) + var(--space-1)); }
 .le-account-content { min-width: 0; flex: 1; }

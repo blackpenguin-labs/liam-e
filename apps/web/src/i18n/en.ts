@@ -1301,6 +1301,17 @@ export const en = {
     addressTo: (address, to) => address + ' to ' + to,
     attachment: (name, size) => name + ' · ' + size,
   },
+  notifications: {
+    title: 'Notifications', tip: 'Shows what happened while you weren’t looking',
+    list: 'Notifications', empty: 'Nothing new.', loading: 'Loading notifications …',
+    loadError: 'The notifications couldn’t be loaded.', actionError: 'That didn’t work. Try again in a moment.',
+    markAllRead: 'Mark all as read', loadMore: 'Load older', unreadMark: 'Unread',
+    kinds: {
+      // The subject is the account's current name; it is null once the account is gone.
+      account_auth_expired: subject => subject ? '“' + subject + '” needs a new sign-in.' : 'An account needs a new sign-in.',
+      unknown: 'Something new happened.',
+    },
+  },
   accounts: {
     title: 'Accounts', connect: 'Connect an account', connectedAccounts: 'Connected accounts',
     loading: 'Loading accounts …', loadError: 'Accounts couldn’t be loaded. Try again in a moment.',

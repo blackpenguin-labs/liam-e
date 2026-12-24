@@ -71,7 +71,7 @@ const settingsNamespaces = [
 // The namespaces of other pages. Those in `settingsKeys` lend settings pages single keys.
 const otherNamespaces = [
   'offline', 'mailShortcuts', 'taskChat', 'tasks', 'skillProposal', 'mailHtml', 'rootScreens', 'shell', 'audio', 'chat',
-  'status', 'errors', 'accountCard', 'proposal', 'proposalErrors', 'assistant', 'inbox', 'mail', 'accounts', 'quickActions', 'date',
+  'status', 'errors', 'accountCard', 'proposal', 'proposalErrors', 'assistant', 'inbox', 'mail', 'accounts', 'notifications', 'quickActions', 'date',
 ] as const
 // Settings pages take only some keys from these shared namespaces: list every key a settings view renders,
 // also one it reaches through a helper or an alias. Direct `texts.<namespace>.<key>` uses are checked below.

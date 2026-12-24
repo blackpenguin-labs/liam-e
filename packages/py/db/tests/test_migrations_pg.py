@@ -463,6 +463,22 @@ def test_google_task_export_downgrade_preserves_latest_claim_and_archives_attemp
     command.check(config)
 
 
+def test_the_sign_in_marker_migration_marks_accounts_that_are_expired_already(scratch: tuple[Config, str]) -> None:
+    """An expiry stored before the marker existed must not be lost when a retry replaces the error."""
+    config, url = scratch
+    command.upgrade(config, "1559728569a9")
+    asyncio.run(_admin_on(url, """
+        INSERT INTO mail_sync_state (id, account_id, cursor, status, last_error, updated_at)
+        SELECT name, name, '', CASE WHEN error = '' THEN 'ok' ELSE 'error' END, error, now()
+        FROM (VALUES ('expired', 'auth_expired'), ('down', 'unreachable'), ('fine', '')) AS existing(name, error)
+    """))
+
+    command.upgrade(config, "heads")
+
+    assert asyncio.run(_scalar(url, "SELECT array_agg(account_id ORDER BY account_id) FROM mail_sync_state WHERE sign_in_expired")) == ["expired"]
+    command.check(config)
+
+
 def test_audio_settings_migration_creates_an_empty_all_off_table_and_reverts(scratch: tuple[Config, str]) -> None:
     """The audio switches start absent: no row, every column off, and the downgrade drops them again."""
     config, url = scratch

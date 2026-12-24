@@ -215,6 +215,7 @@ async def worker_loop(
     last_poll = None
     last_calendar_poll = None
     last_filing_cleanup = None
+    last_expiry_check = None
     while not stop.is_set():
         now = clock()
         if poll_due(now, last_filing_cleanup, 60):
@@ -224,6 +225,20 @@ async def worker_loop(
                 await mail_filing_usage.cleanup(now)
             except Exception:
                 _logger.warning("Filing history cleanup failed")
+            try:
+                from api import notifications
+                await notifications.cleanup(now)
+            except Exception:
+                _logger.warning("Notification cleanup failed")
+        if poll_due(now, last_expiry_check, 1):
+            last_expiry_check = now
+            try:
+                # Every minute and for every account, so an expiry no sync reported (a mail
+                # action) and a notification whose write failed are both stored by a later tick.
+                from api.mail import expiry
+                await expiry.reconcile()
+            except Exception:
+                _logger.warning("Expiry notification check failed")
         if poll_due(now, last_calendar_poll, 1):
             last_calendar_poll = now
             try:
