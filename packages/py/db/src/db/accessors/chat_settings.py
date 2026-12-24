@@ -121,12 +121,8 @@ async def mail_preview(message_id: str, version: int | None, context_id: str | N
         return (await session.execute(query)).tuples().one_or_none()
 
 
-async def invalidate_connector(account_id: str, generation: int | None = None, *, observed: MailSyncState | None = None) -> bool:
-    """A lost mailbox proof withdraws the grant and blocks reselection until a verified sync.
-
-    Answers whether ``auth_expired`` was recorded; ``False`` when a newer proof superseded the
-    observation or the account has no sync state.
-    """
+async def invalidate_connector(account_id: str, generation: int | None = None, *, observed: MailSyncState | None = None) -> None:
+    """A lost mailbox proof withdraws the grant and blocks reselection until a verified sync."""
     async with get_session_maker()() as session:
         await user_preference.lock(session)
         state = (await session.execute(select(MailSyncState).where(
@@ -135,9 +131,9 @@ async def invalidate_connector(account_id: str, generation: int | None = None, *
         # applied revocation) supersedes an observed, definite mismatch.
         if observed is not None:
             if state is None or state.connector_proof_revision != observed.connector_proof_revision:
-                return False
+                return
         elif state is not None and generation is not None and state.connector_generation != generation:
-            return False
+            return
         if state is not None:
             state.connector_generation += 1
             state.connector_proof_revision += 1
@@ -149,4 +145,3 @@ async def invalidate_connector(account_id: str, generation: int | None = None, *
                 unverified_connector=True, connector_alias_ids=[]))
         await remove_account(session, account_id)
         await session.commit()
-        return state is not None

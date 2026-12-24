@@ -22,25 +22,31 @@ export const skillQuery = (id: string) => queryOptions({ queryKey: ['skills', id
 export const SUMMARY_SYNCING_POLL_MS = 3_000
 export const SUMMARY_IDLE_POLL_MS = 60_000
 export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chatScope ? ['summary', 'chat'] : ['summary'], queryFn: ({ signal }) => unwrap(mailSummary({ query: chatScope ? { chat_scope: true } : undefined, signal, throwOnError: true })), refetchInterval: query => !query.state.data ? false : identityPauseRemaining() || (query.state.data.accounts.some(a => a.state === 'syncing') ? SUMMARY_SYNCING_POLL_MS : SUMMARY_IDLE_POLL_MS) })
-// The shell indicator asks for one entry only: the page answers with the unread count across every
-// page, so the badge and the list state the same number. Only this query polls. The list pages
-// through its own query and, while open, asks again whenever this one sees a different count or
-// newest entry (`NotificationsPage`). Both refetch on focus; marking entries read invalidates the
-// whole `notifications` key.
+// One query serves the shell badge and the open list. The unread count and the entries come from
+// one response of one request (and one database snapshot behind it), so the two cannot disagree.
+// The query polls at a fixed interval, in every state: a first load that failed is asked again by
+// the next poll like any refresh, and no request is retried in between (`retry: false`), so a
+// failing server is asked once per interval. Nothing is cached as fresh, so opening the list or
+// returning to the tab asks again. While the API cannot confirm the sign-in (#229), the next poll
+// waits for the end of that pause.
 export const NOTIFICATIONS_POLL_MS = 60_000
-export const notificationsCountQuery = () => queryOptions<NotificationPageOut>({
-  queryKey: ['notifications', 'count'],
+export const NOTIFICATIONS_PAGE = 20
+// The API's largest page. Older entries than this are not shown.
+export const NOTIFICATIONS_MAX = 200
+// How many entries the one request asks for. „Ältere laden“ raises it, so older entries arrive in
+// the same response as the count instead of on pages of their own; leaving the list resets it.
+let notificationsWanted = NOTIFICATIONS_PAGE
+export const notificationsWindow = {
+  showOlder: (loaded: number) => { notificationsWanted = Math.min(NOTIFICATIONS_MAX, loaded + NOTIFICATIONS_PAGE) },
+  reset: () => { notificationsWanted = NOTIFICATIONS_PAGE },
+}
+export const notificationsQuery = () => queryOptions<NotificationPageOut>({
+  queryKey: ['notifications'],
+  staleTime: 0,
+  retry: false,
   refetchOnWindowFocus: 'always',
-  // Polls from the start, also after a failed first read: the badge must recover on its own.
   refetchInterval: () => identityPauseRemaining() || NOTIFICATIONS_POLL_MS,
-  queryFn: ({ signal }): Promise<NotificationPageOut> => unwrap(notificationsList({ query: { limit: 1 }, signal, throwOnError: true })),
-})
-export const notificationsInfiniteQuery = () => infiniteQueryOptions({
-  queryKey: ['notifications', 'list'],
-  initialPageParam: undefined as string | undefined,
-  refetchOnWindowFocus: 'always',
-  queryFn: ({ pageParam, signal }) => unwrap(notificationsList({ query: { cursor: pageParam, limit: 20 }, signal, throwOnError: true })),
-  getNextPageParam: page => page.next_cursor ?? undefined,
+  queryFn: ({ signal }): Promise<NotificationPageOut> => unwrap(notificationsList({ query: { limit: notificationsWanted }, signal, throwOnError: true })),
 })
 export const chatSettingsQuery = () => queryOptions({ queryKey: ['chat-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatSettingsGet({ signal, throwOnError: true })) })
 export const mcpSettingsQuery = () => queryOptions({ queryKey: ['mcp-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(mcpSettingsGet({ signal, throwOnError: true })) })

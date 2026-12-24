@@ -13,6 +13,8 @@ from db.models._common import utcnow
 from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
 
+AUTH_EXPIRED = "auth_expired"
+
 
 async def get_state(account_id: str) -> MailSyncState | None:
     async with get_session_maker()() as session:
@@ -118,15 +120,45 @@ async def sync_transaction(account_id: str, previous: MailSyncState | None, *, v
         yield session, state
 
 
-async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> bool:
-    """Only the still-current sync attempt may publish its error; say whether this one did."""
+async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> None:
+    """Only the still-current sync attempt may publish its error."""
     try:
         async with sync_transaction(account_id, previous, verified=False) as (_, state):
             state.status, state.last_error = "error", code
             state.last_sync_at = state.updated_at = utcnow()
     except StaleMailSync:
-        return False
-    return True
+        return
+
+
+async def end_sign_in_episode(session, account_id: str) -> None:
+    """The owner signed in again: end the account's sign-in episode in the caller's commit.
+
+    The stored ``auth_expired`` described the replaced credential, so it is cleared, and a poll
+    that still runs on that credential is fenced like a folder change, so its late error cannot
+    count as an expiry of the new sign-in. An account without sync state has nothing to end.
+    """
+    state = await session.scalar(select(MailSyncState).where(MailSyncState.account_id == account_id).with_for_update())
+    if state is None:
+        return
+    state.auth_epoch += 1
+    state.connector_generation += 1
+    if state.status == "syncing" or state.last_error == AUTH_EXPIRED:
+        state.status, state.last_error = "idle", ""
+    state.updated_at = utcnow()
+
+
+async def sign_in_epochs(*, expired_only: bool = False, account_id: str | None = None) -> dict[str, int]:
+    """``auth_epoch`` by account, for accounts that still exist, read in one statement.
+
+    ``expired_only`` keeps the accounts whose stored error is ``auth_expired`` right now.
+    """
+    query = select(MailSyncState.account_id, MailSyncState.auth_epoch).join(MailAccount, MailAccount.id == MailSyncState.account_id)
+    if expired_only:
+        query = query.where(MailSyncState.last_error == AUTH_EXPIRED)
+    if account_id is not None:
+        query = query.where(MailSyncState.account_id == account_id)
+    async with get_session_maker()() as session:
+        return {row.account_id: row.auth_epoch for row in (await session.execute(query)).all()}
 
 
 

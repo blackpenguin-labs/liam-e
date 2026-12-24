@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import { NOTIFICATIONS_POLL_MS, notificationsCountQuery } from '../api/queries'
+import { NOTIFICATIONS_MAX, NOTIFICATIONS_PAGE, NOTIFICATIONS_POLL_MS, notificationsQuery } from '../api/queries'
 import type { NotificationOut, NotificationPageOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -14,18 +14,28 @@ import { NotificationsPage, notificationText } from './NotificationsPage'
 
 const originalMatchMedia = window.matchMedia
 afterEach(() => { cleanup(); mock.restore(); window.matchMedia = originalMatchMedia })
-const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+const settle = (ms = 0) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
 
 const entry = (id: string, over: Partial<NotificationOut> = {}): NotificationOut => ({ id, kind: 'account_auth_expired', target: '/accounts', created_at: '2026-12-01T08:00:00Z', read_at: null, subject: 'Work', ...over })
 const page = (items: NotificationOut[], over: Partial<NotificationPageOut> = {}): NotificationPageOut => ({ items, next_cursor: null, unread_count: items.filter(item => item.read_at === null).length, ...over })
+type ListOptions = { query?: { cursor?: string; limit?: number } } | undefined
+const limits = (list: { mock: { calls: unknown[][] } }) => list.mock.calls.map(([options]) => (options as ListOptions)?.query?.limit)
 
-/** `mobile` is the phone width: the page puts its action in its own row there instead of the top bar. */
-function setup(first: NotificationPageOut, { locale = 'de', mobile = false, withSidebar = false, fail = false }: { locale?: Locale; mobile?: boolean; withSidebar?: boolean; fail?: boolean } = {}) {
+/**
+ * `mobile` is the phone width: the page puts its action in its own row there instead of the top bar.
+ * `pollMs` runs the query's own poll at that pace instead of once a minute. `retries` gives the
+ * client the app's habit of retrying a failed read, so a test sees whether the query itself opts out.
+ */
+function setup(first: NotificationPageOut, { locale = 'de', mobile = false, withSidebar = false, fail = false, pollMs, retries = false }: { locale?: Locale; mobile?: boolean; withSidebar?: boolean; fail?: boolean; pollMs?: number; retries?: boolean } = {}) {
   window.matchMedia = ((query: string) => ({ matches: query.includes('640') ? !mobile : query.includes('1024') ? !mobile : false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
-  const list = spyOn(sdk, 'notificationsList').mockImplementation((async (options?: { query?: { cursor?: string; limit?: number } }) => fail ? Promise.reject(new Error('offline')) : ({ data: options?.query?.cursor ? page([entry('older', { subject: 'Old' })], { unread_count: first.unread_count }) : first })) as never)
+  if (pollMs !== undefined) {
+    const realSetInterval = globalThis.setInterval
+    spyOn(globalThis, 'setInterval').mockImplementation(((handler: () => void, ms?: number) => realSetInterval(handler, ms === NOTIFICATIONS_POLL_MS ? pollMs : ms)) as never)
+  }
+  const list = spyOn(sdk, 'notificationsList').mockImplementation((async () => fail ? Promise.reject(new Error('offline')) : ({ data: first })) as never)
   spyOn(sdk, 'mailSummary').mockResolvedValue({ data: { accounts: [], unread_total: 0, newsletter_senders: 0, last_sync_at: null, mail_scope_version: 1 } } as never)
   spyOn(sdk, 'chatConversationsList').mockResolvedValue({ data: [] } as never)
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const client = new QueryClient({ defaultOptions: { queries: retries ? { retry: 3, retryDelay: 1 } : { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={client}><I18nProvider locale={locale}>{withSidebar && <Sidebar />}<Outlet /></I18nProvider></QueryClientProvider> })
   const notifications = createRoute({ getParentRoute: () => root, path: '/notifications', component: NotificationsPage })
   const accounts = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <p>Konten-Seite</p> })
@@ -38,6 +48,7 @@ function setup(first: NotificationPageOut, { locale = 'de', mobile = false, with
   render(<RouterProvider router={router} />)
   return { list, client, router }
 }
+const badge = () => screen.getByRole('link', { name: /Benachrichtigungen/ }).querySelector('.le-badge')?.textContent ?? null
 
 test('an entry reads from its kind and the current account name, in German', async () => {
   setup(page([entry('a'), entry('b', { subject: null, read_at: '2026-12-02T08:00:00Z' })]))
@@ -62,20 +73,26 @@ test('an unknown kind from a newer server reads as a neutral sentence in both la
   expect(notificationText(de, { kind: 'toString', subject: null })).toBe(de.notifications.kinds.unknown)
 })
 
-test('unread entries are marked in text, and the sidebar count equals the unread entries of the list', async () => {
-  setup(page([entry('a'), entry('b'), entry('c', { read_at: '2026-12-02T08:00:00Z' })]), { withSidebar: true })
-  await waitFor(() => expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(2))
-  expect(document.querySelectorAll('.le-notification .le-sr')).toHaveLength(2)
-  const link = screen.getByRole('link', { name: /Benachrichtigungen/ })
-  await waitFor(() => expect(link.textContent).toContain('2'))
-  await settle()
-})
+for (const mobile of [false, true]) {
+  for (const locale of ['de', 'en'] as const) {
+    test(`the badge and the list are one response of one request (${locale}, ${mobile ? 'phone' : 'desktop'} width)`, async () => {
+      const { list } = setup(page([entry('a'), entry('b'), entry('c', { read_at: '2026-12-02T08:00:00Z' })]), { withSidebar: true, locale, mobile })
+      await waitFor(() => expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(2))
+      expect(document.querySelectorAll('.le-notification .le-sr')).toHaveLength(2)
+      const link = screen.getByRole('link', { name: locale === 'de' ? /Benachrichtigungen/ : /Notifications/ })
+      expect(link.querySelector('.le-badge')?.textContent).toBe('2')
+      await settle()
+      // The shell and the page did not each ask: there is no second answer that could differ.
+      expect(limits(list)).toEqual([NOTIFICATIONS_PAGE])
+    })
+  }
+}
 
 test('with nothing unread there is no badge and no mark-all button', async () => {
   setup(page([entry('a', { read_at: '2026-12-02T08:00:00Z' })]), { withSidebar: true })
   await screen.findByRole('list', { name: 'Benachrichtigungen' })
   expect(screen.queryByRole('button', { name: 'Alle als gelesen markieren' })).toBeNull()
-  expect(screen.getByRole('link', { name: /Benachrichtigungen/ }).querySelector('.le-badge')).toBeNull()
+  expect(badge()).toBeNull()
   await settle()
 })
 
@@ -88,12 +105,15 @@ test('opening an entry marks it read and goes to its target', async () => {
   await settle()
 })
 
-test('marking all read calls the server and refreshes the list; a failure shows a notice', async () => {
+test('marking all read calls the server and refreshes badge and list together; a failure shows a notice', async () => {
   const readAll = spyOn(sdk, 'notificationsReadAll').mockResolvedValue({ data: { marked: 1 } } as never)
-  const { list } = setup(page([entry('a')]), { mobile: true })
-  fireEvent.click(await screen.findByRole('button', { name: 'Alle als gelesen markieren' }))
+  const { list } = setup(page([entry('a')]), { mobile: true, withSidebar: true })
+  const button = await screen.findByRole('button', { name: 'Alle als gelesen markieren' })
+  list.mockImplementation((async () => ({ data: page([entry('a', { read_at: '2026-12-02T08:00:00Z' })]) })) as never)
+  fireEvent.click(button)
   await waitFor(() => expect(readAll).toHaveBeenCalledTimes(1))
-  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1))
+  await waitFor(() => expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(0))
+  expect(badge()).toBeNull()
   await settle()
   cleanup()
   spyOn(sdk, 'notificationsReadAll').mockRejectedValue(new Error('offline'))
@@ -103,67 +123,56 @@ test('marking all read calls the server and refreshes the list; a failure shows 
   await settle()
 })
 
-test('an open list follows the count poll: a new entry and the badge appear together', async () => {
-  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
+test('the poll brings a new entry and a renamed account to the badge and the open list together', async () => {
+  const { list } = setup(page([entry('a')]), { withSidebar: true, pollMs: 40 })
   expect(await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeTruthy()
-  await settle()
-  const calls = list.mock.calls.length
-  list.mockImplementation((async () => ({ data: page([entry('b', { subject: 'Fresh', created_at: '2026-12-02T08:00:00Z' }), entry('a')]) })) as never)
-  // The poll of the badge fires; nothing touches the list directly.
-  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
+  expect(badge()).toBe('1')
+  // Nothing is clicked from here on. The account was renamed elsewhere and another one expired.
+  list.mockImplementation((async () => ({ data: page([entry('b', { subject: 'Fresh', created_at: '2026-12-02T08:00:00Z' }), entry('a', { subject: 'Office' })]) })) as never)
   expect(await screen.findByText('Für „Fresh“ ist eine neue Anmeldung nötig.')).toBeTruthy()
-  const link = screen.getByRole('link', { name: /Benachrichtigungen/ })
-  await waitFor(() => expect(link.textContent).toContain('2'))
+  expect(screen.getByText('Für „Office“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(screen.queryByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeNull()
+  expect(badge()).toBe('2')
   expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(2)
-  // One count read and one list read, then the page rests: no loop.
-  const after = list.mock.calls.length
-  await settle()
-  expect(list.mock.calls.length).toBe(after)
-  expect(after).toBeGreaterThan(calls)
 })
 
-test('a failing count poll does not make the list ask again', async () => {
-  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
+test('a first load that failed is asked again by the poll, without a retry in between', async () => {
+  // Third rework, findings 6 and 7. The client would retry three times at once; the query opts out.
+  const { list } = setup(page([entry('a')]), { fail: true, withSidebar: true, pollMs: 300, retries: true })
+  expect(await screen.findByText(de.notifications.loadError)).toBeTruthy()
+  await settle(60)
+  expect(list).toHaveBeenCalledTimes(1)
+  expect(badge()).toBeNull()
+  // The server answers again. Nobody presses „Noch mal versuchen“: the next poll loads the list.
+  list.mockImplementation((async () => ({ data: page([entry('a')]) })) as never)
+  expect(await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(screen.queryByText(de.notifications.loadError)).toBeNull()
+  expect(badge()).toBe('1')
+})
+
+test('a refresh that fails is asked once, keeps the list, and waits for the next poll', async () => {
+  const { list, client } = setup(page([entry('a')]), { retries: true })
   await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')
   await settle()
-  list.mockImplementation((async (options?: { query?: { limit?: number } }) => options?.query?.limit === 1 ? Promise.reject(new Error('offline')) : { data: page([entry('a')]) }) as never)
-  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
-  await settle()
-  const after = list.mock.calls.length
-  await settle()
-  expect(list.mock.calls.length).toBe(after)
+  expect(list).toHaveBeenCalledTimes(1)
+  list.mockImplementation((async () => Promise.reject(new Error('offline'))) as never)
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }) })
+  // Long enough for every retry the client would have made.
+  await settle(60)
+  expect(list).toHaveBeenCalledTimes(2)
+  expect(screen.getByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(screen.queryByText(de.notifications.loadError)).toBeNull()
 })
 
-test('a failing list refresh is retried only after the next count poll, not in a loop', async () => {
-  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
-  await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')
-  await settle()
-  // The count sees a new entry, but the list cannot refresh.
-  list.mockImplementation((async (options?: { query?: { limit?: number } }) => options?.query?.limit === 1 ? { data: page([entry('b'), entry('a')]) } : Promise.reject(new Error('offline'))) as never)
-  const listCalls = () => list.mock.calls.filter(([options]) => (options as { query?: { limit?: number } } | undefined)?.query?.limit !== 1).length
-  const before = listCalls()
-  const poll = async () => {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
-    await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
-    await settle()
-  }
-  await poll()
-  const afterFirst = listCalls()
-  expect(afterFirst).toBe(before + 1)
-  for (let tick = 0; tick < 5; tick++) await settle()
-  expect(listCalls()).toBe(afterFirst)
-  // The next count poll is the next try.
-  await poll()
-  expect(listCalls()).toBe(afterFirst + 1)
-  for (let tick = 0; tick < 5; tick++) await settle()
-  expect(listCalls()).toBe(afterFirst + 1)
-})
-
-test('the badge keeps polling when its first read fails', () => {
-  const interval = notificationsCountQuery().refetchInterval as unknown as (query: unknown) => number | false
-  // No data yet (the first request failed): the poll is still scheduled.
-  expect(interval({ state: { data: undefined } })).toBe(NOTIFICATIONS_POLL_MS)
-  expect(interval({ state: { data: page([]) } })).toBe(NOTIFICATIONS_POLL_MS)
+test('the query polls at the fixed interval in every state and never retries', () => {
+  const options = notificationsQuery()
+  const interval = options.refetchInterval as unknown as (query: unknown) => number | false
+  expect([...options.queryKey]).toEqual(['notifications'])
+  expect(options.retry).toBe(false)
+  // No data yet, a failed load, loaded data: the poll is scheduled all the same.
+  expect(interval({ state: { data: undefined, status: 'pending' } })).toBe(NOTIFICATIONS_POLL_MS)
+  expect(interval({ state: { data: undefined, status: 'error' } })).toBe(NOTIFICATIONS_POLL_MS)
+  expect(interval({ state: { data: page([]), status: 'success' } })).toBe(NOTIFICATIONS_POLL_MS)
 })
 
 test('an empty list says so', async () => {
@@ -183,11 +192,31 @@ test('a failed load says so and offers a retry that asks again', async () => {
   await settle()
 })
 
-test('older entries load page by page through the cursor', async () => {
-  const { list } = setup(page([entry('a')], { next_cursor: 'next', unread_count: 1 }))
-  fireEvent.click(await screen.findByRole('button', { name: 'Ältere laden' }))
+test('older entries arrive in the same request as the count, and leaving the list ends the wider request', async () => {
+  const older = page([entry('a'), entry('older', { subject: 'Old', read_at: '2026-11-20T08:00:00Z' })])
+  const { list } = setup(page([entry('a')], { next_cursor: 'next' }), { withSidebar: true })
+  const more = await screen.findByRole('button', { name: 'Ältere laden' })
+  list.mockImplementation((async (options: ListOptions) => ({ data: (options?.query?.limit ?? 0) > NOTIFICATIONS_PAGE ? older : page([entry('a')], { next_cursor: 'next' }) })) as never)
+  fireEvent.click(more)
   expect(await screen.findByText('Für „Old“ ist eine neue Anmeldung nötig.')).toBeTruthy()
-  expect(list).toHaveBeenCalledWith(expect.objectContaining({ query: expect.objectContaining({ cursor: 'next' }) }))
+  // No cursor and no second page: the newest entries are asked again, one page more of them.
+  expect(list.mock.calls.every(([options]) => (options as ListOptions)?.query?.cursor === undefined)).toBe(true)
+  expect(limits(list)).toEqual([NOTIFICATIONS_PAGE, 1 + NOTIFICATIONS_PAGE])
+  expect(screen.queryByRole('button', { name: 'Ältere laden' })).toBeNull()
+  expect(badge()).toBe('1')
+  await settle()
+  cleanup()
+  list.mockClear()
+  setup(page([entry('a')]), { withSidebar: true })
+  await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')
+  await settle()
+  expect(limits(list)).toEqual([NOTIFICATIONS_PAGE])
+})
+
+test('the list offers no older entries beyond the largest request', async () => {
+  const full = Array.from({ length: NOTIFICATIONS_MAX }, (_, index) => entry(`n${index}`, { read_at: '2026-12-02T08:00:00Z' }))
+  setup(page(full, { next_cursor: 'next' }))
+  await waitFor(() => expect(screen.getByRole('list', { name: 'Benachrichtigungen' }).querySelectorAll('li')).toHaveLength(NOTIFICATIONS_MAX))
   expect(screen.queryByRole('button', { name: 'Ältere laden' })).toBeNull()
   await settle()
 })

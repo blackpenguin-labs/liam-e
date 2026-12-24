@@ -1,6 +1,6 @@
 import { Link, useLocation } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { conversationsQuery, notificationsCountQuery, summaryQuery } from '../api/queries'
+import { conversationsQuery, notificationsQuery, summaryQuery } from '../api/queries'
 import { BrandMark, NavButton, NavItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate, formatStand } from '../i18n/format'
@@ -15,7 +15,7 @@ export function Conversations({ onNavigate }: { onNavigate?: () => void }) {
 export function Sidebar({ collapsed = false, hideBrand = false, onConversations, onNavigate }: { collapsed?: boolean; hideBrand?: boolean; onConversations?: () => void; onNavigate?: () => void }) {
   const { texts, locale } = useI18n()
   const { data } = useQuery(summaryQuery())
-  const unreadNotifications = useQuery(notificationsCountQuery()).data?.unread_count
+  const unreadNotifications = useQuery(notificationsQuery()).data?.unread_count
   const path = useLocation({ select: location => location.pathname })
   const count = data?.accounts.length ?? 0
   return <div className="le-shell-sidebar" onClick={event => { if ((event.target as HTMLElement).closest('a')) onNavigate?.() }}>

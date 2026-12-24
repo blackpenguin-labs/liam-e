@@ -55,12 +55,12 @@ class FakeStore:
             return sorted((row for row in self.notifications.values() if row.dismissed_at is None),
                           key=lambda row: (row.created_at, row.id), reverse=True)
 
-        async def page_notifications(cursor, limit):
-            rows = [row for row in listed() if cursor is None or (row.created_at, row.id) < cursor]
-            return rows[:limit], len(rows) > limit
-
-        async def count_unread_notifications():
-            return sum(row.read_at is None for row in listed())
+        async def list_notifications(cursor, limit, *, now=None):
+            """One page, whether more follow, and the unread count, like the accessor's one snapshot."""
+            shown_from = (now or datetime.now(UTC)) - notification.RETENTION
+            rows = [row for row in listed() if (row.read_at is None or row.read_at > shown_from)
+                    and (cursor is None or (row.created_at, row.id) < cursor)]
+            return rows[:limit], len(rows) > limit, sum(row.read_at is None for row in listed())
 
         async def mark_notification_read(notification_id, *, now=None):
             row = next((row for row in listed() if row.id == notification_id), None)
@@ -74,27 +74,35 @@ class FakeStore:
                 row.read_at = now or datetime.now(UTC)
             return len(unread)
 
-        async def release_notification(dedupe_key):
-            row = self.notifications.pop(dedupe_key, None)
-            if row is not None:
-                row.dedupe_key = f"{dedupe_key}#{row.id}"
-                self.notifications[row.dedupe_key] = row
-            return int(row is not None)
-
-        async def cleanup_notifications(now=None, *, held_prefixes=()):
+        async def cleanup_notifications(now=None, *, keep_keys=()):
             limit = (now or datetime.now(UTC)) - notification.RETENTION
             gone = [key for key, row in self.notifications.items()
-                    if row.read_at is not None and row.read_at <= limit
-                    and not (key.startswith(held_prefixes) and notification.RELEASED_MARK not in key)]
+                    if row.read_at is not None and row.read_at <= limit and key not in keep_keys]
             for key in gone:
                 del self.notifications[key]
             return len(gone)
 
+        async def sign_in_epochs(*, expired_only=False, account_id=None):
+            return {state.account_id: state.auth_epoch for state in self.states.values()
+                    if state.account_id in self.accounts and account_id in (None, state.account_id)
+                    and (not expired_only or state.last_error == mail_sync_state.AUTH_EXPIRED)}
+
+        async def store_sign_in(*, account_id, kind, encrypted_payload):
+            """One step, as the accessor's one commit: the credential and the ended sign-in episode."""
+            state = self.states.get(account_id)
+            if state is not None:
+                # A copy, so a poll that still holds the row it claimed is stale, as its row lock would find.
+                state = self.states[account_id] = state.model_copy(update={
+                    "auth_epoch": state.auth_epoch + 1, "connector_generation": state.connector_generation + 1})
+                if state.status == "syncing" or state.last_error == mail_sync_state.AUTH_EXPIRED:
+                    state.status, state.last_error = "idle", ""
+            self.credentials[account_id, kind] = encrypted_payload
+
+        monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
+        monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
-        monkeypatch.setattr(notification, "release", release_notification)
         monkeypatch.setattr(notification, "create", create_notification)
-        monkeypatch.setattr(notification, "page", page_notifications)
-        monkeypatch.setattr(notification, "unread_count", count_unread_notifications)
+        monkeypatch.setattr(notification, "listing", list_notifications)
         monkeypatch.setattr(notification, "mark_read", mark_notification_read)
         monkeypatch.setattr(notification, "mark_all_read", mark_all_notifications_read)
         monkeypatch.setattr(mail_unsubscribe_attempt, "begin", begin)
@@ -472,13 +480,11 @@ class FakeStore:
         current = self.states.get(account_id)
         if current and mail_sync_state.same_connector_attempt(current, previous):
             current.status, current.last_error = "error", code
-            return True
-        return False
 
     async def save_state(self, *, account_id, **kwargs):
         claim_poll = kwargs.pop("claim_poll", False)
         previous = self.states.get(account_id)
-        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor"):
+        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor", "auth_epoch"):
             if kwargs.get(key) is None:
                 kwargs.pop(key, None)
                 if previous:

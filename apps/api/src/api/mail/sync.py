@@ -75,7 +75,10 @@ async def sync_account(account_id: str) -> SyncResult:
     if account is None:
         raise LookupError(f"no mail account with id {account_id}")
     with connector_throttle.sync(account_id if account.auth_type == connectors.CONNECTOR else None):
-        return await _sync_account(account)
+        result = await _sync_account(account)
+    # Early, and not needed for correctness: the worker repeats it for every account.
+    await expiry.reconcile(account_id)
+    return result
 
 
 async def _sync_account(account: MailAccount) -> SyncResult:
@@ -193,6 +196,8 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             else:
                 state.cursor = changes.cursor
             state.status, state.last_error = "ok", ""
+            # The published sync proves the sign-in works: it ends the sign-in episode in this commit.
+            state.auth_epoch += 1
             state.last_sync_at = state.updated_at = datetime.now(UTC)
         try:
             reread = await refresh_bodies(account, provider)
@@ -207,16 +212,13 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             raise
         except Exception as error:  # noqa: BLE001 — retry HTML without losing text refresh results
             logger.warning("HTML refresh failed: %s", type(error).__name__)
-        await expiry.recovered(account_id)
         return SyncResult("ok", len(changes.upserts), stored_progress, "", new_ids, bool(invalidated or reread) and not verified)
     except sync_state_access.StaleMailSync:
         return SyncResult("error", 0, cursor, "provider_error")
     except Exception as error:  # noqa: BLE001 — provider failures must not expose credentials
         code = _error_code(error)
         logger.warning("%s", type(error).__name__)
-        # expiry notifies once per expiry. A lost mailbox proof was already recorded (and notified)
-        # by expiry.invalidate_connector while this poll ran, which is why this claim is then stale.
-        await expiry.fail_poll(account_id, previous, code)
+        await sync_state_access.fail_poll(account_id, previous, code)
         return SyncResult("error", 0, cursor, code)
 
 

@@ -84,13 +84,14 @@ export function AccountsPage() {
       if (result.error || !result.data) throw result.error
       const updated = result.data
       client.setQueryData<AccountOut[]>(['accounts'], current => current?.map(item => item.id === account.id ? updated : item))
-      void client.invalidateQueries({ queryKey: ['summary'] })
+      // A notification names its account as it is called now.
+      void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['notifications'] })
       return undefined
     } catch (error) { return apiErrorMessage(error, texts, texts.accounts.actionError) }
   }
   const removed = (account: AccountOut) => {
     client.setQueryData<AccountOut[]>(['accounts'], current => current?.filter(item => item.id !== account.id))
-    void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['messages'] })
+    void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['notifications'] })
     setRemoving(undefined); setNotice({ tone: 'success', text: texts.accounts.removed(account.display_name || account.email_address) }); setFocusAfterRemove(true)
   }
   const refreshButton = accounts.data?.length ? <Tooltip content={texts.accounts.refreshAllTip}><Button variant="ghost" icon="refresh-cw" className="le-btn--sm le-accounts-refresh" disabled={allPending} onClick={() => { void refreshAll() }}>{texts.accounts.refreshAll}</Button></Tooltip> : null

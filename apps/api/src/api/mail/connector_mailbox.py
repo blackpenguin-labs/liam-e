@@ -6,10 +6,10 @@ from email.utils import parseaddr
 from urllib.parse import quote
 
 import httpx
-from db.accessors import mail_sync_state
+from db.accessors import chat_settings, mail_sync_state
 from db.models.mail_account import inbox_only
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX
-from api.mail import connectors, expiry
+from api.mail import connectors
 
 
 class MailboxUnproven(ValueError):
@@ -89,10 +89,10 @@ async def _check_identity(account_id: str, generation: int | None, observed):
     except httpx.HTTPStatusError as error:
         if error.response.status_code != 404:
             raise
-        await expiry.invalidate_connector(account_id, generation, observed=observed)
+        await chat_settings.invalidate_connector(account_id, generation, observed=observed)
         raise MailboxUnavailable() from None
     except MailboxUnavailable:
-        await expiry.invalidate_connector(account_id, generation, observed=observed)
+        await chat_settings.invalidate_connector(account_id, generation, observed=observed)
         raise
 
 

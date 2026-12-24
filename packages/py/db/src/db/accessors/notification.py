@@ -1,10 +1,12 @@
 """Accessor for ``notification`` rows: the owner's in-app notification list.
 
 The unique ``dedupe_key`` is the only guard against a producer reporting one event twice; the
-insert is ``ON CONFLICT DO NOTHING``, so two racing producers store one row. Nothing here reads
-mail or account data: rendering text from current data belongs to the API layer.
+insert is ``ON CONFLICT DO NOTHING``, so two racing producers store one row. A key is never
+changed or freed: a producer that may report again puts what tells the events apart into the key.
+Nothing here reads mail or account data: rendering text from current data belongs to the API layer.
 """
 
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -15,10 +17,9 @@ from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.notification import Notification
 
-# A read or dismissed entry stays this long, then the worker cleanup removes it. Unread entries stay.
+# A read or dismissed entry is listed this long. After that it is hidden, and the worker cleanup
+# removes it unless its row still guards an ongoing event. Unread entries stay.
 RETENTION = timedelta(days=30)
-# `release` appends this and the entry's ID to a key, so a released key never equals a live one.
-RELEASED_MARK = "#"
 
 
 async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None) -> Notification | None:
@@ -31,32 +32,25 @@ async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         return result
 
 
-async def release(dedupe_key: str) -> int:
-    """Free a dedupe key for the next event by renaming the stored entry's key; the entry stays listed.
+async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datetime | None = None) -> tuple[list[Notification], bool, int]:
+    """One page, whether older entries follow, and the unread count, all from one snapshot.
 
-    The new key carries the entry's ID, so it is as unique as the row and never collides. A key
-    that holds an ongoing event is one without :data:`RELEASED_MARK`; :func:`cleanup` keeps those.
+    Newest first. Dismissed entries and entries read longer ago than the retention period are not
+    listed, also while the cleanup keeps their row. The count covers every page; an unread entry is
+    always listed, so the count never exceeds what paging through the list shows.
     """
-    stmt = update(Notification).where(Notification.dedupe_key == dedupe_key).values(dedupe_key=Notification.dedupe_key + RELEASED_MARK + Notification.id)
-    async with get_session_maker().begin() as session:
-        return (await session.execute(stmt)).rowcount
-
-
-async def page(cursor: tuple[datetime, str] | None, limit: int) -> tuple[list[Notification], bool]:
-    """Newest first, without dismissed entries; the flag says whether older entries follow."""
-    query = select(Notification).where(Notification.dismissed_at.is_(None)).order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit + 1)
+    visible = and_(Notification.dismissed_at.is_(None), or_(Notification.read_at.is_(None), Notification.read_at > (now or utcnow()) - RETENTION))
+    query = select(Notification).where(visible).order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit + 1)
     if cursor is not None:
         created_at, row_id = cursor
         query = query.where(or_(Notification.created_at < created_at, and_(Notification.created_at == created_at, Notification.id < row_id)))
+    count = select(func.count()).select_from(Notification).where(Notification.read_at.is_(None), Notification.dismissed_at.is_(None))
     async with get_session_maker()() as session:
+        # Both statements must see the same rows, whatever is marked read or stored in between.
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         rows = list((await session.scalars(query)).all())
-    return rows[:limit], len(rows) > limit
-
-
-async def unread_count() -> int:
-    query = select(func.count()).select_from(Notification).where(Notification.read_at.is_(None), Notification.dismissed_at.is_(None))
-    async with get_session_maker()() as session:
-        return (await session.execute(query)).scalar_one()
+        unread = (await session.execute(count)).scalar_one()
+    return rows[:limit], len(rows) > limit, unread
 
 
 async def mark_read(notification_id: str, *, now: datetime | None = None) -> bool:
@@ -78,16 +72,16 @@ async def mark_all_read(*, now: datetime | None = None) -> int:
         return (await session.execute(stmt)).rowcount
 
 
-async def cleanup(now: datetime | None = None, *, held_prefixes: tuple[str, ...] = ()) -> int:
+async def cleanup(now: datetime | None = None, *, keep_keys: Collection[str] = ()) -> int:
     """Remove read and dismissed entries older than the retention period.
 
-    An entry whose key starts with one of ``held_prefixes`` and has not been released is the only
-    record that its event is still going on. Removing it would let the producer report that event
-    again, so it stays until :func:`release` frees its key.
+    A row whose key is in ``keep_keys`` stays: it is the only record that its event was reported
+    and is still going on, so removing it would let the producer report the same event again.
+    :func:`listing` hides such a row like any other entry past retention.
     """
     limit = (now or utcnow()) - RETENTION
     stmt = delete(Notification).where(or_(Notification.read_at <= limit, Notification.dismissed_at <= limit))
-    for prefix in held_prefixes:
-        stmt = stmt.where(or_(~Notification.dedupe_key.startswith(prefix, autoescape=True), Notification.dedupe_key.contains(RELEASED_MARK, autoescape=True)))
+    if keep_keys:
+        stmt = stmt.where(Notification.dedupe_key.not_in(sorted(keep_keys)))
     async with get_session_maker().begin() as session:
         return (await session.execute(stmt)).rowcount

@@ -28,7 +28,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_backends, action_capabilities, actions, connectors, crypto, expiry, oauth_intents, provider_folders, providers, secrets, transport
+from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, provider_folders, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
 from api.mail import jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
@@ -352,13 +352,12 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
             409, "account_exists",
             "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.",
         ) from error
-    await credential_access.store_credential(
+    # The login was just checked: storing its password also ends an expired sign-in, in one commit.
+    await credential_access.store_sign_in(
         account_id=account.id,
         kind="imap_password",
         encrypted_payload=encrypted_payload,
     )
-    # The new password ends an expired sign-in: a later expiry is a new notification.
-    await expiry.recovered(account.id)
     return await current_account_out(account)
 
 
@@ -453,11 +452,10 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
             account = await upsert_account(provider=provider, auth_type="oauth2", email_address=email_address)
         except AccountConflictError:
             return redirect("error", "account_exists")
-    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in.
+    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in. Both
+    # ways in (a new connection and the reconnect of one account) end an expired sign-in with it.
     async with token_gate(account.id):
-        await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
-    # Both ways in (a new connection and the reconnect of one account) end an expired sign-in.
-    await expiry.recovered(account.id)
+        await credential_access.store_sign_in(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
     await jobs.enqueue_sync(account.id)
     return redirect("connected", account.id)
 
@@ -511,8 +509,6 @@ async def delete_account(account_id: str) -> None:
     await job_access.delete_for_account(account_id)
     await credential_access.delete_for_account(account_id)
     await sync_state_access.delete_for_account(account_id)
-    # The account cannot expire again: free the notification key so retention can remove the entry.
-    await expiry.recovered(account_id)
 
 
 @router.post(

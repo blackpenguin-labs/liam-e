@@ -1,43 +1,53 @@
-"""The one place that decides an account's sign-in expired, and that it recovered.
+"""The notification about an account whose sign-in expired: one idempotent reconcile owns it.
 
-Every path that records ``auth_expired`` in the sync state goes through :func:`fail_poll` (a poll
-that failed with that code) or :func:`invalidate_connector` (a lost connector mailbox proof, which
-a sync *and* a connector mail action can hit). Every path that ends the expiry goes through
-:func:`recovered`: a successful sync, a stored new credential, a removed account. Each notifies
-the owner once per expiry through :mod:`api.notifications`; nothing else calls those functions or
-the two accessors, and ``tests/test_notifications.py`` checks that.
+:func:`reconcile` reads the stored state and stores what is missing. Nothing that records
+``auth_expired`` (a failed poll, a lost connector mailbox proof during a sync or a mail action)
+has to call it: the worker runs it every minute for every account, also for one that expired long
+ago, so a notification whose write failed is written by a later run. A sync calls it once at its
+end only to be early.
+
+The dedupe key carries the account and its ``auth_epoch``, the number of its sign-in episode
+(``db.models.mail_sync_state``). The database advances that number in the commit that proves the
+sign-in works again, a published successful sync or a new sign-in of the owner, and never on an
+error. Every ``auth_expired`` of one episode therefore maps to one key and one notification,
+whatever other error is stored in between; the first one after a recovery maps to a new key. No
+key is ever released, so nothing can be lost between a recovery and the next expiry.
 """
 
-from db.accessors import chat_settings, mail_sync_state
-from db.models.mail_sync_state import MailSyncState
+import logging
+
+from db.accessors import mail_sync_state
 
 from api import notifications
 
-AUTH_EXPIRED = "auth_expired"
+_LOG = logging.getLogger(__name__)
 
 
-async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> bool:
-    """Publish a failed poll; ``True`` when this poll was still current and its error is stored.
+def dedupe_key(account_id: str, auth_epoch: int) -> str:
+    return f"{notifications.ACCOUNT_AUTH_EXPIRED}:{account_id}:{auth_epoch}"
 
-    A poll that was superseded notifies nothing: whoever superseded it records the state itself.
+
+async def reconcile(account_id: str | None = None) -> int:
+    """Store the missing notification of each account that is ``auth_expired`` now; the number stored.
+
+    Covers one account or all of them. Safe to repeat and to run concurrently: the unique key
+    stores one row. Never raises, so the sync or worker tick that calls it cannot fail on it.
     """
-    published = await mail_sync_state.fail_poll(account_id, previous, code)
-    if published and code == AUTH_EXPIRED:
-        await notifications.notify_account_auth_expired(account_id)
-    return published
+    try:
+        expired = await mail_sync_state.sign_in_epochs(expired_only=True, account_id=account_id)
+    except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
+        _LOG.warning("expiry_reconcile=failed cause=%s", type(error).__name__)
+        return 0
+    stored = 0
+    for account, epoch in expired.items():
+        stored += await notifications.notify(notifications.ACCOUNT_AUTH_EXPIRED, {"account_id": account}, "/accounts", dedupe_key(account, epoch))
+    return stored
 
 
-async def invalidate_connector(account_id: str, generation: int | None = None, *, observed: MailSyncState | None = None) -> bool:
-    """Withdraw a connector account whose mailbox proof is lost; ``True`` when ``auth_expired`` was recorded.
+async def held_keys() -> set[str]:
+    """The key of every account's current episode, which the retention cleanup must keep.
 
-    The accessor answers ``False`` when a newer proof superseded the observation, which is no expiry.
+    A read notification of an expiry that is still going on is the only record that it was
+    reported. An episode that has ended, or an account that is gone, no longer appears here.
     """
-    recorded = await chat_settings.invalidate_connector(account_id, generation, observed=observed)
-    if recorded:
-        await notifications.notify_account_auth_expired(account_id)
-    return recorded
-
-
-async def recovered(account_id: str) -> None:
-    """The account signed in again or was removed: its next ``auth_expired`` is a new entry."""
-    await notifications.account_recovered(account_id)
+    return {dedupe_key(account, epoch) for account, epoch in (await mail_sync_state.sign_in_epochs()).items()}

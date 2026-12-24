@@ -36,6 +36,11 @@ class MailSyncState(SQLModel, table=True):
     connector_verified: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default=false()))
     status: str = "idle"  # idle | syncing | ok | error
     last_error: str = ""
+    # The number of the account's sign-in episode. Only what proves the sign-in works again ends an
+    # episode and advances it, in the commit that stores the proof: a published successful sync, or
+    # a new sign-in of the owner. An error never changes it, so every ``auth_expired`` recorded in
+    # one episode belongs to the same expiry and its notification carries the same dedupe key.
+    auth_epoch: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     last_sync_at: datetime | None = Field(
         default=None, sa_column=utc_datetime_column(nullable=True)
     )

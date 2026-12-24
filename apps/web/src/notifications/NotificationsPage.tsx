@@ -1,9 +1,9 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { notificationRead, notificationsReadAll } from '../api/generated/sdk.gen'
 import type { NotificationOut } from '../api/generated/types.gen'
-import { notificationsCountQuery, notificationsInfiniteQuery } from '../api/queries'
+import { NOTIFICATIONS_MAX, notificationsQuery, notificationsWindow } from '../api/queries'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate } from '../i18n/format'
@@ -20,26 +20,14 @@ export function notificationText(texts: Catalogue, item: Pick<NotificationOut, '
 export function NotificationsPage() {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), breakpoint = useBreakpoint()
-  const list = useInfiniteQuery(notificationsInfiniteQuery())
-  const { data: count, dataUpdatedAt: countAt } = useQuery(notificationsCountQuery())
-  const [failed, setFailed] = useState(false), [pending, setPending] = useState(false)
-  const items = list.data?.pages.flatMap(page => page.items) ?? []
-  const unread = list.data?.pages[0]?.unread_count ?? 0
-  // The badge polls and the list does not, so an open list follows the same poll: when the count
-  // query sees another unread count or another newest entry, the list asks again. The page never
-  // shows a list that disagrees with the badge for longer than one poll. Only a count read that is
-  // newer than the list counts, so a failing count query cannot make the list ask in a loop. The
-  // list asks once per count read: a refresh that fails leaves the list stale, and the next try
-  // waits for the next count poll instead of following the end of the failed request.
-  const loaded = list.data?.pages[0]
-  const stale = count !== undefined && loaded !== undefined && countAt > list.dataUpdatedAt && (count.unread_count !== loaded.unread_count || count.items[0]?.id !== loaded.items[0]?.id)
-  const { isFetching, refetch } = list
-  const askedAt = useRef(0)
-  useEffect(() => {
-    if (!stale || isFetching || countAt <= askedAt.current) return
-    askedAt.current = countAt
-    void refetch()
-  }, [stale, isFetching, refetch, countAt])
+  // The same query as the badge in the shell: the list and the count are one response, and its
+  // poll is the only thing that asks again on its own, also after a load that failed.
+  const list = useQuery(notificationsQuery())
+  const [failed, setFailed] = useState(false), [pending, setPending] = useState(false), [loadingOlder, setLoadingOlder] = useState(false)
+  const items = list.data?.items ?? []
+  const unread = list.data?.unread_count ?? 0
+  // The wider window belongs to the open list: the badge alone needs the first entries only.
+  useEffect(() => () => { notificationsWindow.reset() }, [])
   const refresh = () => client.invalidateQueries({ queryKey: ['notifications'] })
   const markRead = async (id: string) => {
     try { await notificationRead({ path: { notification_id: id }, throwOnError: true }) } catch { /* the entry stays unread; the next refetch says so */ }
@@ -48,6 +36,11 @@ export function NotificationsPage() {
   const markAllRead = async () => {
     setPending(true); setFailed(false)
     try { await notificationsReadAll({ throwOnError: true }); await refresh() } catch { setFailed(true) } finally { setPending(false) }
+  }
+  const showOlder = async () => {
+    setLoadingOlder(true)
+    notificationsWindow.showOlder(items.length)
+    try { await refresh() } finally { setLoadingOlder(false) }
   }
   const markAll = unread > 0 ? <Button variant="ghost" icon="check" className="le-btn--sm" disabled={pending} onClick={() => { void markAllRead() }}>{texts.notifications.markAllRead}</Button> : null
   return <>
@@ -65,7 +58,7 @@ export function NotificationsPage() {
           <span className="le-conv-when">{formatListDate(new Date(item.created_at), new Date(), undefined, locale)}</span>
         </Link></li>
       })}</ul>}
-      {list.hasNextPage && <div className="le-notifications-more"><Button variant="secondary" disabled={list.isFetchingNextPage} onClick={() => { void list.fetchNextPage() }}>{texts.notifications.loadMore}</Button></div>}
+      {list.data?.next_cursor != null && items.length < NOTIFICATIONS_MAX && <div className="le-notifications-more"><Button variant="secondary" disabled={loadingOlder} onClick={() => { void showOlder() }}>{texts.notifications.loadMore}</Button></div>}
     </div>
   </>
 }

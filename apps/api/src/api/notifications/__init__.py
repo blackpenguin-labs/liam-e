@@ -2,13 +2,15 @@
 
 Every producer calls :func:`notify`. It never raises: a failure while storing an entry must not
 fail the job or request that produced it, so it is logged by cause class only and reported as
-``False``. Stored parameters hold IDs and counts, never mail text; :func:`subject_of` reads the
-current data when the list is built, so an entry about a removed mail or account stays neutral
-(``None``) instead of keeping a copy of the text. The web app renders the sentence from the entry
-kind and the subject in the German or English catalogue.
+``False``. A producer that must not lose an entry to such a failure calls again later with the
+same key, as ``api.mail.expiry`` does. Stored parameters hold IDs and counts, never mail text;
+:func:`subjects_of` reads the current data when the list is built, so an entry about a removed
+mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
+renders the sentence from the entry kind and the subject in the German or English catalogue.
 """
 
 import logging
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -37,46 +39,24 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         return False
 
 
-# Keys that stand for an event that is still going on: the entry is the only record of it, so the
-# retention cleanup keeps it until :func:`account_recovered` releases the key.
-_HELD_PREFIXES = (f"{ACCOUNT_AUTH_EXPIRED}:",)
-
-
 async def cleanup(now: datetime | None = None) -> int:
-    """Remove old read entries, except those that still hold the dedupe of an ongoing expiry."""
-    return await notification.cleanup(now, held_prefixes=_HELD_PREFIXES)
+    """Remove entries past retention, except the rows that guard an event that is still going on.
 
-
-def _auth_expired_key(account_id: str) -> str:
-    return f"{ACCOUNT_AUTH_EXPIRED}:{account_id}"
-
-
-async def notify_account_auth_expired(account_id: str) -> bool:
-    """Tell the owner that an account needs a new sign-in, once until the account recovers.
-
-    The key is the account alone, so the unique key keeps one entry for the whole expiry, whatever
-    error a later poll reports in between. :func:`account_recovered` ends that expiry.
+    The producers name those rows. If one of them cannot answer, this raises before anything is
+    removed, and the worker tries again at its next cleanup.
     """
-    return await notify(ACCOUNT_AUTH_EXPIRED, {"account_id": account_id}, "/accounts", _auth_expired_key(account_id))
+    from api.mail import expiry
+
+    return await notification.cleanup(now, keep_keys=await expiry.held_keys())
 
 
-async def account_recovered(account_id: str) -> None:
-    """A successful sync or a reconnect ended the expiry: the next ``auth_expired`` is a new entry.
-
-    Never raises, like :func:`notify`. The old entry keeps its place in the list.
-    """
-    try:
-        await notification.release(_auth_expired_key(account_id))
-    except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
-        _LOG.warning("notification=release_failed cause=%s", type(error).__name__)
-
-
-async def subject_of(row: Any) -> str | None:
-    """The current name of what an entry is about, or ``None`` once that is gone or unknown."""
-    if row.kind == ACCOUNT_AUTH_EXPIRED:
-        account_id = (row.params_json or {}).get("account_id")
-        account = await mail_account.get_account(account_id) if isinstance(account_id, str) else None
-        if account is None:
-            return None
-        return account.display_name or account.email_address or None
-    return None
+async def subjects_of(rows: Sequence[Any]) -> dict[str, str | None]:
+    """By entry ID, the current name of what each entry is about; ``None`` once that is gone or unknown."""
+    wanted = {row.id: (row.params_json or {}).get("account_id") for row in rows if row.kind == ACCOUNT_AUTH_EXPIRED}
+    accounts = {account.id: account for account in await mail_account.list_accounts()} if wanted else {}
+    subjects: dict[str, str | None] = {row.id: None for row in rows}
+    for row_id, account_id in wanted.items():
+        account = accounts.get(account_id) if isinstance(account_id, str) else None
+        if account is not None:
+            subjects[row_id] = account.display_name or account.email_address or None
+    return subjects

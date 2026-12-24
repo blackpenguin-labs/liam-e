@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.mail import connectors
-from db.accessors import chat_settings
 from api.routers.api.v1.mail import connectors as routes
 
 
@@ -69,8 +68,8 @@ async def test_named_mailbox_is_pinned_for_reads_and_writes(monkeypatch):
             result = {'id': 'sent-copy', 'threadId': 'sent-thread'}
         return {'content': [{'text': json.dumps(result)}]}
 
-    invalidated = AsyncMock(return_value=False)
-    monkeypatch.setattr(chat_settings, 'invalidate_connector', invalidated)
+    invalidated = AsyncMock()
+    monkeypatch.setattr(connector_mailbox.chat_settings, 'invalidate_connector', invalidated)
     monkeypatch.setattr(connectors, '_post', dispatch)
     async with connector_mailbox.bound_mailbox(mailbox, cursor='234', bootstrap=True, check_after=True) as (binding, progress):
         assert progress == ''
@@ -98,8 +97,8 @@ async def test_connector_change_during_sync_discards_the_unverified_page(fake_st
     await fake_store.save_state(account_id=account.id, cursor='27', connector_cursor=connector_mailbox.encode(binding, '27'), connector_verified=True)
     thread = {'id': 'thread-a', 'messages': [{'id': 'message-a', 'sender': account.email_address, 'labelIds': ['SENT']}]}
     monkeypatch.setattr(connectors, 'call_read_tool_json', AsyncMock(side_effect=[thread, {'id': 'thread-b', 'messages': []}]))
-    invalidated = AsyncMock(return_value=False)
-    monkeypatch.setattr(chat_settings, 'invalidate_connector', invalidated)
+    invalidated = AsyncMock()
+    monkeypatch.setattr(connector_mailbox.chat_settings, 'invalidate_connector', invalidated)
     monkeypatch.setattr(sync_connector, 'fetch_changes', AsyncMock(return_value=SyncChanges(cursor='29', full_rebuild=True)))
     monkeypatch.setattr(sync.message_access, 'trash_conflicts', AsyncMock(return_value={}))
     replace = AsyncMock()
@@ -123,8 +122,8 @@ async def test_transient_proof_failure_retains_the_mailbox_binding(monkeypatch, 
     error = httpx.ReadTimeout('timeout', request=request) if status_code is None else httpx.HTTPStatusError(
         'temporary', request=request, response=httpx.Response(status_code, request=request))
     monkeypatch.setattr(connectors, 'call_read_tool_json', AsyncMock(side_effect=[thread, error] if after else [error]))
-    invalidate = AsyncMock(return_value=False)
-    monkeypatch.setattr(chat_settings, 'invalidate_connector', invalidate)
+    invalidate = AsyncMock()
+    monkeypatch.setattr(connector_mailbox.chat_settings, 'invalidate_connector', invalidate)
     with pytest.raises(httpx.HTTPError):
         async with connector_mailbox.bound_mailbox(account, cursor=connector_mailbox.encode(('pinned', 'thread', 'message'), '12'), check_after=True):
             assert after
