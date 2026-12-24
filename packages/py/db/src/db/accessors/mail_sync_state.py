@@ -5,15 +5,13 @@ from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import case, or_, select, text, update
 from db.accessors import user_preference
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_account import MailAccount
-from db.models.mail_sync_state import MailSyncState
-
-AUTH_EXPIRED = "auth_expired"
+from db.models.mail_sync_state import AUTH_EXPIRED, MailSyncState
 
 
 async def get_state(account_id: str) -> MailSyncState | None:
@@ -124,8 +122,7 @@ async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> None
     """Only the still-current sync attempt may publish its error."""
     try:
         async with sync_transaction(account_id, previous, verified=False) as (_, state):
-            state.status, state.last_error = "error", code
-            state.last_sync_at = state.updated_at = utcnow()
+            state.record_error(code)
     except StaleMailSync:
         return
 
@@ -140,21 +137,33 @@ async def end_sign_in_episode(session, account_id: str) -> None:
     state = await session.scalar(select(MailSyncState).where(MailSyncState.account_id == account_id).with_for_update())
     if state is None:
         return
-    state.auth_epoch += 1
+    state.start_sign_in_episode()
     state.connector_generation += 1
     if state.status == "syncing" or state.last_error == AUTH_EXPIRED:
         state.status, state.last_error = "idle", ""
     state.updated_at = utcnow()
 
 
+async def renew_sign_in(account_id: str) -> None:
+    """End the sign-in episode of an account whose sign-in was proven outside a credential write.
+
+    A Studio connector keeps its credentials in Mistral, so its renewed sign-in stores nothing
+    here that :func:`db.accessors.mail_credential.store_sign_in` could commit with.
+    """
+    async with get_session_maker().begin() as session:
+        await end_sign_in_episode(session, account_id)
+
+
 async def sign_in_epochs(*, expired_only: bool = False, account_id: str | None = None) -> dict[str, int]:
     """``auth_epoch`` by account, for accounts that still exist, read in one statement.
 
-    ``expired_only`` keeps the accounts whose stored error is ``auth_expired`` right now.
+    ``expired_only`` keeps the accounts whose sign-in expired in their current episode: the marker
+    ``sign_in_expired`` says so whatever error a later poll stored. A stored ``auth_expired``
+    counts too; it covers rows written before the marker existed and the sample data.
     """
     query = select(MailSyncState.account_id, MailSyncState.auth_epoch).join(MailAccount, MailAccount.id == MailSyncState.account_id)
     if expired_only:
-        query = query.where(MailSyncState.last_error == AUTH_EXPIRED)
+        query = query.where(or_(MailSyncState.sign_in_expired, MailSyncState.last_error == AUTH_EXPIRED))
     if account_id is not None:
         query = query.where(MailSyncState.account_id == account_id)
     async with get_session_maker()() as session:

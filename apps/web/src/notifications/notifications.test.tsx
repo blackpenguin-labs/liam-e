@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
-import { NOTIFICATIONS_MAX, NOTIFICATIONS_PAGE, NOTIFICATIONS_POLL_MS, notificationsQuery } from '../api/queries'
+import { NOTIFICATIONS_PAGE, NOTIFICATIONS_POLL_MS, notificationsQuery } from '../api/queries'
 import type { NotificationOut, NotificationPageOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -136,6 +136,28 @@ test('the poll brings a new entry and a renamed account to the badge and the ope
   expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(2)
 })
 
+test('the poll shows a renamed and a removed account although no entry and no count changed', async () => {
+  // Fourth rework, finding 6: the same IDs, order, read state and unread count before and after.
+  // A refresh that waited for a new entry or another count would keep the old names.
+  const before = page([entry('a'), entry('b', { subject: 'Home', read_at: '2026-12-02T08:00:00Z' })])
+  const after = page([entry('a', { subject: 'Office' }), entry('b', { subject: null, read_at: '2026-12-02T08:00:00Z' })])
+  expect(after.items.map(item => [item.id, item.read_at, item.created_at])).toEqual(before.items.map(item => [item.id, item.read_at, item.created_at]))
+  expect(after.unread_count).toBe(before.unread_count)
+  const { list } = setup(before, { withSidebar: true, pollMs: 40 })
+  expect(await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(screen.getByText('Für „Home“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(badge()).toBe('1')
+  // Nothing is clicked from here on. One account was renamed elsewhere, the other one removed.
+  list.mockImplementation((async () => ({ data: after })) as never)
+  expect(await screen.findByText('Für „Office“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(await screen.findByText('Für ein Konto ist eine neue Anmeldung nötig.')).toBeTruthy()
+  expect(screen.queryByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeNull()
+  expect(screen.queryByText('Für „Home“ ist eine neue Anmeldung nötig.')).toBeNull()
+  expect(badge()).toBe('1')
+  expect(screen.getByRole('list', { name: 'Benachrichtigungen' }).querySelectorAll('li')).toHaveLength(2)
+  expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(1)
+})
+
 test('a first load that failed is asked again by the poll, without a retry in between', async () => {
   // Third rework, findings 6 and 7. The client would retry three times at once; the query opts out.
   const { list } = setup(page([entry('a')]), { fail: true, withSidebar: true, pollMs: 300, retries: true })
@@ -213,10 +235,38 @@ test('older entries arrive in the same request as the count, and leaving the lis
   expect(limits(list)).toEqual([NOTIFICATIONS_PAGE])
 })
 
-test('the list offers no older entries beyond the largest request', async () => {
-  const full = Array.from({ length: NOTIFICATIONS_MAX }, (_, index) => entry(`n${index}`, { read_at: '2026-12-02T08:00:00Z' }))
-  setup(page(full, { next_cursor: 'next' }))
-  await waitFor(() => expect(screen.getByRole('list', { name: 'Benachrichtigungen' }).querySelectorAll('li')).toHaveLength(NOTIFICATIONS_MAX))
+test('every entry is reachable: the list goes on past 200 entries while older ones exist', async () => {
+  // Fourth rework, finding 5. Entry 201 is unread: it counts in the badge, so it must be openable.
+  const shown = 200
+  const newest = Array.from({ length: shown }, (_, index) => entry(`n${index}`, { read_at: '2026-12-02T08:00:00Z' }))
+  const oldest = entry('oldest', { subject: 'Old', created_at: '2026-11-01T08:00:00Z' })
+  const read = spyOn(sdk, 'notificationRead').mockResolvedValue({} as never)
+  const { list, client } = setup(page([]), { withSidebar: true })
+  list.mockImplementation((async (options: ListOptions) => {
+    const all = [...newest, oldest], limit = options?.query?.limit ?? 0
+    return { data: page(all.slice(0, limit), { next_cursor: limit < all.length ? 'next' : null, unread_count: 1 }) }
+  }) as never)
+  const rows = () => screen.queryByRole('list', { name: 'Benachrichtigungen' })?.querySelectorAll('li').length ?? 0
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications'] }) })
+  // „Ältere laden“ until the list holds the 200 newest entries; the older one is still missing.
+  while (rows() < shown) {
+    const before = rows()
+    fireEvent.click(await screen.findByRole('button', { name: 'Ältere laden' }))
+    await waitFor(() => expect(rows()).toBeGreaterThan(before))
+  }
+  expect(rows()).toBe(shown)
+  expect(badge()).toBe('1')
+  expect(screen.queryByText('Für „Old“ ist eine neue Anmeldung nötig.')).toBeNull()
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Ältere laden' }))
+
+  const last = await screen.findByRole('link', { name: /Für „Old“/ })
+  expect(rows()).toBe(shown + 1)
+  expect(limits(list).at(-1)).toBe(shown + NOTIFICATIONS_PAGE)
+  expect(list.mock.calls.every(([options]) => (options as ListOptions)?.query?.cursor === undefined)).toBe(true)
+  // Nothing older is left, and the entry behind the badge can be opened and marked read.
   expect(screen.queryByRole('button', { name: 'Ältere laden' })).toBeNull()
+  fireEvent.click(last)
+  await waitFor(() => expect(read).toHaveBeenCalledWith({ path: { notification_id: 'oldest' }, throwOnError: true }))
   await settle()
 })

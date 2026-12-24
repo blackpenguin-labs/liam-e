@@ -12,6 +12,7 @@ from email.utils import parseaddr
 from typing import Any
 
 import httpx
+from db.accessors import mail_sync_state as sync_state_access
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from utils.mistral import MistralNotConfiguredError
@@ -108,7 +109,9 @@ async def connect_connector(name: str) -> AccountOut:
 
     The connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the
     account's e-mail address is derived from a one-message ``search_threads`` call when the
-    connector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an
+    connector offers that tool and otherwise stays a placeholder. Registering an account again
+    under an address derived that way counts as a renewed sign-in and ends its sign-in episode
+    (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
     account when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
     """
     try:
@@ -120,7 +123,8 @@ async def connect_connector(name: str) -> AccountOut:
     except httpx.HTTPStatusError as error:
         raise _http_error(error) from error
     # Only sent mail identifies the connected sender; inbox recipients are not identity.
-    email_address = f"{name}@connector.mistral"
+    placeholder = f"{name}@connector.mistral"
+    email_address = placeholder
     if any(tool["name"] == "search_threads" for tool in tools):
         try:
             data = await connector_service.call_read_tool_json(
@@ -154,4 +158,9 @@ async def connect_connector(name: str) -> AccountOut:
         )
     except AccountConflictError as error:
         raise refuse(409, "account_exists", "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.") from error
+    if email_address != placeholder:
+        # The connector just read this mailbox's own sent mail: its sign-in works again, so an
+        # expiry from now on is a new one. A fallback registration under the placeholder address
+        # read nothing and proves no sign-in; it leaves the episode alone.
+        await sync_state_access.renew_sign_in(account.id)
     return await current_account_out(account)

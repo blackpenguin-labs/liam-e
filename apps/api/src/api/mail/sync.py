@@ -17,7 +17,7 @@ from db.models.mail_message import IMAP_RETIRED
 from env.mail import env as mail_env
 from utils.mistral import MistralNotConfiguredError
 
-from api.mail import connector_mailbox, connector_throttle, connectors, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
+from api.mail import connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
 from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
 
@@ -58,8 +58,12 @@ def _error_code(error: Exception) -> str:
         return "secret_access_denied"
     if isinstance(error, (service.CredentialError, connector_mailbox.MailboxUnavailable)):
         return "auth_expired"
-    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
-        return "provider_error" if error.response.status_code == 403 and _quota_refusal(error.response) else "auth_expired"
+    # HTTP 401, or the token endpoint refusing the refresh: a revoked OAuth grant answers HTTP 400
+    # ``invalid_grant``. Only a new sign-in helps, as for a draft (``drafts.authentication_failed``).
+    if drafts.authentication_failed(error):
+        return "auth_expired"
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 403:
+        return "provider_error" if _quota_refusal(error.response) else "auth_expired"
     # A lookup that failed may pass on a retry; a host outside the allowlist or a non-public answer will not.
     if isinstance(error, netguard.ResolutionFailedError):
         return "unreachable"
@@ -197,7 +201,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = changes.cursor
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.
-            state.auth_epoch += 1
+            state.start_sign_in_episode()
             state.last_sync_at = state.updated_at = datetime.now(UTC)
         try:
             reread = await refresh_bodies(account, provider)

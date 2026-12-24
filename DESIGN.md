@@ -667,7 +667,7 @@ Quoted German labels in this section are UI text.
   screen readers), the sentence and the time. Unread sentences are semibold. The whole row is a
   link: opening it marks the entry read and goes to its target. „Alle als gelesen markieren“ (ghost)
   sits in the bar, and on `mobile` in the row below the header. „Ältere laden“ follows the last row
-  while older entries exist, up to 200 entries in all; an empty list says „Nichts Neues.“
+  while older entries exist, down to the oldest one; an empty list says „Nichts Neues.“
 - The badge and the list always show the same state: both come from one request, which is repeated
   every minute and when the owner returns to the tab.
 - An entry stores a kind and IDs, never mail text. The sentence is built from the kind and the

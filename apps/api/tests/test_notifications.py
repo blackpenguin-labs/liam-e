@@ -3,19 +3,23 @@ the agent boundary. The database accessors are replaced by ``FakeStore``; the un
 snapshot of the list, the sign-in episode and the cleanup are checked against Postgres in
 ``packages/py/db/tests/test_notification_pg.py``."""
 
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api import notifications
-from api.mail import connector_mailbox, connectors, crypto, expiry, service, sync, sync_imap, sync_types, transport
+from api.mail import connector_mailbox, connectors, crypto, expiry, service, sync, sync_gmail, sync_imap, sync_types, transport
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.mail import accounts
 from api.routers.api.v1.mail import connectors as connector_routes
+from conftest import build_app
 from db.accessors import agent_access, chat_settings, mail_action, mail_insight, mail_job, mail_message, mail_sync_state, notification
 from test_mail_accounts_api import BASE, authorize, oauth
 from test_mail_accounts_api import account as oauth_account
@@ -49,9 +53,9 @@ async def failing_sync(account_id="acct-1") -> str:
 
 
 def expire(store, account_id) -> MailSyncState:
-    """Record ``auth_expired`` as a failed poll or a lost mailbox proof does: the error, nothing else."""
+    """Record ``auth_expired`` as a failed poll or a lost mailbox proof does: through ``record_error``."""
     state = store.states.get(account_id) or MailSyncState(account_id=account_id)
-    state.status, state.last_error = "error", "auth_expired"
+    state.record_error("auth_expired")
     store.states[account_id] = state
     return state
 
@@ -155,6 +159,94 @@ async def test_a_failed_write_is_repeated_by_the_periodic_reconcile(expiring, fa
 
 
 @pytest.mark.anyio
+async def test_an_expiry_not_yet_reported_survives_a_later_timeout(expiring, fake_store, monkeypatch):
+    """Fourth rework, finding 2: the episode stays expired whatever error a retry stores."""
+    expired = sync_imap.fetch_changes
+    fake_store.notification_failure = RuntimeError("down")
+    assert await failing_sync() == "auth_expired"
+    assert fake_store.notifications == {}
+
+    async def down(*_, **__):
+        raise OSError("down")
+
+    # The owner retries before the write could be repeated, and the retry times out.
+    monkeypatch.setattr(sync_imap, "fetch_changes", down)
+    assert await failing_sync() == "unreachable"
+    state = fake_store.states["acct-1"]
+    assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("unreachable", True, 0)
+    assert fake_store.notifications == {}
+
+    fake_store.notification_failure = None
+    assert await expiry.reconcile() == 1
+    assert await expiry.reconcile() == 0
+    assert keys(fake_store) == ["account_auth_expired:acct-1:0"]
+
+    # Only the sync that works again ends the expiry.
+    monkeypatch.setattr(sync_imap, "fetch_changes", expired)
+    expiring.works = True
+    assert (await sync.sync_account("acct-1")).status == "ok"
+    state = fake_store.states["acct-1"]
+    assert (state.sign_in_expired, state.auth_epoch) == (False, 1)
+    monkeypatch.setattr(sync_imap, "fetch_changes", down)
+    assert await failing_sync() == "unreachable"
+    assert await expiry.reconcile() == 0
+    assert keys(fake_store) == ["account_auth_expired:acct-1:0"]
+
+
+def refused(status: int, body: object) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://oauth.example.test/token")
+    response = httpx.Response(status, json=body, request=request) if body is not None else httpx.Response(status, text="Bad Request", request=request)
+    return httpx.HTTPStatusError("refused", request=request, response=response)
+
+
+@pytest.mark.anyio
+async def test_a_revoked_oauth_grant_is_an_expired_sign_in(fake_store, monkeypatch):
+    """Fourth rework, finding 4: the token endpoint refuses the refresh with HTTP 400 ``invalid_grant``."""
+    row = oauth_account(fake_store)
+
+    async def fetch(*_, **__):
+        raise refused(400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."})
+
+    monkeypatch.setattr(sync_gmail, "fetch_changes", fetch)
+
+    assert await failing_sync(row.id) == "auth_expired"
+    assert await failing_sync(row.id) == "auth_expired"
+
+    state = fake_store.states[row.id]
+    assert (state.last_error, state.sign_in_expired) == ("auth_expired", True)
+    assert keys(fake_store) == [f"account_auth_expired:{row.id}:0"]
+
+
+@pytest.mark.parametrize("status, body, code", [
+    (400, {"error": "invalid_grant"}, "auth_expired"),
+    (401, {"error": "invalid_token"}, "auth_expired"),
+    # Any other refusal of a request says nothing about the sign-in.
+    (400, {"error": "invalid_request"}, "provider_error"),
+    (400, {"error": {"code": 400, "message": "invalid_grant"}}, "provider_error"),
+    (400, ["invalid_grant"], "provider_error"),
+    (400, None, "provider_error"),
+    (500, {"error": "server_error"}, "provider_error"),
+])
+def test_only_a_refused_sign_in_counts_as_expired(status, body, code):
+    assert sync._error_code(refused(status, body)) == code
+
+
+def test_only_the_sync_state_model_opens_and_ends_an_expiry():
+    """One place decides: nothing else stores ``auth_expired`` or moves the episode on its own."""
+    root = Path(__file__).resolve().parents[3]
+    model = root / "packages/py/db/src/db/models/mail_sync_state.py"
+    # The sample data writes its rows directly; reconcile covers a stored ``auth_expired`` too.
+    exempt = {model, root / "apps/api/src/api/mail/dev_seed.py"}
+    expired = r"""(?:AUTH_EXPIRED|["']auth_expired["'])"""
+    bypass = re.compile(rf"""auth_epoch\s*\+?=[^=]|sign_in_expired\s*=[^=]|last_error\s*=\s*{expired}|["']error["']\s*,\s*{expired}""")
+    sources = [path for base in ("apps/api/src", "packages/py/db/src/db/accessors", "packages/py/db/src/db/models")
+               for path in (root / base).rglob("*.py") if path not in exempt]
+    assert len(sources) > 100
+    assert [str(path.relative_to(root)) for path in sources if bypass.search(path.read_text())] == []
+    assert "self.sign_in_expired = True" in model.read_text() and "self.auth_epoch += 1" in model.read_text()
+
+
+@pytest.mark.anyio
 async def test_reconcile_never_raises_when_the_state_cannot_be_read(expiring, fake_store, monkeypatch, caplog):
     async def unreadable(**_):
         raise RuntimeError("database down at db.example.test")
@@ -172,13 +264,17 @@ async def test_reconcile_covers_only_accounts_that_exist_and_are_expired_now(fak
     for account_id, error in (("expired", "auth_expired"), ("down", "unreachable"), ("fine", "")):
         fake_store.accounts[account_id] = MailAccount(id=account_id, provider="imap", auth_type="imap_password", email_address=f"{account_id}@example.org")
         fake_store.states[account_id] = MailSyncState(account_id=account_id, status="error" if error else "ok", last_error=error, auth_epoch=3)
+    # Expired, then a timeout: the stored error no longer says so, the episode does.
+    fake_store.accounts["retried"] = MailAccount(id="retried", provider="imap", auth_type="imap_password", email_address="retried@example.org")
+    fake_store.states["retried"] = MailSyncState(account_id="retried", status="error", last_error="unreachable", sign_in_expired=True, auth_epoch=5)
     # Sync state that outlived its account names nobody the owner could sign in.
     fake_store.states["gone"] = MailSyncState(account_id="gone", status="error", last_error="auth_expired")
 
     assert await expiry.reconcile("fine") == 0
-    assert await expiry.reconcile() == 1
+    assert await expiry.reconcile("down") == 0
+    assert await expiry.reconcile() == 2
 
-    assert keys(fake_store) == ["account_auth_expired:expired:3"]
+    assert keys(fake_store) == ["account_auth_expired:expired:3", "account_auth_expired:retried:5"]
 
 
 @pytest.fixture
@@ -192,7 +288,8 @@ def invalidating(monkeypatch, fake_store):
         if state.superseded:
             return
         current = fake_store.states[account_id]
-        fake_store.states[account_id] = current.model_copy(update={"connector_generation": current.connector_generation + 1, "status": "error", "last_error": "auth_expired"})
+        fake_store.states[account_id] = current.model_copy(update={"connector_generation": current.connector_generation + 1})
+        fake_store.states[account_id].record_error("auth_expired")
 
     monkeypatch.setattr(chat_settings, "invalidate_connector", invalidate)
     return state
@@ -311,8 +408,6 @@ async def test_a_new_password_ends_the_expiry_and_a_later_one_is_a_new_entry(fak
 
 @pytest.mark.anyio
 async def test_the_account_specific_oauth_reconnect_ends_the_expiry(fake_store, monkeypatch):
-    from conftest import build_app
-
     client = TestClient(build_app())
     row = oauth_account(fake_store)
     oauth(monkeypatch)
@@ -349,9 +444,42 @@ async def test_a_poll_on_the_replaced_credential_cannot_expire_the_new_sign_in(f
 
 
 @pytest.mark.anyio
+async def test_registering_a_connector_again_for_its_proven_mailbox_starts_a_new_episode(fake_store, monkeypatch):
+    """Fourth rework, finding 3: the connector read this mailbox's sent mail, so its sign-in works again."""
+    sent = {"threads": [{"messages": [{"labelIds": ["SENT"], "sender": "Me <me@example.org>", "date": "2026-12-01T08:00:00+00:00"}]}]}
+    read = AsyncMock(return_value=sent)
+    monkeypatch.setattr(connectors, "list_tools", AsyncMock(return_value=[{"name": "search_threads"}]))
+    monkeypatch.setattr(connectors, "call_read_tool_json", read)
+    app = FastAPI()
+    app.include_router(connector_routes.router, prefix="/connectors")
+    client = TestClient(app)
+    account_id = client.post("/connectors/gmail/connect").json()["id"]
+    assert fake_store.accounts[account_id].email_address == "me@example.org"
+    expire(fake_store, account_id)
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
+
+    assert client.post("/connectors/gmail/connect").json()["id"] == account_id
+
+    state = fake_store.states[account_id]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("idle", "", False, 1)
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
+    # The renewed sign-in is lost again before any sync completed: a new expiry, not the old one.
+    expire(fake_store, account_id)
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0", f"account_auth_expired:{account_id}:1"]
+
+    # A registration that cannot read the mailbox falls back to the placeholder account and
+    # leaves this account's expiry as it is.
+    read.side_effect = RuntimeError("no answer")
+    assert client.post("/connectors/gmail/connect").json()["id"] != account_id
+    state = fake_store.states[account_id]
+    assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("auth_expired", True, 1)
+    assert len(await reconciled(fake_store)) == 2
+
+
+@pytest.mark.anyio
 async def test_registering_a_connector_again_does_not_end_the_expiry(fake_store, monkeypatch):
-    """Third rework, finding 3: a registration proves no sign-in, least of all a fallback one under
-    the placeholder address. Only a successful sync ends a connector's expiry."""
+    """Third rework, finding 3: a fallback registration under the placeholder address read no
+    mailbox and proves no sign-in. Only a successful sync ends that connector's expiry."""
     monkeypatch.setattr(connectors, "list_tools", AsyncMock(return_value=[{"name": "other_tool"}]))
     app = FastAPI()
     app.include_router(connector_routes.router, prefix="/connectors")
@@ -364,7 +492,7 @@ async def test_registering_a_connector_again_does_not_end_the_expiry(fake_store,
     assert client.post("/connectors/gmail/connect").json()["id"] == account_id
 
     state = fake_store.states[account_id]
-    assert (state.last_error, state.auth_epoch) == ("auth_expired", 0)
+    assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("auth_expired", True, 0)
     assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
 
 
@@ -376,8 +504,6 @@ def old(row: Notification) -> Notification:
 @pytest.mark.anyio
 async def test_an_old_read_entry_of_an_ongoing_expiry_is_hidden_but_still_guards_it(expiring, fake_store):
     """Third rework, finding 4, and the second rework's cleanup finding."""
-    from conftest import build_app
-
     client = TestClient(build_app())
     await failing_sync()
     [row] = fake_store.notifications.values()
@@ -489,7 +615,10 @@ def test_the_page_and_the_count_of_a_response_come_from_one_read(client, fake_st
 
     assert calls == [(None, 200)]
     assert (len(page["items"]), page["unread_count"]) == (1, 7)
-    assert client.get("/api/v1/notifications", params={"limit": 201}).status_code == 422
+    # Fourth rework, finding 5: no page size ends the list, so the one request reaches every entry.
+    assert client.get("/api/v1/notifications", params={"limit": 5000}).status_code == 200
+    assert calls[-1] == (None, 5000)
+    assert client.get("/api/v1/notifications", params={"limit": 0}).status_code == 422
 
 
 def test_the_subject_is_the_current_account_name(client, fake_store):

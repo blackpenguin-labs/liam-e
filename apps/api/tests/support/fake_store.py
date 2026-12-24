@@ -85,20 +85,25 @@ class FakeStore:
         async def sign_in_epochs(*, expired_only=False, account_id=None):
             return {state.account_id: state.auth_epoch for state in self.states.values()
                     if state.account_id in self.accounts and account_id in (None, state.account_id)
-                    and (not expired_only or state.last_error == mail_sync_state.AUTH_EXPIRED)}
+                    and (not expired_only or state.sign_in_expired or state.last_error == mail_sync_state.AUTH_EXPIRED)}
 
-        async def store_sign_in(*, account_id, kind, encrypted_payload):
-            """One step, as the accessor's one commit: the credential and the ended sign-in episode."""
+        async def renew_sign_in(account_id):
+            """``end_sign_in_episode`` as the accessor commits it."""
             state = self.states.get(account_id)
             if state is not None:
                 # A copy, so a poll that still holds the row it claimed is stale, as its row lock would find.
-                state = self.states[account_id] = state.model_copy(update={
-                    "auth_epoch": state.auth_epoch + 1, "connector_generation": state.connector_generation + 1})
+                state = self.states[account_id] = state.model_copy(update={"connector_generation": state.connector_generation + 1})
+                state.start_sign_in_episode()
                 if state.status == "syncing" or state.last_error == mail_sync_state.AUTH_EXPIRED:
                     state.status, state.last_error = "idle", ""
+
+        async def store_sign_in(*, account_id, kind, encrypted_payload):
+            """One step, as the accessor's one commit: the credential and the ended sign-in episode."""
+            await renew_sign_in(account_id)
             self.credentials[account_id, kind] = encrypted_payload
 
         monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
+        monkeypatch.setattr(mail_sync_state, "renew_sign_in", renew_sign_in)
         monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "create", create_notification)
@@ -479,12 +484,12 @@ class FakeStore:
     async def fail_poll(self, account_id, previous, code):
         current = self.states.get(account_id)
         if current and mail_sync_state.same_connector_attempt(current, previous):
-            current.status, current.last_error = "error", code
+            current.record_error(code)
 
     async def save_state(self, *, account_id, **kwargs):
         claim_poll = kwargs.pop("claim_poll", False)
         previous = self.states.get(account_id)
-        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor", "auth_epoch"):
+        for key in ("connector_verified", "connector_cursor", "connector_generation", "connector_proof_revision", "connector_deferred_threads", "rules_initial_import", "cursor", "auth_epoch", "sign_in_expired"):
             if kwargs.get(key) is None:
                 kwargs.pop(key, None)
                 if previous:

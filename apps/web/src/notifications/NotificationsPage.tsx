@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { notificationRead, notificationsReadAll } from '../api/generated/sdk.gen'
 import type { NotificationOut } from '../api/generated/types.gen'
-import { NOTIFICATIONS_MAX, notificationsQuery, notificationsWindow } from '../api/queries'
+import { notificationsQuery, notificationsWindow } from '../api/queries'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate } from '../i18n/format'
@@ -58,7 +58,7 @@ export function NotificationsPage() {
           <span className="le-conv-when">{formatListDate(new Date(item.created_at), new Date(), undefined, locale)}</span>
         </Link></li>
       })}</ul>}
-      {list.data?.next_cursor != null && items.length < NOTIFICATIONS_MAX && <div className="le-notifications-more"><Button variant="secondary" disabled={loadingOlder} onClick={() => { void showOlder() }}>{texts.notifications.loadMore}</Button></div>}
+      {list.data?.next_cursor != null && <div className="le-notifications-more"><Button variant="secondary" disabled={loadingOlder} onClick={() => { void showOlder() }}>{texts.notifications.loadMore}</Button></div>}
     </div>
   </>
 }

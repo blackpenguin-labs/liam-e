@@ -21,8 +21,9 @@ from api.notifications import subjects_of
 
 router = APIRouter(route_class=quiet_validation_route("notification_invalid", "Diese Anfrage ist ungültig."))
 # The web app shows the list and the unread count from one response: it asks for the newest
-# entries again with a larger limit instead of paging, up to this many.
-MAX_LIMIT = 200
+# entries again with a larger limit instead of paging. Nothing caps how far that goes, so every
+# entry stays reachable; this bound only keeps ``limit + 1`` inside a 32-bit integer.
+MAX_LIMIT = 2**31 - 2
 
 
 class NotificationOut(BaseModel):

@@ -240,6 +240,74 @@ def test_a_poll_on_the_replaced_credential_cannot_record_an_expiry_of_the_new_si
     asyncio.run(run())
 
 
+def test_an_expiry_stays_open_whatever_error_follows_until_the_sign_in_works_again(pg_db):
+    """Fourth rework, finding 2: the expiry is a stored fact of the episode, not the last error."""
+    async def run():
+        from db.accessors import mail_sync_state
+
+        account = await _account()
+
+        async def claim():
+            return await mail_sync_state.save_state(account_id=account.id, cursor=None, status='syncing', claim_poll=True)
+
+        async def open_expiries():
+            return await mail_sync_state.sign_in_epochs(expired_only=True)
+
+        await mail_sync_state.fail_poll(account.id, await claim(), 'unreachable')
+        assert await open_expiries() == {}
+        await mail_sync_state.fail_poll(account.id, await claim(), 'auth_expired')
+        assert await open_expiries() == {account.id: 0}
+
+        # The owner retries: the claim clears the stored error, and the retry times out.
+        retry = await claim()
+        assert (retry.status, retry.last_error, retry.sign_in_expired) == ('syncing', '', True)
+        assert await open_expiries() == {account.id: 0}
+        await mail_sync_state.fail_poll(account.id, retry, 'unreachable')
+        state = await mail_sync_state.get_state(account.id)
+        assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ('unreachable', True, 0)
+        assert await open_expiries() == {account.id: 0}
+
+        # Only the proof that the sign-in works ends it, in the commit that publishes the sync.
+        async with mail_sync_state.sync_transaction(account.id, await claim(), verified=False, connector=False) as (_, state):
+            state.status, state.last_error = 'ok', ''
+            state.start_sign_in_episode()
+        state = await mail_sync_state.get_state(account.id)
+        assert (state.sign_in_expired, state.auth_epoch) == (False, 1)
+        assert await open_expiries() == {}
+
+    asyncio.run(run())
+
+
+def test_a_lost_connector_proof_opens_an_expiry_and_a_renewed_sign_in_ends_it(pg_db):
+    """Fourth rework, finding 3: the connector route ends the episode through ``renew_sign_in``."""
+    async def run():
+        from db.accessors import chat_settings, mail_account, mail_sync_state
+
+        account = await mail_account.create_account(provider='gmail', auth_type='mistral_connector', email_address='me@example.org')
+        # Nothing to renew before the first sync.
+        await mail_sync_state.renew_sign_in(account.id)
+        assert await mail_sync_state.get_state(account.id) is None
+        await mail_sync_state.save_state(account_id=account.id)
+
+        await chat_settings.invalidate_connector(account.id)
+
+        state = await mail_sync_state.get_state(account.id)
+        assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ('error', 'auth_expired', True, 0)
+        assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 0}
+
+        await mail_sync_state.renew_sign_in(account.id)
+
+        renewed = await mail_sync_state.get_state(account.id)
+        assert (renewed.status, renewed.last_error, renewed.sign_in_expired, renewed.auth_epoch) == ('idle', '', False, 1)
+        assert renewed.connector_generation == state.connector_generation + 1
+        assert await mail_sync_state.sign_in_epochs(expired_only=True) == {}
+        # The renewed sign-in is lost before any sync ran: an expiry of the new episode.
+        await chat_settings.invalidate_connector(account.id)
+        assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 1}
+
+    asyncio.run(run())
+
+
 def test_sign_in_epochs_cover_existing_accounts_only(pg_db):
     async def run():
         from db.accessors import mail_sync_state
@@ -287,6 +355,8 @@ def test_one_expiry_is_one_entry_through_real_syncs_a_new_sign_in_and_the_cleanu
         # A timeout in between is no recovery: the same expiry goes on.
         answer['error'] = OSError('down')
         assert await run_sync() == 'unreachable'
+        # Had the entry not been written yet, the worker would still write it now.
+        assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 0}
         answer['error'] = service.CredentialError('expired')
         assert await run_sync() == 'auth_expired'
         assert await _keys() == [f'{key}:0']

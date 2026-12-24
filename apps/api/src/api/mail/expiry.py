@@ -12,6 +12,10 @@ sign-in works again, a published successful sync or a new sign-in of the owner, 
 error. Every ``auth_expired`` of one episode therefore maps to one key and one notification,
 whatever other error is stored in between; the first one after a recovery maps to a new key. No
 key is ever released, so nothing can be lost between a recovery and the next expiry.
+
+Whether an episode expired is a stored fact of its own (``sign_in_expired``), set with the
+``auth_expired`` that opened it and cleared only with the episode. A retry that times out replaces
+the stored error, not that fact, so an expiry whose notification is still missing stays covered.
 """
 
 import logging
@@ -28,7 +32,7 @@ def dedupe_key(account_id: str, auth_epoch: int) -> str:
 
 
 async def reconcile(account_id: str | None = None) -> int:
-    """Store the missing notification of each account that is ``auth_expired`` now; the number stored.
+    """Store the missing notification of each account whose current episode expired; the number stored.
 
     Covers one account or all of them. Safe to repeat and to run concurrently: the unique key
     stores one row. Never raises, so the sync or worker tick that calls it cannot fail on it.

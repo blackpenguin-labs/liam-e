@@ -31,13 +31,12 @@ export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chat
 // waits for the end of that pause.
 export const NOTIFICATIONS_POLL_MS = 60_000
 export const NOTIFICATIONS_PAGE = 20
-// The API's largest page. Older entries than this are not shown.
-export const NOTIFICATIONS_MAX = 200
 // How many entries the one request asks for. „Ältere laden“ raises it, so older entries arrive in
 // the same response as the count instead of on pages of their own; leaving the list resets it.
+// Nothing caps it: while the answer names older entries the list offers them, down to the last one.
 let notificationsWanted = NOTIFICATIONS_PAGE
 export const notificationsWindow = {
-  showOlder: (loaded: number) => { notificationsWanted = Math.min(NOTIFICATIONS_MAX, loaded + NOTIFICATIONS_PAGE) },
+  showOlder: (loaded: number) => { notificationsWanted = loaded + NOTIFICATIONS_PAGE },
   reset: () => { notificationsWanted = NOTIFICATIONS_PAGE },
 }
 export const notificationsQuery = () => queryOptions<NotificationPageOut>({
