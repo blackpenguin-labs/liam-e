@@ -255,7 +255,7 @@ async def test_global_rule_requires_all_active_accounts_and_a_live_turn(stored_u
 
 
 @pytest.mark.parametrize("others", [(), ("other",)])
-async def test_a_routine_run_never_reads_or_proposes_a_rule_for_every_account(
+async def test_a_routine_run_reads_no_rule_for_every_account_and_proposes_no_rule(
     stored_user_message, monkeypatch, others,
 ):
     """Whether its accounts are every active account depends on the accounts outside them, so the
@@ -271,7 +271,8 @@ async def test_a_routine_run_never_reads_or_proposes_a_rule_for_every_account(
     accounts = AsyncMock(return_value=[SimpleNamespace(id=account_id, is_active=True) for account_id in (ACCOUNT_ID, *others)])
     monkeypatch.setattr("db.accessors.mail_account.list_accounts", accounts)
     monkeypatch.setattr("db.accessors.mail_rule.list_rules", AsyncMock(return_value=[shared, own]))
-    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(side_effect=lambda rule_id: {"shared": shared, "own": own}.get(rule_id)))
+    lookup = AsyncMock(side_effect=lambda rule_id: {"shared": shared, "own": own}.get(rule_id))
+    monkeypatch.setattr("db.accessors.mail_rule.get", lookup)
     stored_user_message.content = "Create a rule"
     ctx = TurnContext(conversation_id=CONVERSATION_ID, account_id=None, today=date(2026, 12, 22), account_ids=[ACCOUNT_ID],
                       context_id=CONTEXT_ID, source_message_id=MESSAGE_ID, unattended=True)
@@ -281,14 +282,15 @@ async def test_a_routine_run_never_reads_or_proposes_a_rule_for_every_account(
 
     assert await listed(ctx) == ["own"]
     for_every_account = {"name": "All", "sender_domain": "example.org", "folder_id": FOLDER_ID, "reason": "Test"}
-    answers = [json.loads((await execute_tool("propose_rule", args, ctx)).content).get("error") for args in (
+    # It proposes no rule at all, not for its own account either: a rule keeps acting on later
+    # mail and is outside what a routine run may propose. One answer, before any rule is read.
+    answers = [json.loads((await execute_tool("propose_rule", args, ctx)).content) for args in (
         for_every_account, {"action": "pause", "rule_id": "shared", "expected_version": 1},
-        {"action": "pause", "rule_id": "unknown", "expected_version": 1})]
-    assert answers == ["account_out_of_scope", "rule_not_found", "rule_not_found"]
-    # A rule of its own account is still reachable.
-    own_rule = await execute_tool("propose_rule", {"action": "pause", "rule_id": "own", "expected_version": 1}, ctx)
-    assert own_rule.proposal_message is not None
+        {"action": "pause", "rule_id": "unknown", "expected_version": 1},
+        {"action": "pause", "rule_id": "own", "expected_version": 1})]
+    assert answers == [{"error": "tool_unavailable_in_routine"}] * 4
     accounts.assert_not_awaited()
+    lookup.assert_not_awaited()
     # Negative case: the owner's own turn is unchanged and still depends on the other accounts.
     owner = replace(ctx, unattended=False)
     assert await listed(owner) == (["own"] if others else ["shared", "own"])

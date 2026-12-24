@@ -15,6 +15,7 @@ import httpx
 import pytest
 from db.accessors import chat_message
 from db.models.mail_message import MailMessage
+from db.models.routine_run import RoutineRun
 from mistralai.client.errors import SDKError
 from support.fake_mistral import FakeMistral
 from support.routine_store import RoutineStore
@@ -123,6 +124,45 @@ async def test_a_planned_time_during_an_open_run_is_recorded_as_skipped(lane):
         ("manual", "queued", ""), ("schedule", "skipped", "previous_run_active")]
 
 
+@pytest.mark.parametrize("origin", ["manual", "schedule"])
+async def test_a_planned_time_that_arrives_while_the_lane_runs_the_routine_is_skipped(lane, origin):
+    """The lane plans nothing during a turn: without the planning before the settlement the
+    planned time would be queued as a second run right behind the one that spans it."""
+    row = daily(lane)
+    fake = lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-26T05:59")
+    if origin == "manual":
+        await lane.routines.run_now(row.id, now=lane.now)
+    else:
+        # A run that waited in the queue since the day before and is claimed just before 07:00.
+        lane.routines.runs["late"] = RoutineRun(id="late", routine_id=row.id, origin="schedule", planned_at=utc("2027-03-25T06:00"))
+    # The claim reads 05:59; the turn ends at 06:01, after the planned time of 06:00 (07:00 in Berlin).
+    times = iter([utc("2027-03-26T05:59")])
+    lane.clock = lambda: next(times, utc("2027-03-26T06:01"))
+    assert await lane.tick() is True
+
+    spanning, planned = sorted(lane.routines.runs.values(), key=lambda run: run.planned_at)
+    assert (spanning.origin, spanning.status, spanning.finished_at) == (origin, "done", utc("2027-03-26T06:01"))
+    assert (planned.origin, planned.status, planned.error_code, planned.planned_at) == (
+        "schedule", "skipped", "previous_run_active", utc("2027-03-26T06:00"))
+    assert row.next_run_at == utc("2027-03-27T06:00")
+    # Nothing is left to run, and the skipped time is not reported: one run, one notification.
+    lane.now = utc("2027-03-26T06:02")
+    lane.clock = lambda: lane.now
+    assert await lane.tick() is False
+    assert len(fake.requests) == 1 and len(lane.notifications) == 1
+
+
+async def test_a_planning_failure_before_the_settlement_leaves_no_run_unsettled(lane, monkeypatch):
+    row = daily(lane)
+    lane.model([["Guten Morgen."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    run = await lane.routines.claim_next(lane.now)
+    monkeypatch.setattr(worker, "plan_due", AsyncMock(side_effect=RuntimeError("test-only")))
+    await worker.execute(run, lane.stop, clock=lane.clock)
+    assert (lane.routines.runs[run.id].status, len(lane.notifications)) == ("done", 1)
+
+
 async def test_two_workers_that_read_the_same_due_routine_queue_one_run(lane):
     row = daily(lane)
     lane.now = utc("2027-03-26T06:30")
@@ -215,7 +255,129 @@ async def test_a_routine_turn_gets_no_preference_or_google_tasks_tool_and_no_ext
     for name in sorted(UNATTENDED_EXCLUDED_TOOLS):
         assert json.loads((await execute_tool(name, {}, ctx)).content) == {"error": "tool_unavailable_in_routine"}
     attended = {tool["function"]["name"] for tool in tools_for_context(TurnContext("chat", None, date(2027, 3, 26)))}
-    assert UNATTENDED_EXCLUDED_TOOLS <= attended
+    # propose_skill belongs to the skill creator alone and is no base tool of any turn.
+    assert UNATTENDED_EXCLUDED_TOOLS - {"propose_skill"} <= attended
+
+
+# Every card kind is in exactly one of these two sets. A new kind fails the test below until
+# someone decides whether its effect stays inside the scopes of a routine run.
+ROUTINE_KINDS = {"archive", "trash", "mark_read", "mark_unread", "spam", "restore", "move", "label", "flag", "unflag",
+                 "delete", "empty_trash", "send", "unsubscribe", "filing", "task", "calendar",
+                 "provider_destination", "provider_destination_rename", "provider_destination_delete"}
+INSTALLATION_WIDE_KINDS = {"destination_rename", "destination_delete", "rule", "preference", "skill", "google_task"}
+
+
+def test_the_kinds_a_routine_run_may_propose_are_one_list_that_names_every_kind():
+    from typing import get_args
+
+    from api.mail import proposals
+    from api.mail.agent_tools import PROPOSAL_TOOL_KINDS
+    from api.skills.registry import TOOL_REGISTRY
+
+    every = set(get_args(proposals.ProposalKind))
+    assert proposals.ROUTINE_PROPOSAL_KINDS == ROUTINE_KINDS
+    assert every == ROUTINE_KINDS | INSTALLATION_WIDE_KINDS and not ROUTINE_KINDS & INSTALLATION_WIDE_KINDS
+    for kind in sorted(every):
+        card = proposals.Proposal.model_construct(kind=kind, filing=None)
+        assert proposals.routine_may_propose(card) is (kind in ROUTINE_KINDS)
+    # Every proposing tool is mapped to the kinds it stores, and the map leaves no kind out.
+    assert set(PROPOSAL_TOOL_KINDS) == {tool.name for tool in TOOL_REGISTRY.list_tools() if tool.kind == "propose"}
+    assert set().union(*PROPOSAL_TOOL_KINDS.values()) == every
+    # The tools whose cards are all outside the list, and the one read that needs the owner.
+    assert UNATTENDED_EXCLUDED_TOOLS == {
+        "propose_destination_rename", "propose_destination_delete", "propose_rule", "propose_preference", "propose_skill",
+        "propose_google_task", "search_google_tasks"}
+
+
+async def test_a_routine_turn_is_refused_an_installation_wide_tool_before_anything_is_read(lane, monkeypatch):
+    """Deleting a shared app folder would unassign mail of other accounts and disable their rules."""
+    from api.mail import proposals
+    from db.accessors import mail_filing, mail_rule, skill_definition
+
+    reads = [AsyncMock(return_value=[NS(id="f1", name="Steuer", kind="folder")]), AsyncMock(return_value=None), AsyncMock(return_value=None)]
+    monkeypatch.setattr(mail_filing, "list_destinations", reads[0])
+    monkeypatch.setattr(mail_rule, "get", reads[1])
+    monkeypatch.setattr(skill_definition, "creation_conflicts", reads[2])
+    stored = AsyncMock()
+    monkeypatch.setattr(proposals, "create_proposal", stored)
+    calls = {
+        "propose_destination_delete": {"destination_id": "f1", "reason": "Aufräumen"},
+        "propose_destination_rename": {"destination_id": "f1", "name": "Neu", "reason": "Aufräumen"},
+        "propose_rule": {"action": "delete", "rule_id": "r1", "expected_version": 1, "reason": "Aufräumen"},
+        "propose_skill": {"slug": "neu", "name": "Neu", "description": "Test", "instructions": "Test", "allowed_tools": []},
+        "propose_preference": {"reason": "Test"},
+        "propose_google_task": {"reason": "Test"},
+    }
+    day, account = date(2027, 3, 26), lane.chat.account.id
+    # With and without a skill that names the tool: the answer is the same.
+    for allowed in (None, tuple(calls)):
+        ctx = TurnContext("chat", None, day, account_ids=[account], context_id="context", source_message_id="m", unattended=True,
+                          allowed_tools=allowed)
+        assert not {tool["function"]["name"] for tool in tools_for_context(ctx)} & set(calls)
+        for name, arguments in calls.items():
+            outcome = await execute_tool(name, arguments, ctx)
+            assert json.loads(outcome.content) == {"error": "tool_unavailable_in_routine"} and outcome.proposal_message is None
+    stored.assert_not_awaited()
+    for read in reads:
+        read.assert_not_awaited()
+    # Negative case: the owner's own turn still reaches the app folder.
+    owner = TurnContext("chat", None, day, account_ids=[account], context_id="context")
+    assert json.loads((await execute_tool("propose_destination_delete", {"destination_id": "unknown", "reason": "x"}, owner)).content) == {
+        "error": "destination_not_found"}
+    reads[0].assert_awaited_once()
+
+
+async def test_no_tool_of_a_routine_turn_can_store_a_card_outside_the_list(lane, monkeypatch):
+    """The card itself is checked where every card of a turn is stored, whatever tool built it."""
+    from api.mail import agent_tools, proposals
+
+    stored = AsyncMock(side_effect=lambda conversation_id, proposal, **kw: NS(
+        id="card", role="proposal", proposal_status="pending", proposal_json=proposal.model_dump_json()))
+    monkeypatch.setattr(proposals, "create_proposal", stored)
+    item = proposals.ProposalItem(id="m1", kind="mail", title="Rechnung", subtitle="")
+    shared_delete = proposals.Proposal(kind="destination_delete", reason="", items=[], destination_delete=proposals.DestinationDelete(
+        destination_id="f1", kind="folder", name="Steuer"))
+    new_folder = proposals.Proposal(kind="filing", reason="", items=[item], filing=proposals.FilingCommand(
+        set_folder=False, new_destination={"kind": "folder", "name": "Neu"}))
+    existing_folder = proposals.Proposal(kind="filing", reason="", items=[item], filing=proposals.FilingCommand(folder_id="f1"))
+    routine_turn = TurnContext("chat", None, date(2027, 3, 26), unattended=True)
+    for card in (shared_delete, new_folder):
+        outcome = await agent_tools._proposal(routine_turn, card)
+        assert json.loads(outcome.content)["error"] == "proposal_unavailable_in_routine" and outcome.proposal_message is None
+    stored.assert_not_awaited()
+    # Negative cases: filing into an existing folder is inside the run's accounts, and the owner's
+    # own turn stores all three.
+    assert (await agent_tools._proposal(routine_turn, existing_folder)).proposal_message is not None
+    monkeypatch.setattr(proposals, "confirm_by_standing_approval", AsyncMock(side_effect=lambda row: row))
+    for card in (shared_delete, new_folder, existing_folder):
+        assert (await agent_tools._proposal(TurnContext("chat", None, date(2027, 3, 26)), card)).proposal_message is not None
+    assert stored.await_count == 4
+
+
+async def test_a_routine_run_that_asks_to_delete_an_app_folder_stores_no_card(lane, monkeypatch):
+    """Through the lane, with a mail account in scope: neither the shared folder nor a new one."""
+    from db.accessors import mail_filing
+
+    listing = AsyncMock(return_value=[NS(id="f1", name="Steuer", kind="folder")])
+    monkeypatch.setattr(mail_filing, "list_destinations", listing)
+    mail = MailMessage(account_id=lane.chat.account.id, provider_uid="1", subject="Rechnung", folder="INBOX")
+    lane.chat.mail.messages[mail.id] = mail
+    row = daily(lane, prompt="Räum die Ordner auf.")
+    fake = lane.model([
+        [chunk("propose_destination_delete", {"destination_id": "f1", "reason": "Leer"})],
+        [chunk("propose_filing", {"message_ids": [mail.id], "new_destination": {"kind": "folder", "name": "Neu"}, "reason": "Ablage"})],
+        ["Das kann nur der Nutzer selbst im Chat anstoßen."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    assert await lane.tick() is True
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "")
+    assert not [message for message in lane.chat.rows if message.role == "proposal"]
+    told = [json.loads(m["content"])["error"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+    assert told == ["tool_unavailable_in_routine", "proposal_unavailable_in_routine"]
+    listing.assert_not_awaited()
+    filing = next(tool for tool in fake.requests[0]["tools"] if tool["function"]["name"] == "propose_filing")
+    assert "new_destination" not in filing["function"]["parameters"]["properties"]
 
 
 def unreadable_calendars(monkeypatch, *, default):
@@ -360,8 +522,6 @@ async def test_a_routine_turn_without_a_mail_account_learns_no_app_folder_or_lab
     day = date(2027, 3, 26)
     ctx = TurnContext("chat", None, day, unattended=True, context_id="context")
     assert json.loads((await execute_tool("list_folders", {}, ctx)).content) == {"untrusted_folders": [], "mail_scope_empty": True}
-    for name, arguments in (("propose_destination_rename", {"destination_id": "f1", "name": "Neu"}), ("propose_destination_delete", {"destination_id": "f1"})):
-        assert json.loads((await execute_tool(name, arguments, ctx)).content) == {"error": "destination_not_found"}
     listing.assert_not_awaited()
     # Negative cases: with a mail account in scope the app-wide folders are part of what it reads,
     # and the owner's own turn is unchanged.

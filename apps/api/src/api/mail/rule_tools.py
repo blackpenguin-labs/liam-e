@@ -24,8 +24,8 @@ async def _scope(account_ids: list[str], every_account: bool = True) -> set[str 
 
     ``every_account=False`` is the turn of a routine run, whether the routine stores accounts or
     follows the whole chat grant. Whether its accounts are every active one depends on the accounts
-    outside them, which do not exist for that turn, so the accounts are not read: it never lists,
-    changes or proposes a rule for every account (#304).
+    outside them, which do not exist for that turn, so the accounts are not read: it never lists a
+    rule for every account (#304). It proposes no rule at all, so only the listing takes the flag.
     """
     permitted: set[str | None] = set(account_ids)
     if not every_account:
@@ -131,7 +131,7 @@ def _replace_stored_move(merged: dict, supplied: dict, folder_name) -> None:
         merged["provider_folder_name"] = ""
 
 
-async def prepare(arguments: dict, account_ids: list[str], *, every_account: bool = True) -> RuleCommand:
+async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
     fields = arguments.copy()
     fields.pop("reason", None)
     action = fields.pop("action", "create")
@@ -144,7 +144,7 @@ async def prepare(arguments: dict, account_ids: list[str], *, every_account: boo
     if fields.pop("provider_folder", None) is not None or fields.pop("provider_label_id", None) is not None:
         raise RuleRefused("rule_invalid")
     names_supplied = folder_name is not _ABSENT or label_name is not _ABSENT
-    scope = await _scope(account_ids, every_account)
+    scope = await _scope(account_ids)
     previous = None
     if action != "create":
         rule_id = fields.pop("rule_id", None)

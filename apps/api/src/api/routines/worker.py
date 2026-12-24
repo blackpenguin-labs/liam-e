@@ -8,7 +8,9 @@ queued run.
 **Planning.** A due routine gets one run for its latest planned time that has passed, and its
 ``next_run_at`` moves to the first planned time in the future. After downtime that is one catch-up
 run, however many times were missed. While an earlier run of the routine is still open, the new
-one is recorded as ``skipped`` (``db.accessors.routine.plan_run``).
+one is recorded as ``skipped`` (``db.accessors.routine.plan_run``). The lane plans nothing while
+it runs a turn, so it plans once more before it settles a run: a planned time that arrived during
+the run, also during a manual one, meets the run still open.
 
 **Running.** The run is an ordinary turn in a new conversation: ``resolve_context`` with the
 routine marker, then ``run_turn_events``. No request and no caller identity are involved; the
@@ -203,6 +205,13 @@ async def execute(run: RoutineRun, stop: asyncio.Event, *, clock: Callable[[], d
         return
     if not attempt.code:
         clear_access_pause()
+    # The lane plans nothing while it runs a turn. A planned time of this routine that arrived
+    # meanwhile is therefore planned here, while the run is still open, and recorded as skipped
+    # (``previous_run_active``). Planned after the settlement it would be a second run right behind.
+    try:
+        await plan_due(now)
+    except Exception as error:  # noqa: BLE001 — a planning failure must not leave the run unsettled
+        _LOG.warning("routine_lane=failed cause=%s", type(error).__name__)
     await _settle(run, "failed" if attempt.code else "done", attempt.code, attempt.conversation_id, now)
 
 
