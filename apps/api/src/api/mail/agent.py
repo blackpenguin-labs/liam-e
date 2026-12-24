@@ -186,6 +186,12 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     return '\n'.join(lines), available_actions
 
 
+# Added to the system prompt of a routine run. German like the scope notes beside it.
+UNATTENDED_NOTE = ('\nDieser Turn ist ein geplanter Lauf einer Routine: Niemand liest live mit und niemand kann rückfragen. '
+                   'Stelle keine Rückfragen, sondern liefere das Ergebnis direkt. Vorschläge bleiben als Karten offen, '
+                   'bis der Nutzer sie später selbst bestätigt; stelle nichts als erledigt dar.')
+
+
 async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
     """All rounds share one persisted snapshot; revocation is checked at each boundary."""
     try:
@@ -226,6 +232,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='context_revoked')
             return
     model = conversation.model or app_chat_model()
+    # The turn of a routine run (#304): the worker sent the stored prompt and nobody is present.
+    unattended = getattr(snapshot, 'routine_run_id', None) is not None
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -340,7 +348,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                           task_scope=json.loads(getattr(snapshot, 'task_scope_json', '{"source":"none"}')), locale=effective_locale, browser_locale=locale or effective_locale,
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
-                          active_skill_revision_id=active_skill.revision_id if active_skill else None)
+                          active_skill_revision_id=active_skill.revision_id if active_skill else None,
+                          unattended=unattended)
         history = await message_access.list_messages(conversation.id)
         context_ids = {row.context_id for row in history if row.context_id}
         contexts = await chat_context.get_contexts(context_ids)
@@ -407,14 +416,18 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             logger.warning('Calendar write check for follow-ups failed')
             ctx.calendar_writable = False
         messages[0]['content'] += '\n' + scope_note
-        messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
+        if unattended:
+            messages[0]['content'] += UNATTENDED_NOTE
+        else:
+            messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
-            if round_index == 0:
+            if round_index == 0 and not unattended:
+                # A routine prompt is stored text, never the owner's own new message.
                 from api.preferences.extraction import schedule
                 schedule(conversation.id, user.id, model)
             calls = []

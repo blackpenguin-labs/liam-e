@@ -14,11 +14,15 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from db.accessors import mail_account, notification
+from db.accessors import mail_account, notification, routine
 
 _LOG = logging.getLogger(__name__)
 
 ACCOUNT_AUTH_EXPIRED = "account_auth_expired"
+# A routine run ended (#304); the entry opens the run's conversation and is about the routine.
+ROUTINE_RUN_DONE = "routine_run_done"
+ROUTINE_RUN_FAILED = "routine_run_failed"
+_ROUTINE_KINDS = frozenset({ROUTINE_RUN_DONE, ROUTINE_RUN_FAILED})
 # A target is an in-app path the entry opens; anything else would leave the app.
 _MAX_TARGET = 200
 
@@ -59,4 +63,8 @@ async def subjects_of(rows: Sequence[Any]) -> dict[str, str | None]:
         account = accounts.get(account_id) if isinstance(account_id, str) else None
         if account is not None:
             subjects[row_id] = account.display_name or account.email_address or None
+    about = {row.id: (row.params_json or {}).get("routine_id") for row in rows if row.kind in _ROUTINE_KINDS}
+    names = {item.id: item.name for item in await routine.list_routines()} if about else {}
+    for row_id, routine_id in about.items():
+        subjects[row_id] = (names.get(routine_id) if isinstance(routine_id, str) else None) or None
     return subjects

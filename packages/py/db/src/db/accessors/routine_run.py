@@ -1,0 +1,109 @@
+"""The queue of routine runs: claim, finish, defer, and the sweep of claims that died.
+
+A run is claimed with ``FOR UPDATE SKIP LOCKED``, so two workers never take the same one. The claim
+counts ``attempts``; finishing, deferring and attaching the conversation name that count and the
+``running`` status, so a claim that was swept as stale, or deferred and claimed again, can change
+nothing. A run that stays ``running`` past the caller's limit (the worker died, or was stopped,
+in the middle of it) is failed as ``interrupted`` by :func:`fail_stale` and never run again: its
+turn may already have stored a conversation.
+"""
+
+from collections.abc import Collection
+from datetime import datetime, timedelta
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import distinct_on
+
+from db.engine import get_session_maker
+from db.models._common import utcnow
+from db.models.routine_run import RoutineRun
+
+FINISHED_STATUSES = ("done", "failed", "skipped")
+
+
+def _claimed(run_id: str, attempt: int):
+    return (RoutineRun.id == run_id, RoutineRun.status == "running", RoutineRun.attempts == attempt)
+
+
+async def get(run_id: str) -> RoutineRun | None:
+    async with get_session_maker()() as session:
+        return await session.get(RoutineRun, run_id)
+
+
+async def claim_next(now: datetime) -> RoutineRun | None:
+    """Take the oldest queued run and mark it running."""
+    query = (select(RoutineRun).where(RoutineRun.status == "queued")
+             .order_by(RoutineRun.planned_at, RoutineRun.id).with_for_update(skip_locked=True).limit(1))
+    async with get_session_maker()() as session:
+        row = (await session.execute(query)).scalar_one_or_none()
+        if row is not None:
+            row.status = "running"
+            row.attempts += 1
+            row.locked_at = now
+            row.started_at = now
+            await session.commit()
+        return row
+
+
+async def set_conversation(run_id: str, attempt: int, conversation_id: str) -> bool:
+    """Record the conversation the claimed run has just started."""
+    statement = update(RoutineRun).where(*_claimed(run_id, attempt)).values(conversation_id=conversation_id).returning(RoutineRun.id)
+    async with get_session_maker().begin() as session:
+        return (await session.execute(statement)).scalar_one_or_none() is not None
+
+
+async def finish(run_id: str, attempt: int, *, status: str, error_code: str = "", now: datetime | None = None) -> bool:
+    """Settle the claimed run as ``done``, ``failed`` or ``skipped``; ``False`` when the claim was lost."""
+    if status not in FINISHED_STATUSES:
+        raise ValueError("A run ends as done, failed or skipped")
+    statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
+                 .values(status=status, error_code=error_code, locked_at=None, finished_at=now or utcnow())
+                 .returning(RoutineRun.id))
+    async with get_session_maker().begin() as session:
+        return (await session.execute(statement)).scalar_one_or_none() is not None
+
+
+async def defer(run_id: str, attempt: int) -> bool:
+    """Put the claimed run back into the queue, without the conversation of the attempt that is given up."""
+    statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
+                 .values(status="queued", locked_at=None, started_at=None, conversation_id=None)
+                 .returning(RoutineRun.id))
+    async with get_session_maker().begin() as session:
+        return (await session.execute(statement)).scalar_one_or_none() is not None
+
+
+async def fail_stale(now: datetime, *, stale_after: timedelta) -> list[RoutineRun]:
+    """Fail every run whose claim is older than ``stale_after`` and return those runs."""
+    statement = (update(RoutineRun).where(RoutineRun.status == "running", RoutineRun.locked_at < now - stale_after)
+                 .values(status="failed", error_code="interrupted", locked_at=None, finished_at=now)
+                 .returning(RoutineRun))
+    async with get_session_maker().begin() as session:
+        rows = list((await session.scalars(statement)).all())
+        session.expunge_all()
+        return rows
+
+
+async def list_for_routine(routine_id: str, *, limit: int) -> list[RoutineRun]:
+    """The routine's runs, newest first."""
+    query = (select(RoutineRun).where(RoutineRun.routine_id == routine_id)
+             .order_by(RoutineRun.created_at.desc(), RoutineRun.id.desc()).limit(limit))
+    async with get_session_maker()() as session:
+        return list((await session.scalars(query)).all())
+
+
+async def latest_by_routine(routine_ids: Collection[str]) -> dict[str, RoutineRun]:
+    """The newest run of each given routine."""
+    if not routine_ids:
+        return {}
+    query = (select(RoutineRun).where(RoutineRun.routine_id.in_(sorted(routine_ids)))
+             .ext(distinct_on(RoutineRun.routine_id))
+             .order_by(RoutineRun.routine_id, RoutineRun.created_at.desc(), RoutineRun.id.desc()))
+    async with get_session_maker()() as session:
+        return {row.routine_id: row for row in (await session.scalars(query)).all()}
+
+
+async def cleanup(before: datetime) -> int:
+    """Remove settled runs that ended before ``before``."""
+    statement = delete(RoutineRun).where(RoutineRun.status.in_(FINISHED_STATUSES), RoutineRun.finished_at < before)
+    async with get_session_maker().begin() as session:
+        return (await session.execute(statement)).rowcount

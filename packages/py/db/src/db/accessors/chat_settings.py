@@ -34,6 +34,12 @@ async def get() -> ChatSettings:
         return await in_session(session)
 
 
+async def granted_ids() -> list[str]:
+    """The granted accounts a new turn could read right now."""
+    async with get_session_maker()() as session:
+        return await active_ids(session, (await in_session(session)).account_ids)
+
+
 ChatEligibility = Literal["eligible", "inactive", "inbox_only", "awaiting_verification"]
 
 
@@ -99,6 +105,13 @@ async def permits_context(session: AsyncSession, context: ChatContext | None) ->
     ids = await active_ids(session, settings.account_ids)
     if focus is not None:
         return focus in ids and scope.get("account_ids") == [focus]
+    if "limit" in scope:
+        # The turn of a routine run: its stored accounts are a ceiling within the grant, so it may
+        # hold fewer accounts than the grant and never one outside it.
+        limit = scope["limit"]
+        if not isinstance(limit, list):
+            return False
+        ids = [account_id for account_id in ids if account_id in limit]
     return scope.get("account_ids") == ids
 
 

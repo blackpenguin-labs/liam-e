@@ -1495,6 +1495,10 @@ export type ConversationOut = {
      */
     prompt_revision_id: string | null;
     /**
+     * Routine Id
+     */
+    routine_id?: string | null;
+    /**
      * Title
      */
     title: string;
@@ -4542,6 +4546,231 @@ export type Revision = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * RoutineCreateIn
+ */
+export type RoutineCreateIn = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * RoutineOut
+ */
+export type RoutineOut = {
+    /**
+     * Account Ids
+     */
+    account_ids: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids: Array<string> | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Is Active
+     */
+    is_active: boolean;
+    last_run: RoutineRunOut | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Next Run At
+     */
+    next_run_at: string | null;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * RoutineRunOut
+ */
+export type RoutineRunOut = {
+    /**
+     * Conversation Id
+     */
+    conversation_id: string | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Error Code
+     */
+    error_code: string;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Origin
+     */
+    origin: 'schedule' | 'manual';
+    /**
+     * Planned At
+     */
+    planned_at: string;
+    /**
+     * Routine Id
+     */
+    routine_id: string;
+    /**
+     * Started At
+     */
+    started_at: string | null;
+    /**
+     * Status
+     */
+    status: 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+};
+
+/**
+ * RoutineUpdateIn
+ *
+ * Only the fields sent are changed.
+ */
+export type RoutineUpdateIn = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Name
+     */
+    name?: string | null;
+    /**
+     * Prompt
+     */
+    prompt?: string | null;
+    /**
+     * Rrule
+     */
+    rrule?: string | null;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local?: string | null;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account' | null;
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone?: string | null;
+};
+
+/**
+ * RoutineVersionIn
+ */
+export type RoutineVersionIn = {
+    /**
+     * Expected Version
+     */
+    expected_version: number;
 };
 
 /**
@@ -10438,6 +10667,281 @@ export type PromptUpdateResponses = {
 };
 
 export type PromptUpdateResponse = PromptUpdateResponses[keyof PromptUpdateResponses];
+
+export type RoutinesListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines';
+};
+
+export type RoutinesListErrors = {
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinesListResponses = {
+    /**
+     * Response Routines List
+     *
+     * Successful Response
+     */
+    200: Array<RoutineOut>;
+};
+
+export type RoutinesListResponse = RoutinesListResponses[keyof RoutinesListResponses];
+
+export type RoutineCreateData = {
+    body: RoutineCreateIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines';
+};
+
+export type RoutineCreateErrors = {
+    /**
+     * An account is not granted to the chat
+     */
+    403: unknown;
+    /**
+     * The maximum number of active routines is reached
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineCreateResponses = {
+    /**
+     * Successful Response
+     */
+    201: RoutineOut;
+};
+
+export type RoutineCreateResponse = RoutineCreateResponses[keyof RoutineCreateResponses];
+
+export type RoutineDeleteData = {
+    body: RoutineVersionIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}';
+};
+
+export type RoutineDeleteErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineDeleteResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type RoutineDeleteResponse = RoutineDeleteResponses[keyof RoutineDeleteResponses];
+
+export type RoutineUpdateData = {
+    body: RoutineUpdateIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}';
+};
+
+export type RoutineUpdateErrors = {
+    /**
+     * An account is not granted to the chat
+     */
+    403: unknown;
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutineUpdateResponse = RoutineUpdateResponses[keyof RoutineUpdateResponses];
+
+export type RoutinePauseData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/pause';
+};
+
+export type RoutinePauseErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinePauseResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutinePauseResponse = RoutinePauseResponses[keyof RoutinePauseResponses];
+
+export type RoutineResumeData = {
+    body: RoutineVersionIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/resume';
+};
+
+export type RoutineResumeErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile, or the maximum of active routines is reached
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineResumeResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutineResumeResponse = RoutineResumeResponses[keyof RoutineResumeResponses];
+
+export type RoutineRunNowData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/run';
+};
+
+export type RoutineRunNowErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine already has a queued or running run
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineRunNowResponses = {
+    /**
+     * Successful Response
+     */
+    202: RoutineRunOut;
+};
+
+export type RoutineRunNowResponse = RoutineRunNowResponses[keyof RoutineRunNowResponses];
+
+export type RoutineRunsListData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: {
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/v1/routines/{routine_id}/runs';
+};
+
+export type RoutineRunsListErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineRunsListResponses = {
+    /**
+     * Response Routine Runs List
+     *
+     * Successful Response
+     */
+    200: Array<RoutineRunOut>;
+};
+
+export type RoutineRunsListResponse = RoutineRunsListResponses[keyof RoutineRunsListResponses];
 
 export type SettingsGetData = {
     body?: never;

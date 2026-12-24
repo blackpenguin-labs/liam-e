@@ -1,0 +1,459 @@
+"""The routine lane: planning, the unattended turn, limits, the access pause and the notification.
+
+The turn runs through ``run_turn_events`` with a fake chat provider; the accessors are the
+in-memory ``support.routine_store``. The claim, the scope ceiling and the refused standing claim
+have live contracts in ``packages/py/db/tests/test_routine_pg.py``.
+"""
+
+import asyncio
+import json
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from db.accessors import chat_message
+from db.models.mail_message import MailMessage
+from mistralai.client.errors import SDKError
+from support.fake_mistral import FakeMistral
+from support.routine_store import RoutineStore
+from test_chat_agent import chunk, store  # noqa: F401
+
+from api.errors import refuse
+from api.mail import agent, context_resolver, jobs
+from api.mail.agent_tools import UNATTENDED_EXCLUDED_TOOLS, TurnContext, execute_tool, tools_for_context
+from api.notifications import subjects_of
+from api.routines import worker
+from api.routines.schedule import parse
+
+pytestmark = pytest.mark.anyio
+
+
+def utc(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def forget_routine_access_pause():
+    worker.clear_access_pause()
+    yield
+    worker.clear_access_pause()
+
+
+@pytest.fixture
+def lane(store, fake_store, monkeypatch):  # noqa: F811
+    """Routines in memory, a clock the test moves, and a resolver that marks the turn like the real one."""
+    routines = RoutineStore(monkeypatch)
+    state = NS(routines=routines, now=utc("2027-03-26T00:00"), stop=asyncio.Event(), resolved=[], refusal=None,
+               notifications=fake_store.notifications, chat=store)
+
+    async def resolve(**kw):
+        state.resolved.append(kw)
+        if state.refusal is not None:
+            raise state.refusal
+        routine_id, run_id, account_ids = kw["routine"]
+        conversation = await store.create(title=kw["title"], model="", routine_id=routine_id)
+        snapshot = store.snapshot(f"context-{run_id}-{len(state.resolved)}", routine_run_id=run_id)
+        return conversation, snapshot, None
+
+    monkeypatch.setattr(context_resolver, "resolve_context", resolve)
+    state.clock = lambda: state.now
+
+    def model(streams):
+        fake = FakeMistral(streams=streams)
+        monkeypatch.setattr(agent, "mistral_client", lambda: fake)
+        return fake
+
+    async def tick():
+        await worker.plan_due(state.now)
+        return await worker.run_next(state.stop, clock=state.clock)
+
+    state.model, state.tick = model, tick
+    return state
+
+
+def daily(lane, **values):
+    """A routine every day at 07:00 Berlin time, planned from the lane's clock."""
+    row = lane.routines.add(**values)
+    row.next_run_at = parse(row.start_local, row.timezone, row.rrule).next_after(lane.now)
+    return row
+
+
+async def test_a_daily_routine_runs_once_at_its_local_time_across_a_clock_change(lane):
+    row = daily(lane)
+    lane.model([["Guten Morgen."]] * 4)
+    while lane.now < utc("2027-03-30T00:00"):
+        await lane.tick()
+        lane.now += timedelta(minutes=30)
+
+    runs = sorted(lane.routines.runs.values(), key=lambda run: run.planned_at)
+    assert [run.planned_at for run in runs] == [utc("2027-03-26T06:00"), utc("2027-03-27T06:00"), utc("2027-03-28T05:00"), utc("2027-03-29T05:00")]
+    assert [(run.status, run.error_code, run.origin) for run in runs] == [("done", "", "schedule")] * 4
+    # One conversation and one notification per run; the notification opens the conversation.
+    conversations = [run.conversation_id for run in runs]
+    assert len(set(conversations)) == 4 and set(conversations) == set(lane.chat.conversations)
+    assert all(lane.chat.conversations[id].routine_id == row.id and lane.chat.conversations[id].title == "Morgenlage" for id in conversations)
+    entries = list(lane.notifications.values())
+    assert sorted(entry.dedupe_key for entry in entries) == sorted(f"routine_run:{run.id}" for run in runs)
+    assert {entry.kind for entry in entries} == {"routine_run_done"}
+    assert sorted(entry.target for entry in entries) == sorted(f"/chat/{id}" for id in conversations)
+    assert set((await subjects_of(entries)).values()) == {"Morgenlage"}
+
+
+async def test_three_missed_days_give_one_run(lane):
+    row = daily(lane)
+    fake = lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-29T12:00")  # the worker was down since the 26th
+
+    assert await lane.tick() is True
+    assert await lane.tick() is False
+    run, = lane.routines.runs.values()
+    assert (run.status, run.planned_at) == ("done", utc("2027-03-29T05:00"))
+    assert row.next_run_at == utc("2027-03-30T05:00")
+    assert len(fake.requests) == 1 and len(lane.notifications) == 1
+
+
+async def test_a_planned_time_during_an_open_run_is_recorded_as_skipped(lane):
+    row = daily(lane)
+    await lane.routines.run_now(row.id, now=lane.now)
+    lane.now = utc("2027-03-26T06:30")
+    assert await worker.plan_due(lane.now) == 0
+    assert sorted((run.origin, run.status, run.error_code) for run in lane.routines.runs.values()) == [
+        ("manual", "queued", ""), ("schedule", "skipped", "previous_run_active")]
+
+
+async def test_two_workers_that_read_the_same_due_routine_queue_one_run(lane):
+    row = daily(lane)
+    lane.now = utc("2027-03-26T06:30")
+    due = row.next_run_at
+    first = await lane.routines.plan_run(row.id, expected_next_run_at=due, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
+    second = await lane.routines.plan_run(row.id, expected_next_run_at=due, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
+    assert first is not None and second is None
+
+
+async def test_the_routine_turn_is_marked_and_sends_the_stored_prompt_with_its_scopes(lane):
+    row = daily(lane, prompt="Fasse den Posteingang zusammen.", account_ids=["a", "b"], calendar_source_ids=["c"],
+                task_source="unlinked", skill_id="skill-1")
+    fake = lane.model([["Fertig."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    assert await lane.tick() is True
+
+    run, = lane.routines.runs.values()
+    request, = lane.resolved
+    assert request["routine"] == (row.id, run.id, ["a", "b"])
+    assert (request["text"], request["title"], request["skill_id"]) == ("Fasse den Posteingang zusammen.", "Morgenlage", "skill-1")
+    assert (request["calendar_source_ids"], request["calendar_timezone"], request["task_source"]) == (["c"], "Europe/Berlin", "unlinked")
+    # No focused account, no existing conversation and never Google Tasks.
+    assert not {"conversation_id", "account_id", "google_tasks_enabled", "context_message_id"} & set(request)
+    system = fake.requests[0]["messages"][0]["content"]
+    # The marker note is there; the message ID a preference proposal would need is not handed out.
+    assert "geplanter Lauf einer Routine" in system and "Nachricht für propose_preference:" not in system
+    offered = {tool["function"]["name"] for tool in fake.requests[0]["tools"]}
+    assert offered and not offered & UNATTENDED_EXCLUDED_TOOLS
+    last = fake.requests[0]["messages"][-1]
+    assert last["role"] == "user" and last["content"].startswith("Fasse den Posteingang zusammen.")
+
+
+async def test_a_routine_turn_never_runs_a_card_a_standing_approval_covers(lane, standing_approvals, monkeypatch):
+    """The smallest fixture: one routine and a provider that returns one ``propose_action`` call."""
+    from api.mail import proposals
+
+    standing_approvals.append("archive")
+    claim, archive = AsyncMock(return_value=None), AsyncMock(return_value=NS(id="undo-test"))
+    monkeypatch.setattr(chat_message, "claim_proposal", claim)
+    monkeypatch.setattr(proposals.actions, "apply_action", archive)
+    mail = MailMessage(account_id=lane.chat.account.id, provider_uid="1", subject="Termin", folder="INBOX")
+    lane.chat.mail.messages[mail.id] = mail
+    row = daily(lane, prompt="Räum den Posteingang auf.")
+    fake = lane.model([[chunk("propose_action", {"kind": "archive", "message_ids": [mail.id], "reason": "Aufräumen"})], ["Ich schlage vor, die Mail zu archivieren."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    assert await lane.tick() is True
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "")
+    card, = [message for message in lane.chat.rows if message.role == "proposal"]
+    assert card.proposal_status == "pending" and card.conversation_id == run.conversation_id
+    assert proposals.proposal_view(card).standing_approval is False
+    # Neither the action nor even a claim: the approval is not consulted for this turn.
+    claim.assert_not_awaited()
+    archive.assert_not_awaited()
+    told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
+    assert told["status"] == "pending" and "standing_approval" not in told
+    assert mail.folder == "INBOX"
+
+
+async def test_the_same_card_in_the_owners_own_turn_does_run(lane, standing_approvals, monkeypatch):
+    """The control for the test above: without the routine marker the approval applies."""
+    from api.mail import proposals
+
+    standing_approvals.append("archive")
+    confirm = AsyncMock(side_effect=lambda row: row)
+    monkeypatch.setattr(proposals, "confirm_by_standing_approval", confirm)
+    mail = MailMessage(account_id=lane.chat.account.id, provider_uid="1", subject="Termin", folder="INBOX")
+    lane.chat.mail.messages[mail.id] = mail
+    arguments = {"kind": "archive", "message_ids": [mail.id], "reason": "Aufräumen"}
+    for unattended, expected in ((True, 0), (False, 1)):
+        ctx = TurnContext("chat", None, date(2027, 3, 26), account_ids=[lane.chat.account.id], unattended=unattended)
+        await execute_tool("propose_action", arguments, ctx)
+        assert confirm.await_count == expected
+
+
+async def test_a_routine_turn_gets_no_preference_or_google_tasks_tool_and_no_extraction(lane, monkeypatch):
+    from api.preferences import extraction
+
+    schedule = Mock()
+    monkeypatch.setattr(extraction, "schedule", schedule)
+    row = daily(lane)
+    lane.model([["Fertig."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    schedule.assert_not_called()
+
+    ctx = TurnContext("chat", None, date(2027, 3, 26), unattended=True, google_tasks_scope={"connection": "x"})
+    assert not {tool["function"]["name"] for tool in tools_for_context(ctx)} & UNATTENDED_EXCLUDED_TOOLS
+    for name in sorted(UNATTENDED_EXCLUDED_TOOLS):
+        assert json.loads((await execute_tool(name, {}, ctx)).content) == {"error": "tool_unavailable_in_routine"}
+    attended = {tool["function"]["name"] for tool in tools_for_context(TurnContext("chat", None, date(2027, 3, 26)))}
+    assert UNATTENDED_EXCLUDED_TOOLS <= attended
+
+
+@pytest.mark.parametrize("code,target", [("chat_account_not_granted", "/settings/chat"), ("skill_disabled", "/settings/skills")])
+async def test_a_run_whose_scope_is_gone_fails_with_the_code_and_calls_no_model(lane, code, target):
+    row = daily(lane, account_ids=["revoked"])
+    fake = lane.model([])
+    lane.refusal = refuse(403, code, "Text, der nicht gespeichert wird.")
+    await lane.routines.run_now(row.id, now=lane.now)
+    assert await lane.tick() is True
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code, run.conversation_id) == ("failed", code, None)
+    assert not fake.requests and not lane.chat.conversations
+    entry, = lane.notifications.values()
+    assert (entry.kind, entry.target, entry.params_json["error_code"]) == ("routine_run_failed", target, code)
+
+
+async def test_a_grant_revoked_during_the_run_ends_it_as_context_revoked(lane, monkeypatch):
+    row = daily(lane)
+    fake = lane.model([["Nie gesendet."]])
+    monkeypatch.setattr(agent.chat_context, "is_live", AsyncMock(return_value=False))
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "context_revoked")
+    assert not fake.requests
+    entry, = lane.notifications.values()
+    assert (entry.kind, entry.target) == ("routine_run_failed", f"/chat/{run.conversation_id}")
+
+
+def access_error(status):
+    return SDKError("test-only", httpx.Response(status, request=httpx.Request("POST", "https://api.example.test/v1/chat")), "")
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+async def test_a_model_access_error_pauses_the_lane_and_keeps_the_run(lane, status):
+    row = daily(lane)
+    fake = lane.model([access_error(status), access_error(status), ["Guten Morgen."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+
+    assert await lane.tick() is True
+    run, = lane.routines.runs.values()
+    # Back in the queue without the attempt's conversation, and nothing is reported yet.
+    assert (run.status, run.conversation_id, run.error_code) == ("queued", None, "")
+    assert len(lane.routines.removed_conversations) == 1 and not lane.notifications
+    # Paused for five minutes: no claim, no model call.
+    lane.now += timedelta(minutes=4)
+    assert await lane.tick() is False and len(fake.requests) == 1
+    # A second access error doubles the wait.
+    lane.now += timedelta(minutes=2)
+    assert await lane.tick() is True and len(fake.requests) == 2
+    lane.now += timedelta(minutes=9)
+    assert await lane.tick() is False
+    lane.now += timedelta(minutes=2)
+    assert await lane.tick() is True
+    assert (run.status, run.attempts) == ("done", 3)
+    assert not worker.access_paused(lane.now + timedelta(seconds=1))
+    assert [entry.kind for entry in lane.notifications.values()] == ["routine_run_done"]
+
+
+async def test_another_model_failure_fails_the_run_without_a_pause(lane):
+    row = daily(lane)
+    lane.model([access_error(500)])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "model_unavailable")
+    assert run.conversation_id is not None and not worker.access_paused(lane.now)
+
+
+async def test_a_run_past_its_time_limit_fails_as_time_limit(lane, monkeypatch):
+    class Hanging:
+        chat = None
+
+        def __init__(self):
+            self.chat = self
+
+        async def stream_async(self, **_):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent, "mistral_client", Hanging)
+    monkeypatch.setattr(worker, "RUN_TIME_LIMIT", timedelta(seconds=0.05))
+    row = daily(lane)
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "time_limit")
+    entry, = lane.notifications.values()
+    assert (entry.kind, entry.target) == ("routine_run_failed", f"/chat/{run.conversation_id}")
+
+
+async def test_a_run_the_shutdown_interrupts_goes_back_into_the_queue(lane, monkeypatch):
+    started = asyncio.Event()
+
+    class Hanging:
+        def __init__(self):
+            self.chat = self
+
+        async def stream_async(self, **_):
+            started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent, "mistral_client", Hanging)
+    row = daily(lane)
+    await lane.routines.run_now(row.id, now=lane.now)
+    ticking = asyncio.create_task(lane.tick())
+    await asyncio.wait_for(started.wait(), 5)
+    lane.stop.set()
+    await asyncio.wait_for(ticking, 5)
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.conversation_id) == ("queued", None)
+    assert len(lane.routines.removed_conversations) == 1 and not lane.notifications
+
+
+async def test_a_claim_whose_worker_died_fails_as_interrupted_and_is_reported_once(lane):
+    row = daily(lane)
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.routines.claim_next(lane.now)
+    lane.now += worker.STALE_AFTER - timedelta(seconds=1)
+    assert await worker.sweep_stale(lane.now) == 0
+    lane.now += timedelta(seconds=2)
+    assert await worker.sweep_stale(lane.now) == 1
+    assert await worker.sweep_stale(lane.now) == 0
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "interrupted")
+    assert [entry.kind for entry in lane.notifications.values()] == ["routine_run_failed"]
+
+
+async def test_a_scheduled_run_of_a_routine_paused_meanwhile_is_skipped_but_a_manual_one_runs(lane):
+    row = daily(lane)
+    fake = lane.model([["Fertig."]])
+    lane.now = utc("2027-03-26T06:30")
+    await worker.plan_due(lane.now)
+    await lane.routines.pause(row.id)
+    assert await worker.run_next(lane.stop, clock=lane.clock) is True
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("skipped", "routine_paused")
+    assert not fake.requests and not lane.notifications
+    # Paused routines are not planned, but the owner may still start one.
+    lane.now = utc("2027-03-27T06:30")
+    assert await worker.plan_due(lane.now) == 0
+    await lane.routines.run_now(row.id, now=lane.now)
+    assert await lane.tick() is True
+    assert sorted(run.status for run in lane.routines.runs.values()) == ["done", "skipped"]
+
+
+async def test_a_run_of_a_deleted_routine_ends_without_a_turn(lane):
+    row = daily(lane)
+    fake = lane.model([])
+    run = await lane.routines.run_now(row.id, now=lane.now)
+    del lane.routines.routines[row.id]
+    assert await lane.tick() is True
+    assert (lane.routines.runs[run.id].status, lane.routines.runs[run.id].error_code) == ("failed", "routine_missing")
+    assert not fake.requests and not lane.notifications
+
+
+async def test_an_attempt_whose_claim_was_lost_keeps_no_conversation_and_reports_nothing(lane, monkeypatch):
+    row = daily(lane)
+    fake = lane.model([])
+    await lane.routines.run_now(row.id, now=lane.now)
+    monkeypatch.setattr(worker.routine_run, "set_conversation", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker.routine_run, "finish", AsyncMock(return_value=False))
+    assert await lane.tick() is True
+    conversation, = lane.chat.conversations
+    assert lane.routines.removed_conversations == [conversation]
+    assert not fake.requests and not lane.notifications
+
+
+async def test_a_stored_schedule_that_no_longer_parses_pauses_the_routine(lane):
+    row = daily(lane)
+    row.timezone = "Europe/Nowhere"
+    lane.now = utc("2027-03-26T06:30")
+    assert await worker.plan_due(lane.now) == 0
+    assert row.is_active is False and not lane.routines.runs
+
+
+async def test_mail_jobs_keep_running_while_a_routine_run_waits_for_the_model(lane, fake_store, monkeypatch):
+    """Two loops: the mail worker finishes its job while the routine lane is still inside the model call."""
+    waiting, release, synced = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Slow(FakeMistral):
+        async def stream_async(self, **kwargs):
+            waiting.set()
+            await release.wait()
+            return await super().stream_async(**kwargs)
+
+    fake = Slow(streams=[["Guten Morgen."]])
+    monkeypatch.setattr(agent, "mistral_client", lambda: fake)
+    monkeypatch.setattr(jobs.mail_env, "mail_worker_poll_seconds", 0.01)
+    monkeypatch.setattr(jobs.mail_env, "mail_sync_interval_minutes", 0)
+
+    async def sync(payload):
+        synced.set()
+
+    jobs.register_handler("test_sync", sync)
+    row = daily(lane)
+    await lane.routines.run_now(row.id)
+    stop = asyncio.Event()
+    loops = [asyncio.create_task(worker.routine_loop(stop)), asyncio.create_task(jobs.worker_loop(stop))]
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        await fake_store.enqueue("test_sync", {"account_id": "a"}, dedupe_key="test_sync:a")
+        await asyncio.wait_for(synced.wait(), 5)
+        run, = lane.routines.runs.values()
+        assert run.status == "running" and not release.is_set()
+        release.set()
+        for _ in range(500):
+            if run.status == "done":
+                break
+            await asyncio.sleep(0.01)
+        assert run.status == "done"
+    finally:
+        stop.set()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*loops), 5)
+
+
+async def test_the_lane_removes_old_routine_conversations_and_runs_hourly(lane, monkeypatch):
+    removed = []
+
+    async def delete(before):
+        removed.append(before)
+        return 0
+
+    monkeypatch.setattr(worker.chat_conversation, "delete_routine_conversations", delete)
+    t0 = lane.now
+    stop = asyncio.Event()
+
+    async def wait(stop, timeout):
+        if lane.now == t0:
+            lane.now = t0 + timedelta(minutes=30)
+        elif lane.now == t0 + timedelta(minutes=30):
+            lane.now = t0 + timedelta(minutes=60)
+        else:
+            stop.set()
+
+    await worker.routine_loop(stop, clock=lane.clock, wait=wait)
+    assert removed == [t0 - worker.RETENTION, t0 + timedelta(minutes=60) - worker.RETENTION]
+    assert lane.routines.retention_calls == removed

@@ -42,6 +42,8 @@ class TurnContext:
     allowed_tools: tuple[str, ...] | None = None
     active_skill_id: str | None = None
     active_skill_revision_id: str | None = None
+    # The turn of a routine run: nobody is present, so nothing runs without a click (#304).
+    unattended: bool = False
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
@@ -235,9 +237,16 @@ def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str]
     return bound
 
 
+# Tools a routine run never gets: a preference needs the owner's own new message, and Google Tasks
+# needs the bound owner's session. Not offered, and refused if the model names one anyway.
+UNATTENDED_EXCLUDED_TOOLS = frozenset({'propose_preference', 'search_google_tasks', 'propose_google_task'})
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
+    if ctx.unattended:
+        schemas = [schema for schema in schemas if schema['function']['name'] not in UNATTENDED_EXCLUDED_TOOLS]
     if available_actions is None:
         return _bind_steps(ctx, schemas)
     tools = []
@@ -356,8 +365,10 @@ async def _proposal(ctx, proposal):
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
-    # card, and one whose claim was refused, stays pending for the owner's click.
-    row = await proposals.confirm_by_standing_approval(row)
+    # card, and one whose claim was refused, stays pending for the owner's click. A routine run
+    # never takes that path: its cards always wait for the click (the claim refuses it as well).
+    if not ctx.unattended:
+        row = await proposals.confirm_by_standing_approval(row)
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
@@ -603,6 +614,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     denied = check_tool_allowed(name, ctx.allowed_tools)
     if denied is not None:
         return result({'error': denied})
+    if ctx.unattended and name in UNATTENDED_EXCLUDED_TOOLS:
+        return result({'error': 'tool_unavailable_in_routine'})
     registered = TOOL_REGISTRY.get(name)
     if registered is not None and registered.skill_only:
         if registered.handler is None:

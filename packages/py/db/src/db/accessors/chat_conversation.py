@@ -1,10 +1,21 @@
-"""Accessor for ``chat_conversation`` rows."""
+"""Accessor for ``chat_conversation`` rows.
 
-from sqlalchemy import select, update
+Only conversations a routine run started are ever removed here: the one a run gives up when it is
+deferred, and those past retention. A conversation the owner started has no ``routine_id`` and is
+never touched by these deletes.
+"""
+
+from datetime import datetime
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
+from db.models.chat_context import ChatContext
 from db.models.chat_conversation import ChatConversation
+from db.models.chat_message import ChatMessage
+from db.models.routine_run import RoutineRun
 
 
 async def create_conversation(*, title: str = "", model: str = "") -> ChatConversation:
@@ -39,3 +50,38 @@ async def touch_conversation(
             ChatConversation.id == conversation.id).values(**values).returning(ChatConversation))).scalar_one()
         await session.commit()
         return row
+
+
+async def _remove_routine_conversations(session: AsyncSession, *conditions) -> int:
+    """Delete the matching routine conversations with their messages, turn contexts, open uploads
+    and preference candidates, and clear the reference their runs hold."""
+    from db.accessors import mail_draft_attachment, preference_candidate, user_preference
+
+    # The preference lock comes before any conversation lock, as in a turn and a proposal claim.
+    await user_preference.lock(session)
+    ids = list((await session.scalars(select(ChatConversation.id).where(
+        ChatConversation.routine_id.is_not(None), *conditions).order_by(ChatConversation.id).with_for_update())).all())
+    if not ids:
+        return 0
+    await preference_candidate.expire_conversations(session, ids)
+    await session.flush()
+    cards = (await session.scalars(select(ChatMessage.id).where(
+        ChatMessage.conversation_id.in_(ids), ChatMessage.role == "proposal"))).all()
+    await mail_draft_attachment.delete_for_proposals_in_session(session, cards)
+    await session.execute(delete(ChatMessage).where(ChatMessage.conversation_id.in_(ids)))
+    await session.execute(delete(ChatContext).where(ChatContext.conversation_id.in_(ids)))
+    await session.execute(update(RoutineRun).where(RoutineRun.conversation_id.in_(ids)).values(conversation_id=None))
+    await session.execute(delete(ChatConversation).where(ChatConversation.id.in_(ids)))
+    return len(ids)
+
+
+async def delete_routine_conversation(conversation_id: str) -> bool:
+    """Remove one conversation a routine run started; ``False`` for any other conversation."""
+    async with get_session_maker().begin() as session:
+        return await _remove_routine_conversations(session, ChatConversation.id == conversation_id) == 1
+
+
+async def delete_routine_conversations(before: datetime) -> int:
+    """Remove every routine conversation last changed before ``before``."""
+    async with get_session_maker().begin() as session:
+        return await _remove_routine_conversations(session, ChatConversation.updated_at < before)

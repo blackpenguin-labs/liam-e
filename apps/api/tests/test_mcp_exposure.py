@@ -94,6 +94,12 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "chat_approval_enable",
         "notification_read",  # The owner's notifications: browser-only, never an agent action.
         "notifications_read_all",
+        "routine_create",  # Routines (#304): browser-only, never created or started by an agent.
+        "routine_update",
+        "routine_delete",
+        "routine_pause",
+        "routine_resume",
+        "routine_run_now",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",
