@@ -24,7 +24,7 @@ import { SpeechControls, useSpeechPlayback } from './SpeechPlayback'
 import { ActiveSkillBanner } from './ActiveSkillBanner'
 import { SlashPicker } from './SlashPicker'
 import { useFavoriteSkills } from './skill-favorites'
-import { buildSlashOptions, detectSlashQuery, isSkillCreator, skillName, stripSlashToken, toActiveSkillSelection, type SlashOption } from './skill-selection'
+import { buildSlashOptions, detectSlashQuery, isSkillCreator, isTurnOnlySkill, skillName, stripSlashToken, toActiveSkillSelection, type SlashOption } from './skill-selection'
 import { SKILL_REFUSALS } from './transport'
 
 type Accounts = AccountSummaryOut[]
@@ -434,6 +434,8 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     const current = skills.data?.find(item => item.id === ref.id && item.status === 'active')
     // null: the owner ended or removed the skill, so its chips go with it (DESIGN.md).
     if (!current || current.revision_id !== ref.revision_id || selection === null || (selection && selection.skill.id !== ref.id)) return 'unavailable'
+    // A one-turn skill is never sent again: its chips continue in the standard chat.
+    if (isTurnOnlySkill(current)) return null
     return { id: ref.id, revision_id: ref.revision_id }
   }
   // A saved answer's skill chips run only while the owner still has that skill selected, or for the

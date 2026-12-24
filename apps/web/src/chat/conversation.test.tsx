@@ -48,7 +48,8 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
     const { send } = useChatSession()
-    return <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>Test voice turn</button>
+    return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>Test voice turn</button>
+      <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', skill_id: 'skill-rules', skill_revision_id: 'rev-1' })}>Test skill turn</button></>
   }
   const root = createRootRoute({ component: () => <I18nProvider locale={locale}><QueryClientProvider client={client}><ChatSessionProvider>{voiceTrigger && <VoiceTrigger />}<Outlet /></ChatSessionProvider></QueryClientProvider></I18nProvider> })
   const start = createRoute({ getParentRoute: () => root, path: '/', validateSearch: StartRoute.options.validateSearch, component: StartRoute.options.component })
@@ -315,6 +316,23 @@ test('after a reload a saved skill chip stays hidden, since an ended skill looks
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(screen.queryByRole('button', { name: 'Skill speichern' })).toBeNull()
 })
+
+for (const [slug, resent] of [['mail_rules', false], ['daily_briefing', true]] as const) {
+  test(`a follow-up suggestion after a ${slug} turn ${resent ? 'repeats' : 'does not repeat'} the skill`, async () => {
+    const { client } = setup('/chat/c', false, null, true)
+    await screen.findByRole('button', { name: 'Senden' })
+    const skill = { id: 'skill-rules', origin: 'builtin', revision_id: 'rev-1', slug, status: 'active', name: 'Skill', description: '', instructions: '', allowed_tools: [], content_hash: '', version: 1 }
+    act(() => { client.setQueryData(skillsQuery().queryKey, [skill] as never) })
+    fireEvent.click(screen.getByRole('button', { name: 'Test skill turn' }))
+    await waitFor(() => expect(requestBody.skill_id).toBe('skill-rules'))
+    await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'suggestions', items: ['Weiter fragen'] }); frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+    fireEvent.click(await screen.findByRole('button', { name: 'Weiter fragen' }))
+    await waitFor(() => expect(requestBody.text).toBe('Weiter fragen'))
+    if (resent) expect(requestBody.skill_id).toBe('skill-rules')
+    else expect(requestBody.skill_id).toBeUndefined()
+    expect(requestBody.skill_revision_id).toBe(resent ? 'rev-1' : undefined)
+  })
+}
 
 test('reload restores the saved account for the composer', async () => {
   setup('/chat/c', false, 'a')
