@@ -9,7 +9,8 @@ import { useOpenTarget } from './useOpenTarget'
 /**
  * The window's side of a notification click (`useOpenTarget.ts`). It renders nothing unless the
  * click reached a window that may hold unsaved input: then the owner chooses between staying and
- * opening the notification, and Escape or a click beside the dialog stays.
+ * opening the notification, and Escape or a click beside the dialog stays. The click can arrive
+ * while any other overlay is open, so the question lies above all of them (`le-scrim--top`).
  */
 export function OpenTargetPrompt() {
   const { waiting, stay, leave } = useOpenTarget()
@@ -23,7 +24,7 @@ function Prompt({ stay, leave }: { stay: () => void; leave: () => void }) {
   const descriptionId = useId()
   const trap = useFocusTrap(true, stay)
   return createPortal(
-    <div className="le-scrim" onMouseDown={event => { if (event.target === event.currentTarget) stay() }}>
+    <div className="le-scrim le-scrim--top" onMouseDown={event => { if (event.target === event.currentTarget) stay() }}>
       <div className="le-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} ref={trap} tabIndex={-1}>
         <h2 id={titleId} className="heading">{texts.notifications.openTitle}</h2>
         <p id={descriptionId}>{texts.notifications.openDescription}</p>

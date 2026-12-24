@@ -56,6 +56,9 @@
 .le-audio-status { font-size: var(--font-size-small); color: var(--ink-muted); }
 .le-audio-status:empty { display: none; }
 .le-voice-overlay { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: var(--scrim); padding: var(--space-4); }
+/* The question after a notification click (pwa/OpenTargetPrompt.tsx) can open over anything, also over the
+   voice dialog (70). It sits above every other level of the app; pwa/useOpenTarget.test.tsx checks that. */
+.le-scrim--top { z-index: 80; }
 .le-voice-panel { box-sizing: border-box; width: min(100%, 540px); min-height: min(560px, 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-4); padding: var(--space-6); text-align: center; border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); box-shadow: var(--shadow-overlay); }
 .le-voice-panel h2, .le-voice-panel p { margin: 0; }
 .le-voice-indicator { display: flex; align-items: center; justify-content: center; gap: var(--space-2); width: 144px; height: 144px; border-radius: 50%; background: var(--accent-soft); }

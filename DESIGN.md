@@ -315,9 +315,10 @@ Quoted German labels in this section are UI text.
   of (the inbox toast): above or below, its 8 px then count from that box, so it covers none of the
   box's text or actions. Thus no scroll area or `overflow` around the trigger clips it,
   and no ancestor stacking context (`z-index`, `transform`) overlays it. Order above the scrim
-  (50): menu 55, tooltip 60. No CSS rule sets `top`, `left`, `right`, `bottom` or `inset` on
-  `.le-menu` or `.le-tooltip` or styles them through an ancestor (`.le-chat-header .le-menu`
-  never applies in `<body>`); `ds/floating.test.tsx` checks both.
+  (50): menu 55, tooltip 60, the voice dialog 70. The question after a notification click (80)
+  can open over any of them and lies above every other level. No CSS rule sets `top`, `left`,
+  `right`, `bottom` or `inset` on `.le-menu` or `.le-tooltip` or styles them through an ancestor
+  (`.le-chat-header .le-menu` never applies in `<body>`); `ds/floating.test.tsx` checks both.
 - Always respect **`prefers-reduced-motion`**: then only crossfade (`le-rise` becomes `le-fade`,
   page transitions and drawer continue crossfading), no rising, no sliding in, streaming shows text
   immediately. Loops (typing dots, caret, spinner) stand still.

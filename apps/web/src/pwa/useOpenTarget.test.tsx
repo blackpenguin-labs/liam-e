@@ -1,12 +1,15 @@
 // i18n-exempt: synthetic routes, browser API names and test labels.
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider, useBlocker, useLocation } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
 import { useState, type ReactNode } from 'react'
+import * as sdk from '../api/generated/sdk.gen'
 import type { SourceOut } from '../api/generated/types.gen'
 import { EventDialog } from '../calendar/EventDialog'
 import { AudioRecorder } from '../chat/AudioRecorder'
+import { LiveVoice } from '../chat/LiveVoice'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
@@ -258,6 +261,87 @@ test('over the open calendar editor, Escape and a click beside the question answ
   // With the question gone the key is the editor's own again.
   fireEvent.keyDown(title(), { key: 'Escape' })
   expect(closed).toEqual(['editor'])
+})
+
+test('over the running voice dialog the question lies on top, and staying keeps the conversation', async () => {
+  const original = { context: globalThis.AudioContext, socket: globalThis.WebSocket, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1; bufferedAmount = 0; binaryType = ''
+    onopen?: () => void; onclose?: () => void
+    constructor() { queueMicrotask(() => this.onopen?.()) }
+    send() {} close() { this.readyState = 3; this.onclose?.() }
+  }
+  class FakeContext {
+    sampleRate = 24000; destination = {}
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} } }
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null } }
+  }
+  Object.assign(globalThis, { AudioContext: FakeContext, WebSocket: FakeSocket, isSecureContext: true })
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } })
+  const status = spyOn(sdk, 'audioLiveStatus').mockResolvedValue({ data: { available: true } } as never)
+  // The app's own rules decide which of the two covers the other.
+  const styles = document.createElement('style')
+  styles.textContent = readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8')
+  document.head.append(styles)
+  try {
+    const Voice = () => <LiveVoice conversationId="c" contextKey="c" disabled={false} registerStop={() => {}} stopChat={() => {}} send={async () => undefined} />
+    const { router } = setup('/voice', { '/voice': Voice })
+    fireEvent.click(await screen.findByLabelText(de.audio.liveStart))
+    await screen.findByText(de.audio.liveListening)
+    const voice = screen.getByRole('dialog', { name: de.audio.liveTitle })
+
+    await click('/accounts')
+
+    const question = await screen.findByRole('dialog', { name: t.openTitle })
+    // Both layers cover the whole window and hang in <body>, so their levels compare directly: the
+    // higher one is seen and takes the pointer. The voice dialog used to lie over the question.
+    const layers = [voice.parentElement!, question.parentElement!]
+    for (const layer of layers) expect(layer.parentElement).toBe(document.body)
+    const [voiceLevel, questionLevel] = layers.map(layer => Number(getComputedStyle(layer).zIndex))
+    expect(voiceLevel).toBeGreaterThan(0)
+    expect(questionLevel).toBeGreaterThan(voiceLevel!)
+    // Pointer and keyboard agree: the focus is in the question too.
+    expect(question.contains(document.activeElement)).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: t.openStay }))
+
+    expect(screen.getAllByRole('dialog')).toEqual([voice])
+    expect(screen.getByText(de.audio.liveListening)).toBeTruthy()
+    expect(router.state.location.pathname).toBe('/voice')
+  } finally {
+    styles.remove()
+    status.mockRestore()
+    Object.assign(globalThis, { AudioContext: original.context, WebSocket: original.socket, isSecureContext: original.secure })
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
+  }
+})
+
+test('the question’s level is above every other level of the app', async () => {
+  const root = new URL('..', import.meta.url).pathname
+  const levels: { file: string; selector: string; level: number }[] = []
+  for await (const file of new Bun.Glob('**/*.{css,ts,tsx}').scan({ cwd: root })) {
+    if (file.includes('.test.')) continue
+    const source = readFileSync(`${root}${file}`, 'utf8')
+    if (!file.endsWith('.css')) {
+      // A level set in code, or an element in the browser's top layer, would escape the style sheets below.
+      expect({ file, outsideStyleSheets: /zIndex|z-\[|showModal\(|requestFullscreen\(/u.test(source) }).toEqual({ file, outsideStyleSheets: false })
+      continue
+    }
+    for (const [, selector = '', body = ''] of source.replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/([^{}]+)\{([^{}]*)\}/gu)) {
+      const value = /(?:^|;)\s*z-index\s*:\s*([^;]+)/u.exec(body)?.[1]?.trim()
+      if (value !== undefined) levels.push({ file, selector: selector.trim(), level: Number(value) })
+    }
+  }
+  const level = (selector: string) => levels.filter(item => item.selector === selector).map(item => item.level)
+  // Every level is a plain number, so the comparison below misses none.
+  expect(levels.filter(item => !Number.isInteger(item.level))).toEqual([])
+  const [top, ...more] = level('.le-scrim--top')
+  expect(more).toEqual([])
+  // The overlays the question can open over: dialogs and the drawer, menus, tooltips, the voice dialog.
+  expect([level('.le-scrim'), level('.le-menu'), level('.le-tooltip'), level('.le-voice-overlay')]).toEqual([[50], [55], [60], [70]])
+  expect(levels.filter(item => item.selector !== '.le-scrim--top' && item.level >= top!)).toEqual([])
 })
 
 test('what was entered counts until the owner leaves that page themselves', async () => {
