@@ -383,19 +383,19 @@ export const de = {
         },
       },
       folders_labels: {
-        name: 'Ordner und Labels', description: 'Legt App- und Anbieterordner und Labels an, benennt sie um, löscht sie und ordnet Mails zu.',
+        name: 'Ordner und Labels', description: 'Legt Anbieterordner und Labels an, benennt App- und Anbieterordner und Labels um, löscht sie und ordnet Mails zu. App-Ordner entstehen beim Einsortieren von Mails.',
         steps: {
           read_existing: { title: 'Bestand lesen', description: 'Konten, Ordner und Labels lesen, bevor etwas vorgeschlagen wird.' },
-          propose_destinations: { title: 'Ordner und Labels ändern', description: 'Anlegen, Umbenennen und Löschen als Karte vorschlagen.' },
+          propose_destinations: { title: 'Ordner und Labels ändern', description: 'Anbieterordner und Labels anlegen, App- und Anbieterziele umbenennen und löschen als Karte vorschlagen. App-Ordner entstehen beim Einsortieren von Mails.' },
           assign_mail: { title: 'Mails zuordnen', description: 'Passende Mails suchen und Ablage oder Anbieteraktion als Karte vorschlagen.' },
         },
       },
       inbox_cleanup: {
-        name: 'Posteingang aufräumen', description: 'Sortiert den Posteingang in Antwort nötig, Frist und erledigt und schlägt Archivieren, Ablegen, Lesen oder Papierkorb vor.',
+        name: 'Posteingang aufräumen', description: 'Sortiert den Posteingang in Antwort nötig, Frist und erledigt und schlägt Archivieren, Einsortieren, Gelesen-Markieren oder Papierkorb vor.',
         steps: {
           collect_inbox: { title: 'Posteingang sichten', description: 'Konten lesen und den Posteingang durchsuchen.' },
           sort_mail: { title: 'Mails sortieren', description: 'Zusammenfassungen und einzelne Mails lesen und in Antwort, Frist und erledigt einteilen.' },
-          propose_cleanup: { title: 'Aufräumen vorschlagen', description: 'Archivieren, Ablegen, als gelesen markieren oder Papierkorb als Karte vorschlagen.' },
+          propose_cleanup: { title: 'Aufräumen vorschlagen', description: 'Archivieren, Einsortieren, als gelesen markieren oder Papierkorb als Karte vorschlagen.' },
         },
       },
       newsletters: {

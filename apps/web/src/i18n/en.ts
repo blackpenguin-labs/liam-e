@@ -387,15 +387,15 @@ export const en = {
         name: 'Email rules', description: 'Creates, changes, pauses, resumes and deletes email rules, checking for duplicates first.',
         steps: {
           check_existing: { title: 'Check existing rules', description: 'Read accounts and current rules to avoid duplicates.' },
-          check_targets: { title: 'Check targets and examples', description: 'Read folders and labels and test the condition against example emails.' },
+          check_targets: { title: 'Check targets and examples', description: 'Read folders and labels and compare the condition with example emails.' },
           propose_rule: { title: 'Present the rule for confirmation', description: 'Propose creating, changing, pausing, resuming or deleting a rule as a card.' },
         },
       },
       folders_labels: {
-        name: 'Folders and labels', description: 'Creates, renames and deletes app and provider folders and labels, and assigns email to them.',
+        name: 'Folders and labels', description: 'Creates provider folders and labels, renames and deletes app and provider folders and labels, and assigns email to them. App folders are created when email is filed into them.',
         steps: {
           read_existing: { title: 'Read what exists', description: 'Read accounts, folders and labels before proposing anything.' },
-          propose_destinations: { title: 'Change folders and labels', description: 'Propose creating, renaming and deleting as a card.' },
+          propose_destinations: { title: 'Change folders and labels', description: 'Propose creating provider folders and labels, and renaming and deleting app and provider ones, as a card. App folders are created when email is filed into them.' },
           assign_mail: { title: 'Assign email', description: 'Find matching email and propose filing or a provider action as a card.' },
         },
       },

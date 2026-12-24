@@ -200,6 +200,15 @@ def test_system_prompt_restricts_propose_rule_to_an_explicit_request():
     assert "ist keine Bitte" in prompt
 
 
+def test_system_prompt_counts_the_mail_rules_skill_as_an_explicit_rule_request():
+    """Selecting the mail_rules skill for the turn is an explicit rule request, so the prompt must
+    not demand the word itself."""
+    from api.mail.agent_prompt import system_prompt
+    prompt = system_prompt(today=date(2026, 12, 22), account_scope=None)
+    assert "Skill mail_rules" in prompt
+    assert "ausdrückliche Regelbitte" in prompt
+
+
 @pytest.mark.parametrize("fields,error", [
     ({"action": "pause", "name": "Hidden edit"}, "rule_invalid"),
     ({"action": "delete", "expected_version": None}, "rule_invalid"),

@@ -170,7 +170,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="folders_labels",
         name="Ordner und Labels",
-        description="Legt App- und Anbieterordner und Labels an, benennt sie um, löscht sie und ordnet Mails zu.",
+        description="Legt Anbieterordner und Labels an, benennt App- und Anbieterordner und Labels um, löscht sie und ordnet Mails zu. App-Ordner entstehen beim Einsortieren von Mails.",
         instructions=(
             "Du verwaltest Ordner und Labels. Mit „Tags“ sind die vorhandenen App- und Anbieter-Labels gemeint.\n"
             "1. Lies zuerst list_accounts, list_folders sowie list_provider_folders und list_provider_labels, "
@@ -179,6 +179,8 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
             "propose_provider_destination_rename um und löschst sie mit propose_provider_destination_delete. "
             "App-Ordner und -Labels benennst du mit propose_destination_rename um und löschst sie mit "
             "propose_destination_delete.\n"
+            "Einen leeren App-Ordner kannst du nicht anlegen: App-Ordner entstehen, wenn Mails mit propose_filing "
+            "hineinsortiert werden.\n"
             "3. Mails ordnest du mit propose_filing in App-Ordner und Labels ein; Anbieteraktionen wie Archivieren "
             "laufen über propose_action. Finde die Mails vorher mit search_messages. Den Papierkorb leerst du hier nicht.\n"
             "4. Alles läuft über Vorschlagskarten; ohne Bestätigung ändert sich nichts. Der Skill gilt für eine "
@@ -187,7 +189,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
         ),
         workflow_steps=(
             SkillWorkflowStep(id="read_existing", title="Bestand lesen", description="Konten, Ordner und Labels lesen, bevor etwas vorgeschlagen wird.", tool_names=["list_accounts", "list_folders", "list_provider_folders", "list_provider_labels"]),
-            SkillWorkflowStep(id="propose_destinations", title="Ordner und Labels ändern", description="Anlegen, Umbenennen und Löschen als Karte vorschlagen.", tool_names=["propose_provider_destination", "propose_provider_destination_rename", "propose_provider_destination_delete", "propose_destination_rename", "propose_destination_delete"]),
+            SkillWorkflowStep(id="propose_destinations", title="Ordner und Labels ändern", description="Anbieterordner und Labels anlegen, App- und Anbieterziele umbenennen und löschen als Karte vorschlagen. App-Ordner entstehen beim Einsortieren von Mails.", tool_names=["propose_provider_destination", "propose_provider_destination_rename", "propose_provider_destination_delete", "propose_destination_rename", "propose_destination_delete"]),
             SkillWorkflowStep(id="assign_mail", title="Mails zuordnen", description="Passende Mails suchen und Ablage oder Anbieteraktion als Karte vorschlagen.", tool_names=["search_messages", "propose_filing", "propose_action", "show_mails", "suggest_followups"]),
         ),
         allowed_tools=(

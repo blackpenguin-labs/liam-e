@@ -6,7 +6,7 @@ import { ChatStreamError, SKILL_REFUSALS, streamChatTurn, streamVoiceChatTurn, t
 import { useI18n } from '../i18n/I18n'
 import { createTypewriter } from './typewriter'
 import { chatSettingsQuery, chatTaskSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
-import type { ActiveSkillSelection } from './skill-selection'
+import { isTurnOnlySkill, type ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
@@ -52,12 +52,12 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     setComposerTexts(previous => ({ ...previous, [id]: typeof text === 'function' ? text(previous[id] ?? '') : text }))
   const [selectedSkills, setSelectedSkills] = useState<Record<string, SelectedSkillEntry | null>>({})
   const setSelectedSkill = useCallback((id: string, skill: ActiveSkillSelection | null, persistence: SkillPersistence = 'turn') => {
-    setSelectedSkills(previous => ({ ...previous, [id]: skill ? { skill, persistence } : null }))
+    setSelectedSkills(previous => ({ ...previous, [id]: skill ? { skill, persistence: isTurnOnlySkill(skill) ? 'turn' : persistence } : null }))
   }, [])
   const setSkillPersistence = useCallback((id: string, persistence: SkillPersistence) => {
     setSelectedSkills(previous => {
       const current = previous[id]
-      if (!current || current.persistence === persistence) return previous
+      if (!current || current.persistence === persistence || isTurnOnlySkill(current.skill)) return previous
       return { ...previous, [id]: { ...current, persistence } }
     })
   }, [])

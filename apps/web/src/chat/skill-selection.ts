@@ -35,6 +35,13 @@ export function isSkillCreator(skill: SkillIdentity): boolean {
   return skill.origin === 'builtin' && skill.slug === SKILL_CREATOR_SLUG
 }
 
+/** The everyday built-in skills last one turn only; "until stopped" is not offered for them. */
+const TURN_ONLY_SLUGS = new Set(['mail_rules', 'folders_labels', 'inbox_cleanup', 'newsletters', 'replies', 'plan_from_mail'])
+
+export function isTurnOnlySkill(skill: SkillIdentity): boolean {
+  return skill.origin === 'builtin' && TURN_ONLY_SLUGS.has(skill.slug)
+}
+
 type StepText = Pick<SkillWorkflowStep, 'title' | 'description'>
 type BuiltinText = { name: string; description: string; steps?: Readonly<Record<string, StepText>> }
 
