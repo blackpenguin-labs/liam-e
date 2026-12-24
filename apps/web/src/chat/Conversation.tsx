@@ -344,6 +344,14 @@ export function turnOrder(messages: ChatMessageOut[]): ChatMessageOut[] {
   return ordered
 }
 
+// The turn of a routine run records the routine's stored accounts as `limit` in its account scope.
+function accountScopeLimited(snapshot: string | undefined) {
+  try {
+    const scope: unknown = JSON.parse(snapshot ?? '{}')
+    return typeof scope === 'object' && scope !== null && 'limit' in scope // i18n-exempt
+  } catch { return false }
+}
+
 export function Conversation({ conversationId }: { conversationId: string }) {
   const { texts, locale } = useI18n()
   const history = useQuery(historyQuery(conversationId))
@@ -371,6 +379,14 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const oldCalendar = messages.some(message => message.context?.calendar_sources_replaced ||
     (sources.isSuccess && !calendarScopeAvailable(message.context?.calendar_scope_json, readable, !message.context?.routine_run_id)))
   const oldGrant = oldCalendar || grantVersion != null && messages.some(message => message.context?.mail_scope_version !== grantVersion)
+  // A routine turn that read less than a typed turn would (fewer calendars than the chat can read,
+  // or accounts under the routine's own limit) cannot be continued here: a typed turn reads the
+  // whole selection, and the server refuses that change (`conversation_scope_change_requires_new`).
+  // Its references and cards stay usable; a follow-up needs a new conversation.
+  const routineScoped = !oldGrant && messages.some(message => message.context?.routine_run_id != null &&
+    (accountScopeLimited(message.context.account_scope_json) ||
+      (sources.isSuccess && !calendarScopeAvailable(message.context.calendar_scope_json, readable, true))))
+  const followUps = !oldGrant && !routineScoped
   const isSkillRevokedOnly = (context: ChatMessageOut['context'] | null | undefined) => Boolean(
     context?.revoked
     && context.skill_revision_id
@@ -405,7 +421,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
         ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice>
         : <p role="status">{texts.calendar.loading}</p>
     }
-    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={!oldGrant} fresh={freshTurn(context?.id)} />
+    return <ProposalCard key={message.id} message={message} oldGrant={revoked} grantVersion={grantVersion} skillRevoked={isSkillRevokedOnly(context)} composer={followUps} fresh={freshTurn(context?.id)} />
   }
   const speechEnabled = grantVersion != null && !oldGrant && tts?.status === 'available' && tts.formats.includes('audio/mpeg') && coversLocale(tts, locale) &&
     typeof Audio !== 'undefined' && typeof URL.createObjectURL === 'function'
@@ -421,7 +437,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const busy = state.phase === 'working' || state.phase === 'streaming'
   // A chip belongs to the turn that offered it, so it runs with that turn's skill (or none).
   const sendFollowUp = (text: string, contextMessageId?: string, turnSkill?: { id: string; revision_id: string } | null) => {
-    if (audioDraftLocked || !ready) return
+    if (audioDraftLocked || !ready || !followUps) return
     const skill = turnSkill === undefined ? selectedSkills[conversationId]?.skill : turnSkill
     void send({
       text, account_id: scope, conversation_id: conversationId, context_message_id: contextMessageId,
@@ -448,7 +464,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     (selection === undefined && state.messageId === lastAssistant?.id && state.request?.skill_id === savedRef.id))
   const savedChipSkill = savedRef && !savedOwn ? 'unavailable' : chipSkill(savedRef)
   const liveChipSkill = chipSkill(state.request?.skill_id && state.request.skill_revision_id ? { id: state.request.skill_id, revision_id: state.request.skill_revision_id } : null)
-  const draft: Draft = { onDraft: id => sendFollowUp(texts.mail.draftPrompt, id), disabled: oldGrant || !ready || busy || audioDraftLocked }
+  const draft: Draft = { onDraft: id => sendFollowUp(texts.mail.draftPrompt, id), disabled: !followUps || !ready || busy || audioDraftLocked }
   const modelLabel = (id?: string) => id ? models.find(model => model.id === id)?.label ?? id : undefined
   const skillLabel = (skill?: { id: string; slug: string; version: number } | null) => {
     if (!skill) return undefined
@@ -475,7 +491,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     if (message.role === 'proposal' || message.role === 'draft') return renderProposal(message)
     if (message.role !== 'assistant') return null
     const usedSkillLabel = skillLabel(message.extras.skill)
-    return <>{message.context && <PreferenceContext context={message.context} />}{usedSkillLabel && <div><Tag tone="on-surface" icon="sparkle">{usedSkillLabel}</Tag></div>}{message.id === firstRevokedId && <Notice tone="info" action={oldGrant ? undefined : restartAction}>{revokedText}</Notice>}<ChatMessage role="assistant" model={modelLabel(message.extras.model)} stopped={message.stopped}><SafeMarkdown text={message.content} /></ChatMessage>
+    return <>{message.context && <PreferenceContext context={message.context} />}{usedSkillLabel && <div><Tag tone="on-surface" icon="sparkle">{usedSkillLabel}</Tag></div>}{message.id === firstRevokedId && <Notice tone="info" action={followUps ? restartAction : undefined}>{revokedText}</Notice>}<ChatMessage role="assistant" model={modelLabel(message.extras.model)} stopped={message.stopped}><SafeMarkdown text={message.content} /></ChatMessage>
       {speechEnabled && !message.stopped && !message.context?.revoked && message.content.trim() &&
         <SpeechControls messageId={message.id} player={speech} disabled={audioDraftLocked} />}
       {!oldGrant && grantVersion != null && message.context && !message.context.revoked && message.extras.newsletters?.length ? (
@@ -498,12 +514,12 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   return <div className="le-chat-view"><ChatHeader conversationId={conversationId} modelMenu={<ModelMenu disabled={audioDraftLocked} key={`${conversationId}:model`} conversationId={conversationId} />} /><div className="le-chat-messages le-chat-thread" ref={scrollRef}>
     {history.isPending && <p className="le-hint">{texts.chat.loadingHistory}</p>}
     {history.isError && <Notice tone="danger" action={historyGone ? newConversation : { label: texts.chat.retry, onClick: () => { void history.refetch() } }}>{historyGone ? texts.errors.conversation_not_found : texts.chat.historyError}</Notice>}
-    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && !oldGrant && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
+    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && followUps && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
     {live && <div className="le-chat-entry">{!savedPartial && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
       {state.phase === 'stopped' && <div className="le-chat-retry"><Button variant="ghost" onClick={() => { void retry() }}>{texts.chat.askAgain}</Button></div>}
       {state.phase === 'error' && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : skillFailure || !retryHelps(state.errorCode) ? undefined : state.errorCode && (NEEDS_NEW_CONVERSATION.has(state.errorCode) || (state.errorCode === 'model_unknown' && !canPickModel)) ? newConversation : { label: texts.chat.retry, onClick: () => { void retry() } }}>{state.errorCode === 'conversation_scope_change_requires_new' ? texts.taskChat.scopeConflict : texts.errors[state.errorCode ?? 'internal']}</Notice>}
-      {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{!oldGrant && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
+      {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{followUps && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
     </div>}
     <div className="le-sr" aria-live="polite">{state.conversationId === conversationId && state.phase === 'done' ? state.text : ''}</div>
-  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
+  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : routineScoped ? <Notice tone="info" action={restartAction}>{texts.taskChat.scopeConflict}</Notice> : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
 }

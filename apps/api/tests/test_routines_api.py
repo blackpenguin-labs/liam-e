@@ -1,4 +1,7 @@
-"""The routine routes: what the owner may store, the limits, the versions, and who may call them."""
+"""The routine routes: what the owner may store, the limits, the versions, and who may call them.
+
+The two chat reads an agent caller may use are covered here too: they hide routine conversations.
+"""
 
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
@@ -6,7 +9,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from conftest import build_app
-from db.accessors import agent_access, calendar_source, chat_settings, routine, skill_definition
+from db.accessors import agent_access, calendar_source, chat_context, chat_conversation, chat_message, chat_settings, routine, skill_definition
+from db.models.chat_conversation import ChatConversation
+from db.models.chat_message import ChatMessage
 from fastapi.testclient import TestClient
 from support.routine_store import RoutineStore
 
@@ -181,6 +186,54 @@ def test_an_agent_caller_can_neither_read_create_change_nor_start_a_routine(clie
         response = client.request(method, path, json=body, headers=key)
         assert response.status_code == 403 and expected in response.text, (method, path)
     assert list(routines.routines) == [row.id] and row.version == 1 and row.is_active and not routines.runs
+
+
+@pytest.fixture
+def chats(monkeypatch):
+    """One conversation a routine run started and one the owner typed, each with one answer."""
+    routine_chat = ChatConversation(title="Morgenlage", routine_id="routine-1", account_scope_json='{"account_ids": ["granted"]}')
+    typed_chat = ChatConversation(title="Eigene Frage")
+    rows = {chat.id: [ChatMessage(conversation_id=chat.id, role="user", content=text),
+                      ChatMessage(conversation_id=chat.id, role="assistant", content="Antwort")]
+            for chat, text in ((routine_chat, "Was steht heute an?"), (typed_chat, "Hallo"))}
+    stored = {chat.id: chat for chat in (routine_chat, typed_chat)}
+    monkeypatch.setattr(chat_conversation, "list_conversations", AsyncMock(return_value=list(stored.values())))
+    monkeypatch.setattr(chat_conversation, "get_conversation", AsyncMock(side_effect=stored.get))
+    listed = AsyncMock(side_effect=rows.get)
+    monkeypatch.setattr(chat_message, "list_messages", listed)
+    monkeypatch.setattr(chat_context, "get_contexts", AsyncMock(return_value={}))
+    monkeypatch.setattr(chat_context, "replaced_feed_contexts", AsyncMock(return_value=set()))
+    return NS(routine=routine_chat, typed=typed_chat, list_messages=listed)
+
+
+AGENT = {"x-api-key": "workspace-key-test-only"}
+
+
+def test_the_conversation_list_hides_routine_conversations_from_an_agent_caller(client, chats, monkeypatch):
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    path = "/api/v1/chat/conversations"
+    browser = client.get(path)
+    assert browser.status_code == 200
+    assert {item["id"]: item["routine_id"] for item in browser.json()} == {chats.routine.id: "routine-1", chats.typed.id: None}
+    agent = client.get(path, headers=AGENT)
+    assert agent.status_code == 200 and [item["id"] for item in agent.json()] == [chats.typed.id]
+    assert chats.routine.id not in agent.text and "Morgenlage" not in agent.text and "routine-1" not in agent.text
+
+
+def test_the_history_of_a_routine_conversation_is_refused_to_an_agent_caller(client, chats, monkeypatch):
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    path = "/api/v1/chat/history"
+    browser = client.get(path, params={"conversation_id": chats.routine.id})
+    assert browser.status_code == 200 and [item["content"] for item in browser.json()] == ["Was steht heute an?", "Antwort"]
+    chats.list_messages.reset_mock()
+    agent = client.get(path, params={"conversation_id": chats.routine.id}, headers=AGENT)
+    assert agent.status_code == 403 and agent.json()["detail"] == "agent_operation_refused"
+    assert "Was steht heute an?" not in agent.text and "Antwort" not in agent.text
+    # Refused before anything of the conversation is read.
+    chats.list_messages.assert_not_awaited()
+    # Negative case: a conversation the owner typed stays readable for the agent caller.
+    typed = client.get(path, params={"conversation_id": chats.typed.id}, headers=AGENT)
+    assert typed.status_code == 200 and [item["content"] for item in typed.json()] == ["Hallo", "Antwort"]
 
 
 def test_the_mcp_transport_serves_no_routine_tool():

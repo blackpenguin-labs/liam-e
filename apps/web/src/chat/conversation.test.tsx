@@ -764,22 +764,50 @@ const twoCalendars = ['work', 'home'].map(id => ({ id, name: id, is_active: true
 const routineAnswer = (context: object) => ({ ...historyRow('answer', 'assistant', { suggestions: ['Weiter fragen'], mails: ['cited-mail'] }), context }) as ChatMessageOut
 async function showWithCalendars(context: object, readable = twoCalendars) {
   spyOn(sdk, 'chatMailReferenceGet').mockImplementation((async () => ({ data: { id: 'cited-mail', account_id: 'a', color_index: 0, sender_name: 'Absender', subject: 'Zitierte Mail', internal_date: null, deadline: null, is_flagged: false } })) as never)
-  const { client } = setup('/chat/c')
+  const rendered = setup('/chat/c')
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: readable } as never)
   await screen.findByRole('button', { name: 'Senden' })
   act(() => {
-    client.setQueryData(['calendar', 'sources'], readable)
-    client.setQueryData(['history', 'c'], [routineAnswer(context)])
+    rendered.client.setQueryData(['calendar', 'sources'], readable)
+    rendered.client.setQueryData(['history', 'c'], [routineAnswer(context), { ...historyRow('card', 'proposal'), context }])
   })
+  return rendered
 }
 
-test('a routine result that reads one of two readable calendars is not a changed grant', async () => {
-  await showWithCalendars({ ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' })
+// The server refuses a typed turn in such a conversation: it would read the whole selection.
+test.each([
+  ['reads one of two readable calendars', { ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' }],
+  ['is limited to its stored accounts', { ...currentContext, account_scope_json: '{"selection":null,"account_ids":["a"],"limit":["a"]}', calendar_scope_json: '["work","home"]', routine_run_id: 'run' }],
+])('a routine result that %s keeps its references and cards and offers a new conversation for follow-ups', async (_label, context) => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...historyRow('card', 'proposal'), context, proposal_status: 'done' } })) as never)
+  const { router } = await showWithCalendars(context)
+  // It is no changed grant: the cited mail opens and the pending card can be decided.
   expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
   expect(screen.queryByText(de.chat.referenceUnavailable)).toBeNull()
   expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+  expect(screen.queryByText(de.chatAccounts.restart)).toBeNull()
+  // Nothing that would send a typed turn is offered.
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByPlaceholderText('Frag etwas zu deinen Mails …')).toBeNull()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(true)
+  const archive = de.proposal.confirm.archive(1)
+  await waitFor(() => expect((screen.getByRole('button', { name: archive }) as HTMLButtonElement).disabled).toBe(false))
+  fireEvent.click(screen.getByRole('button', { name: archive }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+  const notice = screen.getByText(de.taskChat.scopeConflict).closest('[role="status"]') as HTMLElement
+  fireEvent.click(within(notice).getByRole('button', { name: 'Neue Unterhaltung' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/'))
+})
+
+test('negative case: a routine result that read everything the chat can read is continued like any conversation', async () => {
+  await showWithCalendars({ ...currentContext, calendar_scope_json: '["home","work"]', routine_run_id: 'run' })
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(false)
+  expect(screen.queryByText(de.taskChat.scopeConflict)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
 })
 
 test.each([

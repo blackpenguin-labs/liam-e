@@ -49,7 +49,12 @@ back and presents nothing as done.
 A conversation of a routine whose account scope carries a `limit`, or whose stored calendars are
 fewer than the chat can read, cannot be continued by a typed turn
 (`conversation_scope_change_requires_new`): the owner reads it, decides its cards and starts a
-new conversation for anything else.
+new conversation for anything else. The web app does not offer what the server would refuse
+(`Conversation.tsx`, `routineScoped`): in such a conversation the cited mails and calendar entries
+still open and a pending card can still be confirmed or cancelled, while the composer, the
+follow-up chips and the reply draft button of a cited mail are gone. In place of the composer a
+notice offers a new conversation. It reads the two conditions from the history: `limit` in the
+turn's `account_scope_json`, and a calendar scope smaller than the readable calendars.
 
 The history marks the turn of a routine run (`ContextOut.routine_run_id`). The web app needs that
 to read the turn's calendar scope: a typed turn reads every readable calendar, so any other set
@@ -137,6 +142,13 @@ opens a conversation that is gone.
 `routine_pause`, `routine_resume` and `routine_run_now` are in `MUTATING_OPERATIONS`. Agent
 callers get 403 on all of them, and `/api/mcp` serves none.
 
+A routine conversation is browser-only too, although the two chat reads stay open to agent
+callers while outside access is on. Its first message is the routine's stored prompt, its title
+the routine's name, and its turn context the routine's scopes. For an agent caller
+`chat_conversations_list` leaves out every conversation with a `routine_id`, and `chat_history`
+answers 403 `agent_operation_refused` for one before it reads a message. That holds after the
+owner continued the conversation: the marker stays.
+
 Updating, resuming and deleting name the version the caller read (409
 `routine_version_conflict`). Pausing takes none and always advances the version. `routine_run_now`
 queues one run for the lane (202) and answers 409 `routine_run_active` while the routine has an
@@ -146,8 +158,9 @@ the current grant, so a routine can be renamed after one of its accounts lost it
 ## Tests
 
 `apps/api/tests/test_routine_schedule.py`, `test_routines_worker.py` (fake chat provider,
-controlled clock, in-memory accessors in `support/routine_store.py`) and `test_routines_api.py`;
+controlled clock, in-memory accessors in `support/routine_store.py`) and `test_routines_api.py`
+(the routes, and both chat reads for an agent caller with outside access on);
 the live contracts for planning (with the version check), claiming, settling together with the
 notification, the scope ceiling, the refused standing claim and retention are in
-`packages/py/db/tests/test_routine_pg.py`. The narrowed calendar scope in the web app is covered
-in `apps/web/src/chat/conversation.test.tsx`.
+`packages/py/db/tests/test_routine_pg.py`. The narrowed calendar scope and the account limit in
+the web app are covered in `apps/web/src/chat/conversation.test.tsx`.
