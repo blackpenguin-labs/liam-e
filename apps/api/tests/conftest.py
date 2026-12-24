@@ -144,6 +144,19 @@ def standing_approvals(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def push_not_configured(monkeypatch):
+    """API unit tests start without Web Push, whatever a local ``.env`` holds, so storing a
+    notification queues nothing. Push tests set a key pair they generate at runtime."""
+    from env.push_vapid_private_key import env as private_key_env
+    from env.push_vapid_public_key import env as public_key_env
+    from env.push_vapid_subject import env as subject_env
+
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", None)
+    monkeypatch.setattr(public_key_env, "push_vapid_public_key", None)
+    monkeypatch.setattr(subject_env, "push_vapid_subject", None)
+
+
+@pytest.fixture(autouse=True)
 def audio_store(monkeypatch):
     """API unit tests start with every audio switch off and no device check, without a database.
 

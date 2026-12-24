@@ -3209,6 +3209,43 @@
         "title": "DestinationRename",
         "type": "object"
       },
+      "DetailsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          },
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "details"
+        ],
+        "title": "DetailsIn",
+        "type": "object"
+      },
+      "DeviceIn": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "title": "DeviceIn",
+        "type": "object"
+      },
       "DeviceInferenceOut": {
         "properties": {
           "checked_at": {
@@ -3244,6 +3281,24 @@
           "stored"
         ],
         "title": "DeviceInferenceOut",
+        "type": "object"
+      },
+      "DeviceOut": {
+        "properties": {
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          },
+          "subscribed": {
+            "title": "Subscribed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "subscribed",
+          "details"
+        ],
+        "title": "DeviceOut",
         "type": "object"
       },
       "DeviceRecordingOut": {
@@ -4477,6 +4532,29 @@
           "code"
         ],
         "title": "ItemProblem",
+        "type": "object"
+      },
+      "KeysIn": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Auth",
+            "type": "string"
+          },
+          "p256dh": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "P256Dh",
+            "type": "string"
+          }
+        },
+        "required": [
+          "p256dh",
+          "auth"
+        ],
+        "title": "KeysIn",
         "type": "object"
       },
       "ListOut": {
@@ -7907,6 +7985,31 @@
         "title": "ProviderRateLimitOut",
         "type": "object"
       },
+      "PushOut": {
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Key"
+          }
+        },
+        "required": [
+          "available",
+          "public_key"
+        ],
+        "title": "PushOut",
+        "type": "object"
+      },
       "QuickActionOut": {
         "properties": {
           "destination": {
@@ -11120,6 +11223,26 @@
           "count"
         ],
         "title": "StatusEvent",
+        "type": "object"
+      },
+      "SubscribeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "keys": {
+            "$ref": "#/components/schemas/KeysIn"
+          }
+        },
+        "required": [
+          "endpoint",
+          "keys"
+        ],
+        "title": "SubscribeIn",
         "type": "object"
       },
       "SubscribeInput": {
@@ -17580,6 +17703,211 @@
           }
         },
         "summary": "List notifications, newest first, with the unread count"
+      }
+    },
+    "/api/v1/notifications/push": {
+      "get": {
+        "operationId": "push_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Whether Web Push is set up, and the key to subscribe with"
+      }
+    },
+    "/api/v1/notifications/push/check": {
+      "post": {
+        "operationId": "push_subscription_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Whether this browser is subscribed, and its lock screen choice"
+      }
+    },
+    "/api/v1/notifications/push/details": {
+      "post": {
+        "operationId": "push_details_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetailsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "This browser is not subscribed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Show or hide details on this device's lock screen"
+      }
+    },
+    "/api/v1/notifications/push/subscribe": {
+      "post": {
+        "operationId": "push_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscribeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Web Push is not set up"
+          },
+          "422": {
+            "description": "Invalid keys or a refused endpoint; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Subscribe this browser to Web Push"
+      }
+    },
+    "/api/v1/notifications/push/test": {
+      "post": {
+        "operationId": "push_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "This browser is not subscribed"
+          },
+          "409": {
+            "description": "Web Push is not set up"
+          },
+          "410": {
+            "description": "The push service no longer knows this browser; its subscription was removed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "description": "The push service refused the message or cannot be reached"
+          }
+        },
+        "summary": "Send a test message to this browser"
+      }
+    },
+    "/api/v1/notifications/push/unsubscribe": {
+      "post": {
+        "operationId": "push_unsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Web Push for this browser"
       }
     },
     "/api/v1/notifications/read-all": {

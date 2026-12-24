@@ -1,0 +1,564 @@
+"""Web Push: the browser-only routes, the checks on the untrusted endpoint, what a message holds,
+delivery through the job queue and the agent boundary.
+
+The push service is a fake in this file: it stands in for ``netguard.safe_https_post_content``,
+the one function the sender posts through, records what it was sent and answers with a status of
+the test's choice. The destination checks themselves are tested in ``test_mail_netguard.py``;
+here a test only proves that they are applied and that their refusal is honoured, by replacing
+them. Every key in this file is generated at runtime.
+"""
+
+import base64
+import json
+import logging
+import os
+from types import SimpleNamespace
+
+import http_ece
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from db.accessors import agent_access
+from db.models.mail_account import MailAccount
+from env.mail import env as mail_env
+from env.push_vapid_private_key import env as private_key_env
+from env.push_vapid_public_key import env as public_key_env
+from env.push_vapid_subject import env as subject_env
+from fastapi.testclient import TestClient
+from py_vapid import Vapid
+
+from api import notifications
+from api.mail import crypto, jobs, netguard
+from api.notifications import push
+from conftest import build_app
+
+BASE = "/api/v1/notifications/push"
+ENDPOINT = "https://push.example/send/device-one"
+OTHER_ENDPOINT = "https://push.example/send/device-two"
+SUBJECT = "mailto:admin@example.org"
+ACCOUNT_NAME = "Work account"
+ACCOUNT_ADDRESS = "me@example.org"
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+class Browser:
+    """One browser's push subscription: its key pair, its secret and what it can decrypt."""
+
+    def __init__(self, endpoint: str):
+        self.endpoint = endpoint
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.auth = os.urandom(16)
+        self.p256dh = b64url(self.key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+
+    @property
+    def subscription(self) -> dict:
+        return {"endpoint": self.endpoint, "keys": {"p256dh": self.p256dh, "auth": b64url(self.auth)}}
+
+    def read(self, body: bytes) -> dict:
+        return json.loads(http_ece.decrypt(body, private_key=self.key, auth_secret=self.auth, version="aes128gcm"))
+
+
+class PushService:
+    """The fake push endpoint behind the sender's one outbound function."""
+
+    def __init__(self):
+        self.requests: list[SimpleNamespace] = []
+        self.answers: dict[str, list[int | Exception]] = {}
+        self.checked: list[str] = []
+        self.refuse_endpoint = False
+
+    def answer(self, endpoint: str, *answers: int | Exception) -> None:
+        self.answers[endpoint] = list(answers)
+
+    async def post(self, url, *, content, headers, timeout, **options):
+        # The sender never asks for redirects to be followed.
+        assert options.get("max_redirects", 0) == 0 and "transport" not in options
+        self.requests.append(SimpleNamespace(url=url, content=content, headers=dict(headers)))
+        queued = self.answers.get(url) or [201]
+        answer = queued.pop(0) if len(queued) > 1 else queued[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def check(self, url):
+        self.checked.append(str(url))
+        if self.refuse_endpoint:
+            raise netguard.BlockedAddressError("Destination is not public")
+        return httpx.URL(url), ["checked"]
+
+    def sent_to(self, endpoint: str) -> list[SimpleNamespace]:
+        return [request for request in self.requests if request.url == endpoint]
+
+
+@pytest.fixture
+def service(monkeypatch) -> PushService:
+    fake = PushService()
+    monkeypatch.setattr(netguard, "safe_https_post_content", fake.post)
+    monkeypatch.setattr(netguard, "require_public_https", fake.check)
+    return fake
+
+
+@pytest.fixture
+def vapid(monkeypatch) -> SimpleNamespace:
+    """Push set up with a key pair and a credential key made for this test."""
+    private_key, public_key = push.new_key_pair()
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", private_key)
+    monkeypatch.setattr(public_key_env, "push_vapid_public_key", public_key)
+    monkeypatch.setattr(subject_env, "push_vapid_subject", SUBJECT)
+    monkeypatch.setattr(mail_env, "mail_token_encryption_key", crypto.new_key())
+    push._load.cache_clear()
+    yield SimpleNamespace(private_key=private_key, public_key=public_key)
+    push._load.cache_clear()
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(build_app())
+
+
+def subscribe(client: TestClient, browser: Browser) -> None:
+    response = client.post(f"{BASE}/subscribe", json=browser.subscription)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"subscribed": True, "details": False}
+
+
+def code(response) -> str:
+    return response.json()["detail"]["code"]
+
+
+async def store_expiry(store, key="account_auth_expired:acct-1:0") -> None:
+    store.accounts["acct-1"] = MailAccount(id="acct-1", provider="imap", auth_type="imap_password", email_address=ACCOUNT_ADDRESS, display_name=ACCOUNT_NAME)
+    assert await notifications.notify("account_auth_expired", {"account_id": "acct-1"}, "/accounts", key) is True
+
+
+def push_jobs(store) -> list:
+    return [job for job in store.jobs.values() if job.kind == "push"]
+
+
+# --- configuration ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_without_keys_the_feature_is_reported_as_unavailable_and_nothing_is_queued(client, fake_store, service):
+    assert client.get(BASE).json() == {"available": False, "public_key": None}
+    browser = Browser(ENDPOINT)
+    for path, body in (("subscribe", browser.subscription), ("test", {"endpoint": ENDPOINT})):
+        response = client.post(f"{BASE}/{path}", json=body)
+        assert (response.status_code, code(response)) == (409, "push_unavailable")
+
+    await store_expiry(fake_store)
+
+    # The in-app list works unchanged; nothing was stored, queued or sent for push.
+    assert len(fake_store.notifications) == 1 and client.get("/api/v1/notifications").json()["unread_count"] == 1
+    assert fake_store.push_subscriptions == {} and push_jobs(fake_store) == [] and service.requests == []
+
+
+def test_with_keys_the_browser_gets_the_public_key_and_never_the_private_one(client, vapid):
+    response = client.get(BASE)
+
+    assert response.json() == {"available": True, "public_key": vapid.public_key}
+    assert response.headers["cache-control"] == "no-store"
+    assert vapid.private_key not in response.text
+
+
+def test_a_pem_private_key_is_accepted(vapid, monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()).decode()
+    public_key = b64url(key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", pem)
+    monkeypatch.setattr(public_key_env, "push_vapid_public_key", public_key)
+
+    assert push.configuration().public_key == public_key
+
+
+@pytest.mark.parametrize("broken", ["public_key", "private_key", "subject", "encryption_key"])
+def test_an_unusable_configuration_leaves_push_off_and_logs_no_value(client, vapid, monkeypatch, caplog, broken):
+    other_private, other_public = push.new_key_pair()
+    if broken == "public_key":
+        monkeypatch.setattr(public_key_env, "push_vapid_public_key", other_public)
+    elif broken == "private_key":
+        monkeypatch.setattr(private_key_env, "push_vapid_private_key", "not-a-key")
+    elif broken == "subject":
+        monkeypatch.setattr(subject_env, "push_vapid_subject", "nobody")
+    else:
+        monkeypatch.setattr(mail_env, "mail_token_encryption_key", None)
+
+    with caplog.at_level(logging.DEBUG):
+        assert client.get(BASE).json() == {"available": False, "public_key": None}
+
+    for value in (vapid.private_key, vapid.public_key, other_private, other_public, "not-a-key", "nobody"):
+        assert value not in caplog.text
+
+
+# --- subscribing and the untrusted endpoint --------------------------------------------------
+
+
+def test_a_subscription_is_stored_encrypted_and_found_by_its_hash(client, fake_store, service, vapid):
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+
+    [row] = fake_store.push_subscriptions.values()
+    assert row.endpoint_hash == push.endpoint_hash(ENDPOINT) and ENDPOINT not in row.endpoint_hash
+    for plain in (ENDPOINT, "push.example", browser.p256dh, b64url(browser.auth)):
+        assert plain not in row.encrypted_payload
+    assert crypto.decrypt_payload(row.encrypted_payload) == {"endpoint": ENDPOINT, "p256dh": browser.p256dh, "auth": b64url(browser.auth)}
+    # The destination check ran on exactly this endpoint before anything was stored.
+    assert service.checked == [ENDPOINT]
+    assert client.post(f"{BASE}/check", json={"endpoint": ENDPOINT}).json() == {"subscribed": True, "details": False}
+    assert client.post(f"{BASE}/check", json={"endpoint": OTHER_ENDPOINT}).json() == {"subscribed": False, "details": False}
+
+
+def test_subscribing_again_replaces_the_keys_and_keeps_the_lock_screen_choice(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+    assert client.post(f"{BASE}/details", json={"endpoint": ENDPOINT, "details": True}).json() == {"subscribed": True, "details": True}
+    renewed = Browser(ENDPOINT)
+
+    assert client.post(f"{BASE}/subscribe", json=renewed.subscription).json() == {"subscribed": True, "details": True}
+
+    [row] = fake_store.push_subscriptions.values()
+    assert crypto.decrypt_payload(row.encrypted_payload)["p256dh"] == renewed.p256dh
+
+
+def test_an_endpoint_the_destination_check_refuses_is_not_stored(client, fake_store, service, vapid):
+    """A private address or a name that resolves to one: the check's refusal is honoured."""
+    service.refuse_endpoint = True
+
+    response = client.post(f"{BASE}/subscribe", json=Browser(ENDPOINT).subscription)
+
+    assert (response.status_code, code(response)) == (422, "push_endpoint_refused")
+    assert service.checked == [ENDPOINT] and fake_store.push_subscriptions == {}
+    assert ENDPOINT not in response.text
+
+
+def test_an_http_endpoint_is_refused_by_the_real_destination_check(client, fake_store, vapid):
+    """No replacement here: ``netguard.require_public_https`` refuses the scheme before any lookup."""
+    response = client.post(f"{BASE}/subscribe", json=Browser("http://push.example/send/device-one").subscription)
+
+    assert (response.status_code, code(response)) == (422, "push_endpoint_refused")
+    assert fake_store.push_subscriptions == {}
+
+
+@pytest.mark.parametrize("endpoint", [ENDPOINT + "#fragment", "https://push.example/" + "x" * push.MAX_ENDPOINT])
+def test_an_endpoint_that_is_no_plain_url_is_refused_before_any_lookup(client, fake_store, service, vapid, endpoint):
+    response = client.post(f"{BASE}/subscribe", json=Browser(endpoint).subscription)
+
+    assert response.status_code == 422 and code(response) in ("push_endpoint_refused", "push_invalid")
+    assert service.checked == [] and fake_store.push_subscriptions == {}
+
+
+@pytest.mark.parametrize("change", [
+    {"p256dh": "AAAA"},
+    {"p256dh": b64url(b"\x04" + b"\x01" * 64)},  # the right length, but no point on the curve
+    {"auth": b64url(b"short")},
+    {"auth": "not base64url!"},
+])
+def test_keys_that_are_no_p256_point_and_16_byte_secret_are_refused_without_an_echo(client, fake_store, service, vapid, change):
+    body = Browser(ENDPOINT).subscription
+    body["keys"].update(change)
+
+    response = client.post(f"{BASE}/subscribe", json=body)
+
+    assert (response.status_code, code(response)) == (422, "push_invalid")
+    assert fake_store.push_subscriptions == {} and service.checked == []
+    assert ENDPOINT not in response.text and next(iter(change.values())) not in response.text
+
+
+def test_a_malformed_body_is_refused_without_repeating_it(client, fake_store, service, vapid):
+    response = client.post(f"{BASE}/subscribe", json={"endpoint": ENDPOINT, "keys": {"p256dh": 7}, "extra": "value"})
+
+    assert (response.status_code, code(response)) == (422, "push_invalid")
+    assert ENDPOINT not in response.text and "extra" not in response.text
+
+
+def test_only_the_newest_subscriptions_are_kept(client, fake_store, service, vapid, monkeypatch):
+    monkeypatch.setattr(push, "MAX_SUBSCRIPTIONS", 2)
+    for name in ("a", "b", "c"):
+        subscribe(client, Browser(f"https://push.example/send/{name}"))
+
+    assert set(fake_store.push_subscriptions) == {push.endpoint_hash(f"https://push.example/send/{name}") for name in ("b", "c")}
+
+
+def test_turning_a_device_off_removes_it_and_works_twice(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+
+    assert client.post(f"{BASE}/unsubscribe", json={"endpoint": ENDPOINT}).status_code == 204
+    assert fake_store.push_subscriptions == {}
+    assert client.post(f"{BASE}/unsubscribe", json={"endpoint": ENDPOINT}).status_code == 204
+    response = client.post(f"{BASE}/details", json={"endpoint": ENDPOINT, "details": True})
+    assert (response.status_code, code(response)) == (404, "push_not_subscribed")
+
+
+def test_turning_a_device_off_works_without_keys(client, fake_store, service, vapid, monkeypatch):
+    subscribe(client, Browser(ENDPOINT))
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", None)
+
+    assert client.post(f"{BASE}/unsubscribe", json={"endpoint": ENDPOINT}).status_code == 204
+    assert fake_store.push_subscriptions == {}
+
+
+# --- the test message ------------------------------------------------------------------------
+
+
+def test_the_test_message_reaches_the_subscribed_browser_and_names_its_target(client, fake_store, service, vapid):
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    subscribe(client, Browser(OTHER_ENDPOINT))
+
+    assert client.post(f"{BASE}/test", json={"endpoint": ENDPOINT}).status_code == 204
+
+    # Only the browser that asked gets it.
+    [request] = service.requests
+    assert request.url == ENDPOINT
+    assert browser.read(request.content) == {"v": 1, "kind": "test", "count": 1, "target": "/settings/notifications", "tag": "test"}
+    headers = {name.lower(): value for name, value in request.headers.items()}
+    assert headers["content-encoding"] == "aes128gcm" and headers["ttl"] == str(push.TTL_SECONDS)
+    assert len(headers["topic"]) == 32 and headers["topic"].isalnum()
+    # The request is signed for this push service with the configured key pair and contact.
+    authorization = headers["authorization"]
+    assert authorization.startswith("vapid t=") and authorization.endswith(f",k={vapid.public_key}")
+    assert Vapid.verify(authorization) is True
+    claims = json.loads(unb64url(authorization.split("t=", 1)[1].split(",", 1)[0].split(".")[1]))
+    assert (claims["aud"], claims["sub"]) == ("https://push.example", SUBJECT)
+    assert vapid.private_key not in authorization
+
+
+def test_a_test_for_a_browser_that_is_not_subscribed_answers_404(client, fake_store, service, vapid):
+    response = client.post(f"{BASE}/test", json={"endpoint": ENDPOINT})
+
+    assert (response.status_code, code(response)) == (404, "push_not_subscribed")
+    assert service.requests == []
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_a_gone_subscription_is_removed_after_one_attempt(client, fake_store, service, vapid, status):
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    service.answer(ENDPOINT, status)
+
+    response = client.post(f"{BASE}/test", json={"endpoint": ENDPOINT})
+
+    assert (response.status_code, code(response)) == (410, "push_subscription_gone")
+    assert len(service.requests) == 1
+    assert set(fake_store.push_subscriptions) == {push.endpoint_hash(OTHER_ENDPOINT)}
+
+
+@pytest.mark.parametrize("answer, status, error", [
+    (netguard.BlockedAddressError("Too many redirects"), 502, "push_rejected"),
+    (netguard.BlockedAddressError("Destination is not public"), 502, "push_rejected"),
+    (403, 502, "push_rejected"),
+    (netguard.ResolutionFailedError("Destination resolution failed"), 502, "push_unreachable"),
+    (httpx.ConnectError("down"), 502, "push_unreachable"),
+    (503, 502, "push_unreachable"),
+    (429, 502, "push_unreachable"),
+])
+def test_a_refused_or_unreachable_endpoint_fails_the_test_and_keeps_the_subscription(client, fake_store, service, vapid, answer, status, error):
+    """A redirect or an address that turned private is refused by the send check; nothing follows it."""
+    subscribe(client, Browser(ENDPOINT))
+    service.answer(ENDPOINT, answer)
+
+    response = client.post(f"{BASE}/test", json={"endpoint": ENDPOINT})
+
+    assert (response.status_code, code(response)) == (status, error)
+    assert len(service.requests) == 1 and len(fake_store.push_subscriptions) == 1
+    assert ENDPOINT not in response.text
+
+
+# --- delivery after a notification is stored -------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_stored_notification_is_pushed_as_kind_and_count_only(client, fake_store, service, vapid, caplog):
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+
+    with caplog.at_level(logging.DEBUG):
+        await store_expiry(fake_store)
+        [job] = push_jobs(fake_store)
+        assert await jobs.run_once() is True
+
+    assert job.status == "done"
+    [request] = service.requests
+    message = browser.read(request.content)
+    assert message == {"v": 1, "kind": "account_auth_expired", "count": 1, "target": "/accounts", "tag": "account_auth_expired"}
+    # Default settings: no name, address or ID in the payload, and none of it or of the keys in a log line.
+    sent = json.dumps(message)
+    for private in (ACCOUNT_NAME, ACCOUNT_ADDRESS, "acct-1"):
+        assert private not in sent
+    for private in (ACCOUNT_NAME, ACCOUNT_ADDRESS, ENDPOINT, "push.example", browser.p256dh, b64url(browser.auth), vapid.private_key, vapid.public_key, sent):
+        assert private not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_only_a_device_with_details_turned_on_gets_the_name(client, fake_store, service, vapid):
+    plain, detailed = Browser(ENDPOINT), Browser(OTHER_ENDPOINT)
+    subscribe(client, plain)
+    subscribe(client, detailed)
+    assert client.post(f"{BASE}/details", json={"endpoint": OTHER_ENDPOINT, "details": True}).status_code == 200
+
+    await store_expiry(fake_store)
+    assert await jobs.run_once() is True
+
+    assert "subject" not in plain.read(service.sent_to(ENDPOINT)[0].content)
+    assert detailed.read(service.sent_to(OTHER_ENDPOINT)[0].content)["subject"] == ACCOUNT_NAME
+
+
+@pytest.mark.anyio
+async def test_several_unread_entries_of_a_kind_are_one_count_without_a_name(client, fake_store, service, vapid):
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    assert client.post(f"{BASE}/details", json={"endpoint": ENDPOINT, "details": True}).status_code == 200
+
+    await store_expiry(fake_store, "account_auth_expired:acct-1:0")
+    await store_expiry(fake_store, "account_auth_expired:acct-1:1")
+    assert await jobs.run_once() is True
+
+    message = browser.read(service.requests[0].content)
+    assert (message["count"], message["target"]) == (2, "/notifications") and "subject" not in message
+
+
+@pytest.mark.anyio
+async def test_a_repeated_event_is_not_pushed_again(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+    await store_expiry(fake_store)
+
+    assert await notifications.notify("account_auth_expired", {"account_id": "acct-1"}, "/accounts", "account_auth_expired:acct-1:0") is False
+
+    assert len(push_jobs(fake_store)) == 1
+
+
+@pytest.mark.anyio
+async def test_an_entry_read_before_its_job_runs_is_not_pushed(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+    await store_expiry(fake_store)
+    assert client.post("/api/v1/notifications/read-all").json() == {"marked": 1}
+
+    assert await jobs.run_once() is True
+
+    assert service.requests == [] and push_jobs(fake_store)[0].status == "done"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [404, 410])
+async def test_the_job_removes_a_gone_subscription_and_does_not_try_it_again(client, fake_store, service, vapid, status):
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    service.answer(ENDPOINT, status)
+
+    await store_expiry(fake_store)
+    assert await jobs.run_once() is True
+
+    assert push_jobs(fake_store)[0].status == "done"
+    assert len(service.sent_to(ENDPOINT)) == 1 and len(service.sent_to(OTHER_ENDPOINT)) == 1
+    assert set(fake_store.push_subscriptions) == {push.endpoint_hash(OTHER_ENDPOINT)}
+
+
+@pytest.mark.anyio
+async def test_only_the_unreachable_subscription_is_tried_again_and_only_so_often(client, fake_store, service, vapid, monkeypatch):
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    service.answer(ENDPOINT, 503)
+
+    await store_expiry(fake_store)
+    [job] = push_jobs(fake_store)
+    runs = 0
+    while job.status != "done":
+        assert await jobs.run_once() is True
+        runs += 1
+        assert runs <= push.MAX_TRIES
+
+    assert runs == push.MAX_TRIES
+    assert len(service.sent_to(ENDPOINT)) == push.MAX_TRIES and len(service.sent_to(OTHER_ENDPOINT)) == 1
+    # Unreachable is not gone: the subscription stays for the next notification.
+    assert len(fake_store.push_subscriptions) == 2
+
+
+@pytest.mark.anyio
+async def test_a_subscription_reached_on_the_second_try_ends_the_job(client, fake_store, service, vapid, monkeypatch):
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    service.answer(ENDPOINT, httpx.ConnectError("down"), 201)
+
+    await store_expiry(fake_store)
+    [job] = push_jobs(fake_store)
+    assert await jobs.run_once() is True
+    assert job.status == "queued" and json.loads(job.payload_json)["tries"] == 1
+    assert await jobs.run_once() is True
+
+    assert job.status == "done" and len(service.requests) == 2
+
+
+@pytest.mark.anyio
+async def test_an_endpoint_refused_at_send_time_is_not_tried_again(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+    service.answer(ENDPOINT, netguard.BlockedAddressError("Too many redirects"))
+
+    await store_expiry(fake_store)
+    assert await jobs.run_once() is True
+
+    assert push_jobs(fake_store)[0].status == "done" and len(service.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_a_failing_queue_never_fails_the_producer(fake_store, vapid, monkeypatch, caplog):
+    async def down(*_, **__):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(push.mail_job, "enqueue", down)
+
+    await store_expiry(fake_store)
+
+    assert len(fake_store.notifications) == 1 and "push=not_queued cause=RuntimeError" in caplog.text
+
+
+# --- the agent boundary ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("method, path", [
+    ("GET", ""), ("POST", "/subscribe"), ("POST", "/check"), ("POST", "/details"), ("POST", "/unsubscribe"), ("POST", "/test"),
+])
+def test_an_agent_caller_cannot_subscribe_send_or_read(client, fake_store, service, vapid, monkeypatch, enabled, method, path):
+    async def switch():
+        return enabled
+
+    monkeypatch.setattr(agent_access, "is_enabled", switch)
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    service.checked.clear()
+    body = {**Browser(ENDPOINT).subscription, "details": True}
+    if path != "/subscribe":
+        del body["keys"]
+    if path != "/details":
+        del body["details"]
+
+    response = client.request(method, BASE + path, headers={"x-api-key": "test-only"}, json=None if method == "GET" else body)
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == ("agent_operation_refused" if enabled else "agent_access_disabled")
+    assert set(fake_store.push_subscriptions) == {push.endpoint_hash(OTHER_ENDPOINT)}
+    assert service.requests == [] and service.checked == []
+
+
+def test_the_mcp_transport_serves_no_push_tool():
+    from api.mcp.registry import OPERATIONS
+
+    assert not [operation for operation in OPERATIONS if "push" in operation.operation_id]
+
+
+def test_the_sender_posts_only_through_the_guarded_function():
+    """The libraries' own HTTP clients would skip the destination checks; the module never calls them."""
+    from pathlib import Path
+
+    source = Path(push.__file__).read_text(encoding="utf-8")
+    assert source.count("netguard.safe_https_post_content(") == 1
+    for forbidden in ("webpush(", ".send(", "requests.", "aiohttp", "httpx.AsyncClient", "httpx.post"):
+        assert forbidden not in source

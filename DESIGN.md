@@ -674,6 +674,13 @@ Quoted German labels in this section are UI text.
   current name of what it is about, so an entry about something that is gone reads neutral
   („Für ein Konto ist eine neue Anmeldung nötig.“). A kind the app does not know reads „Es gibt
   etwas Neues.“ Read entries disappear after 30 days.
+- A device the owner turned on under „Einstellungen → Benachrichtigungen“ also shows a new entry as
+  a system notification, titled „liam-e“. By default its text names only the kind and the count
+  („Für ein Konto ist eine neue Anmeldung nötig.“, „Für 2 Konten ist eine neue Anmeldung nötig.“),
+  never a sender, subject or address. With „Details auf dem Sperrbildschirm zeigen“ a single entry
+  names what it is about („Für „Arbeit“ ist eine neue Anmeldung nötig.“). A newer notification of
+  the same kind replaces the older one. A click opens the app at the entry's target, or at the list
+  when several entries are unread; an open window moves there instead of a second one opening.
 
 ## 8. Accessibility
 
@@ -1043,7 +1050,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   accents and comparing digit runs numerically; fixed commands stay first. Rule rows sort by name and display the stored execution
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
-  four groups: **Allgemein** (Sprache, Wischgesten), **Konten und Daten** (Konten, Ordner und Labels,
+  four groups: **Allgemein** (Sprache, Wischgesten, Benachrichtigungen), **Konten und Daten** (Konten, Ordner und Labels,
   Mailregeln, Kalender, Aufgaben), **Assistent** (Modell, Audio, Vorlagen,
   Skills, Präferenzen) and **Zugriff und Datenschutz** (Chat with its mail accounts and approvals, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
@@ -1074,9 +1081,18 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   „Verwerfen“ (“Discard”). The bar appears only while the view has unsaved changes. On phones it is
   fixed above the safe area with both buttons side by side, and the page keeps room below its
   content; from 640 px it sticks to the bottom of the pane. Changes that apply at once (skills, the
-  switch „Zugriff von außen“, the audio switches, the approvals under „Chat“) never show it. Existing endpoint revision and
+  switch „Zugriff von außen“, the audio switches, the approvals under „Chat“, „Benachrichtigungen“) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
+- „Benachrichtigungen“ (`/settings/notifications`, approved in #468) is about the device the page
+  is open on. While off it shows „Auf diesem Gerät ausgeschaltet.“ and the primary button „Auf
+  diesem Gerät einschalten“. It is a button, not a switch: the browser asks for permission only as
+  the direct result of a click. While on it shows the switch „Details auf dem Sperrbildschirm
+  zeigen“ on a `surface-soft` card and the secondary buttons „Test senden“ and „Auf diesem Gerät
+  ausschalten“; each applies at once and answers with a notice. Where it cannot work the page says
+  why in one neutral notice and offers no control: the app has no keys yet, the browser cannot
+  receive notifications, the owner blocked them in the browser, or, on iPhone and iPad outside the
+  Home Screen app, how to get there („Teilen“, „Zum Home-Bildschirm“).
 - „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
   cannot take new appointments stay disabled and name the reason as their hint, and the save bar
   commits the choice. Below it, „Verbundene Kalender“ lists the Google calendars and subscriptions
@@ -1167,6 +1183,7 @@ Binding. `settingsGroups` matches this table in every entry, order, label and de
 |---|---|---|---|---|---|---|---|---|
 | general | Allgemein | General | language | `/settings/language` | Sprache | Language | Sprache der App auf allen Geräten | App language on all your devices |
 | general | Allgemein | General | controls | `/settings/controls` | Wischgesten | Swipe gestures | Was ein Wisch im Posteingang bewirkt | What a swipe does in the inbox |
+| general | Allgemein | General | notifications | `/settings/notifications` | Benachrichtigungen | Notifications | Auf diesem Gerät Bescheid bekommen | Get notified on this device |
 | data | Konten und Daten | Accounts and data | accounts | `/accounts` | Konten | Accounts | Mailkonten verbinden und abrufen | Connect and fetch mail accounts |
 | data | Konten und Daten | Accounts and data | folders | `/settings/folders` | Ordner und Labels | Folders and labels | Mails in liam-e ordnen | Organize mail in liam-e |
 | data | Konten und Daten | Accounts and data | rules | `/settings/rules` | Mailregeln | Mail rules | Neue Mails automatisch einordnen | File new mail automatically |
@@ -1189,6 +1206,7 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 |---|---|---|---|
 | language | `/settings/language` | Sprache der App | App language |
 | controls | `/settings/controls` | Wischgesten | Swipe gestures |
+| notifications | `/settings/notifications` | Auf diesem Gerät | On this device |
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |

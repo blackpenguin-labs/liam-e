@@ -12,6 +12,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
+from collections.abc import Mapping
 from contextvars import ContextVar
 
 import httpcore
@@ -19,9 +20,10 @@ import httpx
 
 
 # httpx logs every request line ("HTTP Request: POST <url> ..."); an unsubscribe URL carries
-# the recipient's token. Only the sensitive one-click POST — the sole caller of
-# safe_https_post — sets the context-local flag below, and the filter then drops exactly that
-# request's httpx/httpcore records. Every other request in the process keeps its logs.
+# the recipient's token, and a Web Push endpoint is the address of one browser. Only these
+# sensitive POSTs (safe_https_post and safe_https_post_content) set the context-local flag below,
+# and the filter then drops exactly that request's httpx/httpcore records. Every other request in
+# the process keeps its logs.
 _sensitive_post: ContextVar[bool] = ContextVar("netguard_sensitive_post", default=False)
 
 
@@ -197,6 +199,26 @@ class _PinnedTransport(httpx.AsyncBaseTransport):
         await self._pool.aclose()
 
 
+async def require_public_https(url: str | httpx.URL) -> tuple[httpx.URL, list[str]]:
+    """Check one destination: HTTPS, a host, no credentials and only public addresses.
+
+    Returns the parsed URL and the checked addresses. :func:`safe_https_post` and
+    :func:`safe_https_post_content` apply it to every hop; a caller that stores a URL for later
+    requests (a push endpoint) applies it before storing, so a refused URL is never kept.
+    """
+    try:
+        current = httpx.URL(url) if isinstance(url, str) else url
+    except httpx.InvalidURL as exc:
+        raise BlockedAddressError("Invalid destination URL") from exc
+    if current.scheme != "https" or not current.host or current.userinfo:
+        raise BlockedAddressError("Only HTTPS destinations without credentials are allowed")
+    addresses = await resolve_public(current.host)
+    # Validate again even when tests substitute the resolver or transport.
+    if not addresses or any(not is_public_ip(ip) for ip in addresses):
+        raise BlockedAddressError("Destination is not public")
+    return current, addresses
+
+
 async def safe_https_post(
     url: str, *, data: str, timeout: float = 10.0, max_redirects: int = 3,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -211,40 +233,46 @@ async def safe_https_post(
     context-local filter above keeps its URL out of the HTTP client logs; all
     other requests of the process log normally.
     """
+    return await safe_https_post_content(
+        url, content=data, headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=timeout, max_redirects=max_redirects, transport=transport,
+    )
+
+
+async def safe_https_post_content(
+    url: str, *, content: str | bytes, headers: Mapping[str, str], timeout: float = 10.0,
+    max_redirects: int = 0, transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    """POST a prepared body with its own headers under the rules of :func:`safe_https_post`.
+
+    For destinations that are secrets themselves, such as a Web Push endpoint: the URL stays out
+    of the HTTP client logs, and with the default ``max_redirects=0`` a redirect answer is
+    refused, never followed.
+    """
     token = _sensitive_post.set(True)
     try:
-        return await _safe_https_post(url, data=data, timeout=timeout, max_redirects=max_redirects, transport=transport)
+        return await _safe_https_post(url, content=content, headers=headers, timeout=timeout,
+                                      max_redirects=max_redirects, transport=transport)
     finally:
         _sensitive_post.reset(token)
 
 
 async def _safe_https_post(
-    url: str, *, data: str, timeout: float = 10.0, max_redirects: int = 3,
-    transport: httpx.AsyncBaseTransport | None = None,
+    url: str, *, content: str | bytes, headers: Mapping[str, str], timeout: float = 10.0,
+    max_redirects: int = 3, transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
     if max_redirects < 0:
         raise BlockedAddressError("Invalid redirect limit")
-    try:
-        current = httpx.URL(url)
-    except httpx.InvalidURL as exc:
-        raise BlockedAddressError("Invalid destination URL") from exc
+    current: str | httpx.URL = url
     for hop in range(max_redirects + 1):
-        if current.scheme != "https" or not current.host or current.userinfo:
-            raise BlockedAddressError("Only HTTPS destinations without credentials are allowed")
-        addresses = await resolve_public(current.host)
-        # Validate again even when tests substitute the resolver or transport.
-        if not addresses or any(not is_public_ip(ip) for ip in addresses):
-            raise BlockedAddressError("Destination is not public")
+        current, addresses = await require_public_https(current)
         async with httpx.AsyncClient(
             transport=transport if transport is not None else _PinnedTransport(
                 current.raw_host.decode("ascii"), addresses,
             ),
             trust_env=False, follow_redirects=False, timeout=timeout,
         ) as client:
-            async with client.stream(
-                "POST", current, content=data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            ) as response:
+            async with client.stream("POST", current, content=content, headers=dict(headers)) as response:
                 status = response.status_code
                 location = response.headers.get("location")
         if status not in (301, 302, 303, 307, 308) or location is None:

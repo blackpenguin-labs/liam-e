@@ -7,6 +7,7 @@ same key, as ``api.mail.expiry`` does. Stored parameters hold IDs and counts, ne
 :func:`subjects_of` reads the current data when the list is built, so an entry about a removed
 mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
 renders the sentence from the entry kind and the subject in the German or English catalogue.
+A newly stored entry is also queued for Web Push when that is set up (:mod:`api.notifications.push`).
 """
 
 import logging
@@ -33,10 +34,17 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         _LOG.warning("notification=refused reason=invalid")
         return False
     try:
-        return await notification.create(kind, params, target, dedupe_key) is not None
+        row = await notification.create(kind, params, target, dedupe_key)
     except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
         _LOG.warning("notification=failed cause=%s", type(error).__name__)
         return False
+    if row is None:
+        return False
+    from api.notifications import push
+
+    # Only a newly stored entry is announced on the owner's devices, so a repeated event stays quiet.
+    await push.announce(row)
+    return True
 
 
 async def cleanup(now: datetime | None = None) -> int:

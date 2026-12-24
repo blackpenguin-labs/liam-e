@@ -1,4 +1,5 @@
 import { offline } from './offline'
+import { push } from './push'
 import { plural as formatPlural } from './numbers'
 
 const plural = (n: number, forms: Parameters<typeof formatPlural>[1]) => formatPlural(n, forms, 'de')
@@ -12,6 +13,7 @@ const noticeSubject = (subject: string) => {
 
 export const de = {
   offline: offline.de,
+  push: push.de,
   mailShortcuts: {
     title: 'Tastenkürzel', close: 'Schließen', inbox: 'Posteingang', current: 'Posteingang · aktuelle Mail', selected: 'Posteingang · aktuelle Mail oder Auswahl', selection: 'Posteingang · Auswahl',
     next: 'Nächste Mail', previous: 'Vorherige Mail', open: 'Mail öffnen', archive: 'Archivieren', read: 'Gelesenstatus ändern', trash: 'In den Papierkorb', select: 'Mail auswählen', escape: 'Auswahl beenden', folder: 'Ordner zuordnen', label: 'Label zuordnen', overview: 'Tastenkürzel anzeigen',
@@ -613,6 +615,7 @@ export const de = {
     items: {
       language: { label: 'Sprache', description: 'Sprache der App auf allen Geräten' },
       controls: { label: 'Wischgesten', description: 'Was ein Wisch im Posteingang bewirkt' },
+      notifications: { label: 'Benachrichtigungen', description: 'Auf diesem Gerät Bescheid bekommen' },
       accounts: { label: 'Konten', description: 'Mailkonten verbinden und abrufen' },
       folders: { label: 'Ordner und Labels', description: 'Mails in liam-e ordnen' },
       rules: { label: 'Mailregeln', description: 'Neue Mails automatisch einordnen' },
@@ -626,6 +629,29 @@ export const de = {
       chat: { label: 'Chat', description: 'Mailkonten und Freigaben für den Chat' },
       access: { label: 'Zugriff von außen', description: 'Assistenten von außen und MCP-Clients' },
     },
+  },
+  pushSettings: {
+    title: 'Auf diesem Gerät',
+    description: 'liam-e meldet sich auf diesem Gerät, wenn es etwas Neues gibt, auch wenn die App geschlossen ist. Die Liste der Benachrichtigungen in der App gibt es unabhängig davon.',
+    loading: 'Benachrichtigungen werden geladen …',
+    loadError: 'Der Stand ist gerade nicht abrufbar.',
+    notSetUp: 'Benachrichtigungen auf Geräten sind für diese App noch nicht eingerichtet. Wie das geht, steht in der Betriebsanleitung.',
+    unsupported: 'Dieser Browser kann keine Benachrichtigungen empfangen.',
+    homeScreen: 'Auf iPhone und iPad geht das nur in der App auf dem Home-Bildschirm. Tippe in Safari auf „Teilen“ und dann auf „Zum Home-Bildschirm“, öffne liam-e von dort und schalte die Benachrichtigungen hier ein.',
+    blocked: 'Benachrichtigungen von liam-e sind in diesem Browser blockiert. Erlaube sie in den Einstellungen des Browsers und lade die Seite neu.',
+    notAllowed: 'Du hast die Benachrichtigungen nicht erlaubt. Ohne deine Erlaubnis kann liam-e sich hier nicht melden.',
+    statusOn: 'Auf diesem Gerät eingeschaltet.',
+    statusOff: 'Auf diesem Gerät ausgeschaltet.',
+    turnOn: 'Auf diesem Gerät einschalten',
+    turnOff: 'Auf diesem Gerät ausschalten',
+    turnedOn: 'Benachrichtigungen eingeschaltet.',
+    turnedOff: 'Benachrichtigungen ausgeschaltet.',
+    sendTest: 'Test senden',
+    testSent: 'Gesendet. Die Benachrichtigung erscheint gleich auf diesem Gerät.',
+    details: { label: 'Details auf dem Sperrbildschirm zeigen', description: 'Zeigt, um welches Konto es geht. Ohne Details steht dort nur, dass es etwas Neues gibt.' },
+    detailsOn: 'Details werden jetzt gezeigt.',
+    detailsOff: 'Details werden nicht mehr gezeigt.',
+    errorUnavailable: 'Das hat nicht geklappt. Versuch es gleich noch mal.',
   },
   agentAccess: {
     title: 'Zugriff von außen',
@@ -946,6 +972,13 @@ export const de = {
     ui_settings_conflict: 'Die Einstellungen wurden inzwischen geändert. Lade sie neu und nimm deine Auswahl dann bewusst auf.',
     ui_settings_invalid: 'Prüfe die Sprache oder die Wischaktion. Gib mindestens eine Einstellung an.',
     request_failed: 'Die Anfrage hat nicht geklappt.',
+    push_unavailable: 'Benachrichtigungen auf Geräten sind für diese App noch nicht eingerichtet.',
+    push_not_subscribed: 'Auf diesem Gerät sind die Benachrichtigungen nicht eingeschaltet. Schalte sie hier ein.',
+    push_subscription_gone: 'Der Browser nimmt für dieses Gerät keine Benachrichtigungen mehr an. Schalte sie hier noch einmal ein.',
+    push_unreachable: 'Der Benachrichtigungsdienst des Browsers antwortet gerade nicht. Versuch es gleich noch mal.',
+    push_rejected: 'Der Benachrichtigungsdienst des Browsers hat die Benachrichtigung abgelehnt. Schalte die Benachrichtigungen auf diesem Gerät aus und wieder ein.',
+    push_endpoint_refused: 'Dieser Browser nennt eine Adresse, an die liam-e nichts senden darf. Benachrichtigungen lassen sich hier nicht einschalten.',
+    push_invalid: 'Der Browser hat unvollständige Angaben geschickt. Lade die Seite neu und versuch es noch mal.',
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
     model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',

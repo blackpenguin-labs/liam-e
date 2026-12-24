@@ -15,6 +15,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
     { id: 'general', label: n.groups.general, items: [
       item('language', '/settings/language', 'languages'),
       item('controls', '/settings/controls', 'arrow-left-right'),
+      item('notifications', '/settings/notifications', 'bell'),
     ] },
     { id: 'data', label: n.groups.data, items: [
       item('accounts', '/accounts', 'at-sign', true),

@@ -185,6 +185,54 @@ mode turns on once a language passed the live recognition and the speech check, 
 such languages. Without the settings or the check it stays off, and the audio settings say what is
 missing.
 
+## Notifications on your devices (optional)
+
+liam-e can notify a browser or the installed web app when something new happens, for example when
+an account needs a new sign-in, even while the app is closed. It uses Web Push: the API sends an
+encrypted message to the push service of the browser's maker, which wakes the device. Without the
+three settings below this stays off, and the list of notifications in the app works unchanged.
+
+Create a key pair once. The private key is a secret file; the last command prints the public key:
+
+```bash
+cd deploy/selfhost
+openssl ecparam -name prime256v1 -genkey -noout -out secrets/optional/push_vapid_private_key
+chmod 0444 secrets/optional/push_vapid_private_key
+openssl ec -in secrets/optional/push_vapid_private_key -pubout -outform DER 2>/dev/null |
+  tail -c 65 | base64 | tr -d '=\n' | tr '/+' '_-'
+```
+
+Then set in `deploy/selfhost/.env` and start the stack again:
+
+- `PUSH_VAPID_PRIVATE_KEY_FILE=/run/secrets/optional/push_vapid_private_key`
+- `PUSH_VAPID_PUBLIC_KEY` is the printed line.
+- `PUSH_VAPID_SUBJECT` is a `mailto:` address at which a push service can reach you about your
+  server, or the `https://` address of your site without a path. Push services refuse requests
+  without one.
+
+On each device, open „Einstellungen → Benachrichtigungen“, choose „Auf diesem Gerät einschalten“
+and allow notifications when the browser asks. „Test senden“ sends one to that device.
+
+- **iPhone and iPad** receive notifications only in the app on the Home Screen, from iOS and iPadOS
+  16.4 on ([WebKit](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)): in
+  Safari choose „Teilen“ → „Zum Home-Bildschirm“, open liam-e from there and turn them on.
+- **Outbound access.** The `api` container needs outbound HTTPS to the push services of the
+  browsers you use, for example `fcm.googleapis.com` (Chrome),
+  `updates.push.services.mozilla.com` (Firefox), `*.push.apple.com` (Safari, iPhone, iPad) and
+  `*.notify.windows.com` (Edge). The address comes from the browser; the app sends only to public
+  `https` addresses and follows no redirect.
+- **What a message holds.** By default only the kind and the count („Für ein Konto ist eine neue
+  Anmeldung nötig.“), never a sender, subject or mail text. With „Details auf dem Sperrbildschirm
+  zeigen“ that device also gets the name of the account concerned. The message is encrypted for the
+  device; the push service sees the device's address, the time and the size.
+- **Stored data.** Up to 20 devices; each subscription is stored encrypted with
+  `mail_token_encryption_key`. A device whose push service reports it gone is removed after that
+  one attempt.
+- **Keep the key pair.** A new one ends every subscription: each device has to turn notifications on
+  again.
+- With a key pair that does not belong together, or a contact in another form, notifications stay
+  off and the `api` log says `push=misconfigured` with the reason, never the value.
+
 ## 4. Connect mail
 
 - **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's

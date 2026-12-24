@@ -4,16 +4,20 @@ import { resolve } from 'node:path'
 
 import { LOCALE_COOKIE } from '../i18n/locales'
 import { registerServiceWorker, type VisibilityDocumentLike } from './register'
-import { setupServiceWorker, type WorkerScopeLike } from './service-worker'
+import { pushText, readPushMessage, safeTarget, setupServiceWorker, type WindowClientLike, type WorkerScopeLike } from './service-worker'
 
 function createScope(overrides: Partial<WorkerScopeLike> = {}) {
   const listeners = new Map<string, Array<(event: any) => void>>()
   const skipWaiting = mock(async () => {})
   const claim = mock(async () => {})
+  const showNotification = mock(async (_title: string, _options: NotificationOptions) => {})
+  const openWindow = mock(async (_url: string) => null)
+  const windows: WindowClientLike[] = []
   const scope: WorkerScopeLike = {
     location: { origin: 'https://mail.example.test' },
     navigator: { languages: ['en-US'] },
-    clients: { claim },
+    clients: { claim, matchAll: async () => windows, openWindow },
+    registration: { showNotification },
     skipWaiting,
     addEventListener(type, listener) {
       const list = listeners.get(type) ?? []
@@ -22,8 +26,18 @@ function createScope(overrides: Partial<WorkerScopeLike> = {}) {
     },
     ...overrides,
   }
-  return { scope, listeners, skipWaiting, claim }
+  return { scope, listeners, skipWaiting, claim, showNotification, openWindow, windows }
 }
+
+/** Fire one event at the worker and wait for what it handed to `waitUntil`. */
+async function dispatch(listeners: Map<string, Array<(event: any) => void>>, type: string, event: Record<string, unknown>): Promise<void> {
+  const pending: Promise<unknown>[] = []
+  for (const fn of listeners.get(type) ?? []) fn({ ...event, waitUntil: (promise: Promise<unknown>) => pending.push(promise) })
+  expect(pending).toHaveLength(1)
+  await Promise.all(pending)
+}
+
+const pushData = (value: unknown) => ({ json: () => value })
 
 function pngDimensions(bytes: Uint8Array): { width: number; height: number; colorType: number } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -130,6 +144,94 @@ describe('PWA service worker', () => {
     const deHtml = await (await dePromise!).text()
     expect(deHtml).toContain('<html lang="de">')
     expect(deHtml).toContain('Du bist offline')
+  })
+
+  test('a push shows a generic notification: the kind and the count, in the app language', async () => {
+    const { scope, listeners, showNotification } = createScope({
+      navigator: { languages: [], language: 'en-GB' },
+      cookieStore: { get: async (name: string) => (name === LOCALE_COOKIE ? { value: 'de' } : undefined) },
+    })
+    setupServiceWorker(scope)
+    await dispatch(listeners, 'push', { data: pushData({ v: 1, kind: 'account_auth_expired', count: 1, target: '/accounts', tag: 'account_auth_expired' }) })
+    expect(showNotification).toHaveBeenCalledTimes(1)
+    const [title, options] = showNotification.mock.calls[0]!
+    expect(title).toBe('liam-e')
+    expect(options).toEqual({
+      body: 'Für ein Konto ist eine neue Anmeldung nötig.', tag: 'account_auth_expired', lang: 'de', icon: '/app-192.png', data: { target: '/accounts' },
+    })
+
+    const english = createScope()
+    setupServiceWorker(english.scope)
+    await dispatch(english.listeners, 'push', { data: pushData({ v: 1, kind: 'account_auth_expired', count: 3, target: '/notifications', tag: 'account_auth_expired' }) })
+    expect(english.showNotification.mock.calls[0]![1]).toMatchObject({ body: '3 accounts need a new sign-in.', lang: 'en', data: { target: '/notifications' } })
+  })
+
+  test('a push names what it is about only when the message carries it, and only for a single entry', () => {
+    const one = readPushMessage(pushData({ kind: 'account_auth_expired', count: 1, target: '/accounts', subject: 'Work' }))
+    expect(pushText('en', one)).toBe('“Work” needs a new sign-in.')
+    expect(pushText('de', one)).toBe('Für „Work“ ist eine neue Anmeldung nötig.')
+    const several = readPushMessage(pushData({ kind: 'account_auth_expired', count: 2, target: '/notifications', subject: 'Work' }))
+    expect(pushText('en', several)).toBe('2 accounts need a new sign-in.')
+    expect(pushText('en', readPushMessage(pushData({ kind: 'test', count: 1 })))).toBe('This is what a notification from liam-e looks like.')
+  })
+
+  test('a push the worker cannot read or does not know still shows a neutral notification', async () => {
+    const { scope, listeners, showNotification } = createScope()
+    setupServiceWorker(scope)
+    await dispatch(listeners, 'push', { data: null })
+    await dispatch(listeners, 'push', { data: { json: () => { throw new SyntaxError('not JSON') } } })
+    await dispatch(listeners, 'push', { data: pushData({ kind: 'later_kind', count: 4, target: 'https://other.example.test/', tag: '' }) })
+    await dispatch(listeners, 'push', { data: pushData({ kind: 'toString', count: -2 }) })
+    expect(showNotification.mock.calls.map(([, options]) => [options.body, options.tag, (options.data as { target: string }).target])).toEqual([
+      ['Something new happened.', 'unknown', '/notifications'],
+      ['Something new happened.', 'unknown', '/notifications'],
+      ['There are 4 new notifications.', 'later_kind', '/notifications'],
+      ['Something new happened.', 'toString', '/notifications'],
+    ])
+  })
+
+  test('a target stays inside the app', () => {
+    for (const target of ['/accounts', '/notifications', '/settings/notifications', '/mail/abc?x=1']) expect(safeTarget(target)).toBe(target)
+    for (const target of ['https://other.example.test/', '//other.example.test/', '/\\other.example.test', 'accounts', '', '/api', '/api/v1/mail/summary', 7, null, undefined, `/${'a'.repeat(300)}`]) {
+      expect(safeTarget(target)).toBe('/notifications')
+    }
+  })
+
+  test('a click closes the notification and moves an open app window to the target', async () => {
+    const { scope, listeners, windows, openWindow } = createScope()
+    const steps: string[] = []
+    windows.push(
+      { url: 'https://other.example.test/', focus: async () => { steps.push('other') }, navigate: async () => {} },
+      { url: 'https://mail.example.test/mail', focus: async () => { steps.push('focus') }, navigate: async (url) => { steps.push(url) } },
+    )
+    setupServiceWorker(scope)
+    const close = mock(() => {})
+    await dispatch(listeners, 'notificationclick', { notification: { close, data: { target: '/accounts' } } })
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(steps).toEqual(['focus', 'https://mail.example.test/accounts'])
+    expect(openWindow).not.toHaveBeenCalled()
+  })
+
+  test('a click opens the app at the target when no window is open or the open one cannot be moved', async () => {
+    const closed = createScope()
+    setupServiceWorker(closed.scope)
+    await dispatch(closed.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(closed.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
+
+    const stuck = createScope()
+    stuck.windows.push({ url: 'https://mail.example.test/', focus: async () => {}, navigate: async () => { throw new TypeError('not controlled') } })
+    setupServiceWorker(stuck.scope)
+    await dispatch(stuck.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(stuck.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
+  })
+
+  test('a click never leaves the app, whatever the notification carries', async () => {
+    for (const data of [{ target: 'https://other.example.test/' }, { target: '/api/v1/mail/summary' }, {}, null, 'text']) {
+      const { scope, listeners, openWindow } = createScope()
+      setupServiceWorker(scope)
+      await dispatch(listeners, 'notificationclick', { notification: { close: () => {}, data } })
+      expect(openWindow.mock.calls).toEqual([['https://mail.example.test/notifications']])
+    }
   })
 
   test('service worker source never reads or writes CacheStorage', () => {

@@ -53,6 +53,21 @@ async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datet
     return rows[:limit], len(rows) > limit, unread
 
 
+async def unread_of_kind(notification_id: str) -> tuple[Notification, int] | None:
+    """One unread entry and how many unread entries of its kind exist; ``None`` once it is read or gone.
+
+    A push message announces an entry by its kind and this count, so both come from one snapshot.
+    """
+    async with get_session_maker()() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        row = (await session.scalars(select(Notification).where(Notification.id == notification_id))).one_or_none()
+        if row is None or row.read_at is not None or row.dismissed_at is not None:
+            return None
+        count = select(func.count()).select_from(Notification).where(
+            Notification.kind == row.kind, Notification.read_at.is_(None), Notification.dismissed_at.is_(None))
+        return row, (await session.execute(count)).scalar_one()
+
+
 async def mark_read(notification_id: str, *, now: datetime | None = None) -> bool:
     """Mark one entry read (a second call keeps the first time); ``False`` when it does not exist."""
     stamp = now or utcnow()

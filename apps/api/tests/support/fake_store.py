@@ -5,8 +5,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
-from db.accessors import mail_unsubscribe_attempt, notification
+from db.accessors import mail_unsubscribe_attempt, notification, push_subscription
 from db.models.notification import Notification
+from db.models.push_subscription import PushSubscription
 from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
@@ -105,6 +106,56 @@ class FakeStore:
         monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
         monkeypatch.setattr(mail_sync_state, "renew_sign_in", renew_sign_in)
         monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
+        async def unread_notification_of_kind(notification_id):
+            row = next((row for row in listed() if row.id == notification_id and row.read_at is None), None)
+            if row is None:
+                return None
+            return row, sum(1 for other in listed() if other.kind == row.kind and other.read_at is None)
+
+        # Web Push subscriptions by endpoint hash, bounded like the accessor's table.
+        self.push_subscriptions = {}
+
+        async def store_subscription(endpoint_hash, encrypted_payload, *, keep):
+            row = self.push_subscriptions.get(endpoint_hash)
+            if row is None:
+                row = self.push_subscriptions[endpoint_hash] = PushSubscription(endpoint_hash=endpoint_hash, encrypted_payload=encrypted_payload)
+            row.encrypted_payload, row.updated_at = encrypted_payload, datetime.now(UTC)
+            newest = sorted(self.push_subscriptions.values(), key=lambda item: (item.updated_at, item.id), reverse=True)[:keep]
+            self.push_subscriptions = {item.endpoint_hash: item for item in self.push_subscriptions.values() if item in newest or item is row}
+            return row
+
+        async def get_subscription(endpoint_hash):
+            return self.push_subscriptions.get(endpoint_hash)
+
+        async def list_subscriptions():
+            return sorted(self.push_subscriptions.values(), key=lambda item: (item.created_at, item.id))
+
+        async def count_subscriptions():
+            return len(self.push_subscriptions)
+
+        async def set_subscription_details(endpoint_hash, details):
+            row = self.push_subscriptions.get(endpoint_hash)
+            if row is not None:
+                row.details = details
+            return row
+
+        async def remove_subscription(endpoint_hash):
+            return self.push_subscriptions.pop(endpoint_hash, None) is not None
+
+        async def remove_subscription_by_id(subscription_id):
+            found = [key for key, row in self.push_subscriptions.items() if row.id == subscription_id]
+            for key in found:
+                del self.push_subscriptions[key]
+            return bool(found)
+
+        monkeypatch.setattr(push_subscription, "store", store_subscription)
+        monkeypatch.setattr(push_subscription, "get", get_subscription)
+        monkeypatch.setattr(push_subscription, "list_all", list_subscriptions)
+        monkeypatch.setattr(push_subscription, "count", count_subscriptions)
+        monkeypatch.setattr(push_subscription, "set_details", set_subscription_details)
+        monkeypatch.setattr(push_subscription, "remove", remove_subscription)
+        monkeypatch.setattr(push_subscription, "remove_by_id", remove_subscription_by_id)
+        monkeypatch.setattr(notification, "unread_of_kind", unread_notification_of_kind)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "create", create_notification)
         monkeypatch.setattr(notification, "listing", list_notifications)

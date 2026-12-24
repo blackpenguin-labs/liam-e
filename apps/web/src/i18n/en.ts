@@ -1,4 +1,5 @@
 import { offline } from './offline'
+import { push } from './push'
 import type { Catalogue } from './catalogue'
 import { intlLocale } from './locales'
 import { plural as formatPlural } from './numbers'
@@ -18,6 +19,7 @@ const ordinal = (day: number) => day + ({ one: 'st', two: 'nd', few: 'rd', other
 
 export const en = {
   offline: offline.en,
+  push: push.en,
   mailShortcuts: {
     title: 'Keyboard shortcuts', close: 'Close', inbox: 'Inbox', current: 'Inbox · current email', selected: 'Inbox · current email or selection', selection: 'Inbox · selection',
     next: 'Next email', previous: 'Previous email', open: 'Open email', archive: 'Archive', read: 'Toggle read status', trash: 'Move to trash', select: 'Select email', escape: 'End selection', folder: 'Move to folder', label: 'Add label', overview: 'Show keyboard shortcuts',
@@ -622,6 +624,7 @@ export const en = {
     items: {
       language: { label: 'Language', description: 'App language on all your devices' },
       controls: { label: 'Swipe gestures', description: 'What a swipe does in the inbox' },
+      notifications: { label: 'Notifications', description: 'Get notified on this device' },
       accounts: { label: 'Accounts', description: 'Connect and fetch mail accounts' },
       folders: { label: 'Folders and labels', description: 'Organize mail in liam-e' },
       rules: { label: 'Mail rules', description: 'File new mail automatically' },
@@ -635,6 +638,29 @@ export const en = {
       chat: { label: 'Chat', description: 'Mail accounts and approvals for the chat' },
       access: { label: 'Outside access', description: 'Outside assistants and MCP clients' },
     },
+  },
+  pushSettings: {
+    title: 'On this device',
+    description: 'liam-e notifies you on this device when something new happens, even while the app is closed. The list of notifications in the app works either way.',
+    loading: 'Loading notifications …',
+    loadError: 'The current state can’t be loaded right now.',
+    notSetUp: 'Notifications on devices aren’t set up for this app yet. The setup guide explains how.',
+    unsupported: 'This browser can’t receive notifications.',
+    homeScreen: 'On iPhone and iPad this only works in the app on your Home Screen. In Safari, tap “Share”, then “Add to Home Screen”, open liam-e from there and turn notifications on here.',
+    blocked: 'Notifications from liam-e are blocked in this browser. Allow them in the browser’s settings and reload the page.',
+    notAllowed: 'You didn’t allow notifications. Without your permission liam-e can’t notify you here.',
+    statusOn: 'Turned on for this device.',
+    statusOff: 'Turned off for this device.',
+    turnOn: 'Turn on for this device',
+    turnOff: 'Turn off for this device',
+    turnedOn: 'Notifications turned on.',
+    turnedOff: 'Notifications turned off.',
+    sendTest: 'Send test',
+    testSent: 'Sent. The notification will appear on this device in a moment.',
+    details: { label: 'Show details on the lock screen', description: 'Shows which account it’s about. Without details it only says that something new happened.' },
+    detailsOn: 'Details are shown now.',
+    detailsOff: 'Details are no longer shown.',
+    errorUnavailable: 'That didn’t work. Try again in a moment.',
   },
   agentAccess: {
     title: 'Outside access',
@@ -955,6 +981,13 @@ export const en = {
     ui_settings_conflict: 'Settings have changed. Reload them and review your choices before saving again.',
     ui_settings_invalid: 'Check the language or swipe action. Choose at least one setting to change.',
     request_failed: 'The request didn’t go through. Try again.',
+    push_unavailable: 'Notifications on devices aren’t set up for this app yet.',
+    push_not_subscribed: 'Notifications aren’t turned on for this device. Turn them on here.',
+    push_subscription_gone: 'The browser no longer accepts notifications for this device. Turn them on here again.',
+    push_unreachable: 'The browser’s notification service isn’t responding. Try again in a moment.',
+    push_rejected: 'The browser’s notification service refused the notification. Turn notifications off and on again for this device.',
+    push_endpoint_refused: 'This browser names an address liam-e isn’t allowed to send to. Notifications can’t be turned on here.',
+    push_invalid: 'The browser sent incomplete details. Reload the page and try again.',
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
     model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
