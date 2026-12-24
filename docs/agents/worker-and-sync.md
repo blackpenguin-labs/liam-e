@@ -158,10 +158,21 @@ stored, the routes report the feature as unavailable and the list above works un
   included. The HTTP client's timeout only bounds each single step and the lookup has none, and
   the job runs in the serial worker, so without the deadline one slow endpoint would hold up mail
   sync. A job sends to all its subscriptions at the same time, so that one deadline bounds the job.
+- **Key.** A push service accepts a message only when it is signed with the key the browser
+  subscribed with (RFC 8292). `push_subscribe` therefore names that key: `push.subscribe` answers
+  409 `push_key_changed` when it is not the configured one and stores it inside the encrypted
+  payload otherwise. After the key pair changes, `push.bound_to` is false for every earlier row,
+  and for a row stored without a key: `push.enrolled` (the check, details and test routes) reports
+  the device as not subscribed, and `send` posts nothing to it. The row stays until the device is
+  turned on again or newer devices take its place.
 - **Outcomes.** 404 or 410 removes the subscription after that one attempt. 429, 5xx, a
   connection failure and a passed deadline are tried again for that subscription alone: the
   handler raises `JobDeferred` with the remaining subscription IDs, `push.MAX_TRIES` times in all.
-  A refused address and every other status end the attempt and keep the subscription.
+  A refused address and every other status end the attempt and keep the subscription. `send`
+  turns every failure of the request into one of these outcomes and raises none: the pinned
+  transport passes HTTP Core's errors on as they are, not as `httpx` errors
+  (`push._TRANSPORT_ERRORS`), and an error that escaped would answer the test route with a 500 or
+  fail the job, whose next run would message the devices it had already reached again.
 - **Logs** carry fixed codes, an HTTP status and an exception class: never an endpoint, a key, a
   name or a payload.
 - **Routes.** `/api/v1/notifications/push` and its `subscribe`, `check`, `details`, `unsubscribe`

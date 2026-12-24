@@ -6,7 +6,7 @@ import { useRestorePageAfterKeyboard } from '../shell/useRestorePageAfterKeyboar
 import { Icon } from './Icon'
 import { Tooltip } from './Tooltip'
 
-type TextareaAccessibility = Pick<AriaAttributes, 'aria-autocomplete' | 'aria-controls' | 'aria-activedescendant' | 'aria-expanded'> & { role?: string }
+type TextareaAccessibility = Pick<AriaAttributes, 'aria-autocomplete' | 'aria-controls' | 'aria-activedescendant' | 'aria-expanded'> & { role?: string; 'data-input-kept'?: '' }
 
 export function Composer({
   value, onChange, onSubmit, onStop, busy, placeholder, compactPlaceholder, autoFocus, controls, audioControls, locked = false,

@@ -979,6 +979,7 @@ export const de = {
     push_rejected: 'Der Benachrichtigungsdienst des Browsers hat die Benachrichtigung abgelehnt. Schalte die Benachrichtigungen auf diesem Gerät aus und wieder ein.',
     push_endpoint_refused: 'Dieser Browser nennt eine Adresse, an die liam-e nichts senden darf. Benachrichtigungen lassen sich hier nicht einschalten.',
     push_invalid: 'Der Browser hat unvollständige Angaben geschickt. Lade die Seite neu und versuch es noch mal.',
+    push_key_changed: 'Die Benachrichtigungen dieser App wurden neu eingerichtet. Lade die Seite neu und schalte sie noch einmal ein.',
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
     model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',
@@ -1318,6 +1319,10 @@ export const de = {
     list: 'Benachrichtigungen', empty: 'Nichts Neues.', loading: 'Benachrichtigungen werden geladen …',
     loadError: 'Die Benachrichtigungen konnten nicht geladen werden.', actionError: 'Das hat nicht geklappt. Versuch es gleich noch mal.',
     markAllRead: 'Alle als gelesen markieren', loadMore: 'Ältere laden', unreadMark: 'Ungelesen',
+    // Asked in a window that is already open and may hold something the owner entered.
+    openTitle: 'Benachrichtigung öffnen?',
+    openDescription: 'Du hast auf dieser Seite etwas eingegeben. Was noch nicht gespeichert oder gesendet ist, geht beim Öffnen verloren.',
+    openStay: 'Hier bleiben', openLeave: 'Benachrichtigung öffnen',
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.
       account_auth_expired: (subject: string | null) => subject ? `Für „${subject}“ ist eine neue Anmeldung nötig.` : 'Für ein Konto ist eine neue Anmeldung nötig.',

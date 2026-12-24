@@ -7,6 +7,7 @@ import { setAudioSessionType } from '../audio/session'
 import { IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
+import { useUnsavedInput } from '../shell/unsavedInput'
 import { createLiveVoice } from './live-voice'
 import type { PlaybackReport, VoiceAudio } from './transport'
 
@@ -209,6 +210,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
   useEffect(() => () => stop(), [contextKey, stop, locale, browserLocale])
   useEffect(() => { const hidden = () => { if (document.hidden) stop() }; document.addEventListener('visibilitychange', hidden); return () => document.removeEventListener('visibilitychange', hidden) }, [stop])
   const shown = state !== 'idle' && state !== 'error'
+  // Leaving the page ends the voice conversation, so a notification click asks first.
+  useUnsavedInput(shown)
   const trap = useFocusTrap(shown, stop)
   useEffect(() => { if (!shown && restoreFocus.current) { control.current?.querySelector('button')?.focus(); restoreFocus.current = false } }, [shown])
 

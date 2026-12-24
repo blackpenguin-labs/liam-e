@@ -988,6 +988,7 @@ export const en = {
     push_rejected: 'The browser’s notification service refused the notification. Turn notifications off and on again for this device.',
     push_endpoint_refused: 'This browser names an address liam-e isn’t allowed to send to. Notifications can’t be turned on here.',
     push_invalid: 'The browser sent incomplete details. Reload the page and try again.',
+    push_key_changed: 'Notifications for this app were set up again. Reload the page and turn them on once more.',
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
     model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
@@ -1339,6 +1340,9 @@ export const en = {
     list: 'Notifications', empty: 'Nothing new.', loading: 'Loading notifications …',
     loadError: 'The notifications couldn’t be loaded.', actionError: 'That didn’t work. Try again in a moment.',
     markAllRead: 'Mark all as read', loadMore: 'Load older', unreadMark: 'Unread',
+    openTitle: 'Open the notification?',
+    openDescription: 'You’ve entered something on this page. Anything you haven’t saved or sent yet is lost when you open it.',
+    openStay: 'Stay here', openLeave: 'Open notification',
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.
       account_auth_expired: subject => subject ? '“' + subject + '” needs a new sign-in.' : 'An account needs a new sign-in.',

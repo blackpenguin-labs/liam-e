@@ -16,6 +16,7 @@ import os
 from types import SimpleNamespace
 
 import http_ece
+import httpcore
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -40,6 +41,8 @@ OTHER_ENDPOINT = "https://push.example/send/device-two"
 SUBJECT = "mailto:admin@example.org"
 ACCOUNT_NAME = "Work account"
 ACCOUNT_ADDRESS = "me@example.org"
+# The real guarded POST, for the tests that put it back in place of the ``service`` fake.
+GUARDED_POST = netguard.safe_https_post_content
 
 
 def b64url(data: bytes) -> str:
@@ -53,6 +56,9 @@ def unb64url(text: str) -> bytes:
 class Browser:
     """One browser's push subscription: its key pair, its secret and what it can decrypt."""
 
+    # The application server key a browser subscribes with; the ``vapid`` fixture sets the configured one.
+    public_key = "not-set-up"
+
     def __init__(self, endpoint: str):
         self.endpoint = endpoint
         self.key = ec.generate_private_key(ec.SECP256R1())
@@ -61,7 +67,7 @@ class Browser:
 
     @property
     def subscription(self) -> dict:
-        return {"endpoint": self.endpoint, "keys": {"p256dh": self.p256dh, "auth": b64url(self.auth)}}
+        return {"endpoint": self.endpoint, "keys": {"p256dh": self.p256dh, "auth": b64url(self.auth)}, "public_key": self.public_key}
 
     def read(self, body: bytes) -> dict:
         return json.loads(http_ece.decrypt(body, private_key=self.key, auth_secret=self.auth, version="aes128gcm"))
@@ -115,6 +121,7 @@ def vapid(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(public_key_env, "push_vapid_public_key", public_key)
     monkeypatch.setattr(subject_env, "push_vapid_subject", SUBJECT)
     monkeypatch.setattr(mail_env, "mail_token_encryption_key", crypto.new_key())
+    monkeypatch.setattr(Browser, "public_key", public_key)
     push._load.cache_clear()
     yield SimpleNamespace(private_key=private_key, public_key=public_key)
     push._load.cache_clear()
@@ -210,7 +217,7 @@ def test_a_subscription_is_stored_encrypted_and_found_by_its_hash(client, fake_s
     assert row.endpoint_hash == push.endpoint_hash(ENDPOINT) and ENDPOINT not in row.endpoint_hash
     for plain in (ENDPOINT, "push.example", browser.p256dh, b64url(browser.auth)):
         assert plain not in row.encrypted_payload
-    assert crypto.decrypt_payload(row.encrypted_payload) == {"endpoint": ENDPOINT, "p256dh": browser.p256dh, "auth": b64url(browser.auth)}
+    assert crypto.decrypt_payload(row.encrypted_payload) == {"endpoint": ENDPOINT, "p256dh": browser.p256dh, "auth": b64url(browser.auth), "key": vapid.public_key}
     # The destination check ran on exactly this endpoint before anything was stored.
     assert service.checked == [ENDPOINT]
     assert client.post(f"{BASE}/check", json={"endpoint": ENDPOINT}).json() == {"subscribed": True, "details": False}
@@ -287,6 +294,78 @@ def test_only_the_newest_subscriptions_are_kept(client, fake_store, service, vap
     assert set(fake_store.push_subscriptions) == {push.endpoint_hash(f"https://push.example/send/{name}") for name in ("b", "c")}
 
 
+# --- a subscription belongs to the key it was made with ----------------------------------------
+
+
+def rotate_keys(monkeypatch) -> str:
+    private_key, public_key = push.new_key_pair()
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", private_key)
+    monkeypatch.setattr(public_key_env, "push_vapid_public_key", public_key)
+    return public_key
+
+
+def test_a_browser_that_subscribed_with_another_key_is_not_stored(client, fake_store, service, vapid):
+    """The page read the key, the key pair changed, then the browser's subscription arrived."""
+    _, earlier_key = push.new_key_pair()
+    body = {**Browser(ENDPOINT).subscription, "public_key": earlier_key}
+
+    response = client.post(f"{BASE}/subscribe", json=body)
+
+    assert (response.status_code, code(response)) == (409, "push_key_changed")
+    assert fake_store.push_subscriptions == {} and service.checked == []
+    assert earlier_key not in response.text and ENDPOINT not in response.text
+
+
+def test_a_subscription_without_the_key_it_was_made_with_is_refused(client, fake_store, service, vapid):
+    body = Browser(ENDPOINT).subscription
+    del body["public_key"]
+
+    response = client.post(f"{BASE}/subscribe", json=body)
+
+    assert (response.status_code, code(response)) == (422, "push_invalid")
+    assert fake_store.push_subscriptions == {}
+
+
+@pytest.mark.anyio
+async def test_after_a_key_change_a_stored_device_is_off_until_it_is_turned_on_again(client, fake_store, service, vapid, monkeypatch, caplog):
+    subscribe(client, Browser(ENDPOINT))
+    assert client.post(f"{BASE}/details", json={"endpoint": ENDPOINT, "details": True}).status_code == 200
+
+    new_key = rotate_keys(monkeypatch)
+
+    # The row is still there, but it is bound to the earlier key: the device reads as off.
+    assert len(fake_store.push_subscriptions) == 1
+    assert client.post(f"{BASE}/check", json={"endpoint": ENDPOINT}).json() == {"subscribed": False, "details": False}
+    for path, body in (("test", {"endpoint": ENDPOINT}), ("details", {"endpoint": ENDPOINT, "details": False})):
+        response = client.post(f"{BASE}/{path}", json=body)
+        assert (response.status_code, code(response)) == (404, "push_not_subscribed")
+    # Nothing is posted to it: the push service would refuse the new key's signature.
+    with caplog.at_level(logging.INFO):
+        await store_expiry(fake_store)
+        assert await jobs.run_once() is True
+    assert service.requests == [] and push_jobs(fake_store)[0].status == "done"
+    assert "push=skipped reason=other_key" in caplog.text and new_key not in caplog.text
+
+    # Turning the device on again binds it to the new key.
+    renewed = Browser(ENDPOINT)
+    assert client.post(f"{BASE}/subscribe", json={**renewed.subscription, "public_key": new_key}).status_code == 200
+    assert client.post(f"{BASE}/check", json={"endpoint": ENDPOINT}).json() == {"subscribed": True, "details": True}
+    assert client.post(f"{BASE}/test", json={"endpoint": ENDPOINT}).status_code == 204
+    assert service.requests[0].headers["Authorization"].endswith(f",k={new_key}")
+
+
+def test_a_row_stored_without_its_key_counts_as_not_subscribed(client, fake_store, service, vapid):
+    """A row from before subscriptions named their key says nothing about the key it works with."""
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    [row] = fake_store.push_subscriptions.values()
+    row.encrypted_payload = crypto.encrypt_payload({"endpoint": ENDPOINT, "p256dh": browser.p256dh, "auth": b64url(browser.auth)})
+
+    assert client.post(f"{BASE}/check", json={"endpoint": ENDPOINT}).json() == {"subscribed": False, "details": False}
+    assert client.post(f"{BASE}/test", json={"endpoint": ENDPOINT}).status_code == 404
+    assert service.requests == []
+
+
 def test_turning_a_device_off_removes_it_and_works_twice(client, fake_store, service, vapid):
     subscribe(client, Browser(ENDPOINT))
 
@@ -357,6 +436,11 @@ def test_a_gone_subscription_is_removed_after_one_attempt(client, fake_store, se
     (403, 502, "push_rejected"),
     (netguard.ResolutionFailedError("Destination resolution failed"), 502, "push_unreachable"),
     (httpx.ConnectError("down"), 502, "push_unreachable"),
+    # The pinned transport raises HTTP Core's own errors, which are no httpx errors.
+    (httpcore.ConnectError("down"), 502, "push_unreachable"),
+    (httpcore.ReadTimeout("slow"), 502, "push_unreachable"),
+    (httpcore.RemoteProtocolError("closed"), 502, "push_unreachable"),
+    (RuntimeError("unforeseen"), 502, "push_unreachable"),
     (503, 502, "push_unreachable"),
     (429, 502, "push_unreachable"),
 ])
@@ -510,6 +594,43 @@ async def test_an_endpoint_refused_at_send_time_is_not_tried_again(client, fake_
 
 
 @pytest.mark.anyio
+async def test_an_http_core_error_from_the_pinned_transport_costs_one_device_a_retry_not_the_job(client, fake_store, service, vapid, monkeypatch, caplog):
+    """The real guarded POST with a transport that fails like the pinned one: with HTTP Core's own error.
+
+    Escaping, it would fail the job, and the job's next run would message the reached device again.
+    """
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    posted: list[str] = []
+
+    class Transport(httpx.AsyncBaseTransport):
+        def __init__(self, host, addresses):
+            assert (host, addresses) == ("push.example", ["checked"])
+
+        async def handle_async_request(self, request):
+            posted.append(str(request.url))
+            if str(request.url) == ENDPOINT:
+                raise httpcore.ConnectError("All connection attempts failed")
+            return httpx.Response(201)
+
+    monkeypatch.setattr(netguard, "_PinnedTransport", Transport)
+    monkeypatch.setattr(netguard, "safe_https_post_content", GUARDED_POST)
+
+    await store_expiry(fake_store)
+    [job] = push_jobs(fake_store)
+    with caplog.at_level(logging.INFO):
+        assert await jobs.run_once() is True
+
+    unreached = fake_store.push_subscriptions[push.endpoint_hash(ENDPOINT)]
+    assert job.status == "queued" and json.loads(job.payload_json)["remaining"] == [unreached.id]
+    assert "push=unreachable cause=ConnectError" in caplog.text and "push.example" not in caplog.text
+    assert await jobs.run_once() is True
+    # The device that was reached got its message once; only the other one was tried again.
+    assert sorted(posted) == [ENDPOINT, ENDPOINT, OTHER_ENDPOINT]
+
+
+@pytest.mark.anyio
 async def test_the_entry_and_its_job_are_stored_in_one_step(fake_store, vapid, monkeypatch):
     """Nothing queues the job after the entry is committed, so an interruption cannot separate them."""
     stored = []
@@ -556,7 +677,7 @@ async def test_an_entry_that_cannot_be_stored_with_its_job_never_fails_the_produ
 
 async def stored_subscription(browser: Browser):
     """A stored subscription without the route, so the sender's own checks stay in place."""
-    sealed = crypto.encrypt_payload({"endpoint": browser.endpoint, "p256dh": browser.p256dh, "auth": b64url(browser.auth)})
+    sealed = crypto.encrypt_payload({"endpoint": browser.endpoint, "p256dh": browser.p256dh, "auth": b64url(browser.auth), "key": browser.public_key})
     return await push_subscription.store(push.endpoint_hash(browser.endpoint), sealed, keep=push.MAX_SUBSCRIPTIONS)
 
 

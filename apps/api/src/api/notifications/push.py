@@ -6,9 +6,15 @@
 key does not belong to the private key or the contact has no usable form; the routes then report
 the feature as unavailable and nothing is queued or sent. The in-app list does not depend on it.
 
-**What is stored.** A subscription is the browser's endpoint URL and its two keys. They are
-Fernet-encrypted like a mail credential (:mod:`api.mail.crypto`); the row is found by the SHA-256
-of the endpoint.
+**What is stored.** A subscription is the browser's endpoint URL, its two keys and the VAPID
+public key the browser subscribed with. They are Fernet-encrypted like a mail credential
+(:mod:`api.mail.crypto`); the row is found by the SHA-256 of the endpoint.
+
+**Bound to its key.** A push service accepts a message for a subscription only when it is signed
+with the key the browser subscribed with (RFC 8292). :func:`subscribe` refuses a browser that used
+another key than the configured one and stores that key with the subscription. After the key pair
+changes, :func:`bound_to` is false for every earlier row: :func:`enrolled` reports the device as
+not subscribed and :func:`send` posts nothing to it, until the device is turned on again.
 
 **Where a message may go.** The endpoint comes from the browser, so it is untrusted:
 :func:`check_endpoint` applies :func:`api.mail.netguard.require_public_https` before a
@@ -32,7 +38,9 @@ push service answers with 404 or 410 is removed after that one attempt. A rate l
 error, a connection failure or a message that is not through after :data:`_DEADLINE` seconds is
 tried again for that subscription alone, :data:`MAX_TRIES` times in all; every other refusal ends
 the attempt and keeps the subscription. All subscriptions of a job are tried at the same time, so
-the job itself is bounded by that one deadline.
+the job itself is bounded by that one deadline. :func:`send` answers every failure of the request
+with an outcome and raises none of them: an error that escaped would fail the test route with a
+500, or fail the whole job, whose next run would message the devices already reached once more.
 """
 
 import asyncio
@@ -49,6 +57,7 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -84,6 +93,14 @@ _TIMEOUT = 10.0
 # single network step, and the lookup has none of its own; a send runs in the serial job worker,
 # so without this limit one slow endpoint would hold up mail sync.
 _DEADLINE = 15.0
+# What a request that did not get through raises. The pinned transport of ``netguard`` talks to
+# HTTP Core directly, so its errors arrive as they are, not wrapped in an ``httpx`` error as the
+# ``httpx`` transport would wrap them; they share no base class.
+_TRANSPORT_ERRORS = (
+    httpx.HTTPError, httpx.StreamError, httpx.InvalidURL, OSError,
+    httpcore.ConnectionNotAvailable, httpcore.NetworkError, httpcore.ProtocolError, httpcore.ProxyError,
+    httpcore.TimeoutException, httpcore.UnsupportedProtocol,
+)
 
 
 class EndpointRefused(ValueError):
@@ -92,6 +109,10 @@ class EndpointRefused(ValueError):
 
 class SubscriptionInvalid(ValueError):
     """The browser's keys are not a P-256 point and a 16-byte secret."""
+
+
+class KeyChanged(ValueError):
+    """The browser subscribed with another key than the configured one."""
 
 
 class Outcome(StrEnum):
@@ -197,11 +218,32 @@ def check_keys(p256dh: str, auth: str) -> None:
         raise SubscriptionInvalid("Not a P-256 point") from error
 
 
-async def subscribe(endpoint: str, p256dh: str, auth: str) -> PushSubscription:
-    """Check and store one browser's subscription; subscribing again replaces its keys."""
+def bound_to(config: PushConfig, row: PushSubscription) -> bool:
+    """Whether the browser made this subscription with the configured key; see the module docstring."""
+    try:
+        return crypto.decrypt_payload(row.encrypted_payload).get("key") == config.public_key
+    except Exception:  # noqa: BLE001 — a row that cannot be read is bound to no key
+        return False
+
+
+async def enrolled(endpoint: str) -> PushSubscription | None:
+    """This browser's stored subscription, while it can be reached with the configured key."""
+    config = configuration()
+    row = await push_subscription.get(endpoint_hash(endpoint)) if config is not None else None
+    return row if config is not None and row is not None and bound_to(config, row) else None
+
+
+async def subscribe(config: PushConfig, endpoint: str, p256dh: str, auth: str, public_key: str) -> PushSubscription:
+    """Check and store one browser's subscription; subscribing again replaces its keys.
+
+    ``public_key`` is the key the browser subscribed with. The subscription is stored only when
+    that is the configured key, and with it, so no row claims a key its browser did not use.
+    """
+    if public_key.strip().rstrip("=") != config.public_key:
+        raise KeyChanged("Subscribed with another key")
     check_keys(p256dh, auth)
     await check_endpoint(endpoint)
-    sealed = crypto.encrypt_payload({"endpoint": endpoint, "p256dh": p256dh, "auth": auth})
+    sealed = crypto.encrypt_payload({"endpoint": endpoint, "p256dh": p256dh, "auth": auth, "key": config.public_key})
     return await push_subscription.store(endpoint_hash(endpoint), sealed, keep=MAX_SUBSCRIPTIONS)
 
 
@@ -219,6 +261,8 @@ def _topic(kind: str) -> str:
 
 def _request(config: PushConfig, row: PushSubscription, message: bytes, kind: str) -> tuple[str, bytes, dict[str, str]]:
     stored = crypto.decrypt_payload(row.encrypted_payload)
+    if stored.get("key") != config.public_key:
+        raise KeyChanged("Subscribed with another key")
     endpoint = stored["endpoint"]
     body = WebPusher({"endpoint": endpoint, "keys": {"p256dh": stored["p256dh"], "auth": stored["auth"]}}).encode(message)["body"]
     parts = urlsplit(endpoint)
@@ -235,9 +279,16 @@ def _request(config: PushConfig, row: PushSubscription, message: bytes, kind: st
 
 
 async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: str) -> Outcome:
-    """Encrypt ``message`` for one subscription and post it; a gone subscription is removed."""
+    """Encrypt ``message`` for one subscription and post it; a gone subscription is removed.
+
+    No failure of the request leaves this function as an exception; see the module docstring.
+    """
     try:
         endpoint, body, headers = _request(config, row, message, kind)
+    except KeyChanged:
+        # The push service would refuse the signature: the device has to be turned on again.
+        _LOG.info("push=skipped reason=other_key")
+        return Outcome.REJECTED
     except Exception as error:  # noqa: BLE001 — an unreadable row or key can never be sent; say so without its content
         _LOG.warning("push=unusable cause=%s", type(error).__name__)
         return Outcome.REJECTED
@@ -254,8 +305,11 @@ async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: 
     except netguard.BlockedAddressError:
         _LOG.warning("push=refused")
         return Outcome.REFUSED
-    except (httpx.HTTPError, OSError) as error:
+    except _TRANSPORT_ERRORS as error:
         _LOG.info("push=unreachable cause=%s", type(error).__name__)
+        return Outcome.RETRY
+    except Exception as error:  # noqa: BLE001 — nothing may escape (see the docstring); only the class is logged
+        _LOG.warning("push=failed cause=%s", type(error).__name__)
         return Outcome.RETRY
     if status in (404, 410):
         await push_subscription.remove_by_id(row.id)
@@ -313,7 +367,7 @@ async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
 async def send_test(endpoint: str) -> Outcome | None:
     """Send the test message to one subscribed browser; ``None`` when it is not subscribed or push is off."""
     config = configuration()
-    row = await push_subscription.get(endpoint_hash(endpoint)) if config is not None else None
+    row = await enrolled(endpoint)
     if config is None or row is None:
         return None
     return await send(config, row, _message(TEST_KIND, 1, TEST_TARGET), TEST_KIND)

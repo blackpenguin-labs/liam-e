@@ -26,6 +26,7 @@ import { SlashPicker } from './SlashPicker'
 import { useFavoriteSkills } from './skill-favorites'
 import { buildSlashOptions, detectSlashQuery, isSkillCreator, isTurnOnlySkill, skillName, stripSlashToken, toActiveSkillSelection, type SlashOption } from './skill-selection'
 import { SKILL_REFUSALS } from './transport'
+import { KEPT_INPUT } from '../shell/unsavedInput'
 
 type Accounts = AccountSummaryOut[]
 // A retry would send the same request and be refused again. A removed model (`model_unknown`) is not
@@ -251,6 +252,8 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
       onTextareaKeyDown={onTextareaKeyDown}
       onCursorChange={setCursorPos}
       textareaProps={{
+        // The text lives in the chat session above the pages, so it is no unsaved input of this page.
+        [KEPT_INPUT]: '',
         role: 'combobox',
         'aria-autocomplete': 'list',
         'aria-expanded': slashOpen,

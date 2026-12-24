@@ -1,10 +1,10 @@
 """One browser the owner subscribed to Web Push: where a stored notification is also sent.
 
-``encrypted_payload`` holds the push endpoint and the browser's two keys, Fernet-encrypted like a
-mail credential, so the table never shows where a device is reached. ``endpoint_hash`` (SHA-256 of
-the endpoint) is the only plain trace of it: it is unique, so subscribing the same browser again
-replaces its row. ``details`` is that device's choice to show what a notification is about on its
-lock screen; the default is the generic text.
+``encrypted_payload`` holds the push endpoint, the browser's two keys and the VAPID public key the
+browser subscribed with, Fernet-encrypted like a mail credential, so the table never shows where a
+device is reached. ``endpoint_hash`` (SHA-256 of the endpoint) is the only plain trace of it: it is
+unique, so subscribing the same browser again replaces its row. ``details`` is that device's choice
+to show what a notification is about on its lock screen; the default is the generic text.
 """
 
 from datetime import datetime

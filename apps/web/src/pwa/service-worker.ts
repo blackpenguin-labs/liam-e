@@ -2,14 +2,14 @@
 import { browserLocale, isLocale, LOCALE_COOKIE, type Locale } from '../i18n/locales'
 import { offline } from '../i18n/offline'
 import { push } from '../i18n/push'
-import { OPEN_TARGET_MESSAGE, safeTarget } from './target'
+import { OPEN_TARGET_ACK, OPEN_TARGET_MESSAGE, safeTarget } from './target'
 
 export interface WindowClientLike {
   url: string
   focused?: boolean
   visibilityState?: DocumentVisibilityState
   focus(): Promise<unknown>
-  postMessage(message: unknown): void
+  postMessage(message: unknown, transfer: Transferable[]): void
 }
 
 export interface WorkerScopeLike {
@@ -81,9 +81,43 @@ function sameOrigin(url: string, origin: string): boolean {
 }
 
 /**
+ * How long an open window has to answer. A page that listens answers within a few milliseconds.
+ * The wait stays well under a second, because browsers let a worker open a window only briefly
+ * after the click (Firefox: one second).
+ */
+export const OPEN_TARGET_ACK_MS = 500
+
+/**
+ * Names the target to an open window. True once the page in it answered that it took the target
+ * over; false when no answer came in time, for example from a page that has not started yet or
+ * shows the offline document.
+ */
+function handOver(client: WindowClientLike, target: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const channel = new MessageChannel()
+    const settle = (taken: boolean) => {
+      clearTimeout(timer)
+      channel.port1.close()
+      resolve(taken)
+    }
+    const timer = setTimeout(() => settle(false), OPEN_TARGET_ACK_MS)
+    channel.port1.onmessage = event => {
+      const data: unknown = event.data
+      if (data && typeof data === 'object' && (data as { type?: unknown }).type === OPEN_TARGET_ACK) settle(true)
+    }
+    try {
+      client.postMessage({ type: OPEN_TARGET_MESSAGE, target }, [channel.port2])
+    } catch {
+      settle(false)
+    }
+  })
+}
+
+/**
  * Bring the app to the target. An open window comes to the front and is asked to go there itself
  * (`useOpenTarget.ts`): navigating it from here would reload the document and drop what the owner
- * typed in it, such as an unsent chat message. Only without an open window does a new one open.
+ * typed in it, such as an unsent chat message. A new window opens without an open one, and when the
+ * open one does not answer: coming to the front alone does not show that its page will go there.
  */
 async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
   const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(client => sameOrigin(client.url, scope.location.origin))
@@ -91,10 +125,7 @@ async function openTarget(scope: WorkerScopeLike, target: string): Promise<void>
   const open = windows.find(client => client.focused) ?? windows.find(client => client.visibilityState === 'visible') ?? windows[0]
   if (open) {
     const shown = await open.focus().then(() => true, () => false)
-    if (shown) {
-      open.postMessage({ type: OPEN_TARGET_MESSAGE, target })
-      return
-    }
+    if (shown && await handOver(open, target)) return
   }
   await scope.clients.openWindow(new URL(target, scope.location.origin).href)
 }

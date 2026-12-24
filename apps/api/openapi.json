@@ -11236,11 +11236,18 @@
           },
           "keys": {
             "$ref": "#/components/schemas/KeysIn"
+          },
+          "public_key": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Public Key",
+            "type": "string"
           }
         },
         "required": [
           "endpoint",
-          "keys"
+          "keys",
+          "public_key"
         ],
         "title": "SubscribeIn",
         "type": "object"
@@ -17827,7 +17834,7 @@
             "description": "Successful Response"
           },
           "409": {
-            "description": "Web Push is not set up"
+            "description": "Web Push is not set up, or the browser subscribed with another key than the configured one"
           },
           "422": {
             "description": "Invalid keys or a refused endpoint; the rejected payload is not echoed"

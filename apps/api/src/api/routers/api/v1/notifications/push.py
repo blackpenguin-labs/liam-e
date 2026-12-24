@@ -7,9 +7,12 @@ its own browser knows; it travels in the request body, never in a URL, and no an
 
 Without the VAPID configuration ``push_get`` answers ``available: false`` and subscribing or
 testing answers 409 ``push_unavailable`` (:mod:`api.notifications.push`). Turning a device off
-always works. The endpoint is untrusted: one that is not ``https``, carries credentials or does
-not resolve to public addresses only is refused with 422 ``push_endpoint_refused`` and nothing is
-stored. Every successful answer is ``Cache-Control: no-store``.
+always works. A subscription belongs to the key its browser subscribed with: subscribing names
+that key and answers 409 ``push_key_changed`` when it is not the configured one, and a device
+stored for an earlier key reads as not subscribed. The endpoint is untrusted: one that is not
+``https``, carries credentials or does not resolve to public addresses only is refused with 422
+``push_endpoint_refused`` and nothing is stored. Every successful answer is
+``Cache-Control: no-store``.
 """
 
 from typing import Annotated
@@ -64,6 +67,8 @@ class KeysIn(BaseModel):
 
 class SubscribeIn(DeviceIn):
     keys: KeysIn
+    # The application server key the browser subscribed with, as `push_get` gave it.
+    public_key: Annotated[str, Field(min_length=1, max_length=200)]
 
 
 class DetailsIn(DeviceIn):
@@ -91,14 +96,17 @@ async def push_get() -> PushOut:
 
 
 @router.post("/subscribe", operation_id="push_subscribe", summary="Subscribe this browser to Web Push", responses={
-    409: {"description": "Web Push is not set up"},
+    409: {"description": "Web Push is not set up, or the browser subscribed with another key than the configured one"},
     422: {"description": "Invalid keys or a refused endpoint; the rejected payload is not echoed"},
 })
 async def push_subscribe(body: SubscribeIn) -> DeviceOut:
-    if push.configuration() is None:
+    config = push.configuration()
+    if config is None:
         raise _unavailable()
     try:
-        row = await push.subscribe(body.endpoint, body.keys.p256dh, body.keys.auth)
+        row = await push.subscribe(config, body.endpoint, body.keys.p256dh, body.keys.auth, body.public_key)
+    except push.KeyChanged:
+        raise refuse(409, "push_key_changed", "Die Benachrichtigungen dieser App wurden neu eingerichtet. Lade die Seite neu und schalte sie noch einmal ein.") from None
     except push.SubscriptionInvalid:
         raise refuse(422, "push_invalid", "Diese Anfrage ist ungültig.") from None
     except push.EndpointRefused:
@@ -110,7 +118,7 @@ async def push_subscribe(body: SubscribeIn) -> DeviceOut:
 
 @router.post("/check", operation_id="push_subscription_check", summary="Whether this browser is subscribed, and its lock screen choice")
 async def push_subscription_check(body: DeviceIn) -> DeviceOut:
-    row = await push_subscription.get(push.endpoint_hash(body.endpoint))
+    row = await push.enrolled(body.endpoint)
     return DeviceOut(subscribed=row is not None, details=bool(row and row.details))
 
 
@@ -118,7 +126,7 @@ async def push_subscription_check(body: DeviceIn) -> DeviceOut:
     404: {"description": "This browser is not subscribed"},
 })
 async def push_details_update(body: DetailsIn) -> DeviceOut:
-    row = await push_subscription.set_details(push.endpoint_hash(body.endpoint), body.details)
+    row = await push_subscription.set_details(push.endpoint_hash(body.endpoint), body.details) if await push.enrolled(body.endpoint) else None
     if row is None:
         raise _not_subscribed()
     return DeviceOut(subscribed=True, details=row.details)

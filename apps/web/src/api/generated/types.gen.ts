@@ -6155,6 +6155,10 @@ export type SubscribeIn = {
      */
     endpoint: string;
     keys: KeysIn;
+    /**
+     * Public Key
+     */
+    public_key: string;
 };
 
 /**
@@ -10172,7 +10176,7 @@ export type PushSubscribeData = {
 
 export type PushSubscribeErrors = {
     /**
-     * Web Push is not set up
+     * Web Push is not set up, or the browser subscribed with another key than the configured one
      */
     409: unknown;
     /**

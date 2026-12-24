@@ -2,7 +2,7 @@ import { HeadContent, Scripts } from '@tanstack/react-router'
 import { useEffect, type ReactNode } from 'react'
 import { initAudioSession } from '../audio/session'
 import { registerServiceWorker } from '../pwa/register'
-import { useOpenTarget } from '../pwa/useOpenTarget'
+import { OpenTargetPrompt } from '../pwa/OpenTargetPrompt'
 import { useRootTexts } from '../root-screens'
 import { themeScript, useThemeSync } from './theme'
 
@@ -22,8 +22,6 @@ import { themeScript, useThemeSync } from './theme'
 export function RootDocument({ children }: { children: ReactNode }) {
   const { lang, dir } = useRootTexts()
   useThemeSync()
-  // A click on a notification moves this window through the router instead of reloading it.
-  useOpenTarget()
   useEffect(() => {
     // Before any audio code runs: a Home Screen web app must not interrupt other apps' audio at
     // launch; only an explicit audio action takes the session (audio/session.ts).
@@ -59,6 +57,9 @@ export function RootDocument({ children }: { children: ReactNode }) {
       </head>
       <body>
         {children}
+        {/* A click on a notification moves this window through the router instead of reloading it,
+            and asks first while the window may hold unsaved input. */}
+        <OpenTargetPrompt />
         <Scripts />
       </body>
     </html>

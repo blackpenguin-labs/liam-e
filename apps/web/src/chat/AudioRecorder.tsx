@@ -7,6 +7,7 @@ import type { IconName } from '../ds/Icon'
 import { useI18n } from '../i18n/I18n'
 import { providerText } from '../audio/provider-text'
 import { setAudioSessionType } from '../audio/session'
+import { useUnsavedInput } from '../shell/unsavedInput'
 import { useAudioCapabilities } from './audio-capabilities'
 
 type Phase = 'idle' | 'permission' | 'recording' | 'ready' | 'uploading'
@@ -65,6 +66,8 @@ export function AudioRecorder({ format, limits, disabled, onLock, onTranscript, 
   const [phase, setPhase] = useState<Phase>('idle')
   const [notice, setNotice] = useState('')
   const active = useRef<Capture | null>(null)
+  // A recording under way or not yet sent ends with this component: no window leaves it unasked.
+  useUnsavedInput(phase !== 'idle')
 
   const clear = useCallback(() => {
     const current = active.current

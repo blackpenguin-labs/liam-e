@@ -198,7 +198,8 @@ test('turning on is a button that asks for permission first, subscribes and stor
   expect(await screen.findByText(t.turnedOn)).toBeTruthy()
   // The permission question comes before any other step of the click.
   expect(steps).toEqual(['browser:ask', 'browser:subscribe:true', 'api:/subscribe'])
-  expect(posts()).toEqual([{ method: 'POST', path: '/subscribe', body: { endpoint: ENDPOINT, keys: { p256dh: 'p256dh-test-only', auth: 'auth-test-only' } } }])
+  // The subscription names the key it was made with, so the API binds the device to that key.
+  expect(posts()).toEqual([{ method: 'POST', path: '/subscribe', body: { endpoint: ENDPOINT, keys: { p256dh: 'p256dh-test-only', auth: 'auth-test-only' }, public_key: PUBLIC_KEY } }])
   expect(new Uint8Array(state.subscription!.options.applicationServerKey)).toEqual(keyBytes)
   expect(screen.getByText(t.statusOn)).toBeTruthy()
   expect(screen.getByRole('button', { name: t.sendTest })).toBeTruthy()
@@ -238,7 +239,16 @@ test('a subscription made for another key is replaced when turning on', async ()
   steps.length = 0
   fireEvent.click(button)
   expect(await screen.findByText(t.turnedOn)).toBeTruthy()
-  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
+  // The API is told to forget the replaced subscription, so no row for the earlier key stays behind.
+  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'api:/unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
+})
+
+test('when the key changed while the page was open the API refuses and the browser gives the subscription up', async () => {
+  const state = setup({ respond: request => (request.path === '/subscribe' ? refused(409, 'push_key_changed') : undefined) })
+  fireEvent.click(await screen.findByRole('button', { name: t.turnOn }))
+  expect(await screen.findByText(de.errors.push_key_changed)).toBeTruthy()
+  expect(state.subscription).toBeUndefined()
+  expect(screen.getByRole('button', { name: t.turnOn })).toBeTruthy()
 })
 
 test('after a key rotation a device the API still holds reads as off and is subscribed anew', async () => {
@@ -253,7 +263,7 @@ test('after a key rotation a device the API still holds reads as off and is subs
   steps.length = 0
   fireEvent.click(button)
   expect(await screen.findByText(t.turnedOn)).toBeTruthy()
-  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
+  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'api:/unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
   expect(new Uint8Array(state.subscription!.options.applicationServerKey)).toEqual(keyBytes)
   expect(await screen.findByText(t.statusOn)).toBeTruthy()
 })
@@ -264,6 +274,23 @@ test('a browser that does not tell the key of its subscription is judged by the 
   ;(state.subscription as { options?: unknown }).options = undefined
   expect(await screen.findByText(t.statusOn)).toBeTruthy()
   expect(requests.map(request => request.path)).toEqual(['/', '/check'])
+})
+
+test('after a key rotation a browser that does not tell its key reads as off, because the API bound the device to the earlier key', async () => {
+  // The API still holds the row, but answers "not subscribed": the key it stored with it is no longer its key.
+  const state = setup({ permission: 'granted', subscribed: true, stored: true, respond: request => (request.path === '/check' ? Response.json({ subscribed: false, details: false }) : undefined) })
+  ;(state.subscription as { options?: unknown }).options = undefined
+  const button = await screen.findByRole('button', { name: t.turnOn })
+  expect(screen.queryByText(t.statusOn)).toBeNull()
+  expect(screen.queryByRole('button', { name: t.sendTest })).toBeNull()
+
+  steps.length = 0
+  fireEvent.click(button)
+  expect(await screen.findByText(t.turnedOn)).toBeTruthy()
+  // A subscription whose key is unknown is never stored as one made with the current key: it is replaced.
+  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'api:/unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
+  expect(new Uint8Array(state.subscription!.options.applicationServerKey)).toEqual(keyBytes)
+  expect((posts().at(-1)?.body as { public_key: string }).public_key).toBe(PUBLIC_KEY)
 })
 
 test('a subscribed device shows its state, and the API is asked by endpoint in the body', async () => {

@@ -681,8 +681,14 @@ Quoted German labels in this section are UI text.
   names what it is about („Für „Arbeit“ ist eine neue Anmeldung nötig.“). A newer notification of
   the same kind replaces the older one. A click opens the app at the entry's target, or at the list
   when several entries are unread. An open window comes to the front and goes there like after a
-  click on a link inside the app, instead of reloading or a second one opening: text that was typed
-  but not sent stays, and a page with unsaved changes asks before it is left.
+  click on a link inside the app, instead of reloading or a second one opening, and a chat message
+  that was typed but not sent stays. A window in which the owner entered something that the move
+  would discard (a half-filled form, an edited proposal, a dictation that is not sent) stays where
+  it is and asks in a dialog: „Benachrichtigung öffnen?“, „Du hast auf dieser Seite etwas
+  eingegeben. Was noch nicht gespeichert oder gesendet ist, geht beim Öffnen verloren.“, with
+  „Hier bleiben“ (secondary, focused first) and „Benachrichtigung öffnen“ (danger). Escape and a
+  click beside the dialog stay. The dialog asks rather once too often than once too rarely; the
+  entry stays in the list either way.
 
 ## 8. Accessibility
 

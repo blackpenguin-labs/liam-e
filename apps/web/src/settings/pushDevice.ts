@@ -78,10 +78,13 @@ async function read(): Promise<PushDevice> {
   if (!registration) return { kind: 'unsupported', homeScreen: false }
   const subscription = await registration.pushManager.getSubscription()
   if (!subscription || window.Notification.permission !== 'granted') return { kind: 'off', publicKey }
-  // After a key rotation the API may still hold this subscription, but the browser's service
-  // refuses every message signed with the new key: the device is off until it is turned on again.
+  // After a key rotation the browser's service refuses every message signed with the new key: the
+  // device is off until it is turned on again. Where the browser names the key it subscribed with,
+  // that is known here.
   if (madeFor(subscription, keyBytes(publicKey)) === false) return { kind: 'off', publicKey }
-  // The API may have dropped this device: the browser's service refused it, or newer devices took its place.
+  // Not every browser names it, so the API decides: it stored the key this device was turned on
+  // with and reports the device as subscribed only while that is still its key. It also says no
+  // once it dropped the device: the browser's service refused it, or newer devices took its place.
   const device = await unwrap(pushSubscriptionCheck({ body: { endpoint: subscription.endpoint }, throwOnError: true }))
   if (!device.subscribed) return { kind: 'off', publicKey }
   return { kind: 'on', publicKey, endpoint: subscription.endpoint, details: device.details }
@@ -107,13 +110,19 @@ export async function turnOnPush(publicKey: string): Promise<PushDevice> {
   if (!registration) throw new PushRefused('unsupported')
   const key = keyBytes(publicKey)
   const earlier = await registration.pushManager.getSubscription()
-  // A subscription made for another key can't be reused: the browser's service would refuse our messages.
-  if (earlier && madeFor(earlier, key) !== true) await earlier.unsubscribe()
+  // A subscription made for another key can't be reused: the browser's service would refuse our
+  // messages. One whose key the browser does not name is replaced as well, so the subscription
+  // stored below is certain to be made with `publicKey`. The API forgets the replaced one.
+  if (earlier && madeFor(earlier, key) !== true) {
+    await earlier.unsubscribe()
+    await pushUnsubscribe({ body: { endpoint: earlier.endpoint } }).catch(() => {})
+  }
   const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
   const { endpoint, keys } = subscription.toJSON()
   try {
     if (!endpoint || !keys?.p256dh || !keys.auth) throw new PushRefused('unsupported')
-    const device = await unwrap(pushSubscribe({ body: { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } }, throwOnError: true }))
+    // The API stores the subscription with the key it was made with, and only if that is still its key.
+    const device = await unwrap(pushSubscribe({ body: { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth }, public_key: publicKey }, throwOnError: true }))
     return { kind: 'on', publicKey, endpoint, details: device.details }
   } catch (cause) {
     // Without a stored subscription nothing would ever arrive: leave the browser as it was.
