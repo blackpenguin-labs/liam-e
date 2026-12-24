@@ -241,6 +241,31 @@ test('a subscription made for another key is replaced when turning on', async ()
   expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
 })
 
+test('after a key rotation a device the API still holds reads as off and is subscribed anew', async () => {
+  // The browser's subscription was made for the earlier key; the API has not dropped it yet.
+  const state = setup({ permission: 'granted', subscribed: true, stored: true, details: true, usedKey: Uint8Array.from({ length: 65 }, () => 1) })
+  const button = await screen.findByRole('button', { name: t.turnOn })
+  expect(screen.queryByText(t.statusOn)).toBeNull()
+  expect(screen.queryByRole('button', { name: t.sendTest })).toBeNull()
+  // The key alone decides: the API is not even asked whether it knows the device.
+  expect(requests).toEqual([{ method: 'GET', path: '/', body: undefined }])
+
+  steps.length = 0
+  fireEvent.click(button)
+  expect(await screen.findByText(t.turnedOn)).toBeTruthy()
+  expect(steps).toEqual(['browser:ask', 'browser:unsubscribe', 'browser:subscribe:true', 'api:/subscribe'])
+  expect(new Uint8Array(state.subscription!.options.applicationServerKey)).toEqual(keyBytes)
+  expect(await screen.findByText(t.statusOn)).toBeTruthy()
+})
+
+test('a browser that does not tell the key of its subscription is judged by the API alone', async () => {
+  const state = setup({ permission: 'granted', subscribed: true, stored: true })
+  // Set before the page reads the device: its first step is the request for the public key.
+  ;(state.subscription as { options?: unknown }).options = undefined
+  expect(await screen.findByText(t.statusOn)).toBeTruthy()
+  expect(requests.map(request => request.path)).toEqual(['/', '/check'])
+})
+
 test('a subscribed device shows its state, and the API is asked by endpoint in the body', async () => {
   setup({ permission: 'granted', subscribed: true, details: true, locale: 'en' })
   expect(await screen.findByText(en.pushSettings.statusOn)).toBeTruthy()

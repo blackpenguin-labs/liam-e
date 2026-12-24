@@ -42,13 +42,18 @@ class FakeStore:
         self.notifications = {}
         self.notification_failure = None
 
-        async def create_notification(kind, params, target, dedupe_key, *, now=None):
-            """The unique dedupe key keeps one row per key, as the table's constraint does."""
+        async def create_notification(kind, params, target, dedupe_key, *, now=None, job_kind=None):
+            """The unique dedupe key keeps one row per key, as the table's constraint does.
+
+            Like the accessor's transaction, a new row and its job are stored together or not at all.
+            """
             if self.notification_failure is not None:
                 raise self.notification_failure
             if dedupe_key in self.notifications:
                 return None
             row = Notification(kind=kind, params_json=params, target=target, dedupe_key=dedupe_key)
+            if job_kind is not None:
+                await self.job_enqueue(job_kind, {"notification_id": row.id}, dedupe_key=f"{job_kind}:{row.id}")
             self.notifications[dedupe_key] = row
             return row
 

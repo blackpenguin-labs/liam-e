@@ -1,6 +1,7 @@
 """Outbound URL checks, redirect boundaries and pinned network connections."""
 
 import asyncio
+import ipaddress
 import logging
 import socket
 
@@ -54,6 +55,28 @@ def test_ipv4_embedding_rejected_independently_of_stdlib_tables(ip, monkeypatch)
     for name, value in (("is_global", True), ("is_private", False), ("is_reserved", False)):
         monkeypatch.setattr(netguard.ipaddress.IPv6Address, name, value)
     assert netguard.is_public_ip(ip) is False
+
+
+def _site_local() -> ipaddress.IPv6Address:
+    """No address is written down here: the first one the standard library itself calls site-local."""
+    candidates = (ipaddress.IPv6Address(prefix << 112 | 1) for prefix in range(1 << 16))
+    return next(ip for ip in candidates if ip.is_site_local)
+
+
+def test_a_site_local_ipv6_address_is_not_public_whatever_the_stdlib_tables_say(monkeypatch):
+    site_local = _site_local()
+    # Model a Python version whose tables call the deprecated range global.
+    for name, value in (("is_global", True), ("is_private", False), ("is_reserved", False)):
+        monkeypatch.setattr(netguard.ipaddress.IPv6Address, name, value)
+    assert netguard.is_public_ip(str(site_local)) is False
+    assert netguard.is_public_ip(site_local.compressed.upper()) is False
+
+
+@pytest.mark.anyio
+async def test_a_host_that_resolves_to_a_site_local_address_is_refused(dns):
+    dns["news.example"] = [str(_site_local())]
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.require_public_https("https://news.example/push")
 
 
 @pytest.mark.anyio

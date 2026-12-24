@@ -229,7 +229,7 @@ and allow notifications when the browser asks. „Test senden“ sends one to th
   `mail_token_encryption_key`. A device whose push service reports it gone is removed after that
   one attempt.
 - **Keep the key pair.** A new one ends every subscription: each device has to turn notifications on
-  again.
+  again. Its settings page shows it as off until then.
 - With a key pair that does not belong together, or a contact in another form, notifications stay
   off and the `api` log says `push=misconfigured` with the reason, never the value.
 

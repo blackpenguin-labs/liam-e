@@ -133,12 +133,15 @@ hidden, until a recovery or the account's removal ends the episode.
 
 ### Web Push
 
-`notify` also hands a newly stored row to `api/notifications/push.py` `announce`, which queues one
-`mail_job` of kind `push` (`dedupe_key` `push:<notification id>`). A row that already existed
-queues nothing, and a failing queue never fails the producer. Without the VAPID settings
-(`PUSH_VAPID_PRIVATE_KEY`, `PUSH_VAPID_PUBLIC_KEY`, `PUSH_VAPID_SUBJECT`) and
-`MAIL_TOKEN_ENCRYPTION_KEY`, `push.configuration()` is `None`: nothing is queued, the routes report
-the feature as unavailable and the list above works unchanged.
+`notify` passes `push.job_kind()` to `notification.create`, which writes the new row and one
+`mail_job` of kind `push` (`dedupe_key` `push:<notification id>`) in the same transaction
+(`mail_job.queue_for_notification`). Either both exist afterwards or neither, so a failure or a
+stop between the two can never leave an entry that is stored but not announced; do not queue the
+job in a second step. A row that already existed stores no job. If the transaction fails, `notify`
+reports `False` like any other failure to store, and the producer's next call with the same key
+stores both. Without the VAPID settings (`PUSH_VAPID_PRIVATE_KEY`, `PUSH_VAPID_PUBLIC_KEY`,
+`PUSH_VAPID_SUBJECT`) and `MAIL_TOKEN_ENCRYPTION_KEY`, `push.configuration()` is `None`: no job is
+stored, the routes report the feature as unavailable and the list above works unchanged.
 
 - **Payload.** The job reads the entry and the unread count of its kind in one snapshot
   (`notification.unread_of_kind`) and sends `{v, kind, count, target, tag}`: the target is the
@@ -151,10 +154,14 @@ the feature as unavailable and the list above works unchanged.
   `netguard.safe_https_post_content`: `https` only, public addresses only, the connection pinned to
   the checked address, no redirect. Do not open a connection for push any other way, and do not use
   the HTTP clients of `pywebpush`; it only encrypts (RFC 8291) and `py_vapid` only signs (RFC 8292).
-- **Outcomes.** 404 or 410 removes the subscription after that one attempt. 429, 5xx and a
-  connection failure are tried again for that subscription alone: the handler raises `JobDeferred`
-  with the remaining subscription IDs, `push.MAX_TRIES` times in all. A refused address and every
-  other status end the attempt and keep the subscription.
+- **Deadline.** `send` gives one message `push._DEADLINE` seconds of wall-clock time, name lookup
+  included. The HTTP client's timeout only bounds each single step and the lookup has none, and
+  the job runs in the serial worker, so without the deadline one slow endpoint would hold up mail
+  sync. A job sends to all its subscriptions at the same time, so that one deadline bounds the job.
+- **Outcomes.** 404 or 410 removes the subscription after that one attempt. 429, 5xx, a
+  connection failure and a passed deadline are tried again for that subscription alone: the
+  handler raises `JobDeferred` with the remaining subscription IDs, `push.MAX_TRIES` times in all.
+  A refused address and every other status end the attempt and keep the subscription.
 - **Logs** carry fixed codes, an HTTP status and an exception class: never an endpoint, a key, a
   name or a payload.
 - **Routes.** `/api/v1/notifications/push` and its `subscribe`, `check`, `details`, `unsubscribe`

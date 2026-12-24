@@ -63,6 +63,10 @@ def is_public_ip(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if any(ip in network for network in _BLOCKED_IPV6_NETWORKS):
             return False
+        # Deprecated site-local addresses are not in the special-purpose registry, so newer Python
+        # versions call them global; they still never leave a site.
+        if ip.is_site_local:
+            return False
         if ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
     return (

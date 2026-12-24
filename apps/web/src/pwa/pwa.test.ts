@@ -4,7 +4,10 @@ import { resolve } from 'node:path'
 
 import { LOCALE_COOKIE } from '../i18n/locales'
 import { registerServiceWorker, type VisibilityDocumentLike } from './register'
-import { pushText, readPushMessage, safeTarget, setupServiceWorker, type WindowClientLike, type WorkerScopeLike } from './service-worker'
+import { pushText, readPushMessage, setupServiceWorker, type WindowClientLike, type WorkerScopeLike } from './service-worker'
+import { OPEN_TARGET_MESSAGE, openTargetOf, safeTarget } from './target'
+
+const ORIGIN = 'https://mail.example.test'
 
 function createScope(overrides: Partial<WorkerScopeLike> = {}) {
   const listeners = new Map<string, Array<(event: any) => void>>()
@@ -14,7 +17,7 @@ function createScope(overrides: Partial<WorkerScopeLike> = {}) {
   const openWindow = mock(async (_url: string) => null)
   const windows: WindowClientLike[] = []
   const scope: WorkerScopeLike = {
-    location: { origin: 'https://mail.example.test' },
+    location: { origin: ORIGIN },
     navigator: { languages: ['en-US'] },
     clients: { claim, matchAll: async () => windows, openWindow },
     registration: { showNotification },
@@ -167,12 +170,12 @@ describe('PWA service worker', () => {
   })
 
   test('a push names what it is about only when the message carries it, and only for a single entry', () => {
-    const one = readPushMessage(pushData({ kind: 'account_auth_expired', count: 1, target: '/accounts', subject: 'Work' }))
+    const one = readPushMessage(pushData({ kind: 'account_auth_expired', count: 1, target: '/accounts', subject: 'Work' }), ORIGIN)
     expect(pushText('en', one)).toBe('“Work” needs a new sign-in.')
     expect(pushText('de', one)).toBe('Für „Work“ ist eine neue Anmeldung nötig.')
-    const several = readPushMessage(pushData({ kind: 'account_auth_expired', count: 2, target: '/notifications', subject: 'Work' }))
+    const several = readPushMessage(pushData({ kind: 'account_auth_expired', count: 2, target: '/notifications', subject: 'Work' }), ORIGIN)
     expect(pushText('en', several)).toBe('2 accounts need a new sign-in.')
-    expect(pushText('en', readPushMessage(pushData({ kind: 'test', count: 1 })))).toBe('This is what a notification from liam-e looks like.')
+    expect(pushText('en', readPushMessage(pushData({ kind: 'test', count: 1 }), ORIGIN))).toBe('This is what a notification from liam-e looks like.')
   })
 
   test('a push the worker cannot read or does not know still shows a neutral notification', async () => {
@@ -191,38 +194,79 @@ describe('PWA service worker', () => {
   })
 
   test('a target stays inside the app', () => {
-    for (const target of ['/accounts', '/notifications', '/settings/notifications', '/mail/abc?x=1']) expect(safeTarget(target)).toBe(target)
+    for (const target of ['/accounts', '/notifications', '/settings/notifications', '/mail/abc?x=1', '/settings/audio#le-voices-title', '/apiary']) expect(safeTarget(target, ORIGIN)).toBe(target)
     for (const target of ['https://other.example.test/', '//other.example.test/', '/\\other.example.test', 'accounts', '', '/api', '/api/v1/mail/summary', 7, null, undefined, `/${'a'.repeat(300)}`]) {
-      expect(safeTarget(target)).toBe('/notifications')
+      expect(safeTarget(target, ORIGIN)).toBe('/notifications')
     }
   })
 
-  test('a click closes the notification and moves an open app window to the target', async () => {
+  test('a target is judged by the origin and path the browser makes of it, not by its text', () => {
+    // The URL parser drops tabs and line breaks, so each of these is another origin once parsed.
+    for (const target of ['/\t/other.example.test/', '/\n/other.example.test/', '/\t\\other.example.test/', '/\r\n/other.example.test/x']) {
+      expect(new URL(target, ORIGIN).origin).not.toBe(ORIGIN)
+      expect(safeTarget(target, ORIGIN)).toBe('/notifications')
+    }
+    // Dot segments, escapes and a line break hide the API path only from a check on the text.
+    for (const target of ['/./api/v1/mail/summary', '/mail/../api/v1/mail/summary', '/mail/%2e%2e/api', '/%61pi/v1/mail/summary', '/a\tpi/v1/mail/summary', '/api?x=1', '/api#x', '/%E0%A4%A/x']) {
+      expect(safeTarget(target, ORIGIN)).toBe('/notifications')
+    }
+    // What comes back is the parsed path: nothing the parser removed or resolved survives.
+    expect(safeTarget('/mail/../accounts', ORIGIN)).toBe('/accounts')
+    expect(safeTarget('/acc\tounts?x=1#top', ORIGIN)).toBe('/accounts?x=1#top')
+  })
+
+  test('a click brings an open app window to the front and lets it go to the target itself', async () => {
     const { scope, listeners, windows, openWindow } = createScope()
-    const steps: string[] = []
+    const steps: unknown[] = []
     windows.push(
-      { url: 'https://other.example.test/', focus: async () => { steps.push('other') }, navigate: async () => {} },
-      { url: 'https://mail.example.test/mail', focus: async () => { steps.push('focus') }, navigate: async (url) => { steps.push(url) } },
+      { url: 'https://other.example.test/', focus: async () => { steps.push('other') }, postMessage: () => { steps.push('other') } },
+      { url: 'https://mail.example.test.other.example.test/', focus: async () => { steps.push('lookalike') }, postMessage: () => { steps.push('lookalike') } },
+      { url: 'https://mail.example.test/chat/abc', focus: async () => { steps.push('focus') }, postMessage: (message) => { steps.push(message) } },
     )
     setupServiceWorker(scope)
     const close = mock(() => {})
     await dispatch(listeners, 'notificationclick', { notification: { close, data: { target: '/accounts' } } })
     expect(close).toHaveBeenCalledTimes(1)
-    expect(steps).toEqual(['focus', 'https://mail.example.test/accounts'])
+    // No navigation from the worker: the window keeps its document and what was typed in it.
+    expect(steps).toEqual(['focus', { type: OPEN_TARGET_MESSAGE, target: '/accounts' }])
     expect(openWindow).not.toHaveBeenCalled()
   })
 
-  test('a click opens the app at the target when no window is open or the open one cannot be moved', async () => {
+  test('a click prefers the window the owner is looking at', async () => {
+    const { scope, listeners, windows } = createScope()
+    const asked: string[] = []
+    const client = (name: string, state: Partial<WindowClientLike>): WindowClientLike => ({ url: `https://mail.example.test/${name}`, focus: async () => {}, postMessage: () => { asked.push(name) }, ...state })
+    windows.push(client('hidden', { visibilityState: 'hidden' }), client('visible', { visibilityState: 'visible' }), client('focused', { visibilityState: 'visible', focused: true }))
+    setupServiceWorker(scope)
+    for (let round = 0; round < 3; round += 1) {
+      await dispatch(listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+      windows.pop()
+    }
+    expect(asked).toEqual(['focused', 'visible', 'hidden'])
+  })
+
+  test('a click opens the app at the target when no window is open or the open one cannot come to the front', async () => {
     const closed = createScope()
     setupServiceWorker(closed.scope)
     await dispatch(closed.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
     expect(closed.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
 
     const stuck = createScope()
-    stuck.windows.push({ url: 'https://mail.example.test/', focus: async () => {}, navigate: async () => { throw new TypeError('not controlled') } })
+    const asked = mock((_message: unknown) => {})
+    stuck.windows.push({ url: 'https://mail.example.test/', focus: async () => { throw new TypeError('not allowed') }, postMessage: asked })
     setupServiceWorker(stuck.scope)
     await dispatch(stuck.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
     expect(stuck.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
+    // One place goes to the target, never both.
+    expect(asked).not.toHaveBeenCalled()
+  })
+
+  test('the page reads a target only from the worker’s own message and checks it again', () => {
+    expect(openTargetOf({ type: OPEN_TARGET_MESSAGE, target: '/accounts?x=1' }, ORIGIN)).toBe('/accounts?x=1')
+    for (const target of ['https://other.example.test/', '/\t/other.example.test/', '/mail/../api/v1/mail/summary', undefined]) {
+      expect(openTargetOf({ type: OPEN_TARGET_MESSAGE, target }, ORIGIN)).toBe('/notifications')
+    }
+    for (const data of [null, 'text', 7, {}, { target: '/accounts' }, { type: 'other', target: '/accounts' }]) expect(openTargetOf(data, ORIGIN)).toBeUndefined()
   })
 
   test('a click never leaves the app, whatever the notification carries', async () => {
@@ -237,6 +281,12 @@ describe('PWA service worker', () => {
   test('service worker source never reads or writes CacheStorage', () => {
     const source = readFileSync(resolve(import.meta.dir, 'service-worker.ts'), 'utf8')
     expect(source).not.toMatch(/\bcaches\b/u)
+  })
+
+  test('service worker source never navigates a window', () => {
+    // `WindowClient.navigate` reloads the document and with it everything typed but not sent.
+    const source = readFileSync(resolve(import.meta.dir, 'service-worker.ts'), 'utf8')
+    expect(source).not.toMatch(/\.navigate\(/u)
   })
 })
 

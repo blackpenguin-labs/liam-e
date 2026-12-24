@@ -60,9 +60,10 @@ function keyBytes(key: string): Uint8Array<ArrayBuffer> {
   return bytes
 }
 
-function sameKey(subscription: PushSubscription, key: Uint8Array): boolean {
+/** Whether the subscription was made for `key`; `undefined` where the browser does not say. */
+function madeFor(subscription: PushSubscription, key: Uint8Array): boolean | undefined {
   const used = subscription.options?.applicationServerKey
-  if (!used) return false
+  if (!used) return undefined
   const bytes = new Uint8Array(used)
   return bytes.length === key.length && bytes.every((value, index) => value === key[index])
 }
@@ -77,6 +78,9 @@ async function read(): Promise<PushDevice> {
   if (!registration) return { kind: 'unsupported', homeScreen: false }
   const subscription = await registration.pushManager.getSubscription()
   if (!subscription || window.Notification.permission !== 'granted') return { kind: 'off', publicKey }
+  // After a key rotation the API may still hold this subscription, but the browser's service
+  // refuses every message signed with the new key: the device is off until it is turned on again.
+  if (madeFor(subscription, keyBytes(publicKey)) === false) return { kind: 'off', publicKey }
   // The API may have dropped this device: the browser's service refused it, or newer devices took its place.
   const device = await unwrap(pushSubscriptionCheck({ body: { endpoint: subscription.endpoint }, throwOnError: true }))
   if (!device.subscribed) return { kind: 'off', publicKey }
@@ -104,7 +108,7 @@ export async function turnOnPush(publicKey: string): Promise<PushDevice> {
   const key = keyBytes(publicKey)
   const earlier = await registration.pushManager.getSubscription()
   // A subscription made for another key can't be reused: the browser's service would refuse our messages.
-  if (earlier && !sameKey(earlier, key)) await earlier.unsubscribe()
+  if (earlier && madeFor(earlier, key) !== true) await earlier.unsubscribe()
   const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
   const { endpoint, keys } = subscription.toJSON()
   try {

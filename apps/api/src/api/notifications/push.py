@@ -25,11 +25,14 @@ key, a name or a payload: logs carry fixed codes, an HTTP status and an exceptio
 **Encryption.** ``pywebpush`` encrypts the payload (RFC 8291, ``aes128gcm``) and ``py_vapid``
 signs the VAPID token (RFC 8292). Their own HTTP clients are never used.
 
-**Delivery.** :func:`announce` queues one ``mail_job`` of kind ``push`` per stored notification
-and :func:`deliver` runs it. A subscription the push service answers with 404 or 410 is removed
-after that one attempt. A rate limit, a server error or a connection failure is tried again for
-that subscription alone, :data:`MAX_TRIES` times in all; every other refusal ends the attempt and
-keeps the subscription.
+**Delivery.** A new notification is stored together with one ``mail_job`` of kind ``push``
+(:func:`job_kind`, ``db.accessors.notification.create``): both rows are written in one
+transaction, so no entry is left without its job. :func:`deliver` runs the job. A subscription the
+push service answers with 404 or 410 is removed after that one attempt. A rate limit, a server
+error, a connection failure or a message that is not through after :data:`_DEADLINE` seconds is
+tried again for that subscription alone, :data:`MAX_TRIES` times in all; every other refusal ends
+the attempt and keeps the subscription. All subscriptions of a job are tried at the same time, so
+the job itself is bounded by that one deadline.
 """
 
 import asyncio
@@ -49,8 +52,7 @@ from urllib.parse import urlsplit
 import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from db.accessors import mail_job, notification, push_subscription
-from db.models.notification import Notification
+from db.accessors import notification, push_subscription
 from db.models.push_subscription import PushSubscription
 from env.mail import env as mail_env
 from env.push_vapid_private_key import env as private_key_env
@@ -78,6 +80,10 @@ TEST_KIND = "test"
 TEST_TARGET = "/settings/notifications"
 _MAX_SUBJECT = 120
 _TIMEOUT = 10.0
+# The wall-clock limit for one message, name lookup included. The timeout above only bounds each
+# single network step, and the lookup has none of its own; a send runs in the serial job worker,
+# so without this limit one slow endpoint would hold up mail sync.
+_DEADLINE = 15.0
 
 
 class EndpointRefused(ValueError):
@@ -236,7 +242,12 @@ async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: 
         _LOG.warning("push=unusable cause=%s", type(error).__name__)
         return Outcome.REJECTED
     try:
-        status = await netguard.safe_https_post_content(endpoint, content=body, headers=headers, timeout=_TIMEOUT)
+        async with asyncio.timeout(_DEADLINE):
+            status = await netguard.safe_https_post_content(endpoint, content=body, headers=headers, timeout=_TIMEOUT)
+    except TimeoutError:
+        # The deadline passed, or the operating system gave up on the connection before it did.
+        _LOG.info("push=unreachable cause=timeout")
+        return Outcome.RETRY
     except netguard.ResolutionFailedError:
         _LOG.info("push=unreachable cause=resolution")
         return Outcome.RETRY
@@ -259,14 +270,9 @@ async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: 
     return Outcome.REJECTED
 
 
-async def announce(row: Notification) -> None:
-    """Queue the push for a stored notification. Never raises: the entry is stored either way."""
-    if configuration() is None:
-        return
-    try:
-        await mail_job.enqueue(JOB_KIND, {"notification_id": row.id}, dedupe_key=f"push:{row.id}")
-    except Exception as error:  # noqa: BLE001 — a push that cannot be queued must not fail the producer
-        _LOG.warning("push=not_queued cause=%s", type(error).__name__)
+def job_kind() -> str | None:
+    """The job to store with a new notification, or ``None`` while push is not set up."""
+    return JOB_KIND if configuration() is not None else None
 
 
 async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:

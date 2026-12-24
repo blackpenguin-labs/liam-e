@@ -2,11 +2,14 @@
 import { browserLocale, isLocale, LOCALE_COOKIE, type Locale } from '../i18n/locales'
 import { offline } from '../i18n/offline'
 import { push } from '../i18n/push'
+import { OPEN_TARGET_MESSAGE, safeTarget } from './target'
 
 export interface WindowClientLike {
   url: string
+  focused?: boolean
+  visibilityState?: DocumentVisibilityState
   focus(): Promise<unknown>
-  navigate(url: string): Promise<unknown>
+  postMessage(message: unknown): void
 }
 
 export interface WorkerScopeLike {
@@ -26,17 +29,8 @@ export interface WorkerScopeLike {
 /** What the API sends: a kind and a count, never mail text. `subject` only with details turned on. */
 export interface PushMessage { kind: string; count: number; target: string; tag: string; subject: string | null }
 
-const DEFAULT_TARGET = '/notifications'
-const MAX_TARGET = 200
-
-/** An in-app path, or the notification list for anything that would leave the app or reach the API. */
-export function safeTarget(value: unknown): string {
-  if (typeof value !== 'string' || value.length > MAX_TARGET || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return DEFAULT_TARGET
-  return value === '/api' || value.startsWith('/api/') ? DEFAULT_TARGET : value
-}
-
 /** The message of a push event. Unreadable data still gives a message, because every push must show one. */
-export function readPushMessage(data: { json(): unknown } | null | undefined): PushMessage {
+export function readPushMessage(data: { json(): unknown } | null | undefined, origin: string): PushMessage {
   let raw: Record<string, unknown> = {}
   try {
     const parsed = data?.json()
@@ -46,7 +40,7 @@ export function readPushMessage(data: { json(): unknown } | null | undefined): P
   const count = typeof raw.count === 'number' && Number.isInteger(raw.count) && raw.count > 0 ? raw.count : 1
   return {
     kind, count,
-    target: safeTarget(raw.target),
+    target: safeTarget(raw.target, origin),
     tag: typeof raw.tag === 'string' && raw.tag ? raw.tag : kind,
     subject: typeof raw.subject === 'string' && raw.subject ? raw.subject : null,
   }
@@ -70,7 +64,7 @@ async function workerLocale(scope: WorkerScopeLike): Promise<Locale> {
 }
 
 async function showPush(scope: WorkerScopeLike, data: { json(): unknown } | null | undefined): Promise<void> {
-  const message = readPushMessage(data)
+  const message = readPushMessage(data, scope.location.origin)
   const lang = await workerLocale(scope)
   // The tag makes a newer count replace the older notification of its kind instead of stacking.
   await scope.registration.showNotification(push[lang].title, {
@@ -78,19 +72,31 @@ async function showPush(scope: WorkerScopeLike, data: { json(): unknown } | null
   })
 }
 
-/** Bring the app to the target: an open window moves there, otherwise a new one opens. */
-async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
-  const url = new URL(target, scope.location.origin).href
-  const windows = await scope.clients.matchAll({ type: 'window', includeUncontrolled: true })
-  const open = windows.find(client => client.url.startsWith(`${scope.location.origin}/`))
-  if (open) {
-    try {
-      await open.focus()
-      await open.navigate(url)
-      return
-    } catch { /* a window this worker does not control cannot be moved: open a new one */ }
+function sameOrigin(url: string, origin: string): boolean {
+  try {
+    return new URL(url).origin === origin
+  } catch {
+    return false
   }
-  await scope.clients.openWindow(url)
+}
+
+/**
+ * Bring the app to the target. An open window comes to the front and is asked to go there itself
+ * (`useOpenTarget.ts`): navigating it from here would reload the document and drop what the owner
+ * typed in it, such as an unsent chat message. Only without an open window does a new one open.
+ */
+async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
+  const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(client => sameOrigin(client.url, scope.location.origin))
+  // The window the owner is looking at, else one that is visible, else any.
+  const open = windows.find(client => client.focused) ?? windows.find(client => client.visibilityState === 'visible') ?? windows[0]
+  if (open) {
+    const shown = await open.focus().then(() => true, () => false)
+    if (shown) {
+      open.postMessage({ type: OPEN_TARGET_MESSAGE, target })
+      return
+    }
+  }
+  await scope.clients.openWindow(new URL(target, scope.location.origin).href)
 }
 
 export async function buildOfflineResponse(scope: WorkerScopeLike): Promise<Response> {
@@ -148,7 +154,7 @@ export function setupServiceWorker(scope: WorkerScopeLike, fetcher: typeof fetch
   scope.addEventListener('notificationclick', (event: NotificationEvent) => {
     event.notification.close()
     const data: unknown = event.notification.data
-    event.waitUntil(openTarget(scope, safeTarget(data && typeof data === 'object' ? (data as { target?: unknown }).target : undefined)))
+    event.waitUntil(openTarget(scope, safeTarget(data && typeof data === 'object' ? (data as { target?: unknown }).target : undefined, scope.location.origin)))
   })
 }
 

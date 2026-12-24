@@ -8,6 +8,7 @@ here a test only proves that they are applied and that their refusal is honoured
 them. Every key in this file is generated at runtime.
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -19,7 +20,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from db.accessors import agent_access
+from db.accessors import agent_access, mail_job, notification, push_subscription
 from db.models.mail_account import MailAccount
 from env.mail import env as mail_env
 from env.push_vapid_private_key import env as private_key_env
@@ -509,15 +510,114 @@ async def test_an_endpoint_refused_at_send_time_is_not_tried_again(client, fake_
 
 
 @pytest.mark.anyio
-async def test_a_failing_queue_never_fails_the_producer(fake_store, vapid, monkeypatch, caplog):
-    async def down(*_, **__):
-        raise RuntimeError("down")
+async def test_the_entry_and_its_job_are_stored_in_one_step(fake_store, vapid, monkeypatch):
+    """Nothing queues the job after the entry is committed, so an interruption cannot separate them."""
+    stored = []
+    create = notification.create
 
-    monkeypatch.setattr(push.mail_job, "enqueue", down)
+    async def recording(*args, **options):
+        stored.append(options)
+        return await create(*args, **options)
+
+    async def no_later_enqueue(*_, **__):
+        pytest.fail("the job is stored with the entry")
+
+    monkeypatch.setattr(notification, "create", recording)
+    monkeypatch.setattr(mail_job, "enqueue", no_later_enqueue)
 
     await store_expiry(fake_store)
 
-    assert len(fake_store.notifications) == 1 and "push=not_queued cause=RuntimeError" in caplog.text
+    assert stored == [{"job_kind": push.JOB_KIND}]
+    [row] = fake_store.notifications.values()
+    [job] = push_jobs(fake_store)
+    assert (json.loads(job.payload_json), job.dedupe_key) == ({"notification_id": row.id}, f"push:{row.id}")
+
+
+@pytest.mark.anyio
+async def test_an_entry_that_cannot_be_stored_with_its_job_never_fails_the_producer(fake_store, vapid, monkeypatch, caplog):
+    key = "account_auth_expired:acct-1:0"
+
+    async def down(*_, **__):
+        raise RuntimeError("down")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(fake_store, "job_enqueue", down)
+        assert await notifications.notify("account_auth_expired", {"account_id": "acct-1"}, "/accounts", key) is False
+
+    # Neither half exists, so the producer's next call with the same key stores both.
+    assert fake_store.notifications == {} and push_jobs(fake_store) == []
+    assert "notification=failed cause=RuntimeError" in caplog.text
+    assert await notifications.notify("account_auth_expired", {"account_id": "acct-1"}, "/accounts", key) is True
+    assert len(fake_store.notifications) == 1 and len(push_jobs(fake_store)) == 1
+
+
+# --- one deadline for a message ---------------------------------------------------------------
+
+
+async def stored_subscription(browser: Browser):
+    """A stored subscription without the route, so the sender's own checks stay in place."""
+    sealed = crypto.encrypt_payload({"endpoint": browser.endpoint, "p256dh": browser.p256dh, "auth": b64url(browser.auth)})
+    return await push_subscription.store(push.endpoint_hash(browser.endpoint), sealed, keep=push.MAX_SUBSCRIPTIONS)
+
+
+async def never(*_, **__):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.anyio
+async def test_a_name_lookup_that_never_answers_ends_at_the_deadline(fake_store, vapid, monkeypatch, caplog):
+    monkeypatch.setattr(push, "_DEADLINE", 0.05)
+    monkeypatch.setattr(netguard, "resolve_public", never)
+    row = await stored_subscription(Browser(ENDPOINT))
+
+    with caplog.at_level(logging.INFO):
+        outcome = await asyncio.wait_for(push.send(push.configuration(), row, b"{}", "test"), timeout=5)
+
+    assert outcome is push.Outcome.RETRY
+    assert "push=unreachable cause=timeout" in caplog.text and "push.example" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_an_endpoint_that_answers_too_slowly_ends_at_the_deadline(fake_store, vapid, monkeypatch):
+    """The client's own timeout only bounds each single step, so the deadline is what ends this request."""
+    monkeypatch.setattr(push, "_DEADLINE", 0.05)
+    step_timeouts = []
+
+    async def slow(url, **options):
+        step_timeouts.append(options["timeout"])
+        await never()
+
+    monkeypatch.setattr(netguard, "safe_https_post_content", slow)
+    row = await stored_subscription(Browser(ENDPOINT))
+
+    outcome = await asyncio.wait_for(push.send(push.configuration(), row, b"{}", "test"), timeout=5)
+
+    assert outcome is push.Outcome.RETRY
+    assert step_timeouts == [push._TIMEOUT] and push._TIMEOUT > push._DEADLINE
+
+
+@pytest.mark.anyio
+async def test_a_stalled_endpoint_holds_up_neither_the_job_nor_the_other_devices(client, fake_store, service, vapid, monkeypatch):
+    monkeypatch.setattr(push, "_DEADLINE", 0.05)
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+
+    async def stalling(url, **options):
+        if url == ENDPOINT:
+            await never()
+        return await service.post(url, **options)
+
+    monkeypatch.setattr(netguard, "safe_https_post_content", stalling)
+
+    await store_expiry(fake_store)
+    [job] = push_jobs(fake_store)
+    assert await asyncio.wait_for(jobs.run_once(), timeout=5) is True
+
+    # The reachable device has its message; only the stalled one is left for the next run.
+    assert len(service.sent_to(OTHER_ENDPOINT)) == 1 and service.sent_to(ENDPOINT) == []
+    stalled = fake_store.push_subscriptions[push.endpoint_hash(ENDPOINT)]
+    assert job.status == "queued" and json.loads(job.payload_json)["remaining"] == [stalled.id]
 
 
 # --- the agent boundary ----------------------------------------------------------------------

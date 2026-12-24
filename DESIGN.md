@@ -680,7 +680,9 @@ Quoted German labels in this section are UI text.
   never a sender, subject or address. With „Details auf dem Sperrbildschirm zeigen“ a single entry
   names what it is about („Für „Arbeit“ ist eine neue Anmeldung nötig.“). A newer notification of
   the same kind replaces the older one. A click opens the app at the entry's target, or at the list
-  when several entries are unread; an open window moves there instead of a second one opening.
+  when several entries are unread. An open window comes to the front and goes there like after a
+  click on a link inside the app, instead of reloading or a second one opening: text that was typed
+  but not sent stays, and a page with unsaved changes asks before it is left.
 
 ## 8. Accessibility
 
