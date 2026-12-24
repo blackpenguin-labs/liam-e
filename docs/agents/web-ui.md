@@ -15,6 +15,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
   category (`named` for a named provider folder, whose raw key stays private), and the reader
   hides the refused actions from it.
 - `/accounts` — mail accounts only: overview, connect, fetch, sign in again, rename and remove ([DESIGN.md §7.8](../../DESIGN.md#78-accounts)).
+- `/notifications` — the owner's in-app notifications, newest first, with the unread count as a badge on the navigation entry ([DESIGN.md §7.9](../../DESIGN.md#79-notifications), [worker-and-sync.md](worker-and-sync.md#notifications)).
 - `/tasks` and `/tasks/$taskId` — task list, manual creation and due dates with history.
 - `/calendar` and `/calendar/$occurrenceId` — calendar with month, week, day and list views (`view` and `date` as search parameters) and an opened occurrence, shown beside the calendar on desktop and wide screens and in its place otherwise ([calendar.md](calendar.md)).
 - `/settings` — the settings in four groups (Allgemein, Konten und Daten, Assistent, Zugriff und Datenschutz, #215). Below 1024 px it lists the areas and each area opens on its own with „Zurück“; from 1024 px a settings column sits beside the area and `/settings` opens `/settings/language`. `settingsGroups` in `apps/web/src/settings/sections.ts` is the single list of areas; add an area there only once its route exists ([DESIGN.md §9.7](../../DESIGN.md#97-templates-and-settings)).

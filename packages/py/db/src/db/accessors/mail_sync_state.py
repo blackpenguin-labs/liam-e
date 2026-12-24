@@ -118,14 +118,15 @@ async def sync_transaction(account_id: str, previous: MailSyncState | None, *, v
         yield session, state
 
 
-async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> None:
-    """Only the still-current sync attempt may publish its error."""
+async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> bool:
+    """Only the still-current sync attempt may publish its error; say whether this one did."""
     try:
         async with sync_transaction(account_id, previous, verified=False) as (_, state):
             state.status, state.last_error = "error", code
             state.last_sync_at = state.updated_at = utcnow()
     except StaleMailSync:
-        return
+        return False
+    return True
 
 
 

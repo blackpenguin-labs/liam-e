@@ -3438,6 +3438,54 @@ export type NewsletterView = {
 };
 
 /**
+ * NotificationOut
+ */
+export type NotificationOut = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Read At
+     */
+    read_at: string | null;
+    /**
+     * Subject
+     */
+    subject: string | null;
+    /**
+     * Target
+     */
+    target: string;
+};
+
+/**
+ * NotificationPageOut
+ */
+export type NotificationPageOut = {
+    /**
+     * Items
+     */
+    items: Array<NotificationOut>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+    /**
+     * Unread Count
+     */
+    unread_count: number;
+};
+
+/**
  * OAuthAuthorizeOut
  */
 export type OAuthAuthorizeOut = {
@@ -4302,6 +4350,16 @@ export type QuickActionOut = {
      * Use Count
      */
     use_count: number;
+};
+
+/**
+ * ReadAllOut
+ */
+export type ReadAllOut = {
+    /**
+     * Marked
+     */
+    marked: number;
 };
 
 /**
@@ -9923,6 +9981,86 @@ export type MailSyncAllResponses = {
 };
 
 export type MailSyncAllResponse = MailSyncAllResponses[keyof MailSyncAllResponses];
+
+export type NotificationsListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Cursor
+         */
+        cursor?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/v1/notifications';
+};
+
+export type NotificationsListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type NotificationsListError = NotificationsListErrors[keyof NotificationsListErrors];
+
+export type NotificationsListResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationPageOut;
+};
+
+export type NotificationsListResponse = NotificationsListResponses[keyof NotificationsListResponses];
+
+export type NotificationsReadAllData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/read-all';
+};
+
+export type NotificationsReadAllResponses = {
+    /**
+     * Successful Response
+     */
+    200: ReadAllOut;
+};
+
+export type NotificationsReadAllResponse = NotificationsReadAllResponses[keyof NotificationsReadAllResponses];
+
+export type NotificationReadData = {
+    body?: never;
+    path: {
+        /**
+         * Notification Id
+         */
+        notification_id: string;
+    };
+    query?: never;
+    url: '/api/v1/notifications/{notification_id}/read';
+};
+
+export type NotificationReadErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type NotificationReadError = NotificationReadErrors[keyof NotificationReadErrors];
+
+export type NotificationReadResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type NotificationReadResponse = NotificationReadResponses[keyof NotificationReadResponses];
 
 export type PreferencesListData = {
     body?: never;

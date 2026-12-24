@@ -18,6 +18,7 @@ from env.mail import env as mail_env
 from utils.mistral import MistralNotConfiguredError
 
 from api.mail import connector_mailbox, connector_throttle, connectors, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
+from api import notifications
 from api.mail.seed_ids import is_seed_account
 from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
 
@@ -84,6 +85,9 @@ async def _sync_account(account: MailAccount) -> SyncResult:
     if is_seed_account(account_id):
         state = await sync_state_access.get_state(account_id)
         return SyncResult("ok", 0, state.cursor if state else "", "")
+    # The claim below clears the error, so read it first: only a change to auth_expired is news.
+    before = await sync_state_access.get_state(account_id)
+    was_expired = before is not None and before.last_error == "auth_expired"
     previous = await sync_state_access.save_state(account_id=account_id, cursor=None, status="syncing", claim_poll=True)
     cursor = previous.cursor
     try:
@@ -213,7 +217,11 @@ async def _sync_account(account: MailAccount) -> SyncResult:
     except Exception as error:  # noqa: BLE001 — provider failures must not expose credentials
         code = _error_code(error)
         logger.warning("%s", type(error).__name__)
-        await sync_state_access.fail_poll(account_id, previous, code)
+        published = await sync_state_access.fail_poll(account_id, previous, code)
+        if published and code == "auth_expired" and not was_expired:
+            # The poll's own number makes the key unique per expiry; reconnecting and expiring again
+            # is a later poll and so a new entry. notify never raises, so the job's result stays as is.
+            await notifications.notify_account_auth_expired(account_id, episode=str(previous.connector_generation))
         return SyncResult("error", 0, cursor, code)
 
 

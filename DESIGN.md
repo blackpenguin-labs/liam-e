@@ -464,8 +464,9 @@ Quoted German labels in this section are UI text.
 
 - `desktop`: sidebar (`sidebar-width`) and main surface float side by side.
 - `tablet`: sidebar as a narrow toolbar with tooltips to its right, as wide as a navigation item
-  with icon and `space-3` per side. It shows the mark without name, chat, inbox, accounts and
-  „Unterhaltungen“, with „Darstellung“ below; the status line with sync state is omitted.
+  with icon and `space-3` per side. It shows the mark without name, chat, inbox, calendar, tasks,
+  „Benachrichtigungen“, accounts and „Unterhaltungen“, with „Darstellung“ below; the status line
+  with sync state is omitted.
   „Unterhaltungen“ opens a drawer over the content. The unread mail count sits as a badge on the
   inbox's upper-right corner (from 1,000 „999+“); the accessible name states it
   („Posteingang, 47 ungelesen“).
@@ -655,6 +656,22 @@ Quoted German labels in this section are UI text.
   right; only a row with that button moves its actions below the content.
 - Provider limits are stated before connecting, not on the account row; a paused permission is an
   open notice with „Mail-Aktionen erneut erlauben“, because it asks for action.
+
+### 7.9 Notifications
+
+- „Benachrichtigungen“ (`bell`) sits in the navigation between „Aufgaben“ and „Konten“, in the
+  drawer on `mobile`. A badge shows the unread count like the inbox's (from 1,000 „999+“), and the
+  accessible name states it („Benachrichtigungen, 2 ungelesen“ where the bar is collapsed). With
+  nothing unread there is no badge.
+- The page lists the entries newest first, one row each with an unread dot (named „Ungelesen“ for
+  screen readers), the sentence and the time. Unread sentences are semibold. The whole row is a
+  link: opening it marks the entry read and goes to its target. „Alle als gelesen markieren“ (ghost)
+  sits in the bar, and on `mobile` in the row below the header. „Ältere laden“ follows the last row
+  while older entries exist; an empty list says „Nichts Neues.“
+- An entry stores a kind and IDs, never mail text. The sentence is built from the kind and the
+  current name of what it is about, so an entry about something that is gone reads neutral
+  („Für ein Konto ist eine neue Anmeldung nötig.“). A kind the app does not know reads „Es gibt
+  etwas Neues.“ Read entries disappear after 30 days.
 
 ## 8. Accessibility
 

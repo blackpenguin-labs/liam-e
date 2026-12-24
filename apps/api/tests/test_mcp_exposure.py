@@ -92,6 +92,8 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "audio_settings_enable",
         "chat_approval_disable",  # The owner's standing approvals for chat proposals.
         "chat_approval_enable",
+        "notification_read",  # The owner's notifications: browser-only, never an agent action.
+        "notifications_read_all",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",

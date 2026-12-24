@@ -1224,6 +1224,17 @@ export const de = {
     addressTo: (address: string, to: string) => `${address} an ${to}`,
     attachment: (name: string, size: string) => `${name} · ${size}`,
   },
+  notifications: {
+    title: 'Benachrichtigungen', tip: 'Zeigt, was passiert ist, während du nicht hingeschaut hast',
+    list: 'Benachrichtigungen', empty: 'Nichts Neues.', loading: 'Benachrichtigungen werden geladen …',
+    loadError: 'Die Benachrichtigungen konnten nicht geladen werden.', actionError: 'Das hat nicht geklappt. Versuch es gleich noch mal.',
+    markAllRead: 'Alle als gelesen markieren', loadMore: 'Ältere laden', unreadMark: 'Ungelesen',
+    kinds: {
+      // The subject is the account's current name; it is null once the account is gone.
+      account_auth_expired: (subject: string | null) => subject ? `Für „${subject}“ ist eine neue Anmeldung nötig.` : 'Für ein Konto ist eine neue Anmeldung nötig.',
+      unknown: 'Es gibt etwas Neues.',
+    },
+  },
   accounts: {
     title: 'Konten', connect: 'Konto verbinden', connectedAccounts: 'Verbundene Konten',
     loading: 'Konten werden geladen …', loadError: 'Die Konten konnten nicht geladen werden. Versuch es gleich noch mal.',

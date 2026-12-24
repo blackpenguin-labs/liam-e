@@ -16,6 +16,8 @@ def fake_filing_cleanup(monkeypatch):
     async def cleanup(now):
         pass
     monkeypatch.setattr(mail_filing_usage, 'cleanup', cleanup)
+    from db.accessors import notification
+    monkeypatch.setattr(notification, 'cleanup', cleanup)
 
 
 def account(store, name):
@@ -42,6 +44,30 @@ async def test_worker_periodically_cleans_filing_history(monkeypatch):
         else:
             stop.set()
     monkeypatch.setattr(mail_filing_usage, 'cleanup', cleanup)
+    monkeypatch.setattr(jobs, 'run_once', run_once)
+    monkeypatch.setattr(jobs.mail_env, 'mail_sync_interval_minutes', 0)
+    await jobs.worker_loop(stop, clock=lambda: now, wait=wait)
+    assert calls == [t0, t0 + timedelta(minutes=60)]
+
+
+@pytest.mark.anyio
+async def test_worker_periodically_removes_old_read_notifications(monkeypatch):
+    from db.accessors import notification
+    t0 = datetime.now(timezone.utc)
+    now = t0
+    calls = []
+    stop = asyncio.Event()
+    async def cleanup(at):
+        calls.append(at)
+    async def run_once():
+        return False
+    async def wait(stop, timeout):
+        nonlocal now
+        if now == t0:
+            now = t0 + timedelta(minutes=60)
+        else:
+            stop.set()
+    monkeypatch.setattr(notification, 'cleanup', cleanup)
     monkeypatch.setattr(jobs, 'run_once', run_once)
     monkeypatch.setattr(jobs.mail_env, 'mail_sync_interval_minutes', 0)
     await jobs.worker_loop(stop, clock=lambda: now, wait=wait)

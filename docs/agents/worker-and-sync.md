@@ -61,6 +61,28 @@ and connection errors say nothing about the mail: they only pause the check and 
 this, so a mail Graph keeps failing on with a server error holds the check at that mail until Graph
 answers. A mail that leaves after its check comes back as a removal in a later delta round.
 
+## Notifications
+
+`api.notifications.notify(kind, params, target, dedupe_key)` is the one function every producer
+calls. It stores one `notification` row per `dedupe_key` (`INSERT … ON CONFLICT DO NOTHING` on the
+unique key), accepts only an in-app `target` path, never raises, and on any failure logs the cause
+class alone and answers `False`, so a producer's job or request never fails because of it. Stored
+parameters hold IDs and counts, not mail text; `/api/v1/notifications` renders the current subject
+(an account's name) from live data and answers `null` once it is gone.
+
+The first producer is a sync that ends in `auth_expired`. `sync_account` reads the account's
+previous `last_error` before it claims the poll (the claim clears it) and notifies only when the
+poll published `auth_expired` as the new error and the previous one was not already
+`auth_expired`. Later failing syncs create nothing. A sync that succeeds clears the error, so
+expiring again is a new change and a new entry; its key carries the poll's number
+(`account_auth_expired:<account>:<generation>`), which is also what makes a retry of the same poll
+harmless. A poll that lost its claim (`fail_poll` answers `False`) notifies nothing.
+
+The routes are browser-only: the list is in `BROWSER_ONLY_GET_OPERATIONS`, marking read is in
+`MUTATING_OPERATIONS`, and `/api/mcp` serves only its four mail tools. The worker's hourly cleanup
+removes read and dismissed entries older than `notification.RETENTION` (30 days); unread entries
+stay.
+
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for
 longer periods has not been measured.
