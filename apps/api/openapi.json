@@ -16295,7 +16295,7 @@
     },
     "/api/v1/mail/connectors/{name}/connect": {
       "post": {
-        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Registering an account again\nunder an address derived that way counts as a renewed sign-in and ends its sign-in episode\n(``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
+        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Registering an account again\nunder an address derived that way ends its sign-in episode when the credential its sync uses\nreads that mailbox too (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
         "operationId": "mail_account_connect_connector",
         "parameters": [
           {

@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from utils.mistral import MistralNotConfiguredError
 
+from api.mail import connector_mailbox
 from api.mail import connectors as connector_service
 from api.mail.connectors import CONNECTOR
 from api.errors import refuse
@@ -110,8 +111,8 @@ async def connect_connector(name: str) -> AccountOut:
     The connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the
     account's e-mail address is derived from a one-message ``search_threads`` call when the
     connector offers that tool and otherwise stays a placeholder. Registering an account again
-    under an address derived that way counts as a renewed sign-in and ends its sign-in episode
-    (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
+    under an address derived that way ends its sign-in episode when the credential its sync uses
+    reads that mailbox too (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
     account when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
     """
     try:
@@ -158,9 +159,11 @@ async def connect_connector(name: str) -> AccountOut:
         )
     except AccountConflictError as error:
         raise refuse(409, "account_exists", "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.") from error
-    if email_address != placeholder:
-        # The connector just read this mailbox's own sent mail: its sign-in works again, so an
-        # expiry from now on is a new one. A fallback registration under the placeholder address
-        # read nothing and proves no sign-in; it leaves the episode alone.
+    if email_address != placeholder and await connector_mailbox.sync_sign_in_works(account):
+        # The read above named the mailbox through the connector's default credential. A sync may
+        # be pinned to another one, so only a read of this mailbox's own sent mail on the credential
+        # the sync uses proves that its sign-in works again and that an expiry from now on is a new
+        # one. Without that proof, and for a fallback registration under the placeholder address,
+        # which read nothing, the episode stays as it is.
         await sync_state_access.renew_sign_in(account.id)
     return await current_account_out(account)

@@ -443,23 +443,52 @@ async def test_a_poll_on_the_replaced_credential_cannot_expire_the_new_sign_in(f
     assert fake_store.notifications == {}
 
 
-@pytest.mark.anyio
-async def test_registering_a_connector_again_for_its_proven_mailbox_starts_a_new_episode(fake_store, monkeypatch):
-    """Fourth rework, finding 3: the connector read this mailbox's sent mail, so its sign-in works again."""
-    sent = {"threads": [{"messages": [{"labelIds": ["SENT"], "sender": "Me <me@example.org>", "date": "2026-12-01T08:00:00+00:00"}]}]}
-    read = AsyncMock(return_value=sent)
+@pytest.fixture
+def studio(monkeypatch):
+    """A Studio gmail connector with two OAuth credentials for the mailbox ``me@example.org``.
+
+    ``default`` is the one a read without a credential name goes through. A read on a credential
+    named in ``expired`` answers HTTP 401. ``reads`` lists every read as (credential, tool).
+    """
+    state = SimpleNamespace(expired=set(), reads=[])
+    sent = {"id": "message-a", "labelIds": ["SENT"], "sender": "Me <me@example.org>", "date": "2026-12-01T08:00:00+00:00"}
+
+    async def credentials(*_, **__):
+        return {"credentials": [{"name": "default", "authentication_type": "oauth2", "is_default": True},
+                                {"name": "pinned", "authentication_type": "oauth2"}]}
+
+    async def read(_, tool, arguments):
+        credential = connectors.mailbox_credential.get()
+        state.reads.append((credential, tool))
+        if (credential or "default") in state.expired:
+            raise refused(401, {"error": "invalid_token"})
+        if tool == "get_thread":
+            return {"id": arguments["threadId"], "messages": [sent]}
+        return {"threads": [{"id": "thread-a", "messages": [sent]}]}
+
     monkeypatch.setattr(connectors, "list_tools", AsyncMock(return_value=[{"name": "search_threads"}]))
+    monkeypatch.setattr(connectors, "_get", credentials)
     monkeypatch.setattr(connectors, "call_read_tool_json", read)
     app = FastAPI()
     app.include_router(connector_routes.router, prefix="/connectors")
-    client = TestClient(app)
-    account_id = client.post("/connectors/gmail/connect").json()["id"]
+    state.connect = lambda: TestClient(app).post("/connectors/gmail/connect").json()["id"]
+    return state
+
+
+@pytest.mark.anyio
+async def test_registering_a_connector_again_for_its_proven_mailbox_starts_a_new_episode(fake_store, studio):
+    """Fourth rework, finding 3: the connector read this mailbox's sent mail, so its sign-in works again."""
+    account_id = studio.connect()
     assert fake_store.accounts[account_id].email_address == "me@example.org"
+    # The first registration has no sync whose sign-in it could prove: one read names the account.
+    assert studio.reads == [(None, "search_threads")]
     expire(fake_store, account_id)
     assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
 
-    assert client.post("/connectors/gmail/connect").json()["id"] == account_id
+    assert studio.connect() == account_id
 
+    # Nothing is pinned yet, so the proof ran on the credential a sync would pin: the default one.
+    assert studio.reads[1:] == [(None, "search_threads"), ("default", "search_threads"), ("default", "get_thread")]
     state = fake_store.states[account_id]
     assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("idle", "", False, 1)
     assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
@@ -469,11 +498,70 @@ async def test_registering_a_connector_again_for_its_proven_mailbox_starts_a_new
 
     # A registration that cannot read the mailbox falls back to the placeholder account and
     # leaves this account's expiry as it is.
-    read.side_effect = RuntimeError("no answer")
-    assert client.post("/connectors/gmail/connect").json()["id"] != account_id
+    studio.expired.add("default")
+    assert studio.connect() != account_id
     state = fake_store.states[account_id]
     assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("auth_expired", True, 1)
     assert len(await reconciled(fake_store)) == 2
+
+
+@pytest.mark.anyio
+async def test_registering_a_connector_again_ends_the_expiry_only_on_the_credential_its_sync_uses(fake_store, studio, invalidating):
+    """Fifth rework, finding 1: the registration names the mailbox through the default credential,
+    while the account's sync stays on the credential pinned in its verified cursor. As long as that
+    one is expired, registering again must not end the expiry, or the next sync reports it twice."""
+    account_id = studio.connect()
+    pinned = connector_mailbox.encode(("pinned", "thread-a", "message-a"), "5")
+    fake_store.states[account_id] = MailSyncState(account_id=account_id, connector_verified=True, connector_cursor=pinned)
+    studio.expired.add("pinned")
+    key = f"account_auth_expired:{account_id}:0"
+
+    assert await failing_sync(account_id) == "auth_expired"
+    assert studio.reads[-1] == ("pinned", "get_thread")
+    assert keys(fake_store) == [key]
+
+    # The default credential reads the mailbox, the pinned one still does not.
+    assert studio.connect() == account_id
+
+    assert studio.reads[-2:] == [(None, "search_threads"), ("pinned", "get_thread")]
+    state = fake_store.states[account_id]
+    assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("auth_expired", True, 0)
+    # The failed proof only read: the pinned mailbox keeps its proof, and the next sync fails as before.
+    assert (state.connector_verified, state.connector_cursor, invalidating.calls) == (True, pinned, 0)
+    assert await failing_sync(account_id) == "auth_expired"
+    assert await reconciled(fake_store) == [key]
+
+    # The owner signs the pinned credential in again: now registering proves the sync's sign-in.
+    studio.expired.clear()
+    assert studio.connect() == account_id
+
+    assert studio.reads[-2:] == [(None, "search_threads"), ("pinned", "get_thread")]
+    state = fake_store.states[account_id]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("idle", "", False, 1)
+    assert state.connector_cursor == pinned
+    expire(fake_store, account_id)
+    assert await reconciled(fake_store) == [key, f"account_auth_expired:{account_id}:1"]
+
+
+@pytest.mark.anyio
+async def test_a_sync_credential_that_cannot_be_selected_proves_no_sign_in(fake_store, studio, monkeypatch):
+    """Without a pinned credential a sync pins the default one. If none can be selected, or the
+    selected one reads another mailbox, the registration's own read proves nothing about the sync."""
+    account_id = studio.connect()
+    expire(fake_store, account_id)
+    other = MailAccount(id=account_id, provider="gmail", auth_type="mistral_connector", email_address="other@example.org")
+    assert await connector_mailbox.sync_sign_in_works(other) is False
+    assert studio.reads[-1] == ("default", "search_threads")
+
+    async def two_defaults(*_, **__):
+        return {"credentials": [{"name": name, "authentication_type": "oauth2", "is_default": True} for name in ("one", "two")]}
+
+    monkeypatch.setattr(connectors, "_get", two_defaults)
+    assert studio.connect() == account_id
+
+    assert studio.reads[-1] == (None, "search_threads")
+    state = fake_store.states[account_id]
+    assert (state.last_error, state.sign_in_expired, state.auth_epoch) == ("auth_expired", True, 0)
 
 
 @pytest.mark.anyio

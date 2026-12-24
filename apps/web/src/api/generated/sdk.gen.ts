@@ -729,8 +729,8 @@ export const mailConnectorsList = <ThrowOnError extends boolean = false>(options
  * The connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the
  * account's e-mail address is derived from a one-message ``search_threads`` call when the
  * connector offers that tool and otherwise stays a placeholder. Registering an account again
- * under an address derived that way counts as a renewed sign-in and ends its sign-in episode
- * (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
+ * under an address derived that way ends its sign-in episode when the credential its sync uses
+ * reads that mailbox too (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
  * account when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
  */
 export const mailAccountConnectConnector = <ThrowOnError extends boolean = false>(options: Options<MailAccountConnectConnectorData, ThrowOnError>): RequestResult<MailAccountConnectConnectorResponses, MailAccountConnectConnectorErrors, ThrowOnError> => (options.client ?? client).post<MailAccountConnectConnectorResponses, MailAccountConnectConnectorErrors, ThrowOnError>({ url: '/api/v1/mail/connectors/{name}/connect', ...options });

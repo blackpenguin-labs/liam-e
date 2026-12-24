@@ -91,8 +91,8 @@ refusal, and a revoked OAuth grant, which the token endpoint answers with HTTP 4
 
 The marker stays set whatever a later poll stores: claiming a poll empties `last_error`, and a
 timeout turns it into `unreachable`, but the account has not recovered and `reconcile` still
-covers it. A stored `auth_expired` without the marker counts too (rows written before the marker
-existed, and the sample data).
+covers it. The migration that added the marker set it on every row that was `auth_expired` then.
+A stored `auth_expired` without the marker counts too (the sample data).
 
 The dedupe key is `account_auth_expired:<account>:<auth_epoch>`. `mail_sync_state.auth_epoch` is
 the number of the account's sign-in episode. `start_sign_in_episode` runs only in the commit that
@@ -101,9 +101,14 @@ proves the sign-in works again:
 - a successful sync, in the transaction that publishes its page (`sync_account`);
 - a new sign-in of the owner, in the transaction that stores its credential
   (`mail_credential.store_sign_in`: IMAP connect and both OAuth callbacks);
-- registering a Studio connector again when the connector read the mailbox's own sent mail and so
-  named the account (`mail_sync_state.renew_sign_in`). A registration that could not read the
-  mailbox falls back to the placeholder address, proves no sign-in and changes nothing.
+- registering a Studio connector again (`mail_sync_state.renew_sign_in`), when two reads succeed.
+  The registration reads the mailbox's own sent mail through the connector's default credential and
+  so names the account. Then `connector_mailbox.sync_sign_in_works` reads that mailbox's sent mail
+  on the credential the account's sync uses: the one pinned in its verified cursor, or else the
+  default one a sync would pin. A sync pinned to an expired credential keeps failing whatever the
+  default credential can read, so without the second read the episode stays open. A registration
+  that could not read the mailbox falls back to the placeholder address, proves no sign-in and
+  changes nothing.
 
 The last two (`mail_sync_state.end_sign_in_episode`) also clear a stored `auth_expired`, which
 described the replaced sign-in, and fence a poll still running on it like a folder change, so its

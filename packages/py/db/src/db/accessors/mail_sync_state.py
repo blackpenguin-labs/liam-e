@@ -159,7 +159,8 @@ async def sign_in_epochs(*, expired_only: bool = False, account_id: str | None =
 
     ``expired_only`` keeps the accounts whose sign-in expired in their current episode: the marker
     ``sign_in_expired`` says so whatever error a later poll stored. A stored ``auth_expired``
-    counts too; it covers rows written before the marker existed and the sample data.
+    counts too; it covers the sample data, whose rows are written without the marker. The
+    migration that added the marker set it on every row that was expired then.
     """
     query = select(MailSyncState.account_id, MailSyncState.auth_epoch).join(MailAccount, MailAccount.id == MailSyncState.account_id)
     if expired_only:
