@@ -13,7 +13,6 @@ import { useInboxHeading } from '../mail/heading'
 import { settingsLocation } from '../settings/sections'
 import { useMovedAnchors } from '../shell/movedAnchors'
 import { IdentityPauseNotice } from '../shell/IdentityPauseNotice'
-import { PageInput } from '../shell/unsavedInput'
 
 let started = false
 export function resetShellSyncForTest() { started = false }
@@ -55,10 +54,8 @@ export function Shell() {
   const settingsAt = path.startsWith('/settings') ? settingsLocation(path, texts) : undefined
   // One key per area that keeps its state across its own paths. The mail rules list and both
   // editors share one component and its draft (#216), so stepping between them must not remount it.
-  // `PageInput` sits inside that key: what the owner entered counts as unsaved for as long as the
-  // keyed state lives (`shell/unsavedInput.ts`).
   const pageKey = path === '/' || path.startsWith('/chat/') ? 'chat' : path.startsWith('/mail') ? 'mail' : path.startsWith('/calendar') ? 'calendar' : /^\/settings\/rules(?:\/|$)/iu.test(path) ? 'settings-rules' : path
   const title = path.startsWith('/calendar') ? texts.calendar.title : path.startsWith('/settings') ? settingsAt?.item.label ?? texts.prompts.settings : path.startsWith('/mail') ? mailHeading : path.startsWith('/accounts') ? texts.shell.accounts : path.startsWith('/notifications') ? texts.notifications.title : path.startsWith('/tasks') ? texts.tasks.title : texts.shell.chat
-  return <ChatSessionProvider><MobileModelSlot value={mobile ? modelSlot : null}><AppShell sidebar={mobile ? null : <Sidebar collapsed={tablet} onConversations={() => setOpen(true)} />} header={mobile && !(path.startsWith('/mail/') && path !== '/mail/') ? <MobileHeader title={title} chat={chatRoute} conversationId={conversationId} onMenu={() => setOpen(true)} onBack={settingsAt ? () => { void navigate({ to: settingsAt.back }) } : undefined} modelSlotRef={chatRoute ? setModelSlot : undefined} /> : undefined}><div key={pageKey} className="le-page-fade"><PageInput /><Outlet /></div><IdentityPauseNotice /></AppShell></MobileModelSlot><Drawer open={open} onClose={() => setOpen(false)} label={mobile ? texts.shell.menu : texts.shell.conversations}><div className="le-brand le-drawer-brand"><BrandMark /><span className="le-grow">{texts.assistant.name}</span><IconButton icon="x" label={texts.shell.closeMenu} onClick={() => setOpen(false)} /></div>{mobile ? <Sidebar hideBrand onNavigate={() => setOpen(false)} /> : <Conversations onNavigate={() => setOpen(false)} />}</Drawer></ChatSessionProvider>
+  return <ChatSessionProvider><MobileModelSlot value={mobile ? modelSlot : null}><AppShell sidebar={mobile ? null : <Sidebar collapsed={tablet} onConversations={() => setOpen(true)} />} header={mobile && !(path.startsWith('/mail/') && path !== '/mail/') ? <MobileHeader title={title} chat={chatRoute} conversationId={conversationId} onMenu={() => setOpen(true)} onBack={settingsAt ? () => { void navigate({ to: settingsAt.back }) } : undefined} modelSlotRef={chatRoute ? setModelSlot : undefined} /> : undefined}><div key={pageKey} className="le-page-fade"><Outlet /></div><IdentityPauseNotice /></AppShell></MobileModelSlot><Drawer open={open} onClose={() => setOpen(false)} label={mobile ? texts.shell.menu : texts.shell.conversations}><div className="le-brand le-drawer-brand"><BrandMark /><span className="le-grow">{texts.assistant.name}</span><IconButton icon="x" label={texts.shell.closeMenu} onClick={() => setOpen(false)} /></div>{mobile ? <Sidebar hideBrand onNavigate={() => setOpen(false)} /> : <Conversations onNavigate={() => setOpen(false)} />}</Drawer></ChatSessionProvider>
 }
 export const Route = createFileRoute('/_app')({ component: Shell })

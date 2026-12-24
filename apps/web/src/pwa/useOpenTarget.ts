@@ -1,11 +1,10 @@
 // i18n-exempt: browser API names.
 import { useRouter } from '@tanstack/react-router'
 import { useCallback, useEffect, useState } from 'react'
-import { hasUnsavedInput, watchInput } from '../shell/unsavedInput'
 import { OPEN_TARGET_ACK, openTargetOf } from './target'
 
 export interface OpenTarget {
-  /** A target the owner has to decide about, because this window may hold unsaved input. */
+  /** A target the owner has to decide about, because this window shows another page. */
   waiting: string | undefined
   stay: () => void
   leave: () => void
@@ -14,19 +13,19 @@ export interface OpenTarget {
 /**
  * Follows a notification click in the window that is already open. The service worker only brings
  * this window to the front and names the target (`service-worker.ts`); the page answers that it
- * took the target over and goes there through the router, which keeps the document.
+ * took the target over.
  *
- * The router still replaces the page, and with it everything entered there that lives in the page:
- * a half-filled form, an edited proposal, a recording. The owner clicked a notification, not a link
- * on that page, so the window never leaves such a page on its own. While it may hold unsaved input
- * (`shell/unsavedInput.ts`), the target waits for the owner's choice (`OpenTargetPrompt.tsx`):
- * staying keeps everything, leaving is their decision and skips a second question from a page's own
- * leave guard. A window that already shows the target stays as it is.
+ * The rule is one line: a window that shows another page never leaves it on its own. Going to the
+ * target through the router keeps the document but replaces the page, and with it whatever lives
+ * in the page: a half-filled form, an edited proposal, a dictation, a chosen model. The owner
+ * clicked a notification, not a link on that page, and no check can know everything a page holds.
+ * So the target always waits for their choice (`OpenTargetPrompt.tsx`): staying keeps everything,
+ * leaving is their decision and skips a second question from a page's own leave guard. Only a
+ * window that already shows the target has nothing to ask, and it stays as it is.
  */
 export function useOpenTarget(): OpenTarget {
   const router = useRouter({ warn: false })
   const [waiting, setWaiting] = useState<string>()
-  useEffect(() => watchInput(), [])
   useEffect(() => {
     const container = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined
     if (!container || !router) return
@@ -36,12 +35,7 @@ export function useOpenTarget(): OpenTarget {
       if (target === undefined) return
       // From here the target is this window's: the worker opens no second one.
       event.ports?.[0]?.postMessage({ type: OPEN_TARGET_ACK })
-      if (target === router.state.location.href) setWaiting(undefined)
-      else if (hasUnsavedInput()) setWaiting(target)
-      else {
-        setWaiting(undefined)
-        void router.navigate({ href: target })
-      }
+      setWaiting(target === router.state.location.href ? undefined : target)
     }
     container.addEventListener('message', onMessage)
     return () => container.removeEventListener('message', onMessage)

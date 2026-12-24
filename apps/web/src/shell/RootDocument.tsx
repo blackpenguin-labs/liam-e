@@ -57,8 +57,8 @@ export function RootDocument({ children }: { children: ReactNode }) {
       </head>
       <body>
         {children}
-        {/* A click on a notification moves this window through the router instead of reloading it,
-            and asks first while the window may hold unsaved input. */}
+        {/* A click on a notification never moves this window on its own: it asks first, and the
+            owner's choice goes through the router instead of reloading the document. */}
         <OpenTargetPrompt />
         <Scripts />
       </body>

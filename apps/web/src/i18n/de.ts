@@ -1319,9 +1319,9 @@ export const de = {
     list: 'Benachrichtigungen', empty: 'Nichts Neues.', loading: 'Benachrichtigungen werden geladen …',
     loadError: 'Die Benachrichtigungen konnten nicht geladen werden.', actionError: 'Das hat nicht geklappt. Versuch es gleich noch mal.',
     markAllRead: 'Alle als gelesen markieren', loadMore: 'Ältere laden', unreadMark: 'Ungelesen',
-    // Asked in a window that is already open and may hold something the owner entered.
+    // Asked in a window that is already open on another page, whatever that page holds.
     openTitle: 'Benachrichtigung öffnen?',
-    openDescription: 'Du hast auf dieser Seite etwas eingegeben. Was noch nicht gespeichert oder gesendet ist, geht beim Öffnen verloren.',
+    openDescription: 'Dafür verlässt du die Seite, die gerade offen ist. Was dort noch nicht gespeichert oder gesendet ist, geht verloren.',
     openStay: 'Hier bleiben', openLeave: 'Benachrichtigung öffnen',
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.

@@ -1341,7 +1341,7 @@ export const en = {
     loadError: 'The notifications couldn’t be loaded.', actionError: 'That didn’t work. Try again in a moment.',
     markAllRead: 'Mark all as read', loadMore: 'Load older', unreadMark: 'Unread',
     openTitle: 'Open the notification?',
-    openDescription: 'You’ve entered something on this page. Anything you haven’t saved or sent yet is lost when you open it.',
+    openDescription: 'This leaves the page that’s open now. Anything you haven’t saved or sent there yet is lost.',
     openStay: 'Stay here', openLeave: 'Open notification',
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.

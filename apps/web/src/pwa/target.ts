@@ -4,10 +4,10 @@
  *
  * The worker never navigates an open window: that reloads the document and drops what the owner
  * typed there. It sends the page `OPEN_TARGET_MESSAGE` with a message port instead. The page
- * answers `OPEN_TARGET_ACK` on that port once it has taken the target over, and then moves itself
- * through the router or asks the owner first (`useOpenTarget.ts`). Without that answer in time the
- * worker opens a window, because a window that came to the front proves nothing about a page in it
- * that listens.
+ * answers `OPEN_TARGET_ACK` on that port once it has taken the target over. A page that shows
+ * something else then asks the owner and goes there through the router only on their choice
+ * (`useOpenTarget.ts`). Without that answer in time the worker opens a window, because a window
+ * that came to the front proves nothing about a page in it that listens.
  */
 
 export const OPEN_TARGET_MESSAGE = 'liam-e:open-target'

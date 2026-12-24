@@ -681,15 +681,18 @@ Quoted German labels in this section are UI text.
   never a sender, subject or address. With „Details auf dem Sperrbildschirm zeigen“ a single entry
   names what it is about („Für „Arbeit“ ist eine neue Anmeldung nötig.“). A newer notification of
   the same kind replaces the older one. A click opens the app at the entry's target, or at the list
-  when several entries are unread. An open window comes to the front and goes there like after a
-  click on a link inside the app, instead of reloading or a second one opening, and a chat message
-  that was typed but not sent stays. A window in which the owner entered something that the move
-  would discard (a half-filled form, an edited proposal, a dictation that is not sent) stays where
-  it is and asks in a dialog: „Benachrichtigung öffnen?“, „Du hast auf dieser Seite etwas
-  eingegeben. Was noch nicht gespeichert oder gesendet ist, geht beim Öffnen verloren.“, with
-  „Hier bleiben“ (secondary, focused first) and „Benachrichtigung öffnen“ (danger). Escape and a
-  click beside the dialog stay. The dialog asks rather once too often than once too rarely; the
-  entry stays in the list either way.
+  when several entries are unread. Without an open window the app opens at the target. An open
+  window comes to the front, and no second one opens. If it already shows the target, it stays as
+  it is. If it shows any other page, it never leaves that page on its own, because the page may
+  hold something the move would discard (a half-filled form, an edited proposal, a dictation, a
+  chosen model) and the app does not try to detect that. It asks in a dialog: „Benachrichtigung
+  öffnen?“, „Dafür verlässt du die Seite, die gerade offen ist. Was dort noch nicht gespeichert
+  oder gesendet ist, geht verloren.“, with „Hier bleiben“ (secondary, focused first) and
+  „Benachrichtigung öffnen“ (danger). Escape and a click beside the dialog stay. Opening goes
+  there like a click on a link inside the app, without reloading, so a chat message that was typed
+  but not sent stays. The dialog lies above every other overlay and keeps the keyboard focus until
+  it is answered; a dialog beneath that wants the focus gets it afterwards. The entry stays in the
+  list either way.
 
 ## 8. Accessibility
 

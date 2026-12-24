@@ -7,18 +7,18 @@ import { useFocusTrap } from './useFocusTrap'
 
 afterEach(() => { cleanup(); mock.restore() })
 
-function Dialog({ name, onClose }: { name: string; onClose: () => void }) {
-  const ref = useFocusTrap(true, onClose)
+function Dialog({ name, onClose, hold }: { name: string; onClose: () => void; hold?: boolean }) {
+  const ref = useFocusTrap(true, onClose, hold)
   return <div ref={ref} role="dialog" aria-modal="true" aria-label={name} tabIndex={-1}><button>{name} first</button><button>{name} last</button></div>
 }
 
 /** An editor and a question that opens over it, as a notification click does (`pwa/OpenTargetPrompt.tsx`). */
-function stack() {
+function stack(hold = false) {
   const closeEditor = mock(() => {}), closeQuestion = mock(() => {})
   const tree = (editor: boolean, question: boolean) => <>
     <button>Opener</button>
     {editor && <Dialog name="Editor" onClose={closeEditor} />}
-    {question && <Dialog name="Question" onClose={closeQuestion} />}
+    {question && <Dialog name="Question" onClose={closeQuestion} hold={hold} />}
   </>
   const view = render(tree(false, false))
   const opener = screen.getByRole('button', { name: 'Opener' })
@@ -92,6 +92,46 @@ test('a dialog that closes beneath another leaves the focus on top and passes on
   expect(closeEditor).not.toHaveBeenCalled()
 
   // The question started from a button of the editor, which is gone.
+  show(false, false)
+  expect(document.activeElement).toBe(opener)
+})
+
+test('a dialog that holds the focus takes it back from anything beneath and returns it there when it closes', () => {
+  const { opener, show } = stack(true)
+  show(true, false)
+  show(true, true)
+  button('Question last').focus()
+
+  // The editor claims the focus, as it does after a save that failed. Without `hold` it would keep it.
+  button('Editor last').focus()
+  // The focus is back where it was in the question, not on its first button.
+  expect(document.activeElement).toBe(button('Question last'))
+  opener.focus()
+  expect(document.activeElement).toBe(button('Question last'))
+  button('Editor last').focus()
+
+  // The claim was only postponed: the focus goes there once the question is answered.
+  show(true, false)
+  expect(document.activeElement).toBe(button('Editor last'))
+})
+
+test('a dialog that opens while another holds the focus opens beneath it', () => {
+  const { closeEditor, closeQuestion, opener, show } = stack(true)
+  show(false, true)
+  expect(document.activeElement).toBe(button('Question first'))
+
+  // The editor opens late, for example when something it waited for arrives.
+  show(true, true)
+  expect(document.activeElement).toBe(button('Question first'))
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+  expect(closeQuestion).toHaveBeenCalledTimes(1)
+  expect(closeEditor).not.toHaveBeenCalled()
+
+  // With the question gone the editor has the focus and the keyboard, and returns the focus to the opener.
+  show(true, false)
+  expect(document.activeElement).toBe(button('Editor first'))
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+  expect(closeEditor).toHaveBeenCalledTimes(1)
   show(false, false)
   expect(document.activeElement).toBe(opener)
 })

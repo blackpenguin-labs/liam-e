@@ -2,19 +2,16 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider, useBlocker, useLocation } from '@tanstack/react-router'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { SourceOut } from '../api/generated/types.gen'
 import { EventDialog } from '../calendar/EventDialog'
-import { AudioRecorder } from '../chat/AudioRecorder'
 import { LiveVoice } from '../chat/LiveVoice'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
-import { forgetInput, hasUnsavedInput, KEPT_INPUT, PageInput } from '../shell/unsavedInput'
-import { TaskForm } from '../tasks/TaskForm'
 import { OpenTargetPrompt } from './OpenTargetPrompt'
 import { OPEN_TARGET_ACK, OPEN_TARGET_MESSAGE } from './target'
 
@@ -27,6 +24,19 @@ const t = de.notifications
 function FormPage() {
   const [note, setNote] = useState('')
   return <><p>Form</p><input aria-label="note" value={note} onChange={event => setNote(event.target.value)} /></>
+}
+
+/**
+ * A page whose state no field shows and no input event announces: a choice made with a button
+ * outside any form, like a chosen model or prompt template, and text that arrived without typing,
+ * like a dictation's transcript.
+ */
+function ChoicePage() {
+  const [choice, setChoice] = useState('none')
+  const [transcript, setTranscript] = useState('')
+  return <><p>Choice: {choice}</p><p>Transcript: {transcript}</p>
+    <button onClick={() => setChoice('large model')}>Choose</button>
+    <button onClick={() => setTranscript('a dictated sentence')}>Dictate</button></>
 }
 
 /** A page with its own leave guard, like a settings page with unsaved changes. */
@@ -50,15 +60,15 @@ function setup(path: string, pages: Record<string, () => ReactNode> = {}, locale
     const [draft, setDraft] = useState('')
     const pathname = useLocation({ select: location => location.pathname })
     return <>
-      <textarea aria-label="chat" {...{ [KEPT_INPUT]: '' }} value={draft} onChange={event => setDraft(event.target.value)} />
-      <div key={pathname}><PageInput /><Outlet /></div>
+      <textarea aria-label="chat" value={draft} onChange={event => setDraft(event.target.value)} />
+      <div key={pathname}><Outlet /></div>
       <OpenTargetPrompt />
     </>
   }
   const root = createRootRoute({ component: Layout })
   const page = (route: string, component: () => ReactNode) => createRoute({ getParentRoute: () => root, path: route, component })
   const text = (label: string) => () => <p>{label}</p>
-  const all: Record<string, () => ReactNode> = { '/': text('Chat'), '/accounts': text('Accounts'), '/notifications': text('Notifications'), '/form': FormPage, '/guarded': GuardedPage, ...pages }
+  const all: Record<string, () => ReactNode> = { '/': text('Chat'), '/accounts': text('Accounts'), '/notifications': text('Notifications'), '/form': FormPage, '/choice': ChoicePage, '/guarded': GuardedPage, ...pages }
   const router = createRouter({
     routeTree: root.addChildren(Object.entries(all).map(([route, component]) => page(route, component))),
     history: createMemoryHistory({ initialEntries: [path] }),
@@ -81,24 +91,46 @@ const taken = [{ type: OPEN_TARGET_ACK }]
 
 afterEach(() => {
   cleanup()
-  forgetInput()
   delete (navigator as { serviceWorker?: unknown }).serviceWorker
 })
 
-test('a notification click moves an open window through the router, answers the worker and keeps the chat text', async () => {
+test('a window on another page asks even when nothing was entered, and the owner’s choice goes through the router', async () => {
   const { router } = setup('/')
   await screen.findByText('Chat')
-  // Text in the chat field is kept above the pages, so it is no reason to ask.
-  fireEvent.input(screen.getByLabelText('chat'), { target: { value: 'not sent yet' } })
-  expect(hasUnsavedInput()).toBe(false)
 
+  // The worker gets its answer: the window took the target over and opens no second one.
   expect(await click('/accounts?from=push')).toEqual(taken)
+
+  // The window did not move: no check decides what a page holds, so the owner does.
+  await screen.findByRole('dialog', { name: t.openTitle })
+  await waitFor(() => expect(router.state.status).toBe('idle'))
+  expect(router.state.location.href).toBe('/')
+  expect(screen.getByText('Chat')).toBeTruthy()
+  fireEvent.input(screen.getByLabelText('chat'), { target: { value: 'not sent yet' } })
+
+  fireEvent.click(screen.getByRole('button', { name: t.openLeave }))
 
   await screen.findByText('Accounts')
   expect(router.state.location.href).toBe('/accounts?from=push')
   expect(screen.queryByRole('dialog')).toBeNull()
   // The same document and the same component instances: nothing was reloaded.
   expect((screen.getByLabelText('chat') as HTMLTextAreaElement).value).toBe('not sent yet')
+})
+
+test('a page keeps what no input event shows: a choice made with a button and text that was not typed', async () => {
+  const { router } = setup('/choice')
+  // Nothing typed, chosen in a field, pasted or clicked inside a form: only the page knows its state.
+  fireEvent.click(await screen.findByRole('button', { name: 'Choose' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+
+  await click('/accounts')
+
+  await screen.findByRole('dialog', { name: t.openTitle })
+  fireEvent.click(screen.getByRole('button', { name: t.openStay }))
+  await waitFor(() => expect(router.state.status).toBe('idle'))
+  expect(router.state.location.pathname).toBe('/choice')
+  expect(screen.getByText('Choice: large model')).toBeTruthy()
+  expect(screen.getByText('Transcript: a dictated sentence')).toBeTruthy()
 })
 
 test('a window with typed input stays where it is and asks; staying keeps the input', async () => {
@@ -122,7 +154,7 @@ test('a window with typed input stays where it is and asks; staying keeps the in
   await waitFor(() => expect(router.state.status).toBe('idle'))
   expect(router.state.location.pathname).toBe('/form')
   expect((screen.getByLabelText('note') as HTMLInputElement).value).toBe('half a thought')
-  // Still unsaved: the next click asks again, and Escape stays too.
+  // The next click asks again, and Escape stays too.
   await click('/accounts')
   fireEvent.keyDown(await screen.findByRole('dialog'), { key: 'Escape' })
   expect(screen.queryByRole('dialog')).toBeNull()
@@ -141,10 +173,10 @@ test('only the owner’s choice opens the notification, in the app language', as
   await screen.findByText('Accounts')
   expect(router.state.location.pathname).toBe('/accounts')
   expect(screen.queryByRole('dialog')).toBeNull()
-  // The page and its input are gone with the owner's consent; the next page starts clean.
-  expect(hasUnsavedInput()).toBe(false)
+  // The page the owner opened is a page like any other: the next click asks there too.
   await click('/notifications')
-  await screen.findByText('Notifications')
+  await screen.findByRole('dialog', { name: en.notifications.openTitle })
+  expect(router.state.location.pathname).toBe('/accounts')
 })
 
 test('the choice to open is asked once: a page’s own leave guard does not ask again', async () => {
@@ -159,72 +191,38 @@ test('the choice to open is asked once: a page’s own leave guard does not ask 
   expect(router.state.location.pathname).toBe('/accounts')
 })
 
-test('the task form is not left without the owner’s choice, whether they typed or only chose', async () => {
-  const TaskPage = () => <TaskForm busy={false} save={() => {}} />
-  for (const enter of [
-    () => fireEvent.input(screen.getByLabelText(de.tasks.name), { target: { value: 'Call the plumber' } }),
-    // A chip or menu holds its choice without a field: a click inside the form counts.
-    () => fireEvent.click(screen.getByRole('button', { name: de.tasks.recurrence })),
-  ]) {
-    const { router, view } = setup('/tasks', { '/tasks': TaskPage })
-    await screen.findByLabelText(de.tasks.name)
-    expect(hasUnsavedInput()).toBe(false)
-    enter()
-
-    await click('/accounts')
-
-    await screen.findByRole('dialog', { name: t.openTitle })
-    expect(router.state.location.pathname).toBe('/tasks')
-    expect(screen.getByLabelText(de.tasks.name)).toBeTruthy()
-    view.unmount()
-    forgetInput()
-  }
-})
-
-test('a dictation that is not sent yet holds the window, and a sent one lets it go', async () => {
-  const original = { recorder: globalThis.MediaRecorder, media: navigator.mediaDevices }
-  class FakeRecorder {
-    state = 'inactive'; mimeType = 'audio/webm'
-    listeners = new Map<string, ((event: { data?: Blob }) => void)[]>()
-    addEventListener(name: string, listener: (event: { data?: Blob }) => void) {
-      this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener])
-    }
-    emit(name: string, event: { data?: Blob } = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event) }
-    start() {
-      this.state = 'recording'
-      queueMicrotask(() => this.emit('dataavailable', { data: new Blob(['synthetic-capture'], { type: 'audio/webm' }) }))
-    }
-    stop() { this.state = 'inactive'; queueMicrotask(() => this.emit('stop')) }
-    static isTypeSupported() { return true }
-  }
-  Object.assign(globalThis, { MediaRecorder: FakeRecorder })
-  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } })
+test('a save that fails in the calendar editor does not take the focus from the question above it', async () => {
+  const sources = [{ id: 's', name: 'Planung', is_active: true, capabilities: ['read', 'write'] }] as SourceOut[]
+  const CalendarPage = () => <EventDialog mode="create" initial={{ date: '2026-11-20', minute: 540 }} sources={sources} onClose={() => {}} />
+  let fail!: (reason: Error) => void
+  const create = spyOn(sdk, 'calendarEventCreate').mockImplementation(() => new Promise((_, reject) => { fail = reject }) as never)
   try {
-    const onLock = () => {}, onTranscript = () => {}
-    const submit = async (body: { request_id: string }) => ({ request_id: body.request_id, text: 'Synthetischer Satz.' })
-    const Dictation = () => <AudioRecorder format="audio/webm" limits={{ max_upload_bytes: 1_000_000, max_duration_seconds: 60 } as never}
-      disabled={false} onLock={onLock} onTranscript={onTranscript} submit={submit as never} />
-    const { router } = setup('/dictation', { '/dictation': Dictation })
-    // The microphone button is no form field and sits in no form: the recorder itself holds the window.
-    fireEvent.click(await screen.findByRole('button', { name: de.audio.record }))
-    await screen.findByRole('button', { name: de.audio.stopAndUpload })
+    setup('/calendar', { '/calendar': CalendarPage })
+    const editor = await screen.findByRole('dialog', { name: de.calendar.newEvent })
+    fireEvent.change(screen.getByLabelText(de.calendar.eventTitle), { target: { value: 'Not saved yet' } })
+    fireEvent.click(screen.getByRole('button', { name: de.calendar.eventSave }))
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
 
+    // The notification is clicked while the save is under way.
     await click('/accounts')
+    const question = await screen.findByRole('dialog', { name: t.openTitle })
+    const open = screen.getByRole('button', { name: t.openLeave })
+    open.focus()
 
-    await screen.findByRole('dialog', { name: t.openTitle })
-    expect(router.state.location.pathname).toBe('/dictation')
+    // The save fails, and the editor focuses itself to show the outcome (`EventDialog.tsx`).
+    await act(async () => { fail(new Error('offline')) })
+    await within(editor).findByText(de.calendar.check)
+
+    // The focus is still in the question, on the button it was on. Enter or Space act there and not behind it.
+    expect(question.contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(open)
+
+    // The editor's claim is kept for when the question is answered.
     fireEvent.click(screen.getByRole('button', { name: t.openStay }))
-    // The recording is still there and can be sent.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: de.audio.stopAndUpload })) })
-    await screen.findByRole('button', { name: de.audio.record })
-
-    await click('/accounts')
-
-    await screen.findByText('Accounts')
-    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getAllByRole('dialog')).toEqual([editor])
+    expect(document.activeElement).toBe(editor)
   } finally {
-    Object.assign(globalThis, { MediaRecorder: original.recorder })
-    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
+    create.mockRestore()
   }
 })
 
@@ -263,7 +261,8 @@ test('over the open calendar editor, Escape and a click beside the question answ
   expect(closed).toEqual(['editor'])
 })
 
-test('over the running voice dialog the question lies on top, and staying keeps the conversation', async () => {
+/** Runs `run` with a voice conversation under way on `/voice`, in a document that carries the app's style sheet. */
+async function withVoice(run: (voice: HTMLElement, router: ReturnType<typeof setup>['router']) => Promise<void>) {
   const original = { context: globalThis.AudioContext, socket: globalThis.WebSocket, secure: globalThis.isSecureContext, media: navigator.mediaDevices }
   class FakeSocket {
     static OPEN = 1
@@ -290,33 +289,60 @@ test('over the running voice dialog the question lies on top, and staying keeps 
     const { router } = setup('/voice', { '/voice': Voice })
     fireEvent.click(await screen.findByLabelText(de.audio.liveStart))
     await screen.findByText(de.audio.liveListening)
-    const voice = screen.getByRole('dialog', { name: de.audio.liveTitle })
-
-    await click('/accounts')
-
-    const question = await screen.findByRole('dialog', { name: t.openTitle })
-    // Both layers cover the whole window and hang in <body>, so their levels compare directly: the
-    // higher one is seen and takes the pointer. The voice dialog used to lie over the question.
-    const layers = [voice.parentElement!, question.parentElement!]
-    for (const layer of layers) expect(layer.parentElement).toBe(document.body)
-    const [voiceLevel, questionLevel] = layers.map(layer => Number(getComputedStyle(layer).zIndex))
-    expect(voiceLevel).toBeGreaterThan(0)
-    expect(questionLevel).toBeGreaterThan(voiceLevel!)
-    // Pointer and keyboard agree: the focus is in the question too.
-    expect(question.contains(document.activeElement)).toBe(true)
-
-    fireEvent.click(screen.getByRole('button', { name: t.openStay }))
-
-    expect(screen.getAllByRole('dialog')).toEqual([voice])
-    expect(screen.getByText(de.audio.liveListening)).toBeTruthy()
-    expect(router.state.location.pathname).toBe('/voice')
+    await run(screen.getByRole('dialog', { name: de.audio.liveTitle }), router)
   } finally {
     styles.remove()
     status.mockRestore()
     Object.assign(globalThis, { AudioContext: original.context, WebSocket: original.socket, isSecureContext: original.secure })
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
   }
-})
+}
+
+test('over the running voice dialog the question lies on top, and staying keeps the conversation', () => withVoice(async (voice, router) => {
+  await click('/accounts')
+
+  const question = await screen.findByRole('dialog', { name: t.openTitle })
+  // Both layers cover the whole window and hang in <body>, so their levels compare directly: the
+  // higher one is seen and takes the pointer. The voice dialog used to lie over the question.
+  const layers = [voice.parentElement!, question.parentElement!]
+  for (const layer of layers) expect(layer.parentElement).toBe(document.body)
+  const [voiceLevel, questionLevel] = layers.map(layer => Number(getComputedStyle(layer).zIndex))
+  expect(voiceLevel).toBeGreaterThan(0)
+  expect(questionLevel).toBeGreaterThan(voiceLevel!)
+  // Pointer and keyboard agree: the focus is in the question too.
+  expect(question.contains(document.activeElement)).toBe(true)
+
+  fireEvent.click(screen.getByRole('button', { name: t.openStay }))
+
+  expect(screen.getAllByRole('dialog')).toEqual([voice])
+  expect(screen.getByText(de.audio.liveListening)).toBeTruthy()
+  expect(router.state.location.pathname).toBe('/voice')
+}))
+
+test('a voice conversation that ends beneath the question does not take the focus from it', () => withVoice(async () => {
+  await click('/accounts')
+  const question = await screen.findByRole('dialog', { name: t.openTitle })
+  const hidden = Object.getOwnPropertyDescriptor(document, 'hidden')
+  try {
+    // The window goes to the background, which ends the conversation (`LiveVoice.tsx`).
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  } finally {
+    if (hidden) Object.defineProperty(document, 'hidden', hidden)
+    else delete (document as { hidden?: boolean }).hidden
+  }
+
+  // The voice dialog is gone and wants the focus back on its button, behind the question.
+  expect(screen.getAllByRole('dialog')).toEqual([question])
+  const start = screen.getByLabelText(de.audio.liveStart)
+  expect(question.contains(document.activeElement)).toBe(true)
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: t.openStay }))
+
+  // Once the question is answered the focus goes where the voice dialog returned it.
+  fireEvent.click(screen.getByRole('button', { name: t.openStay }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(document.activeElement).toBe(start)
+}))
 
 test('the question’s level is above every other level of the app', async () => {
   const root = new URL('..', import.meta.url).pathname
@@ -344,23 +370,7 @@ test('the question’s level is above every other level of the app', async () =>
   expect(levels.filter(item => item.selector !== '.le-scrim--top' && item.level >= top!)).toEqual([])
 })
 
-test('what was entered counts until the owner leaves that page themselves', async () => {
-  const { router } = setup('/form')
-  await screen.findByText('Form')
-  fireEvent.input(screen.getByLabelText('note'), { target: { value: 'half a thought' } })
-  expect(hasUnsavedInput()).toBe(true)
-
-  // Their own way to another page discards the page's state, and the note of it with it.
-  await act(async () => { await router.navigate({ to: '/' }) })
-  await screen.findByText('Chat')
-  expect(hasUnsavedInput()).toBe(false)
-
-  await click('/accounts')
-  await screen.findByText('Accounts')
-  expect(screen.queryByRole('dialog')).toBeNull()
-})
-
-test('a window that already shows the target stays as it is', async () => {
+test('a window that already shows the target stays as it is and asks nothing', async () => {
   const { router } = setup('/form')
   await screen.findByText('Form')
   fireEvent.input(screen.getByLabelText('note'), { target: { value: 'half a thought' } })
@@ -370,6 +380,13 @@ test('a window that already shows the target stays as it is', async () => {
   expect(screen.queryByRole('dialog')).toBeNull()
   await waitFor(() => expect(router.state.status).toBe('idle'))
   expect((screen.getByLabelText('note') as HTMLInputElement).value).toBe('half a thought')
+
+  // A question that was still open is settled by a click that leads to this very page.
+  await click('/accounts')
+  await screen.findByRole('dialog', { name: t.openTitle })
+  await click('/form')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(router.state.location.pathname).toBe('/form')
 })
 
 test('a target that would leave the app leads to the notification list instead', async () => {
@@ -379,6 +396,7 @@ test('a target that would leave the app leads to the notification list instead',
   for (const target of ['/\t/other.example.test/', '/.//other.example.test/']) {
     await act(async () => { await router.navigate({ to: '/' }) })
     await click(target)
+    fireEvent.click(await screen.findByRole('button', { name: t.openLeave }))
     await screen.findByText('Notifications')
     expect(router.state.location.pathname).toBe('/notifications')
   }

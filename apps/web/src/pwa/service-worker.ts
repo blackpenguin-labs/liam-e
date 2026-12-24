@@ -114,10 +114,11 @@ function handOver(client: WindowClientLike, target: string): Promise<boolean> {
 }
 
 /**
- * Bring the app to the target. An open window comes to the front and is asked to go there itself
- * (`useOpenTarget.ts`): navigating it from here would reload the document and drop what the owner
- * typed in it, such as an unsent chat message. A new window opens without an open one, and when the
- * open one does not answer: coming to the front alone does not show that its page will go there.
+ * Bring the app to the target. An open window comes to the front and is told the target; unless it
+ * shows the target already, it asks the owner before it goes there (`useOpenTarget.ts`). Navigating
+ * it from here would reload the document and drop what the owner entered in it, such as an unsent
+ * chat message. A new window opens without an open one, and when the open one does not answer:
+ * coming to the front alone does not show that its page takes the target over.
  */
 async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
   const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(client => sameOrigin(client.url, scope.location.origin))
