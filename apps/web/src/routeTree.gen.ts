@@ -35,6 +35,7 @@ import { Route as AppSettingsFoldersIndexRouteImport } from './routes/_app/setti
 import { Route as AppSettingsLanguageIndexRouteImport } from './routes/_app/settings/language/index'
 import { Route as AppSettingsMcpIndexRouteImport } from './routes/_app/settings/mcp/index'
 import { Route as AppSettingsModelsIndexRouteImport } from './routes/_app/settings/models/index'
+import { Route as AppSettingsNotesIndexRouteImport } from './routes/_app/settings/notes/index'
 import { Route as AppSettingsPreferencesIndexRouteImport } from './routes/_app/settings/preferences/index'
 import { Route as AppSettingsPreferencesPreferenceIdRouteImport } from './routes/_app/settings/preferences/$preferenceId'
 import { Route as AppSettingsPreferencesNewRouteImport } from './routes/_app/settings/preferences/new'
@@ -179,6 +180,11 @@ const AppSettingsModelsIndexRoute = AppSettingsModelsIndexRouteImport.update({
   path: '/models/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsNotesIndexRoute = AppSettingsNotesIndexRouteImport.update({
+  id: '/notes/',
+  path: '/notes/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsPreferencesIndexRoute =
   AppSettingsPreferencesIndexRouteImport.update({
     id: '/preferences/',
@@ -271,6 +277,7 @@ export interface FileRoutesByFullPath {
   '/settings/language/': typeof AppSettingsLanguageIndexRoute
   '/settings/mcp/': typeof AppSettingsMcpIndexRoute
   '/settings/models/': typeof AppSettingsModelsIndexRoute
+  '/settings/notes/': typeof AppSettingsNotesIndexRoute
   '/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
@@ -305,6 +312,7 @@ export interface FileRoutesByTo {
   '/settings/language': typeof AppSettingsLanguageIndexRoute
   '/settings/mcp': typeof AppSettingsMcpIndexRoute
   '/settings/models': typeof AppSettingsModelsIndexRoute
+  '/settings/notes': typeof AppSettingsNotesIndexRoute
   '/settings/preferences': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
@@ -345,6 +353,7 @@ export interface FileRoutesById {
   '/_app/settings/language/': typeof AppSettingsLanguageIndexRoute
   '/_app/settings/mcp/': typeof AppSettingsMcpIndexRoute
   '/_app/settings/models/': typeof AppSettingsModelsIndexRoute
+  '/_app/settings/notes/': typeof AppSettingsNotesIndexRoute
   '/_app/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
@@ -385,6 +394,7 @@ export interface FileRouteTypes {
     | '/settings/language/'
     | '/settings/mcp/'
     | '/settings/models/'
+    | '/settings/notes/'
     | '/settings/preferences/'
     | '/settings/prompts/'
     | '/settings/rules/'
@@ -419,6 +429,7 @@ export interface FileRouteTypes {
     | '/settings/language'
     | '/settings/mcp'
     | '/settings/models'
+    | '/settings/notes'
     | '/settings/preferences'
     | '/settings/prompts'
     | '/settings/rules'
@@ -458,6 +469,7 @@ export interface FileRouteTypes {
     | '/_app/settings/language/'
     | '/_app/settings/mcp/'
     | '/_app/settings/models/'
+    | '/_app/settings/notes/'
     | '/_app/settings/preferences/'
     | '/_app/settings/prompts/'
     | '/_app/settings/rules/'
@@ -654,6 +666,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsModelsIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/notes/': {
+      id: '/_app/settings/notes/'
+      path: '/notes'
+      fullPath: '/settings/notes/'
+      preLoaderRoute: typeof AppSettingsNotesIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/preferences/': {
       id: '/_app/settings/preferences/'
       path: '/preferences'
@@ -794,6 +813,7 @@ interface AppSettingsRouteChildren {
   AppSettingsLanguageIndexRoute: typeof AppSettingsLanguageIndexRoute
   AppSettingsMcpIndexRoute: typeof AppSettingsMcpIndexRoute
   AppSettingsModelsIndexRoute: typeof AppSettingsModelsIndexRoute
+  AppSettingsNotesIndexRoute: typeof AppSettingsNotesIndexRoute
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
@@ -817,6 +837,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsLanguageIndexRoute: AppSettingsLanguageIndexRoute,
   AppSettingsMcpIndexRoute: AppSettingsMcpIndexRoute,
   AppSettingsModelsIndexRoute: AppSettingsModelsIndexRoute,
+  AppSettingsNotesIndexRoute: AppSettingsNotesIndexRoute,
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,

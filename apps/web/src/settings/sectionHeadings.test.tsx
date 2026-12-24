@@ -20,6 +20,7 @@ import { Route as Controls } from '../routes/_app/settings/controls/index'
 import { Route as Folders } from '../routes/_app/settings/folders/index'
 import { Route as Language } from '../routes/_app/settings/language/index'
 import { Route as Models } from '../routes/_app/settings/models/index'
+import { Route as Notes } from '../routes/_app/settings/notes/index'
 import { Route as Preference } from '../routes/_app/settings/preferences/$preferenceId'
 import { Route as Preferences } from '../routes/_app/settings/preferences/index'
 import { Route as NewPreference } from '../routes/_app/settings/preferences/new'
@@ -45,6 +46,7 @@ const views: { area: string; path: string; file: string; route: FileRoute; url?:
   { area: 'rules', path: '/settings/rules/$ruleId', file: 'rules/route.tsx', route: Rules, url: '/settings/rules/rule' },
   { area: 'calendar', path: '/settings/calendar', file: 'calendar/index.tsx', route: Calendar },
   { area: 'tasks', path: '/settings/tasks', file: 'tasks/index.tsx', route: Tasks },
+  { area: 'notes', path: '/settings/notes', file: 'notes/index.tsx', route: Notes },
   { area: 'models', path: '/settings/models', file: 'models/index.tsx', route: Models },
   { area: 'audio', path: '/settings/audio', file: 'audio/index.tsx', route: Audio },
   { area: 'prompts', path: '/settings/prompts', file: 'prompts/index.tsx', route: Prompts },
