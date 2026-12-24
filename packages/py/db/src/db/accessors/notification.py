@@ -17,6 +17,8 @@ from db.models.notification import Notification
 
 # A read or dismissed entry stays this long, then the worker cleanup removes it. Unread entries stay.
 RETENTION = timedelta(days=30)
+# `release` appends this and the entry's ID to a key, so a released key never equals a live one.
+RELEASED_MARK = "#"
 
 
 async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None) -> Notification | None:
@@ -32,9 +34,10 @@ async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str
 async def release(dedupe_key: str) -> int:
     """Free a dedupe key for the next event by renaming the stored entry's key; the entry stays listed.
 
-    The new key carries the entry's ID, so it is as unique as the row and never collides.
+    The new key carries the entry's ID, so it is as unique as the row and never collides. A key
+    that holds an ongoing event is one without :data:`RELEASED_MARK`; :func:`cleanup` keeps those.
     """
-    stmt = update(Notification).where(Notification.dedupe_key == dedupe_key).values(dedupe_key=Notification.dedupe_key + "#" + Notification.id)
+    stmt = update(Notification).where(Notification.dedupe_key == dedupe_key).values(dedupe_key=Notification.dedupe_key + RELEASED_MARK + Notification.id)
     async with get_session_maker().begin() as session:
         return (await session.execute(stmt)).rowcount
 
@@ -75,9 +78,16 @@ async def mark_all_read(*, now: datetime | None = None) -> int:
         return (await session.execute(stmt)).rowcount
 
 
-async def cleanup(now: datetime | None = None) -> int:
-    """Remove read and dismissed entries older than the retention period."""
+async def cleanup(now: datetime | None = None, *, held_prefixes: tuple[str, ...] = ()) -> int:
+    """Remove read and dismissed entries older than the retention period.
+
+    An entry whose key starts with one of ``held_prefixes`` and has not been released is the only
+    record that its event is still going on. Removing it would let the producer report that event
+    again, so it stays until :func:`release` frees its key.
+    """
     limit = (now or utcnow()) - RETENTION
     stmt = delete(Notification).where(or_(Notification.read_at <= limit, Notification.dismissed_at <= limit))
+    for prefix in held_prefixes:
+        stmt = stmt.where(or_(~Notification.dedupe_key.startswith(prefix, autoescape=True), Notification.dedupe_key.contains(RELEASED_MARK, autoescape=True)))
     async with get_session_maker().begin() as session:
         return (await session.execute(stmt)).rowcount

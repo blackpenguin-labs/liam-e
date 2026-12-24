@@ -2,16 +2,24 @@
 the agent boundary. The database accessors are replaced by ``FakeStore``; the table's unique key and
 the cleanup are checked against Postgres in ``packages/py/db/tests/test_notification_pg.py``."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api import notifications
-from api.mail import connector_mailbox, service, sync, sync_imap, sync_types
+from api.mail import connector_mailbox, connectors, crypto, expiry, service, sync, sync_imap, sync_types, transport
+from api.routers.api.v1.mail import accounts
+from api.routers.api.v1.mail import connectors as connector_routes
 from conftest import build_app
-from db.accessors import agent_access
+from db.accessors import agent_access, chat_settings, mail_action, mail_credential, mail_insight, mail_job, mail_message, mail_sync_state
+from test_mail_accounts_api import BASE, authorize, oauth
+from test_mail_accounts_api import account as oauth_account
 from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification import Notification
@@ -62,14 +70,30 @@ async def test_expiring_again_after_reconnecting_creates_a_new_entry(expiring, f
     assert len(fake_store.notifications) == 2
 
 
+@pytest.fixture
+def invalidating(monkeypatch, fake_store):
+    """``chat_settings.invalidate_connector`` as the database does it: a newer generation, the stored
+    error and a ``True`` answer. The fake hands out live rows; a copy makes a running poll's claim
+    stale. ``superseded`` makes it answer ``False``, as when a newer proof won."""
+    state = SimpleNamespace(superseded=False, calls=0)
+
+    async def invalidate(account_id, generation=None, *, observed=None):
+        state.calls += 1
+        if state.superseded:
+            return False
+        current = fake_store.states[account_id]
+        fake_store.states[account_id] = current.model_copy(update={"connector_generation": current.connector_generation + 1, "status": "error", "last_error": "auth_expired"})
+        return True
+
+    monkeypatch.setattr(chat_settings, "invalidate_connector", invalidate)
+    return state
+
+
 @pytest.mark.anyio
-async def test_a_connector_identity_failure_notifies_although_it_supersedes_the_poll(expiring, fake_store, monkeypatch):
+async def test_a_connector_identity_failure_notifies_although_it_supersedes_the_poll(expiring, fake_store, monkeypatch, invalidating):
     async def fetch(*_, **__):
-        # What chat_settings.invalidate_connector does: a newer generation and the stored error.
-        # The fake hands out the live row; a copy makes this poll's claim stale, as the database does.
-        state = fake_store.states["acct-1"]
-        fake_store.states["acct-1"] = state.model_copy(update={"connector_generation": state.connector_generation + 1, "status": "error", "last_error": "auth_expired"})
-        raise connector_mailbox.MailboxUnavailable()
+        async with connector_mailbox._check_identity("acct-1", 0, None):
+            raise connector_mailbox.MailboxUnavailable()
 
     monkeypatch.setattr(sync_imap, "fetch_changes", fetch)
 
@@ -78,6 +102,40 @@ async def test_a_connector_identity_failure_notifies_although_it_supersedes_the_
 
     [row] = fake_store.notifications.values()
     assert (row.kind, row.params_json, row.read_at) == ("account_auth_expired", {"account_id": "acct-1"}, None)
+
+
+async def connector_action_without_proof(fake_store, monkeypatch):
+    """A mail action on a connector account whose provider mailbox no longer matches, outside any sync."""
+    account = MailAccount(id="conn-1", provider="gmail", auth_type="mistral_connector", email_address="me@example.org", display_name="Gmail")
+    fake_store.accounts[account.id] = account
+    fake_store.states[account.id] = MailSyncState(account_id=account.id, connector_verified=True, connector_cursor=connector_mailbox.encode(("named", "thread-a", "message-a"), "5"))
+
+    async def other_mailbox(*_, **__):
+        return {"id": "thread-b", "messages": []}
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", other_mailbox)
+    with pytest.raises(connector_mailbox.MailboxUnavailable):
+        async with connector_mailbox.bound_mailbox(account):
+            pytest.fail("the mismatch must stop the action")
+
+
+@pytest.mark.anyio
+async def test_a_connector_mail_action_that_loses_the_proof_notifies_once(fake_store, monkeypatch, invalidating):
+    await connector_action_without_proof(fake_store, monkeypatch)
+    await connector_action_without_proof(fake_store, monkeypatch)
+
+    assert invalidating.calls == 2
+    [row] = fake_store.notifications.values()
+    assert (row.kind, row.params_json) == ("account_auth_expired", {"account_id": "conn-1"})
+
+
+@pytest.mark.anyio
+async def test_an_invalidation_that_a_newer_proof_superseded_notifies_nothing(fake_store, monkeypatch, invalidating):
+    invalidating.superseded = True
+
+    await connector_action_without_proof(fake_store, monkeypatch)
+
+    assert fake_store.notifications == {}
 
 
 @pytest.mark.anyio
@@ -115,14 +173,114 @@ async def test_a_timeout_between_two_expiries_does_not_start_a_new_entry(expirin
 
 
 @pytest.mark.anyio
-async def test_a_reconnect_allows_a_new_entry_before_any_sync_succeeds(expiring, fake_store):
+async def test_retention_cleanup_does_not_let_an_ongoing_expiry_notify_again(expiring, fake_store):
     await failing_sync(fake_store)
+    [row] = fake_store.notifications.values()
+    row.read_at = datetime.now(UTC) - timedelta(days=60)
+    # An old read entry of another event goes; the one that holds the dedupe of the expiry stays.
+    old = add(fake_store, "other-event", read=True)
+    old.read_at = datetime.now(UTC) - timedelta(days=60)
 
-    await service.upsert_account(provider="imap", auth_type="imap_password", email_address="me@example.org")
-    await failing_sync(fake_store)
-    await failing_sync(fake_store)
+    assert await notifications.cleanup() == 1
+    assert await failing_sync(fake_store) == "auth_expired"
 
+    assert [kept.id for kept in fake_store.notifications.values()] == [row.id]
+
+
+@pytest.mark.anyio
+async def test_a_removed_account_frees_its_entry_for_retention(expiring, fake_store):
+    await failing_sync(fake_store)
+    [row] = fake_store.notifications.values()
+    row.read_at = datetime.now(UTC) - timedelta(days=60)
+
+    await expiry.recovered("acct-1")
+
+    assert await notifications.cleanup() == 1
+    assert fake_store.notifications == {}
+
+
+def _imap_app(monkeypatch):
+    monkeypatch.setattr(transport, "resolve_public", AsyncMock(return_value=["8.8.8.8"]))
+    monkeypatch.setattr(crypto.mail_env, "mail_token_encryption_key", crypto.new_key())
+    monkeypatch.setattr(accounts, "check_imap_login", AsyncMock())
+    app = FastAPI()
+    app.include_router(accounts.router, prefix="/accounts")
+    return TestClient(app)
+
+
+def _expire(account_id: str) -> bool:
+    return asyncio.run(notifications.notify_account_auth_expired(account_id))
+
+
+def test_a_new_password_allows_a_new_entry_before_any_sync_succeeds(fake_store, monkeypatch):
+    client = _imap_app(monkeypatch)
+    first = client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": "test-only-old"})
+    assert first.status_code == 201
+    assert _expire(first.json()["id"]) is True
+    assert _expire(first.json()["id"]) is False
+
+    assert client.post("/accounts/imap", json={"email_address": "me@yahoo.com", "password": "test-only-new"}).status_code == 201
+
+    assert _expire(first.json()["id"]) is True
     assert len(fake_store.notifications) == 2
+
+
+def test_the_account_specific_oauth_reconnect_allows_a_new_entry(client, fake_store, monkeypatch):
+    row = oauth_account(fake_store)
+    oauth(monkeypatch)
+    assert _expire(row.id) is True
+    assert _expire(row.id) is False
+
+    # The reconnect for this one account does not pass through upsert_account.
+    state = authorize(client, account_id=row.id)
+    response = client.get(f"{BASE}/oauth/google/callback", params={"code": "test-only", "state": state}, follow_redirects=False)
+    assert response.headers["location"] == "/accounts?connected=" + row.id
+
+    assert _expire(row.id) is True
+    assert len(fake_store.notifications) == 2
+
+
+def test_connecting_a_studio_connector_again_allows_a_new_entry(fake_store, monkeypatch):
+    monkeypatch.setattr(connectors, "list_tools", AsyncMock(return_value=[{"name": "other_tool"}]))
+    app = FastAPI()
+    app.include_router(connector_routes.router, prefix="/connectors")
+    client = TestClient(app)
+    account_id = client.post("/connectors/gmail/connect").json()["id"]
+    assert _expire(account_id) is True
+    assert _expire(account_id) is False
+
+    assert client.post("/connectors/gmail/connect").json()["id"] == account_id
+
+    assert _expire(account_id) is True
+
+
+def test_deleting_an_account_frees_the_notification_key(client, fake_store, monkeypatch):
+    row = oauth_account(fake_store)
+    assert _expire(row.id) is True
+
+    async def nothing(account_id):
+        return None
+
+    for module in (mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state):
+        monkeypatch.setattr(module, "delete_for_account", nothing)
+
+    assert client.delete(f"{BASE}/{row.id}").status_code == 204
+
+    assert _expire(row.id) is True
+
+
+def test_only_the_expiry_module_records_or_ends_an_expiry():
+    """Every path to ``auth_expired`` and every recovery goes through ``api.mail.expiry``."""
+    root = Path(__file__).resolve().parents[1] / "src" / "api"
+    guarded = ("fail_poll(", "invalidate_connector(", "notify_account_auth_expired(", "account_recovered(")
+    offenders = []
+    for path in root.rglob("*.py"):
+        if path.name == "expiry.py" or path.parent.name == "notifications":
+            continue
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if any(call in line for call in guarded) and not line.lstrip().startswith(("#", '"""')) and "expiry." not in line:
+                offenders.append(f"{path.relative_to(root)}:{number}")
+    assert offenders == []
 
 
 @pytest.mark.anyio

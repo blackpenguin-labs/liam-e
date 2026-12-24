@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from utils.mistral import MistralNotConfiguredError
 
 from api.mail import connectors as connector_service
+from api.mail import expiry
 from api.mail.connectors import CONNECTOR
 from api.errors import refuse
 from api.mail.service import AccountConflictError, upsert_account
@@ -154,4 +155,6 @@ async def connect_connector(name: str) -> AccountOut:
         )
     except AccountConflictError as error:
         raise refuse(409, "account_exists", "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.") from error
+    # Connecting the connector again is the reconnect: a later expiry is a new notification.
+    await expiry.recovered(account.id)
     return await current_account_out(account)

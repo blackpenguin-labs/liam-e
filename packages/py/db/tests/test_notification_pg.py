@@ -122,3 +122,27 @@ def test_cleanup_removes_only_old_read_entries(pg_db):
         assert {row.dedupe_key for row in await _rows()} == {'recent-read', 'old-unread'}
 
     asyncio.run(run())
+
+
+def test_cleanup_keeps_the_entry_that_holds_the_dedupe_of_an_ongoing_event(pg_db):
+    async def run():
+        from db.accessors import notification
+
+        held = await notification.create('k', {}, '/accounts', 'ongoing:a', now=T0)
+        ended = await notification.create('k', {}, '/accounts', 'ongoing:b', now=T0)
+        other = await notification.create('k', {}, '/accounts', 'once:c', now=T0)
+        for row in (held, ended, other):
+            await notification.mark_read(row.id, now=T0)
+        await notification.release('ongoing:b')
+        later = T0 + notification.RETENTION + timedelta(days=1)
+
+        assert await notification.cleanup(later, held_prefixes=('ongoing:',)) == 2
+        # The read entry of the ongoing event stays, so the same event cannot notify again ...
+        assert [row.id for row in await _rows()] == [held.id]
+        assert await notification.create('k', {}, '/accounts', 'ongoing:a') is None
+        # ... until its key is released; then retention may remove it.
+        await notification.release('ongoing:a')
+        assert await notification.cleanup(later, held_prefixes=('ongoing:',)) == 1
+        assert await _rows() == []
+
+    asyncio.run(run())

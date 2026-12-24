@@ -17,7 +17,9 @@ def fake_filing_cleanup(monkeypatch):
         pass
     monkeypatch.setattr(mail_filing_usage, 'cleanup', cleanup)
     from db.accessors import notification
-    monkeypatch.setattr(notification, 'cleanup', cleanup)
+    async def cleanup_notifications(now, **_):
+        pass
+    monkeypatch.setattr(notification, 'cleanup', cleanup_notifications)
 
 
 def account(store, name):
@@ -57,7 +59,9 @@ async def test_worker_periodically_removes_old_read_notifications(monkeypatch):
     now = t0
     calls = []
     stop = asyncio.Event()
-    async def cleanup(at):
+    async def cleanup(at, held_prefixes):
+        # The ongoing expiry keeps its entry: the worker names the held keys.
+        assert held_prefixes == ('account_auth_expired:',)
         calls.append(at)
     async def run_once():
         return False

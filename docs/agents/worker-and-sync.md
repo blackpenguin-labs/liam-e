@@ -73,18 +73,27 @@ parameters hold IDs and counts, not mail text; `/api/v1/notifications` renders t
 The first producer is a sync that ends in `auth_expired`. The dedupe key is the account alone
 (`account_auth_expired:<account>`), so the unique key holds one entry for the whole expiry, whatever
 `last_error` later polls write in between (a timeout turns it into `unreachable`, the next
-`auth_expired` still finds the key taken). Only recovery frees the key: a sync that succeeds
-(`notifications.account_recovered`, at the end of `sync_account`) or a reconnect
-(`service.upsert_account`) renames the stored entry's key to `<key>#<id>` (`notification.release`).
-The entry stays in the list, and expiring again is a new entry. A poll that lost its claim
-(`fail_poll` answers `False`) notifies only when the stored state already says `auth_expired`: that
-is what a lost mailbox proof leaves behind, because `invalidate_connector` sets the error and bumps
-the generation, which supersedes the poll that found it. Any other lost claim notifies nothing.
+`auth_expired` still finds the key taken). Only recovery frees the key; it renames the stored
+entry's key to `<key>#<id>` (`notification.release`), the entry stays in the list, and expiring
+again is a new entry.
+
+`api/mail/expiry.py` is the one place that decides this, and nothing else calls
+`mail_sync_state.fail_poll`, `chat_settings.invalidate_connector` or the notification producers
+(`test_only_the_expiry_module_records_or_ends_an_expiry` checks it). Recording `auth_expired`:
+`expiry.fail_poll` (a poll that failed with that code and was still current) and
+`expiry.invalidate_connector` (a lost connector mailbox proof, from a sync *or* a connector mail
+action; it answers whether the error was recorded, so a newer proof notifies nothing). A poll that
+a lost proof superseded notifies nothing itself: `invalidate_connector` already did. Ending the
+expiry, through `expiry.recovered`: a sync that succeeds (end of `sync_account`), a stored new
+credential (IMAP connect, both OAuth callbacks, connecting a Studio connector again) and a removed
+account.
 
 The routes are browser-only: the list is in `BROWSER_ONLY_GET_OPERATIONS`, marking read is in
 `MUTATING_OPERATIONS`, and `/api/mcp` serves only its four mail tools. The worker's hourly cleanup
-removes read and dismissed entries older than `notification.RETENTION` (30 days); unread entries
-stay.
+(`notifications.cleanup`) removes read and dismissed entries older than `notification.RETENTION`
+(30 days); unread entries stay. It also keeps an entry whose key still holds an ongoing expiry (a
+read entry of an account that has not recovered), because that row is the only dedupe record; the
+entry becomes removable once its key is released.
 
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for

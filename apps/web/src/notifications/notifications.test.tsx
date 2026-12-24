@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
+import { NOTIFICATIONS_POLL_MS, notificationsCountQuery } from '../api/queries'
 import type { NotificationOut, NotificationPageOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -131,6 +132,38 @@ test('a failing count poll does not make the list ask again', async () => {
   const after = list.mock.calls.length
   await settle()
   expect(list.mock.calls.length).toBe(after)
+})
+
+test('a failing list refresh is retried only after the next count poll, not in a loop', async () => {
+  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
+  await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')
+  await settle()
+  // The count sees a new entry, but the list cannot refresh.
+  list.mockImplementation((async (options?: { query?: { limit?: number } }) => options?.query?.limit === 1 ? { data: page([entry('b'), entry('a')]) } : Promise.reject(new Error('offline'))) as never)
+  const listCalls = () => list.mock.calls.filter(([options]) => (options as { query?: { limit?: number } } | undefined)?.query?.limit !== 1).length
+  const before = listCalls()
+  const poll = async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 5)) })
+    await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
+    await settle()
+  }
+  await poll()
+  const afterFirst = listCalls()
+  expect(afterFirst).toBe(before + 1)
+  for (let tick = 0; tick < 5; tick++) await settle()
+  expect(listCalls()).toBe(afterFirst)
+  // The next count poll is the next try.
+  await poll()
+  expect(listCalls()).toBe(afterFirst + 1)
+  for (let tick = 0; tick < 5; tick++) await settle()
+  expect(listCalls()).toBe(afterFirst + 1)
+})
+
+test('the badge keeps polling when its first read fails', () => {
+  const interval = notificationsCountQuery().refetchInterval as unknown as (query: unknown) => number | false
+  // No data yet (the first request failed): the poll is still scheduled.
+  expect(interval({ state: { data: undefined } })).toBe(NOTIFICATIONS_POLL_MS)
+  expect(interval({ state: { data: page([]) } })).toBe(NOTIFICATIONS_POLL_MS)
 })
 
 test('an empty list says so', async () => {

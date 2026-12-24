@@ -81,6 +81,16 @@ class FakeStore:
                 self.notifications[row.dedupe_key] = row
             return int(row is not None)
 
+        async def cleanup_notifications(now=None, *, held_prefixes=()):
+            limit = (now or datetime.now(UTC)) - notification.RETENTION
+            gone = [key for key, row in self.notifications.items()
+                    if row.read_at is not None and row.read_at <= limit
+                    and not (key.startswith(held_prefixes) and notification.RELEASED_MARK not in key)]
+            for key in gone:
+                del self.notifications[key]
+            return len(gone)
+
+        monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "release", release_notification)
         monkeypatch.setattr(notification, "create", create_notification)
         monkeypatch.setattr(notification, "page", page_notifications)

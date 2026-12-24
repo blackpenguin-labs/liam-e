@@ -9,6 +9,7 @@ kind and the subject in the German or English catalogue.
 """
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from db.accessors import mail_account, notification
@@ -34,6 +35,16 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
     except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
         _LOG.warning("notification=failed cause=%s", type(error).__name__)
         return False
+
+
+# Keys that stand for an event that is still going on: the entry is the only record of it, so the
+# retention cleanup keeps it until :func:`account_recovered` releases the key.
+_HELD_PREFIXES = (f"{ACCOUNT_AUTH_EXPIRED}:",)
+
+
+async def cleanup(now: datetime | None = None) -> int:
+    """Remove old read entries, except those that still hold the dedupe of an ongoing expiry."""
+    return await notification.cleanup(now, held_prefixes=_HELD_PREFIXES)
 
 
 def _auth_expired_key(account_id: str) -> str:

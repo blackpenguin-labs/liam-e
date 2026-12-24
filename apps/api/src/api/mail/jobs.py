@@ -225,8 +225,8 @@ async def worker_loop(
             except Exception:
                 _logger.warning("Filing history cleanup failed")
             try:
-                from db.accessors import notification
-                await notification.cleanup(now)
+                from api import notifications
+                await notifications.cleanup(now)
             except Exception:
                 _logger.warning("Notification cleanup failed")
         if poll_due(now, last_calendar_poll, 1):

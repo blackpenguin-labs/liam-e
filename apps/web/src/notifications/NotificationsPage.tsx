@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { notificationRead, notificationsReadAll } from '../api/generated/sdk.gen'
 import type { NotificationOut } from '../api/generated/types.gen'
 import { notificationsCountQuery, notificationsInfiniteQuery } from '../api/queries'
@@ -28,11 +28,18 @@ export function NotificationsPage() {
   // The badge polls and the list does not, so an open list follows the same poll: when the count
   // query sees another unread count or another newest entry, the list asks again. The page never
   // shows a list that disagrees with the badge for longer than one poll. Only a count read that is
-  // newer than the list counts, so a failing count query cannot make the list ask in a loop.
+  // newer than the list counts, so a failing count query cannot make the list ask in a loop. The
+  // list asks once per count read: a refresh that fails leaves the list stale, and the next try
+  // waits for the next count poll instead of following the end of the failed request.
   const loaded = list.data?.pages[0]
   const stale = count !== undefined && loaded !== undefined && countAt > list.dataUpdatedAt && (count.unread_count !== loaded.unread_count || count.items[0]?.id !== loaded.items[0]?.id)
   const { isFetching, refetch } = list
-  useEffect(() => { if (stale && !isFetching) void refetch() }, [stale, isFetching, refetch])
+  const askedAt = useRef(0)
+  useEffect(() => {
+    if (!stale || isFetching || countAt <= askedAt.current) return
+    askedAt.current = countAt
+    void refetch()
+  }, [stale, isFetching, refetch, countAt])
   const refresh = () => client.invalidateQueries({ queryKey: ['notifications'] })
   const markRead = async (id: string) => {
     try { await notificationRead({ path: { notification_id: id }, throwOnError: true }) } catch { /* the entry stays unread; the next refetch says so */ }

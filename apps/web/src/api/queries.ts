@@ -31,7 +31,8 @@ export const NOTIFICATIONS_POLL_MS = 60_000
 export const notificationsCountQuery = () => queryOptions<NotificationPageOut>({
   queryKey: ['notifications', 'count'],
   refetchOnWindowFocus: 'always',
-  refetchInterval: query => !query.state.data ? false : identityPauseRemaining() || NOTIFICATIONS_POLL_MS,
+  // Polls from the start, also after a failed first read: the badge must recover on its own.
+  refetchInterval: () => identityPauseRemaining() || NOTIFICATIONS_POLL_MS,
   queryFn: ({ signal }): Promise<NotificationPageOut> => unwrap(notificationsList({ query: { limit: 1 }, signal, throwOnError: true })),
 })
 export const notificationsInfiniteQuery = () => infiniteQueryOptions({
