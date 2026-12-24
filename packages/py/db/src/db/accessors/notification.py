@@ -4,6 +4,8 @@ The unique ``dedupe_key`` is the only guard against a producer reporting one eve
 insert is ``ON CONFLICT DO NOTHING``, so two racing producers store one row. A key is never
 changed or freed: a producer that may report again puts what tells the events apart into the key.
 Nothing here reads mail or account data: rendering text from current data belongs to the API layer.
+A job that announces a new entry is written in the entry's own transaction, so a crash between the
+two can never leave an entry that is stored but never announced.
 """
 
 from collections.abc import Collection
@@ -13,6 +15,7 @@ from typing import Any
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from db.accessors import mail_job
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.notification import Notification
@@ -22,12 +25,20 @@ from db.models.notification import Notification
 RETENTION = timedelta(days=30)
 
 
-async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None) -> Notification | None:
-    """Store one notification; ``None`` when the dedupe key already exists."""
+async def create(
+    kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None, job_kind: str | None = None,
+) -> Notification | None:
+    """Store one notification; ``None`` when the dedupe key already exists.
+
+    With ``job_kind``, a new entry and the ``mail_job`` of that kind that announces it are committed
+    together: either both exist afterwards or neither. An existing key adds no job.
+    """
     row = Notification(kind=kind, params_json=params, target=target, dedupe_key=dedupe_key, created_at=now or utcnow())
     stmt = insert(Notification).values(**row.model_dump()).on_conflict_do_nothing(index_elements=[Notification.dedupe_key]).returning(Notification)
     async with get_session_maker()() as session:
         result = (await session.execute(stmt)).scalar_one_or_none()
+        if result is not None and job_kind is not None:
+            await mail_job.queue_for_notification(session, job_kind, row.id)
         await session.commit()
         return result
 
@@ -51,6 +62,21 @@ async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datet
         rows = list((await session.scalars(query)).all())
         unread = (await session.execute(count)).scalar_one()
     return rows[:limit], len(rows) > limit, unread
+
+
+async def unread_of_kind(notification_id: str) -> tuple[Notification, int] | None:
+    """One unread entry and how many unread entries of its kind exist; ``None`` once it is read or gone.
+
+    A push message announces an entry by its kind and this count, so both come from one snapshot.
+    """
+    async with get_session_maker()() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        row = (await session.scalars(select(Notification).where(Notification.id == notification_id))).one_or_none()
+        if row is None or row.read_at is not None or row.dismissed_at is not None:
+            return None
+        count = select(func.count()).select_from(Notification).where(
+            Notification.kind == row.kind, Notification.read_at.is_(None), Notification.dismissed_at.is_(None))
+        return row, (await session.execute(count)).scalar_one()
 
 
 async def mark_read(notification_id: str, *, now: datetime | None = None) -> bool:

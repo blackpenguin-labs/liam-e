@@ -1743,6 +1743,30 @@ export type DestinationRename = {
 };
 
 /**
+ * DetailsIn
+ */
+export type DetailsIn = {
+    /**
+     * Details
+     */
+    details: boolean;
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+};
+
+/**
+ * DeviceIn
+ */
+export type DeviceIn = {
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+};
+
+/**
  * DeviceInferenceOut
  */
 export type DeviceInferenceOut = {
@@ -1757,6 +1781,20 @@ export type DeviceInferenceOut = {
     stored: boolean;
     stt: TranscriptionCheckOut;
     tts: SpeechCheckOut;
+};
+
+/**
+ * DeviceOut
+ */
+export type DeviceOut = {
+    /**
+     * Details
+     */
+    details: boolean;
+    /**
+     * Subscribed
+     */
+    subscribed: boolean;
 };
 
 /**
@@ -2466,6 +2504,20 @@ export type ItemProblem = {
      * Outcome
      */
     outcome?: 'reconciled' | 'partial' | null;
+};
+
+/**
+ * KeysIn
+ */
+export type KeysIn = {
+    /**
+     * Auth
+     */
+    auth: string;
+    /**
+     * P256Dh
+     */
+    p256dh: string;
 };
 
 /**
@@ -4334,6 +4386,20 @@ export type ProviderRateLimitOut = {
 };
 
 /**
+ * PushOut
+ */
+export type PushOut = {
+    /**
+     * Available
+     */
+    available: boolean;
+    /**
+     * Public Key
+     */
+    public_key: string | null;
+};
+
+/**
  * QuickActionOut
  */
 export type QuickActionOut = {
@@ -6078,6 +6144,21 @@ export type StatusEvent = {
      * Event
      */
     event: 'status';
+};
+
+/**
+ * SubscribeIn
+ */
+export type SubscribeIn = {
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+    keys: KeysIn;
+    /**
+     * Public Key
+     */
+    public_key: string;
 };
 
 /**
@@ -10015,6 +10096,169 @@ export type NotificationsListResponses = {
 };
 
 export type NotificationsListResponse = NotificationsListResponses[keyof NotificationsListResponses];
+
+export type PushGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push';
+};
+
+export type PushGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: PushOut;
+};
+
+export type PushGetResponse = PushGetResponses[keyof PushGetResponses];
+
+export type PushSubscriptionCheckData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/check';
+};
+
+export type PushSubscriptionCheckErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushSubscriptionCheckError = PushSubscriptionCheckErrors[keyof PushSubscriptionCheckErrors];
+
+export type PushSubscriptionCheckResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushSubscriptionCheckResponse = PushSubscriptionCheckResponses[keyof PushSubscriptionCheckResponses];
+
+export type PushDetailsUpdateData = {
+    body: DetailsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/details';
+};
+
+export type PushDetailsUpdateErrors = {
+    /**
+     * This browser is not subscribed
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushDetailsUpdateError = PushDetailsUpdateErrors[keyof PushDetailsUpdateErrors];
+
+export type PushDetailsUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushDetailsUpdateResponse = PushDetailsUpdateResponses[keyof PushDetailsUpdateResponses];
+
+export type PushSubscribeData = {
+    body: SubscribeIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/subscribe';
+};
+
+export type PushSubscribeErrors = {
+    /**
+     * Web Push is not set up, or the browser subscribed with another key than the configured one
+     */
+    409: unknown;
+    /**
+     * Invalid keys or a refused endpoint; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type PushSubscribeResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushSubscribeResponse = PushSubscribeResponses[keyof PushSubscribeResponses];
+
+export type PushTestData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/test';
+};
+
+export type PushTestErrors = {
+    /**
+     * This browser is not subscribed
+     */
+    404: unknown;
+    /**
+     * Web Push is not set up
+     */
+    409: unknown;
+    /**
+     * The push service no longer knows this browser; its subscription was removed
+     */
+    410: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * The push service refused the message or cannot be reached
+     */
+    502: unknown;
+};
+
+export type PushTestError = PushTestErrors[keyof PushTestErrors];
+
+export type PushTestResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type PushTestResponse = PushTestResponses[keyof PushTestResponses];
+
+export type PushUnsubscribeData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/unsubscribe';
+};
+
+export type PushUnsubscribeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushUnsubscribeError = PushUnsubscribeErrors[keyof PushUnsubscribeErrors];
+
+export type PushUnsubscribeResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type PushUnsubscribeResponse = PushUnsubscribeResponses[keyof PushUnsubscribeResponses];
 
 export type NotificationsReadAllData = {
     body?: never;

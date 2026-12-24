@@ -44,6 +44,52 @@ def test_the_database_keeps_one_row_per_dedupe_key_even_when_producers_race(pg_d
     asyncio.run(run())
 
 
+async def _jobs():
+    from sqlalchemy import select
+    from db.engine import get_session_maker
+    from db.models.mail_job import MailJob
+
+    async with get_session_maker()() as session:
+        return list((await session.scalars(select(MailJob).order_by(MailJob.created_at, MailJob.id))).all())
+
+
+def test_a_new_entry_and_its_job_are_committed_together_and_a_known_key_adds_neither(pg_db):
+    async def run():
+        import json
+        from db.accessors import notification
+
+        results = await asyncio.gather(*(notification.create('account_auth_expired', {'account_id': 'a'}, '/accounts', 'key-1', job_kind='push') for _ in range(5)))
+        [row] = [row for row in results if row is not None]
+        [job] = await _jobs()
+        assert (job.kind, job.status, job.dedupe_key, json.loads(job.payload_json)) == ('push', 'queued', f'push:{row.id}', {'notification_id': row.id})
+
+        # Without a job kind the entry is stored alone, as while push is not set up.
+        assert await notification.create('account_auth_expired', {'account_id': 'a'}, '/accounts', 'key-2') is not None
+        assert len(await _jobs()) == 1
+
+    asyncio.run(run())
+
+
+def test_an_entry_whose_job_cannot_be_stored_is_not_stored_either(pg_db, monkeypatch):
+    async def run():
+        from db.accessors import mail_job, notification
+
+        async def down(session, kind, notification_id):
+            raise RuntimeError('down')
+
+        with monkeypatch.context() as broken:
+            broken.setattr(mail_job, 'queue_for_notification', down)
+            with pytest.raises(RuntimeError):
+                await notification.create('account_auth_expired', {'account_id': 'a'}, '/accounts', 'key-1', job_kind='push')
+        assert await _rows() == [] and await _jobs() == []
+
+        # The key was not used up: the producer's next call stores both.
+        assert await notification.create('account_auth_expired', {'account_id': 'a'}, '/accounts', 'key-1', job_kind='push') is not None
+        assert await _keys() == ['key-1'] and len(await _jobs()) == 1
+
+    asyncio.run(run())
+
+
 def test_the_unique_constraint_refuses_a_second_row_directly(pg_db):
     async def run():
         from sqlalchemy.exc import IntegrityError

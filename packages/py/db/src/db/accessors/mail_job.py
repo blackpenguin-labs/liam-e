@@ -35,6 +35,12 @@ async def enqueue(kind: str, payload: dict, *, dedupe_key: str, run_after: datet
         return result
 
 
+async def queue_for_notification(session, kind: str, notification_id: str) -> None:
+    """Add the job that announces a new notification to the transaction that stores the entry."""
+    row = MailJob(kind=kind, payload_json=json.dumps({"notification_id": notification_id}), dedupe_key=f"{kind}:{notification_id}")
+    await session.execute(insert(MailJob).values(**row.model_dump()).on_conflict_do_nothing())
+
+
 def queue_verified_insights(session, account_id: str, message_ids: list[str], limit: int) -> None:
     """Commit bounded refresh jobs with the verified mail batch that invalidated its insights."""
     if limit <= 0:

@@ -38,6 +38,9 @@ dependencies = [
     "publicsuffixlist>=1.0.5",
     # dkimpy's ed25519-sha256 DKIM signatures need PyNaCl to verify.
     "pynacl>=1.5",
+    # Web Push payload encryption (RFC 8291) and, through py-vapid, the VAPID token (RFC 8292).
+    # Its HTTP clients are never used: sending goes through api.mail.netguard.
+    "pywebpush>=2.5.0",
 ]
 
 [build-system]

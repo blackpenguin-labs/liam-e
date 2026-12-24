@@ -131,6 +131,58 @@ removes its row, unless the row carries the key of an account's current episode
 (`expiry.held_keys`): that row is the only record that the ongoing expiry was reported, so it stays,
 hidden, until a recovery or the account's removal ends the episode.
 
+### Web Push
+
+`notify` passes `push.job_kind()` to `notification.create`, which writes the new row and one
+`mail_job` of kind `push` (`dedupe_key` `push:<notification id>`) in the same transaction
+(`mail_job.queue_for_notification`). Either both exist afterwards or neither, so a failure or a
+stop between the two can never leave an entry that is stored but not announced; do not queue the
+job in a second step. A row that already existed stores no job. If the transaction fails, `notify`
+reports `False` like any other failure to store, and the producer's next call with the same key
+stores both. Without the VAPID settings (`PUSH_VAPID_PRIVATE_KEY`, `PUSH_VAPID_PUBLIC_KEY`,
+`PUSH_VAPID_SUBJECT`) and `MAIL_TOKEN_ENCRYPTION_KEY`, `push.configuration()` is `None`: no job is
+stored, the routes report the feature as unavailable and the list above works unchanged.
+
+- **Payload.** The job reads the entry and the unread count of its kind in one snapshot
+  (`notification.unread_of_kind`) and sends `{v, kind, count, target, tag}`: the target is the
+  entry's own for a single entry and `/notifications` for several. An entry that was read or removed
+  in the meantime sends nothing. A device with `push_subscription.details` also gets `subject`, the
+  current name from `subjects_of`, for a single entry. No payload holds mail text. The service
+  worker turns kind and count into the sentence (`apps/web/src/i18n/push.ts`).
+- **Endpoint.** The browser supplies it, so it is untrusted. `check_endpoint` applies
+  `netguard.require_public_https` before a subscription is stored, and every send goes through
+  `netguard.safe_https_post_content`: `https` only, public addresses only, the connection pinned to
+  the checked address, no redirect. Do not open a connection for push any other way, and do not use
+  the HTTP clients of `pywebpush`; it only encrypts (RFC 8291) and `py_vapid` only signs (RFC 8292).
+- **Deadline.** `send` gives one message `push._DEADLINE` seconds of wall-clock time, name lookup
+  included. The HTTP client's timeout only bounds each single step and the lookup has none, and
+  the job runs in the serial worker, so without the deadline one slow endpoint would hold up mail
+  sync. A job sends to all its subscriptions at the same time, so that one deadline bounds the job.
+- **Key.** A push service accepts a message only when it is signed with the key the browser
+  subscribed with (RFC 8292). `push_subscribe` therefore names that key: `push.subscribe` answers
+  409 `push_key_changed` when it is not the configured one and stores it inside the encrypted
+  payload otherwise. After the key pair changes, `push.bound_to` is false for every earlier row,
+  and for a row stored without a key: `push.enrolled` (the check, details and test routes) reports
+  the device as not subscribed, and `send` posts nothing to it. The row stays until the device is
+  turned on again or newer devices take its place.
+- **Outcomes.** 404 or 410 removes the subscription after that one attempt. 429, 5xx, a
+  connection failure and a passed deadline are tried again for that subscription alone: the
+  handler raises `JobDeferred` with the remaining subscription IDs, `push.MAX_TRIES` times in all.
+  A refused address and every other status end the attempt and keep the subscription. `send`
+  turns every failure of the request into one of these outcomes and raises none: the pinned
+  transport passes HTTP Core's errors on as they are, not as `httpx` errors
+  (`push._TRANSPORT_ERRORS`), and an error that escaped would answer the test route with a 500 or
+  fail the job, whose next run would message the devices it had already reached again. Removing
+  a gone subscription is part of that: when the database refuses it, `send` logs
+  `push=gone … kept`, still answers gone, and the row is removed the next time a message for it
+  is answered with 404 or 410.
+- **Logs** carry fixed codes, an HTTP status and an exception class: never an endpoint, a key, a
+  name or a payload.
+- **Routes.** `/api/v1/notifications/push` and its `subscribe`, `check`, `details`, `unsubscribe`
+  and `test` are browser-only: `push_get` is in `BROWSER_ONLY_GET_OPERATIONS`, the others are in
+  `MUTATING_OPERATIONS`. A device is named by its endpoint in the request body, never in a URL.
+  `push_subscription.store` keeps the newest `push.MAX_SUBSCRIPTIONS` devices.
+
 If Studio stops an inactive instance, the worker and thus polling also pause until a new request
 restarts the instance. 31 minutes of idle time were measured **without** a stop; behavior for
 longer periods has not been measured.

@@ -1,6 +1,7 @@
 """Outbound URL checks, redirect boundaries and pinned network connections."""
 
 import asyncio
+import ipaddress
 import logging
 import socket
 
@@ -54,6 +55,28 @@ def test_ipv4_embedding_rejected_independently_of_stdlib_tables(ip, monkeypatch)
     for name, value in (("is_global", True), ("is_private", False), ("is_reserved", False)):
         monkeypatch.setattr(netguard.ipaddress.IPv6Address, name, value)
     assert netguard.is_public_ip(ip) is False
+
+
+def _site_local() -> ipaddress.IPv6Address:
+    """No address is written down here: the first one the standard library itself calls site-local."""
+    candidates = (ipaddress.IPv6Address(prefix << 112 | 1) for prefix in range(1 << 16))
+    return next(ip for ip in candidates if ip.is_site_local)
+
+
+def test_a_site_local_ipv6_address_is_not_public_whatever_the_stdlib_tables_say(monkeypatch):
+    site_local = _site_local()
+    # Model a Python version whose tables call the deprecated range global.
+    for name, value in (("is_global", True), ("is_private", False), ("is_reserved", False)):
+        monkeypatch.setattr(netguard.ipaddress.IPv6Address, name, value)
+    assert netguard.is_public_ip(str(site_local)) is False
+    assert netguard.is_public_ip(site_local.compressed.upper()) is False
+
+
+@pytest.mark.anyio
+async def test_a_host_that_resolves_to_a_site_local_address_is_refused(dns):
+    dns["news.example"] = [str(_site_local())]
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.require_public_https("https://news.example/push")
 
 
 @pytest.mark.anyio
@@ -281,3 +304,61 @@ async def test_redirect_rejects_http(dns):
     ))
     with pytest.raises(netguard.BlockedAddressError):
         await netguard.safe_https_post("https://news.example/u", data="x", transport=transport)
+
+
+@pytest.mark.anyio
+async def test_safe_https_post_content_sends_the_prepared_body_and_headers(dns, caplog):
+    seen = []
+
+    def respond(request):
+        seen.append((str(request.url), request.content, request.headers["content-encoding"], request.headers["ttl"]))
+        return httpx.Response(201)
+
+    with caplog.at_level(logging.DEBUG):
+        status = await netguard.safe_https_post_content(
+            "https://news.example/push/device-token", content=b"\x00\x01sealed",
+            headers={"Content-Encoding": "aes128gcm", "TTL": "60"}, transport=httpx.MockTransport(respond),
+        )
+
+    assert status == 201
+    assert seen == [("https://news.example/push/device-token", b"\x00\x01sealed", "aes128gcm", "60")]
+    # The destination is a secret of its own, so it stays out of the HTTP client logs.
+    assert "device-token" not in caplog.text and "news.example" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_safe_https_post_content_refuses_a_redirect_by_default(dns):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(307, headers={"location": "https://news.example/elsewhere"})
+
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.safe_https_post_content("https://news.example/push", content=b"x", headers={},
+                                              transport=httpx.MockTransport(respond))
+    assert len(calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["http://news.example/push", "https:///push", "ftp://news.example/push", "not a url"])
+async def test_require_public_https_refuses_what_is_no_plain_https_url(dns, url):
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.require_public_https(url)
+
+
+@pytest.mark.anyio
+async def test_require_public_https_honours_the_resolver_and_returns_what_it_checked(dns, monkeypatch):
+    url, addresses = await netguard.require_public_https("https://news.example/push")
+    assert (url.host, addresses) == ("news.example", dns["news.example"])
+
+    async def refuse(host):
+        raise netguard.BlockedAddressError("Destination is not public")
+
+    monkeypatch.setattr(netguard, "resolve_public", refuse)
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.require_public_https("https://news.example/push")
+    # The POST applies the same check to its destination before it connects.
+    with pytest.raises(netguard.BlockedAddressError):
+        await netguard.safe_https_post_content("https://news.example/push", content=b"x", headers={},
+                                              transport=httpx.MockTransport(lambda request: pytest.fail("no request")))
