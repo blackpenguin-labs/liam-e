@@ -16,7 +16,8 @@ class ChatConversation(SQLModel, table=True):
     prompt_revision_id: str | None = None
     version: int = Field(default=1, sa_column_kwargs={"server_default": "1"})
     account_scope_json: str | None = None
-    # Set on a conversation a routine run started; retention removes such conversations.
+    # Set on a conversation a routine run started; retention removes such conversations unless the
+    # owner continued them.
     routine_id: str | None = Field(default=None, index=True)
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=utc_datetime_column()

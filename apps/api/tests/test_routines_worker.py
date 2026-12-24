@@ -127,8 +127,8 @@ async def test_two_workers_that_read_the_same_due_routine_queue_one_run(lane):
     row = daily(lane)
     lane.now = utc("2027-03-26T06:30")
     due = row.next_run_at
-    first = await lane.routines.plan_run(row.id, expected_next_run_at=due, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
-    second = await lane.routines.plan_run(row.id, expected_next_run_at=due, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
+    first = await lane.routines.plan_run(row.id, expected_next_run_at=due, expected_version=1, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
+    second = await lane.routines.plan_run(row.id, expected_next_run_at=due, expected_version=1, planned_at=due, next_run_at=utc("2027-03-27T06:00"))
     assert first is not None and second is None
 
 
@@ -277,6 +277,67 @@ async def test_a_model_access_error_pauses_the_lane_and_keeps_the_run(lane, stat
     assert [entry.kind for entry in lane.notifications.values()] == ["routine_run_done"]
 
 
+def unread_mails(lane):
+    """Three mails of the chat's account without a stored insight."""
+    mails = [MailMessage(id=f"m{index}", account_id=lane.chat.account.id, provider_uid=str(index), subject="Termin",
+                         body_text="Bitte bis Dienstag antworten.") for index in (1, 2, 3)]
+    lane.chat.mail.messages.update({mail.id: mail for mail in mails})
+    return mails
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+async def test_an_insight_access_error_in_a_routine_turn_pauses_the_lane_and_keeps_the_run(lane, monkeypatch, status):
+    """The chat model answers and the insight model refuses: as a tool result the run would end as done."""
+    from api.mail import insights
+
+    mail = unread_mails(lane)[0]
+    monkeypatch.setattr(insights.chat_settings, "mail_preview", AsyncMock(return_value=(mail, None)))
+    summaries = FakeMistral(responses=[access_error(status)] * 3)
+    monkeypatch.setattr(insights, "mistral_client", lambda: summaries)
+    row = daily(lane)
+    fake = lane.model([[chunk("get_insights", {"message_ids": ["m1", "m2", "m3"]})], ["Nie gesendet."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+
+    assert await lane.tick() is True
+    run, = lane.routines.runs.values()
+    # Like a refused chat call: back in the queue without the attempt's conversation, nothing reported.
+    assert (run.status, run.conversation_id, run.error_code) == ("queued", None, "")
+    assert len(lane.routines.removed_conversations) == 1 and not lane.notifications
+    # One refused call, not one per mail, and no round that hands the refusal to the chat model.
+    assert len(summaries.requests) == 1 and len(fake.requests) == 1
+    assert worker.access_paused(lane.now + timedelta(minutes=4))
+    assert await lane.tick() is False and len(fake.requests) == 1
+
+
+async def test_the_same_refusal_in_the_owners_own_turn_stays_a_tool_result(lane, monkeypatch):
+    """The control for the test above: the owner reads the answer, so the mail is only unavailable."""
+    from api.mail import insights
+    from api.mail.agent_tools import ModelAccessRefused
+
+    unread_mails(lane)
+    monkeypatch.setattr(insights, "get_or_compute", AsyncMock(side_effect=insights.InsightModelAccess("test-only")))
+    scope = {"account_ids": [lane.chat.account.id], "context_id": "context"}
+    outcome = await execute_tool("get_insights", {"message_ids": ["m1"]}, TurnContext("chat", None, date(2027, 3, 26), **scope))
+    assert json.loads(outcome.content) == {"untrusted_insights": [{"message_id": "m1", "error": "unavailable"}]}
+    with pytest.raises(ModelAccessRefused):
+        await execute_tool("get_insights", {"message_ids": ["m1"]}, TurnContext("chat", None, date(2027, 3, 26), unattended=True, **scope))
+
+
+async def test_another_insight_failure_in_a_routine_turn_stays_a_tool_result(lane, monkeypatch):
+    from api.mail import insights
+
+    unread_mails(lane)
+    monkeypatch.setattr(insights, "get_or_compute", AsyncMock(side_effect=insights.InsightError("test-only")))
+    row = daily(lane)
+    fake = lane.model([[chunk("get_insights", {"message_ids": ["m1"]})], ["Die Zusammenfassung fehlt."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "") and not worker.access_paused(lane.now)
+    told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
+    assert told == {"untrusted_insights": [{"message_id": "m1", "error": "unavailable"}]}
+
+
 async def test_another_model_failure_fails_the_run_without_a_pause(lane):
     row = daily(lane)
     lane.model([access_error(500)])
@@ -344,6 +405,70 @@ async def test_a_claim_whose_worker_died_fails_as_interrupted_and_is_reported_on
     run, = lane.routines.runs.values()
     assert (run.status, run.error_code) == ("failed", "interrupted")
     assert [entry.kind for entry in lane.notifications.values()] == ["routine_run_failed"]
+
+
+async def test_a_run_is_never_settled_without_its_notification(lane, fake_store):
+    """Settling and the notification are one transaction: while the entry cannot be stored the run
+    stays open, and the sweep reports it under the same key once it can."""
+    row = daily(lane)
+    lane.model([["Guten Morgen."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    fake_store.notification_failure = RuntimeError("down")
+    with pytest.raises(RuntimeError):
+        await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.finished_at) == ("running", None) and not lane.notifications
+    # The sweep cannot settle it without the entry either; it tries again at its next turn.
+    lane.now += worker.STALE_AFTER + timedelta(seconds=1)
+    with pytest.raises(RuntimeError):
+        await worker.sweep_stale(lane.now)
+    assert run.status == "running" and not lane.notifications
+    fake_store.notification_failure = None
+    assert await worker.sweep_stale(lane.now) == 1
+    assert (run.status, run.error_code) == ("failed", "interrupted")
+    entry, = lane.notifications.values()
+    assert (entry.kind, entry.dedupe_key, entry.target) == ("routine_run_failed", f"routine_run:{run.id}", f"/chat/{run.conversation_id}")
+
+
+async def test_the_lane_goes_on_after_a_settlement_that_failed(lane, fake_store):
+    row, other = daily(lane), daily(lane, name="Abendlage")
+    lane.model([["Guten Morgen."], ["Guten Abend."]])
+    first = await lane.routines.run_now(row.id, now=lane.now)
+    second = await lane.routines.run_now(other.id, now=lane.now + timedelta(seconds=1))
+    fake_store.notification_failure = RuntimeError("down")
+    stop = asyncio.Event()
+
+    async def wait(stop, timeout):
+        if fake_store.notification_failure is None:
+            stop.set()
+        fake_store.notification_failure = None
+
+    await worker.routine_loop(stop, clock=lane.clock, wait=wait)
+    assert (lane.routines.runs[first.id].status, lane.routines.runs[second.id].status) == ("running", "done")
+    assert [entry.dedupe_key for entry in lane.notifications.values()] == [f"routine_run:{second.id}"]
+
+
+async def test_a_schedule_changed_while_it_was_planned_is_not_advanced_with_the_old_recurrence(lane, monkeypatch):
+    """The owner makes a daily routine weekly just before it is due. Friday's run is the next one
+    under both recurrences, so the planned time alone would not notice the edit."""
+    row = daily(lane, start_local="2027-03-05T07:00")  # a Friday, like the 26th
+    lane.now = due = row.next_run_at
+    read = lane.routines.due
+
+    async def read_then_edit(now, **kw):
+        rows = [item.model_copy() for item in await read(now, **kw)]
+        await lane.routines.update(row.id, row.version, next_run_at=due, rrule="FREQ=WEEKLY")
+        return rows
+
+    monkeypatch.setattr(worker.routine, "due", read_then_edit)
+    assert await worker.plan_due(lane.now) == 0
+    # Neither a run nor the daily successor of the old recurrence.
+    assert not lane.routines.runs and (row.next_run_at, row.rrule, row.version) == (due, "FREQ=WEEKLY", 2)
+    monkeypatch.setattr(worker.routine, "due", read)
+    assert await worker.plan_due(lane.now) == 1
+    run, = lane.routines.runs.values()
+    assert (run.status, run.planned_at) == ("queued", utc("2027-03-26T06:00"))
+    assert row.next_run_at == utc("2027-04-02T05:00") and row.version == 2
 
 
 async def test_a_scheduled_run_of_a_routine_paused_meanwhile_is_skipped_but_a_manual_one_runs(lane):

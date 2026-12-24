@@ -15,7 +15,8 @@ routine marker, then ``run_turn_events``. No request and no caller identity are 
 scopes stored on the routine are intersected with the chat grant as it stands now, and the turn
 context is marked with the run, which keeps standing approvals, preference extraction and Google
 Tasks out of it. A run ends ``done`` or ``failed`` with a fixed code and stores one notification
-that opens its conversation. It has a time limit (:data:`RUN_TIME_LIMIT`).
+that opens its conversation, in the transaction that settles it. It has a time limit
+(:data:`RUN_TIME_LIMIT`).
 
 **Model access errors.** HTTP 401, 402 or 403 from the model means no call can succeed until
 someone restores access. Like insight jobs (``api.mail.insights``), the lane then pauses: five
@@ -39,13 +40,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from db.accessors import chat_conversation, routine, routine_run
+from db.accessors.notification import Entry
 from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
 from env.mail import env as mail_env
 from fastapi import HTTPException
 
 from api.mail.insights import ACCESS_PAUSE, ACCESS_PAUSE_MAX
-from api.notifications import ROUTINE_RUN_DONE, ROUTINE_RUN_FAILED, notify
+from api.notifications import ROUTINE_RUN_DONE, ROUTINE_RUN_FAILED, entry
 from api.routines.schedule import ScheduleError, parse
 
 _LOG = logging.getLogger(__name__)
@@ -84,8 +86,8 @@ async def plan_due(now: datetime) -> int:
             await routine.pause(row.id)
             continue
         planned_at = schedule.latest_at_or_before(now) or row.next_run_at
-        run = await routine.plan_run(row.id, expected_next_run_at=row.next_run_at, planned_at=planned_at,
-                                     next_run_at=schedule.next_after(now))
+        run = await routine.plan_run(row.id, expected_next_run_at=row.next_run_at, expected_version=row.version,
+                                     planned_at=planned_at, next_run_at=schedule.next_after(now))
         queued += int(run is not None and run.status == "queued")
     return queued
 
@@ -97,15 +99,17 @@ def _target(conversation_id: str | None, code: str) -> str:
     return "/settings/skills" if code.startswith("skill_") else "/settings/chat"
 
 
-async def _settle(run: RoutineRun, status: str, code: str, conversation_id: str | None, now: datetime) -> None:
-    if await routine_run.finish(run.id, run.attempts, status=status, error_code=code, now=now) and status != "skipped":
-        await _notify(run, status, code, conversation_id)
-
-
-async def _notify(run: RoutineRun, status: str, code: str, conversation_id: str | None) -> None:
-    await notify(ROUTINE_RUN_DONE if status == "done" else ROUTINE_RUN_FAILED,
+def _entry(run: RoutineRun, status: str, code: str, conversation_id: str | None) -> Entry:
+    return entry(ROUTINE_RUN_DONE if status == "done" else ROUTINE_RUN_FAILED,
                  {"routine_id": run.routine_id, "run_id": run.id, "error_code": code},
                  _target(conversation_id, code), f"routine_run:{run.id}")
+
+
+async def _settle(run: RoutineRun, status: str, code: str, conversation_id: str | None, now: datetime) -> None:
+    """Settle the run and store its notification in one transaction, so neither exists without the
+    other. If that transaction fails, the run stays ``running`` and the sweep reports it."""
+    await routine_run.finish(run.id, run.attempts, status=status, error_code=code, now=now,
+                             notification=None if status == "skipped" else _entry(run, status, code, conversation_id))
 
 
 @dataclass
@@ -212,11 +216,9 @@ async def run_next(stop: asyncio.Event, *, clock: Callable[[], datetime]) -> boo
 
 
 async def sweep_stale(now: datetime) -> int:
-    """Fail the runs whose worker died and tell the owner about each."""
-    rows = await routine_run.fail_stale(now, stale_after=STALE_AFTER)
-    for row in rows:
-        await _notify(row, "failed", "interrupted", row.conversation_id)
-    return len(rows)
+    """Fail the runs whose worker died and tell the owner about each, in one transaction."""
+    return len(await routine_run.fail_stale(
+        now, stale_after=STALE_AFTER, notification=lambda row: _entry(row, "failed", "interrupted", row.conversation_id)))
 
 
 async def cleanup(now: datetime) -> None:

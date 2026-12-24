@@ -21,7 +21,7 @@ from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_c
 from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
 from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
-from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_status, tools_for_context
+from api.mail.agent_tools import TOOL_REGISTRY, ModelAccessRefused, TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
@@ -590,6 +590,13 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         if name == 'suggest_followups': suggestions = outcome.suggestions
                         if outcome.proposal_message: proposal_id = outcome.proposal_message.id
                     except (asyncio.CancelledError, GeneratorExit): raise
+                    except ModelAccessRefused:
+                        # Only a routine turn raises this: the lane pauses on the access code.
+                        logger.warning('Tool model call failed: access refused tool=%s', name)
+                        if all_text: await save(True)
+                        saved = True
+                        yield ErrorEvent(code='model_access' if provider_name() == 'mistral' else 'model_server_access')
+                        return
                     except Exception as error:
                         logger.warning('%s', type(error).__name__)
                         content = json.dumps({'error':'tool_failed'})

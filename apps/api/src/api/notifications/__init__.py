@@ -3,7 +3,9 @@
 Every producer calls :func:`notify`. It never raises: a failure while storing an entry must not
 fail the job or request that produced it, so it is logged by cause class only and reported as
 ``False``. A producer that must not lose an entry to such a failure calls again later with the
-same key, as ``api.mail.expiry`` does. Stored parameters hold IDs and counts, never mail text;
+same key, as ``api.mail.expiry`` does, or builds it with :func:`entry` and stores it in the
+transaction of its own change, as the routine lane does. Stored parameters hold IDs and counts,
+never mail text;
 :func:`subjects_of` reads the current data when the list is built, so an entry about a removed
 mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
 renders the sentence from the entry kind and the subject in the German or English catalogue.
@@ -41,6 +43,17 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
     except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
         _LOG.warning("notification=failed cause=%s", type(error).__name__)
         return False
+
+
+def entry(kind: str, params: dict[str, Any], target: str, dedupe_key: str) -> notification.Entry:
+    """The entry for a producer whose accessor stores it in the transaction of the change it reports.
+
+    Unlike :func:`notify`, nothing is written here: the producer's change and its entry commit or
+    fail together, so the producer retries both. An invalid entry is a programming error.
+    """
+    if not kind or not dedupe_key or not _valid_target(target):
+        raise ValueError("Invalid notification")
+    return notification.Entry(kind, params, target, dedupe_key)
 
 
 async def cleanup(now: datetime | None = None) -> int:

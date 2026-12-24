@@ -78,7 +78,11 @@ never changed or released. Stored parameters hold IDs and counts, not mail text;
 `null` once it is gone.
 
 The routine lane stores one entry per settled run (`routine_run_done`, `routine_run_failed`); its
-subject is the routine's name ([routines.md](routines.md#the-lane)).
+subject is the routine's name ([routines.md](routines.md#the-lane)). It does not call `notify`: a
+run must never be settled without its entry, so the lane builds the entry with
+`api.notifications.entry` (the same target check, raising on an invalid entry) and
+`routine_run.finish` and `routine_run.fail_stale` store it in the transaction that settles the run
+(`notification.create_in_session`).
 
 The first producer reports an account whose sign-in expired. One idempotent function owns it,
 `api/mail/expiry.py` `reconcile`: it reads the accounts whose sign-in expired in their current

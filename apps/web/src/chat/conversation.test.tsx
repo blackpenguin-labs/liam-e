@@ -759,6 +759,41 @@ test('a newly readable calendar requires a fresh chat and keeps the previous tur
   expect(prior.context.calendar_scope_json).toBe('[]')
 })
 
+// A routine stores its own calendar selection, so its turn may read fewer calendars than the chat can.
+const twoCalendars = ['work', 'home'].map(id => ({ id, name: id, is_active: true, chat_access: 'read_only' }))
+const routineAnswer = (context: object) => ({ ...historyRow('answer', 'assistant', { suggestions: ['Weiter fragen'], mails: ['cited-mail'] }), context }) as ChatMessageOut
+async function showWithCalendars(context: object, readable = twoCalendars) {
+  spyOn(sdk, 'chatMailReferenceGet').mockImplementation((async () => ({ data: { id: 'cited-mail', account_id: 'a', color_index: 0, sender_name: 'Absender', subject: 'Zitierte Mail', internal_date: null, deadline: null, is_flagged: false } })) as never)
+  const { client } = setup('/chat/c')
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: readable } as never)
+  await screen.findByRole('button', { name: 'Senden' })
+  act(() => {
+    client.setQueryData(['calendar', 'sources'], readable)
+    client.setQueryData(['history', 'c'], [routineAnswer(context)])
+  })
+}
+
+test('a routine result that reads one of two readable calendars is not a changed grant', async () => {
+  await showWithCalendars({ ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' })
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect(screen.queryByText(de.chat.referenceUnavailable)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+  expect(screen.getByRole('button', { name: 'Senden' })).toBeTruthy()
+})
+
+test.each([
+  ['a typed turn with fewer calendars than the chat can read', { ...currentContext, calendar_scope_json: '["work"]' }, twoCalendars],
+  ['a routine result whose own calendar is gone', { ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' }, twoCalendars.slice(1)],
+])('negative case: %s is still a changed grant', async (_label, context, readable) => {
+  await showWithCalendars(context, readable)
+  expect(await screen.findByText(de.calendarSettings.restart)).toBeTruthy()
+  expect(await screen.findByText(de.chat.referenceUnavailable)).toBeTruthy()
+  expect(screen.queryByText('Zitierte Mail')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+})
+
 test('revoked context during an answer offers a fresh conversation', async () => {
   setup('/chat/c')
   const frames = ['event: start\ndata: {"event":"start","conversation_id":"c","user_message_id":"u"}\n\n', 'event: error\ndata: {"event":"error","code":"context_revoked"}\n\n']

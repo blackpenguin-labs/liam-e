@@ -2673,6 +2673,17 @@
             "title": "Revoked",
             "type": "boolean"
           },
+          "routine_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routine Run Id"
+          },
           "skill_hash": {
             "anyOf": [
               {

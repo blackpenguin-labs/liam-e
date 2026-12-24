@@ -6,8 +6,10 @@ runs, a routine therefore has one run at a time, whichever replica plans it.
 
 The scheduler works in two steps so that no lock is held while a schedule is computed: it reads
 the due routines (:func:`due`), computes the planned time and the next one outside the database,
-and then calls :func:`plan_run`, which advances ``next_run_at`` only if it still holds the value
-that was read. Two workers that read the same due routine thus queue one run.
+and then calls :func:`plan_run`, which advances ``next_run_at`` only if the routine still holds the
+planned time and the version that were read. Two workers that read the same due routine thus queue
+one run, and times computed from a schedule the owner has changed meanwhile are dropped, also when
+the new schedule has the same next occurrence.
 
 Advisory lock ``380304`` serializes the changes that count active routines (create, update,
 resume), so the limit holds under concurrent requests. Pausing takes no version check, like the
@@ -148,17 +150,21 @@ async def due(now: datetime, *, limit: int = 50) -> list[Routine]:
         return list((await session.scalars(query)).all())
 
 
-async def plan_run(routine_id: str, *, expected_next_run_at: datetime, planned_at: datetime,
+async def plan_run(routine_id: str, *, expected_next_run_at: datetime, expected_version: int, planned_at: datetime,
                    next_run_at: datetime | None) -> RoutineRun | None:
     """Advance the routine to ``next_run_at`` and record the run for ``planned_at``, in one commit.
 
     ``None`` when another worker planned the routine first, it was paused, changed or removed
-    meanwhile, or a run for that planned time exists already. While an earlier run of the routine is
-    still open, the new one is recorded as ``skipped`` (``previous_run_active``) instead of queued.
+    meanwhile, or a run for that planned time exists already. ``expected_version`` is the version
+    the schedule was read at: every stored change advances it, so times computed from an
+    earlier recurrence are never stored. Planning itself leaves the version alone. While an earlier
+    run of the routine is still open, the new one is recorded as ``skipped``
+    (``previous_run_active``) instead of queued.
     """
     async with get_session_maker().begin() as session:
         claimed = (await session.execute(sql_update(Routine).where(
             Routine.id == routine_id, Routine.is_active.is_(True), Routine.next_run_at == expected_next_run_at,
+            Routine.version == expected_version,
         ).values(next_run_at=next_run_at).returning(Routine.id))).scalar_one_or_none()
         if claimed is None:
             return None

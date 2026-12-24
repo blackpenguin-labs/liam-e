@@ -8,10 +8,11 @@ Nothing here reads mail or account data: rendering text from current data belong
 
 from collections.abc import Collection
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
@@ -22,12 +23,28 @@ from db.models.notification import Notification
 RETENTION = timedelta(days=30)
 
 
-async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None) -> Notification | None:
-    """Store one notification; ``None`` when the dedupe key already exists."""
+class Entry(NamedTuple):
+    """A notification another accessor stores in the transaction of the change it reports."""
+
+    kind: str
+    params: dict[str, Any]
+    target: str
+    dedupe_key: str
+
+
+async def create_in_session(session: AsyncSession, kind: str, params: dict[str, Any], target: str, dedupe_key: str, *,
+                            now: datetime | None = None) -> Notification | None:
+    """Store one notification in the caller's transaction, so it commits or fails with the change
+    it reports; ``None`` when the dedupe key already exists."""
     row = Notification(kind=kind, params_json=params, target=target, dedupe_key=dedupe_key, created_at=now or utcnow())
     stmt = insert(Notification).values(**row.model_dump()).on_conflict_do_nothing(index_elements=[Notification.dedupe_key]).returning(Notification)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None) -> Notification | None:
+    """Store one notification; ``None`` when the dedupe key already exists."""
     async with get_session_maker()() as session:
-        result = (await session.execute(stmt)).scalar_one_or_none()
+        result = await create_in_session(session, kind, params, target, dedupe_key, now=now)
         await session.commit()
         return result
 

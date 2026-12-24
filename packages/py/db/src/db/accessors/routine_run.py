@@ -6,14 +6,18 @@ counts ``attempts``; finishing, deferring and attaching the conversation name th
 nothing. A run that stays ``running`` past the caller's limit (the worker died, or was stopped,
 in the middle of it) is failed as ``interrupted`` by :func:`fail_stale` and never run again: its
 turn may already have stored a conversation.
+
+Settling and the sweep store the run's notification in their own transaction
+(``notification.create_in_session``): a run is never settled without the entry that reports it.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import distinct_on
 
+from db.accessors.notification import Entry, create_in_session
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.routine_run import RoutineRun
@@ -52,15 +56,25 @@ async def set_conversation(run_id: str, attempt: int, conversation_id: str) -> b
         return (await session.execute(statement)).scalar_one_or_none() is not None
 
 
-async def finish(run_id: str, attempt: int, *, status: str, error_code: str = "", now: datetime | None = None) -> bool:
-    """Settle the claimed run as ``done``, ``failed`` or ``skipped``; ``False`` when the claim was lost."""
+async def finish(run_id: str, attempt: int, *, status: str, error_code: str = "", now: datetime | None = None,
+                 notification: Entry | None = None) -> bool:
+    """Settle the claimed run as ``done``, ``failed`` or ``skipped``; ``False`` when the claim was lost.
+
+    ``notification`` is stored in the same transaction, and only when the claim still held: the
+    run is never settled without the entry that reports it. If storing it fails, the run stays
+    ``running`` and :func:`fail_stale` reports it later.
+    """
     if status not in FINISHED_STATUSES:
         raise ValueError("A run ends as done, failed or skipped")
+    stamp = now or utcnow()
     statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
-                 .values(status=status, error_code=error_code, locked_at=None, finished_at=now or utcnow())
+                 .values(status=status, error_code=error_code, locked_at=None, finished_at=stamp)
                  .returning(RoutineRun.id))
     async with get_session_maker().begin() as session:
-        return (await session.execute(statement)).scalar_one_or_none() is not None
+        settled = (await session.execute(statement)).scalar_one_or_none() is not None
+        if settled and notification is not None:
+            await create_in_session(session, *notification, now=stamp)
+        return settled
 
 
 async def defer(run_id: str, attempt: int) -> bool:
@@ -72,14 +86,22 @@ async def defer(run_id: str, attempt: int) -> bool:
         return (await session.execute(statement)).scalar_one_or_none() is not None
 
 
-async def fail_stale(now: datetime, *, stale_after: timedelta) -> list[RoutineRun]:
-    """Fail every run whose claim is older than ``stale_after`` and return those runs."""
+async def fail_stale(now: datetime, *, stale_after: timedelta,
+                     notification: Callable[[RoutineRun], Entry] | None = None) -> list[RoutineRun]:
+    """Fail every run whose claim is older than ``stale_after`` and return those runs.
+
+    ``notification`` names the entry for each failed run; all of them are stored in the same
+    transaction as the change, so a failure leaves the runs ``running`` for the next sweep.
+    """
     statement = (update(RoutineRun).where(RoutineRun.status == "running", RoutineRun.locked_at < now - stale_after)
                  .values(status="failed", error_code="interrupted", locked_at=None, finished_at=now)
                  .returning(RoutineRun))
     async with get_session_maker().begin() as session:
         rows = list((await session.scalars(statement)).all())
         session.expunge_all()
+        if notification is not None:
+            for row in rows:
+                await create_in_session(session, *notification(row), now=now)
         return rows
 
 

@@ -46,9 +46,16 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
 The system prompt of a routine turn says that nobody is present, so the model asks no questions
 back and presents nothing as done.
 
-A conversation of a routine whose account scope carries a `limit` cannot be continued by a typed
-turn (`conversation_scope_change_requires_new`): the owner reads it, decides its cards and starts a
+A conversation of a routine whose account scope carries a `limit`, or whose stored calendars are
+fewer than the chat can read, cannot be continued by a typed turn
+(`conversation_scope_change_requires_new`): the owner reads it, decides its cards and starts a
 new conversation for anything else.
+
+The history marks the turn of a routine run (`ContextOut.routine_run_id`). The web app needs that
+to read the turn's calendar scope: a typed turn reads every readable calendar, so any other set
+means the calendars changed and the conversation is shown as outdated. A routine turn reads the
+stored selection, so fewer calendars are no change of the grant; it is outdated only once one of
+its own calendars is no longer readable (`Conversation.tsx`).
 
 ## Schedule
 
@@ -74,9 +81,11 @@ model never holds up a mail job. `routine_run` rows are the queue. Each tick:
 
 1. **Plan.** Every due routine gets one run for its latest planned time that has passed, and
    `next_run_at` moves to the first one in the future (`routine.plan_run`, a compare-and-swap on
-   `next_run_at`, so two replicas queue one run). After downtime that is one catch-up run, however
-   many times were missed. A planned time that arrives while an earlier run of the routine is
-   still open is recorded as `skipped` (`previous_run_active`).
+   `next_run_at` and `version`, so two replicas queue one run, and times computed from a schedule
+   the owner changed meanwhile are dropped even when the new schedule has the same next
+   occurrence; the next tick plans from the stored schedule). After downtime that is one catch-up
+   run, however many times were missed. A planned time that arrives while an earlier run of the
+   routine is still open is recorded as `skipped` (`previous_run_active`).
 2. **Sweep** (every minute). A run that is `running` for longer than `STALE_AFTER` lost its
    worker; it fails as `interrupted` and is not run again.
 3. **Run** at most one queued run (`routine_run.claim_next`, `FOR UPDATE SKIP LOCKED`). The claim
@@ -97,16 +106,29 @@ access error, at most an hour, remembered in the process. The run drops the conv
 attempt and goes back into the queue without being settled; it runs once access is back. A
 finished run clears the pause. A run the shutdown interrupts is given back the same way.
 
+The same holds for a model call inside a tool. `get_insights` computes a missing summary with the
+insight model; in the owner's own turn a refused call is a tool result (`unavailable`) the answer
+can mention. In a routine turn nobody reads along, and the chat model could repeat the refused
+calls and the run would end `done`. There the first refusal raises
+`agent_tools.ModelAccessRefused`, the turn ends with the access code, and the lane pauses as
+above. Other insight failures stay tool results.
+
 **Notification.** A settled run stores one entry (`routine_run_done` or `routine_run_failed`,
 key `routine_run:<run>`) whose target is the run's conversation, or the chat or skill settings
-when the run failed before it had one. Its subject is the routine's current name. The web
-catalogue has no sentence for these kinds yet, so the list shows its generic text until the web
-issue adds one.
+when the run failed before it had one. Its subject is the routine's current name. The entry is
+written in the transaction that settles the run (`routine_run.finish`, and `routine_run.fail_stale`
+for the sweep), so no run is settled without it. If that transaction fails, the run stays
+`running`; the sweep later fails it as `interrupted` with its entry and tries again every minute
+until that commits. The web catalogue has no sentence for these kinds yet, so the list shows its
+generic text until the web issue adds one.
 
 **Retention.** Hourly, the lane removes routine conversations 30 days after their last change,
 with their messages, contexts, open uploads and candidates, and settled runs after the same time
 (`chat_conversation.delete_routine_conversations`). Only conversations with a `routine_id` are
-ever removed. A notification that is still unread then opens a conversation that is gone.
+ever removed, and never one the owner continued: once a conversation holds a turn context that
+names no routine run (a turn the owner typed), it stays like any other conversation, and a run
+that gives up its attempt does not remove it either. A notification that is still unread then
+opens a conversation that is gone.
 
 ## API
 
@@ -125,5 +147,7 @@ the current grant, so a routine can be renamed after one of its accounts lost it
 
 `apps/api/tests/test_routine_schedule.py`, `test_routines_worker.py` (fake chat provider,
 controlled clock, in-memory accessors in `support/routine_store.py`) and `test_routines_api.py`;
-the live contracts for planning, claiming, the scope ceiling and the refused standing claim are in
-`packages/py/db/tests/test_routine_pg.py`.
+the live contracts for planning (with the version check), claiming, settling together with the
+notification, the scope ceiling, the refused standing claim and retention are in
+`packages/py/db/tests/test_routine_pg.py`. The narrowed calendar scope in the web app is covered
+in `apps/web/src/chat/conversation.test.tsx`.

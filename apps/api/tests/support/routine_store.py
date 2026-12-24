@@ -8,6 +8,7 @@ attempt. The live contracts for the same rules are in ``packages/py/db/tests/tes
 from datetime import UTC, datetime
 
 from db.accessors import chat_conversation, routine, routine_run
+from db.accessors import notification as notification_access
 from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
 
@@ -90,9 +91,9 @@ class RoutineStore:
         rows = [row for row in self.routines.values() if row.is_active and row.next_run_at is not None and row.next_run_at <= now]
         return sorted(rows, key=lambda row: (row.next_run_at, row.id))[:limit]
 
-    async def plan_run(self, routine_id, *, expected_next_run_at, planned_at, next_run_at):
+    async def plan_run(self, routine_id, *, expected_next_run_at, expected_version, planned_at, next_run_at):
         row = self.routines.get(routine_id)
-        if row is None or not row.is_active or row.next_run_at != expected_next_run_at:
+        if row is None or not row.is_active or row.next_run_at != expected_next_run_at or row.version != expected_version:
             return None
         row.next_run_at = next_run_at
         if any(run.routine_id == routine_id and run.origin == "schedule" and run.planned_at == planned_at for run in self.runs.values()):
@@ -129,9 +130,12 @@ class RoutineStore:
             run.conversation_id = conversation_id
         return run is not None
 
-    async def finish(self, run_id, attempt, *, status, error_code="", now=None):
+    async def finish(self, run_id, attempt, *, status, error_code="", now=None, notification=None):
         run = self._claimed(run_id, attempt)
         if run is not None:
+            if notification is not None:
+                # One transaction: a notification that cannot be stored leaves the run as it was.
+                await notification_access.create(*notification, now=now)
             run.status, run.error_code, run.locked_at, run.finished_at = status, error_code, None, now or datetime.now(UTC)
         return run is not None
 
@@ -141,8 +145,11 @@ class RoutineStore:
             run.status, run.locked_at, run.started_at, run.conversation_id = "queued", None, None, None
         return run is not None
 
-    async def fail_stale(self, now, *, stale_after):
+    async def fail_stale(self, now, *, stale_after, notification=None):
         stale = [run for run in self.runs.values() if run.status == "running" and run.locked_at < now - stale_after]
+        if notification is not None:
+            for run in stale:
+                await notification_access.create(*notification(run), now=now)
         for run in stale:
             run.status, run.error_code, run.locked_at, run.finished_at = "failed", "interrupted", None, now
         return stale

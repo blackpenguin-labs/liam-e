@@ -365,8 +365,11 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const messages = history.data ?? []
   const grantVersion = summary?.mail_scope_version
   const readable = new Set(sources.isSuccess ? sources.data.filter(readableCalendar).map(source => source.id) : [])
+  // A typed turn reads every readable calendar, so any other set means the calendars changed. The
+  // turn of a routine run reads the routine's stored selection, which may be fewer: it is old only
+  // once one of its own calendars is gone.
   const oldCalendar = messages.some(message => message.context?.calendar_sources_replaced ||
-    (sources.isSuccess && !calendarScopeAvailable(message.context?.calendar_scope_json, readable, true)))
+    (sources.isSuccess && !calendarScopeAvailable(message.context?.calendar_scope_json, readable, !message.context?.routine_run_id)))
   const oldGrant = oldCalendar || grantVersion != null && messages.some(message => message.context?.mail_scope_version !== grantVersion)
   const isSkillRevokedOnly = (context: ChatMessageOut['context'] | null | undefined) => Boolean(
     context?.revoked

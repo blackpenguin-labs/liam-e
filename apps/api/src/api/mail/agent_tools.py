@@ -242,6 +242,12 @@ def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str]
 UNATTENDED_EXCLUDED_TOOLS = frozenset({'propose_preference', 'search_google_tasks', 'propose_google_task'})
 
 
+class ModelAccessRefused(Exception):
+    """A model call inside a tool of a routine turn met HTTP 401, 402 or 403 (an insight that had
+    to be computed). The turn ends with the access error code, so the routine lane pauses and runs
+    it again once access is back, like a refused chat call (#304)."""
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
@@ -1003,6 +1009,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:
                 items.append({'message_id':id, 'error':'not_found'})
+            except insights.InsightModelAccess:
+                if ctx.unattended:
+                    # No further call can succeed, and as a tool result the refusal would let the
+                    # run end as done: the turn ends with the access code instead.
+                    raise ModelAccessRefused from None
+                items.append({'message_id':id, 'error':'unavailable'})
             except insights.InsightError:
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})

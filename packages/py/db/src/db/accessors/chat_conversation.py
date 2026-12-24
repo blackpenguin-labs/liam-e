@@ -2,7 +2,8 @@
 
 Only conversations a routine run started are ever removed here: the one a run gives up when it is
 deferred, and those past retention. A conversation the owner started has no ``routine_id`` and is
-never touched by these deletes.
+never touched by these deletes. Nor is a routine conversation the owner continued with a turn of
+their own: from then on it holds what they wrote, and it stays like any other conversation.
 """
 
 from datetime import datetime
@@ -54,13 +55,21 @@ async def touch_conversation(
 
 async def _remove_routine_conversations(session: AsyncSession, *conditions) -> int:
     """Delete the matching routine conversations with their messages, turn contexts, open uploads
-    and preference candidates, and clear the reference their runs hold."""
+    and preference candidates, and clear the reference their runs hold. A conversation the owner
+    continued is theirs and is left alone."""
     from db.accessors import mail_draft_attachment, preference_candidate, user_preference
 
     # The preference lock comes before any conversation lock, as in a turn and a proposal claim.
     await user_preference.lock(session)
     ids = list((await session.scalars(select(ChatConversation.id).where(
         ChatConversation.routine_id.is_not(None), *conditions).order_by(ChatConversation.id).with_for_update())).all())
+    if ids:
+        # A turn the owner typed has a context that names no routine run. It is stored under the
+        # conversation's row lock (``chat_context.resolve``), so reading after the lock sees every
+        # such turn that got in first; a later one waits and finds the conversation gone.
+        continued = set((await session.scalars(select(ChatContext.conversation_id).where(
+            ChatContext.conversation_id.in_(ids), ChatContext.routine_run_id.is_(None)))).all())
+        ids = [conversation_id for conversation_id in ids if conversation_id not in continued]
     if not ids:
         return 0
     await preference_candidate.expire_conversations(session, ids)
@@ -76,12 +85,13 @@ async def _remove_routine_conversations(session: AsyncSession, *conditions) -> i
 
 
 async def delete_routine_conversation(conversation_id: str) -> bool:
-    """Remove one conversation a routine run started; ``False`` for any other conversation."""
+    """Remove one conversation a routine run started; ``False`` for any other conversation and for
+    one the owner continued."""
     async with get_session_maker().begin() as session:
         return await _remove_routine_conversations(session, ChatConversation.id == conversation_id) == 1
 
 
 async def delete_routine_conversations(before: datetime) -> int:
-    """Remove every routine conversation last changed before ``before``."""
+    """Remove every routine conversation last changed before ``before`` that the owner did not continue."""
     async with get_session_maker().begin() as session:
         return await _remove_routine_conversations(session, ChatConversation.updated_at < before)

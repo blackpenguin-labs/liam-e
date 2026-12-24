@@ -1453,6 +1453,10 @@ export type ContextOut = {
      */
     revoked: boolean;
     /**
+     * Routine Run Id
+     */
+    routine_run_id?: string | null;
+    /**
      * Skill Hash
      */
     skill_hash?: string | null;

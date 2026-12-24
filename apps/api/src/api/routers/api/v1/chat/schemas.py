@@ -14,7 +14,8 @@ class ConversationOut(BaseModel):
     prompt_revision_id: str | None
     version: int
     account_scope_json: str | None
-    # Set on a conversation a routine run started (#304); such a conversation is removed after retention.
+    # Set on a conversation a routine run started (#304); it is removed after retention unless the
+    # owner continued it.
     routine_id: str | None = None
     created_at: datetime
     updated_at: datetime

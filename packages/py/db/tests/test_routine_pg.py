@@ -45,26 +45,93 @@ def test_two_workers_plan_one_run_and_an_open_run_makes_the_next_one_skipped(pg_
 
         row = await _routine()
         tomorrow = T0 + timedelta(days=1)
-        plans = await asyncio.gather(*[routine.plan_run(row.id, expected_next_run_at=T0, planned_at=T0, next_run_at=tomorrow) for _ in range(4)])
+        plans = await asyncio.gather(*[routine.plan_run(row.id, expected_next_run_at=T0, expected_version=1, planned_at=T0, next_run_at=tomorrow)
+                                       for _ in range(4)])
         queued, = [plan for plan in plans if plan is not None]
         assert (queued.status, queued.origin, queued.planned_at) == ('queued', 'schedule', T0)
         assert (await routine.get(row.id)).next_run_at == tomorrow
         assert await routine.due(T0) == [] and [due.id for due in await routine.due(tomorrow)] == [row.id]
 
         # The next planned time arrives while that run is still open: recorded, never queued.
-        skipped = await routine.plan_run(row.id, expected_next_run_at=tomorrow, planned_at=tomorrow, next_run_at=tomorrow + timedelta(days=1))
+        skipped = await routine.plan_run(row.id, expected_next_run_at=tomorrow, expected_version=1, planned_at=tomorrow,
+                                         next_run_at=tomorrow + timedelta(days=1))
         assert (skipped.status, skipped.error_code) == ('skipped', 'previous_run_active') and skipped.finished_at is not None
         assert [run.status for run in await routine_run.list_for_routine(row.id, limit=10)] == ['skipped', 'queued']
         assert (await routine_run.latest_by_routine([row.id]))[row.id].id == skipped.id
 
         # A planned time that already has its scheduled run gets no second one, even after a reset.
         await routine.update(row.id, 1, next_run_at=tomorrow)
-        assert await routine.plan_run(row.id, expected_next_run_at=tomorrow, planned_at=tomorrow, next_run_at=None) is None
+        assert await routine.plan_run(row.id, expected_next_run_at=tomorrow, expected_version=2, planned_at=tomorrow, next_run_at=None) is None
         # A paused routine is neither due nor planned.
         await routine.resume(row.id, (await routine.pause(row.id)).version, next_run_at=T0)
-        await routine.pause(row.id)
+        paused = await routine.pause(row.id)
         assert await routine.due(T0 + timedelta(days=9)) == []
-        assert await routine.plan_run(row.id, expected_next_run_at=T0, planned_at=T0 + timedelta(days=9), next_run_at=None) is None
+        assert await routine.plan_run(row.id, expected_next_run_at=T0, expected_version=paused.version, planned_at=T0 + timedelta(days=9),
+                                      next_run_at=None) is None
+
+    asyncio.run(run())
+
+
+def test_a_planner_that_read_an_earlier_version_of_the_routine_plans_nothing(pg_db):
+    async def run():
+        from db.accessors import routine, routine_run
+
+        row = await _routine()
+        # The owner makes the daily routine weekly; the next occurrence stays the same.
+        changed = await routine.update(row.id, 1, next_run_at=T0, rrule='FREQ=WEEKLY')
+        assert (changed.next_run_at, changed.version) == (T0, 2)
+        # A planner that read the daily schedule would store tomorrow as the next run.
+        assert await routine.plan_run(row.id, expected_next_run_at=T0, expected_version=1, planned_at=T0,
+                                      next_run_at=T0 + timedelta(days=1)) is None
+        assert (await routine.get(row.id)).next_run_at == T0 and await routine_run.list_for_routine(row.id, limit=10) == []
+        # The planner that read the current version plans the run; planning leaves the version alone.
+        planned = await routine.plan_run(row.id, expected_next_run_at=T0, expected_version=2, planned_at=T0,
+                                         next_run_at=T0 + timedelta(days=7))
+        stored = await routine.get(row.id)
+        assert planned.status == 'queued' and (stored.next_run_at, stored.version) == (T0 + timedelta(days=7), 2)
+        # A change that keeps the schedule (a new name) advances the version as well.
+        await routine.update(row.id, 2, reschedule=False, name='Renamed')
+        assert await routine.plan_run(row.id, expected_next_run_at=T0 + timedelta(days=7), expected_version=2,
+                                      planned_at=T0 + timedelta(days=7), next_run_at=T0 + timedelta(days=14)) is None
+
+    asyncio.run(run())
+
+
+def test_a_run_is_settled_together_with_its_notification_or_not_at_all(pg_db):
+    async def run():
+        from sqlalchemy.exc import IntegrityError
+        from db.accessors import notification, routine, routine_run
+
+        async def entries():
+            return [(item.kind, item.target, item.dedupe_key) for item in (await notification.listing(None, 10))[0]]
+
+        def entry(run, kind='routine_run_done', target='/chat/example'):
+            return notification.Entry(kind, {'routine_id': run.routine_id, 'run_id': run.id, 'error_code': ''}, target, f'routine_run:{run.id}')
+
+        row = await _routine()
+        queued = await routine.run_now(row.id, now=T0)
+        claimed = await routine_run.claim_next(T0)
+        # An entry that cannot be stored takes the settlement back with it.
+        with pytest.raises(IntegrityError):
+            await routine_run.finish(claimed.id, claimed.attempts, status='done', now=T0, notification=entry(claimed, target=None))
+        assert (await routine_run.get(queued.id)).status == 'running' and await entries() == []
+        # A claim that was lost settles nothing and reports nothing.
+        assert not await routine_run.finish(claimed.id, claimed.attempts + 1, status='done', now=T0, notification=entry(claimed))
+        assert await entries() == []
+        assert await routine_run.finish(claimed.id, claimed.attempts, status='done', now=T0, notification=entry(claimed))
+        assert (await routine_run.get(queued.id)).status == 'done'
+        assert await entries() == [('routine_run_done', '/chat/example', f'routine_run:{queued.id}')]
+
+        # The sweep follows the same rule: failed and reported in one transaction, or left for the next sweep.
+        lost = await routine.run_now(row.id, now=T0)
+        await routine_run.claim_next(T0)
+        late, limit = T0 + timedelta(minutes=20), timedelta(minutes=15)
+        with pytest.raises(IntegrityError):
+            await routine_run.fail_stale(late, stale_after=limit, notification=lambda run: entry(run, target=None))
+        assert (await routine_run.get(lost.id)).status == 'running' and len(await entries()) == 1
+        failed, = await routine_run.fail_stale(late, stale_after=limit, notification=lambda run: entry(run, 'routine_run_failed', '/settings/chat'))
+        assert (failed.id, (await routine_run.get(lost.id)).status) == (lost.id, 'failed')
+        assert ('routine_run_failed', '/settings/chat', f'routine_run:{lost.id}') in await entries() and len(await entries()) == 2
 
     asyncio.run(run())
 
@@ -358,6 +425,36 @@ def test_only_routine_conversations_are_removed_with_everything_they_hold(pg_db)
         again, _, _ = await _resolve(routine=(row.id, run_row.id, None))
         assert await chat_conversation.delete_routine_conversation(again.id)
         assert not await chat_conversation.delete_routine_conversation(again.id)
+
+    asyncio.run(run())
+
+
+def test_a_routine_conversation_the_owner_continued_is_kept_by_retention(pg_db):
+    async def run():
+        from db.accessors import chat_conversation, chat_message
+
+        async def result(run_id):
+            conversation, context, _ = await _resolve(routine=('routine', run_id, None))
+            await chat_message.add_message(conversation_id=conversation.id, role='user', content='What is due today?', context_id=context.id)
+            await chat_message.add_message(conversation_id=conversation.id, role='assistant', content='Nothing.', context_id=context.id)
+            return conversation
+
+        continued, untouched = await result('run-1'), await result('run-2')
+        # The owner asks a follow-up in the first conversation: an ordinary turn of their own.
+        _, own, _ = await _resolve(conversation_id=continued.id)
+        assert own.routine_run_id is None
+        await chat_message.add_message(conversation_id=continued.id, role='user', content='And tomorrow?', context_id=own.id)
+
+        # Retention removes the result nobody continued and keeps the other with all it holds.
+        assert await chat_conversation.delete_routine_conversations(datetime.now(UTC) + timedelta(minutes=1)) == 1
+        assert await chat_conversation.get_conversation(untouched.id) is None
+        kept = await chat_conversation.get_conversation(continued.id)
+        assert kept is not None and kept.routine_id == 'routine'
+        assert [message.content for message in await chat_message.list_messages(continued.id)] == ['What is due today?', 'Nothing.', 'And tomorrow?']
+        # Nor does a run that gives up its attempt remove it by ID.
+        assert not await chat_conversation.delete_routine_conversation(continued.id)
+        assert await chat_conversation.delete_routine_conversations(datetime.now(UTC) + timedelta(minutes=1)) == 0
+        assert len(await chat_message.list_messages(continued.id)) == 3
 
     asyncio.run(run())
 
