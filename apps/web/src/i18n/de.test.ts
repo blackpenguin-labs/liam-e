@@ -59,18 +59,21 @@ const settingsForbidden: [string, RegExp][] = [
 ]
 
 // A settings text that really needs one of these goes here, each with a one-line reason.
-const settingsExceptions = new Set<string>([])
+const settingsExceptions = new Set<string>([
+  // „Test senden“ is the control the owner approved for notifications on this device (#468).
+  de.pushSettings.sendTest, en.pushSettings.sendTest,
+])
 
 // Every top-level namespace belongs to exactly one of the next two lists.
 // The namespaces settings pages take their text from: the wording rules check all their texts.
 const settingsNamespaces = [
   'settingsNav', 'settingsUi', 'language', 'chatModel', 'voiceModel', 'voiceSelection', 'speechPace', 'audioSettings',
   'agentAccess', 'mcpAccounts', 'chatAccounts', 'chatApprovals', 'calendarSettings', 'calendar', 'googleCalendarAccount', 'googleTasks', 'chatTasks',
-  'skills', 'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls',
+  'skills', 'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls', 'pushSettings',
 ] as const
 // The namespaces of other pages. Those in `settingsKeys` lend settings pages single keys.
 const otherNamespaces = [
-  'offline', 'mailShortcuts', 'taskChat', 'tasks', 'skillProposal', 'mailHtml', 'rootScreens', 'shell', 'audio', 'chat',
+  'offline', 'push', 'mailShortcuts', 'taskChat', 'tasks', 'skillProposal', 'mailHtml', 'rootScreens', 'shell', 'audio', 'chat',
   'status', 'errors', 'accountCard', 'proposal', 'proposalErrors', 'assistant', 'inbox', 'mail', 'accounts', 'notifications', 'quickActions', 'date',
 ] as const
 // Settings pages take only some keys from these shared namespaces: list every key a settings view renders,
@@ -80,7 +83,7 @@ const settingsKeys = [
   ['audio', /^checkedLanguages$/],
   ['chat', /^(?:model|noMailModels$|retry$)/],
   ['date', /^(?:today|yesterday)$/],
-  ['errors', /^(?:audio_|caller_identity|calendar_|chat_settings|google_|mcp_|model_unknown|model_catalog|preference|prompt|provider_p|request_failed|settings_unavailable|skill|ui_settings)/],
+  ['errors', /^(?:audio_|caller_identity|calendar_|chat_settings|google_|mcp_|model_unknown|model_catalog|preference|prompt|provider_p|push_|request_failed|settings_unavailable|skill|ui_settings)/],
   ['shell', /^close$/],
   ['taskChat', /^accountLoading$/],
   ['tasks', /^(?:allSources|loading|retry|unlinked)$/],

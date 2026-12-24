@@ -139,7 +139,7 @@ class RoutineStore:
         if run is not None:
             if notification is not None:
                 # One transaction: a notification that cannot be stored leaves the run as it was.
-                await notification_access.create(*notification, now=now)
+                await notification_access.create(*notification[:4], job_kind=notification.job_kind, now=now)
             run.status, run.error_code, run.locked_at, run.finished_at = status, error_code, None, now or datetime.now(UTC)
         return run is not None
 
@@ -153,7 +153,8 @@ class RoutineStore:
         stale = [run for run in self.runs.values() if run.status == "running" and run.locked_at < now - stale_after]
         if notification is not None:
             for run in stale:
-                await notification_access.create(*notification(run), now=now)
+                entry = notification(run)
+                await notification_access.create(*entry[:4], job_kind=entry.job_kind, now=now)
         for run in stale:
             run.status, run.error_code, run.locked_at, run.finished_at = "failed", "interrupted", None, now
         return stale

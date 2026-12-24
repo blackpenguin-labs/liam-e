@@ -662,7 +662,7 @@ async def test_notify_refuses_a_target_outside_the_app(fake_store, target):
 def test_an_entry_for_a_producers_own_transaction_follows_the_same_target_rule(fake_store, target):
     with pytest.raises(ValueError):
         notifications.entry("routine_run_done", {}, target, "key")
-    assert notifications.entry("routine_run_done", {"run_id": "r"}, "/chat/c", "key") == ("routine_run_done", {"run_id": "r"}, "/chat/c", "key")
+    assert notifications.entry("routine_run_done", {"run_id": "r"}, "/chat/c", "key") == ("routine_run_done", {"run_id": "r"}, "/chat/c", "key", None)
     # Building an entry writes nothing: the producer's accessor stores it with its own change.
     assert fake_store.notifications == {}
 

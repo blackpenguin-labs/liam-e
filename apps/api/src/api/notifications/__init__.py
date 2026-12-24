@@ -9,6 +9,8 @@ never mail text;
 :func:`subjects_of` reads the current data when the list is built, so an entry about a removed
 mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
 renders the sentence from the entry kind and the subject in the German or English catalogue.
+When Web Push is set up (:mod:`api.notifications.push`), a newly stored entry is committed
+together with the job that announces it on the owner's devices; a repeated event stores neither.
 """
 
 import logging
@@ -39,10 +41,14 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         _LOG.warning("notification=refused reason=invalid")
         return False
     try:
-        return await notification.create(kind, params, target, dedupe_key) is not None
+        from api.notifications import push
+
+        # The entry and its push job are one transaction: nothing has to queue the job afterwards.
+        row = await notification.create(kind, params, target, dedupe_key, job_kind=push.job_kind())
     except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
         _LOG.warning("notification=failed cause=%s", type(error).__name__)
         return False
+    return row is not None
 
 
 def entry(kind: str, params: dict[str, Any], target: str, dedupe_key: str) -> notification.Entry:
@@ -53,7 +59,9 @@ def entry(kind: str, params: dict[str, Any], target: str, dedupe_key: str) -> no
     """
     if not kind or not dedupe_key or not _valid_target(target):
         raise ValueError("Invalid notification")
-    return notification.Entry(kind, params, target, dedupe_key)
+    from api.notifications import push
+
+    return notification.Entry(kind, params, target, dedupe_key, push.job_kind())
 
 
 async def cleanup(now: datetime | None = None) -> int:

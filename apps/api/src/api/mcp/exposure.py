@@ -111,6 +111,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "notifications_list",  # The owner's notifications name accounts; browser-only.
         "routines_list",  # The owner's routines hold prompts and scopes; browser-only (#304).
         "routine_runs_list",
+        "push_get",  # Web Push setup of the owner's own browsers; browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.
         "mail_folders_list",  # Private owner-managed folder and label names.

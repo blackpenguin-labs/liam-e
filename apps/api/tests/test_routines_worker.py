@@ -24,7 +24,7 @@ from test_chat_agent import chunk, store  # noqa: F401
 from api.errors import refuse
 from api.mail import agent, context_resolver, jobs
 from api.mail.agent_tools import UNATTENDED_EXCLUDED_TOOLS, TurnContext, execute_tool, tools_for_context
-from api.notifications import subjects_of
+from api.notifications import push, subjects_of
 from api.routines import worker
 from api.routines.schedule import parse
 
@@ -959,3 +959,14 @@ async def test_the_lane_removes_old_routine_conversations_and_runs_hourly(lane, 
     await worker.routine_loop(stop, clock=lane.clock, wait=wait)
     assert removed == [t0 - worker.RETENTION, t0 + timedelta(minutes=60) - worker.RETENTION]
     assert lane.routines.retention_calls == removed
+
+
+async def test_a_routine_notification_queues_its_push_job(lane, fake_store, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(push, "job_kind", lambda: push.JOB_KIND)
+    daily(lane)
+    lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-26T07:00")
+    await lane.tick()
+
+    (entry,) = lane.notifications.values()
+    assert [json.loads(job.payload_json) for job in fake_store.jobs.values() if job.kind == push.JOB_KIND] == [{"notification_id": entry.id}]

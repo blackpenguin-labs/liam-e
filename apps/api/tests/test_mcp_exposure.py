@@ -100,6 +100,11 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "routine_pause",
         "routine_resume",
         "routine_run_now",
+        "push_subscribe",  # Web Push for the owner's own browsers: never an agent action.
+        "push_subscription_check",
+        "push_details_update",
+        "push_unsubscribe",
+        "push_test",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",

@@ -20,6 +20,7 @@ import { Route as Controls } from '../routes/_app/settings/controls/index'
 import { Route as Folders } from '../routes/_app/settings/folders/index'
 import { Route as Language } from '../routes/_app/settings/language/index'
 import { Route as Models } from '../routes/_app/settings/models/index'
+import { Route as Notifications } from '../routes/_app/settings/notifications/index'
 import { Route as Preference } from '../routes/_app/settings/preferences/$preferenceId'
 import { Route as Preferences } from '../routes/_app/settings/preferences/index'
 import { Route as NewPreference } from '../routes/_app/settings/preferences/new'
@@ -39,6 +40,7 @@ type FileRoute = { options: { component?: unknown } }
 const views: { area: string; path: string; file: string; route: FileRoute; url?: string }[] = [
   { area: 'language', path: '/settings/language', file: 'language/index.tsx', route: Language },
   { area: 'controls', path: '/settings/controls', file: 'controls/index.tsx', route: Controls },
+  { area: 'notifications', path: '/settings/notifications', file: 'notifications/index.tsx', route: Notifications },
   { area: 'folders', path: '/settings/folders', file: 'folders/index.tsx', route: Folders },
   { area: 'rules', path: '/settings/rules', file: 'rules/route.tsx', route: Rules },
   { area: 'rules', path: '/settings/rules/new', file: 'rules/route.tsx', route: Rules },
@@ -78,6 +80,7 @@ const responses: Record<string, unknown> = {
   '/settings/chat/tasks': { version: 1, task_source: 'all', task_source_account_id: null, google_tasks_enabled: false },
   '/settings/chat/model': { app_default_model: 'test-only', default_model: null, effective_default_model: 'test-only', status: 'app_default', version: 1 },
   '/settings/mcp': { account_ids: [], version: 1 },
+  '/notifications/push': { available: false, public_key: null },
   '/settings/agent-access': { enabled: false, owner_bound: true, verifier_configured: true, revision: 1, changed_at: null },
   '/settings/calendar': { default_source_id: null, version: 1 },
   '/calendar/google-account': { configured: true, connected: false, needs_reconnect: false, revision: 1 },

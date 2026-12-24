@@ -11,6 +11,7 @@ from env.mail import env as mail_env
 
 from api.locales import resolve_locale
 from api.mail import insights, sync
+from api.notifications import push
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
 _claim_handlers: dict[str, Callable[[dict[str, Any], str, int], Awaitable[None]]] = {}
@@ -149,10 +150,18 @@ async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
         await asyncio.gather(work, lease, return_exceptions=True)
 
 
+async def _push(payload: dict[str, Any]) -> None:
+    again = await push.deliver(payload)
+    if again is not None:
+        # Only the subscriptions that could not be reached are tried again; the count is in the payload.
+        raise JobDeferred(datetime.now(timezone.utc) + push.RETRY_AFTER, again)
+
+
 register_claim_handler("sync", _sync_with_lease)
 register_claim_handler("mail_rule_apply", _rules_with_lease)
 register_handler(mail_job.VERIFIED_INSIGHTS, _insights)
 register_handler("insights", _insights)
+register_handler(push.JOB_KIND, _push)
 
 
 def _retry_at(claimed_at: datetime, attempt: int) -> datetime:

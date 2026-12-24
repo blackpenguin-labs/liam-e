@@ -117,6 +117,10 @@ its note; the rules in this file apply everywhere.
   (`ALWAYS_ALLOWED_OPERATIONS`); `audio_settings_get` is browser-only. None of them is in the read list.
   The audio, device-check and live-voice boundaries are in
   [docs/agents/audio.md](docs/agents/audio.md).
+  The Web Push routes (#468: `push_get`, `push_subscribe`, `push_subscription_check`, `push_details_update`,
+  `push_unsubscribe`, `push_test`) are browser-only and none is in the read list. A push endpoint comes
+  from the browser: it is only ever reached through the checks in `api/mail/netguard.py`
+  ([worker-and-sync.md](docs/agents/worker-and-sync.md#web-push)).
   Every OpenAPI import turns every operation into an MCP tool; otherwise a Studio agent could confirm proposals, perform actions or connect accounts without the owner seeing it — individual tools can be disabled in Studio after import.
   New mutating operations must deliberately be added to `MUTATING_OPERATIONS` in `apps/api/tests/test_mcp_exposure.py`, otherwise the inventory test fails.
 
