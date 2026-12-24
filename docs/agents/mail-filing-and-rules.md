@@ -140,6 +140,8 @@ provider destinations appear by name only, never as a folder key or label id. Th
 identifies rules by id and version and names the destination it wants to set, change or clear.
 Account-specific rules require that account in the turn. Global rules require every active account
 in the turn and at least one active account. These checks cover both sides of an account change.
+The turn of a routine with stored accounts never reaches a global rule
+([routines.md](routines.md#what-a-routine-turn-may-do)).
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
 the same name resolution as filing and commits the destination, rule and card together.
 A provider destination is supplied by name, never by key: `provider_folder_name` carries the

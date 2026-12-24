@@ -365,10 +365,21 @@ def pending_for_request(previous: CalendarChoice | None, text: str, title=None, 
     return None if create or (proposed and proposed == subject) else previous
 
 
-async def appointment_destination(previous, part, title=None, *, first, selection, entries):
+def name_limit(ctx) -> list[str] | None:
+    """The calendars whose names may identify words in the text of this turn.
+
+    The owner's own turn recognizes every configured calendar (``None``). A routine turn recognizes
+    only the calendars its routine stores, so its prompt reads the same whether or not a calendar
+    outside that selection exists (#304).
+    """
+    limit = getattr(ctx, "calendar_source_limit", None)
+    return None if limit is None else sorted(set(limit) | set(ctx.calendar_source_ids))
+
+
+async def appointment_destination(previous, part, title=None, *, first, selection, entries, source_limit=None):
     """Resolve the unfinished appointment and the owner's destination from the same evidence."""
     choice = pending_for_request(previous, part, title, first=first, use_focus=False)
-    target = await stated_destination(selection, entries, None if choice and choice.appointments else choice)
+    target = await stated_destination(selection, entries, None if choice and choice.appointments else choice, source_limit)
     if not choice or not choice.appointments:
         return choice, target
     if target is None:
@@ -456,7 +467,7 @@ def _calendar_list_end(text: str, members, names) -> int:
     return len(members)
 
 
-async def _calendar_alternatives(text: str, entries) -> tuple[set[str], bool]:
+async def _calendar_alternatives(text: str, entries, source_limit=None) -> tuple[set[str], bool]:
     """Read each contiguous list as a whole. An unknown member prevents elimination."""
     alternatives = set()
     if not _OR.search(text):
@@ -467,7 +478,7 @@ async def _calendar_alternatives(text: str, entries) -> tuple[set[str], bool]:
         # A paused calendar can still be an option the owner named. Only its
         # label helps identify the list; access and bindings come from entries.
         folded = text.casefold()
-        vocabulary = names.union(name for name in await calendar_source.configured_names() if name in folded)
+        vocabulary = names.union(name for name in await calendar_source.configured_names(source_limit) if name in folded)
     names_pattern = "|".join(re.escape(name) for name in sorted(vocabulary, key=len, reverse=True))
     # An unavailable name still occupies its position in the owner's list.
     # Preserve literal catalog names with punctuation and opaque quoted members.
@@ -523,7 +534,8 @@ def _bare_names(text, leads, vocabulary):
     return names
 
 
-async def _affirmative_destination(selection: OwnerSelection, entries, previous: CalendarChoice | None) -> CalendarChoice | None:
+async def _affirmative_destination(selection: OwnerSelection, entries, previous: CalendarChoice | None,
+                                   source_limit=None) -> CalendarChoice | None:
     # A direct reference such as "in the Work calendar" also works when the assistant
     # asks for a time in plain text or leaves calendar_name out of its later tool call.
     text = selection.text
@@ -531,7 +543,7 @@ async def _affirmative_destination(selection: OwnerSelection, entries, previous:
         return None
     use_default = bool(_DEFAULT.search(text))
     folded = text.casefold()
-    alternatives, complete = await _calendar_alternatives(selection.alternatives_text, entries)
+    alternatives, complete = await _calendar_alternatives(selection.alternatives_text, entries, source_limit)
     if not complete:
         return CalendarChoice(error="calendar_name_ambiguous")
     use_default |= bool(alternatives & _DEFAULT_NAMES)
@@ -561,8 +573,9 @@ async def _affirmative_destination(selection: OwnerSelection, entries, previous:
         names.update(_declared_names(folded))
         if not names and bare:
             # Configured names identify the owner's words. Only permitted entries
-            # can supply a source and connection to named_choice.
-            names.update(_bare_names(folded, bare, await calendar_source.configured_names()))
+            # can supply a source and connection to named_choice. A routine turn
+            # knows the names of the calendars its routine stores and no other.
+            names.update(_bare_names(folded, bare, await calendar_source.configured_names(source_limit)))
     if use_default and not names:
         return CalendarChoice(use_default=True)
     if len(names) == 1 and not use_default:
@@ -586,9 +599,13 @@ async def _affirmative_destination(selection: OwnerSelection, entries, previous:
     return None
 
 
-async def stated_destination(selection: OwnerSelection, entries, previous: CalendarChoice | None) -> CalendarChoice | None:
-    """No selection permits a fallback. An error preserves an explicit choice for clarification."""
-    target = await _affirmative_destination(selection, entries, previous)
+async def stated_destination(selection: OwnerSelection, entries, previous: CalendarChoice | None,
+                             source_limit=None) -> CalendarChoice | None:
+    """No selection permits a fallback. An error preserves an explicit choice for clarification.
+
+    ``source_limit`` is :func:`name_limit` of the turn: the calendars whose names may be recognized.
+    """
+    target = await _affirmative_destination(selection, entries, previous, source_limit)
     excluded = selection.excluded_targets
     if not excluded:
         return target
@@ -614,10 +631,10 @@ async def stated_destination(selection: OwnerSelection, entries, previous: Calen
     return choice.model_copy(update={"excluded_source_ids": tuple(sorted(blocked)), "exclude_default": default_blocked})
 
 
-async def _question_appointment(appointments, question, selected, entries):
+async def _question_appointment(appointments, question, selected, entries, source_limit=None):
     mentioned = _mentioned_appointments(appointments, question)
     selection = owner_selection(question, entries=entries)
-    target = await stated_destination(selection, entries, None)
+    target = await stated_destination(selection, entries, None, source_limit)
     candidates = mentioned or appointments
     if target or _CALENDAR_NOUN.search(question):
         if not target or target.error or not target.source_id:
@@ -640,7 +657,7 @@ async def _question_appointment(appointments, question, selected, entries):
 
 
 async def _clarification(appointments: list[AppointmentCalendar], sequence_id: str | None, answer: str,
-                         source_ids, entries, selected: AppointmentCalendar | None = None) -> CalendarChoice | None:
+                         source_ids, entries, selected: AppointmentCalendar | None = None, source_limit=None) -> CalendarChoice | None:
     if not appointments:
         return None
     if len(appointments) == 1:
@@ -651,7 +668,7 @@ async def _clarification(appointments: list[AppointmentCalendar], sequence_id: s
     if questions:
         if entries is None:
             entries = await calendar_source.catalog(ids=source_ids)
-        selected = await _question_appointment(appointments, questions, selected, entries)
+        selected = await _question_appointment(appointments, questions, selected, entries, source_limit)
     index = appointments.index(selected) if selected is not None else None
     return CalendarChoice(appointments=tuple(appointments), sequence_id=sequence_id, error="calendar_appointment_ambiguous",
                           focused_index=index, appointment_subject=selected.appointment_subject if selected else "")
@@ -662,6 +679,7 @@ async def choice_for_clarification(ctx, answer: str) -> CalendarChoice | None:
     unfinished = [part for part in parts if part not in ctx.completed_calendar_requests]
     previous = ctx.calendar_choice
     entries = None
+    limit = name_limit(ctx)
     continuations = dict(ctx.calendar_continuations)
     targets = dict(ctx.calendar_targets)
     for index, part in enumerate(parts):
@@ -671,7 +689,7 @@ async def choice_for_clarification(ctx, answer: str) -> CalendarChoice | None:
             if entries is None:
                 entries = await calendar_source.catalog(ids=ctx.calendar_source_ids)
             continuations[part], targets[part] = await appointment_destination(previous, part, first=index == 0,
-                selection=owner_selection(part, entries=entries), entries=entries)
+                selection=owner_selection(part, entries=entries), entries=entries, source_limit=limit)
         else:
             continuations[part] = pending_for_request(previous, part, first=index == 0)
     sequence_id = ctx.calendar_sequence_id
@@ -683,7 +701,7 @@ async def choice_for_clarification(ctx, answer: str) -> CalendarChoice | None:
         addressed = [choice.appointment() for choice in continuations.values() if choice and not choice.appointments]
         appointments.extend(item for item in previous.appointments if item not in addressed)
     if not unfinished:
-        return await _clarification(appointments, sequence_id, answer, ctx.calendar_source_ids, entries)
+        return await _clarification(appointments, sequence_id, answer, ctx.calendar_source_ids, entries, source_limit=limit)
     details = re.search(r"\b(?:when|what time|date|duration|title|location|where|how long|wann|zeit|uhrzeit|datum|dauer|titel|ort|wie lange)\b", answer, re.I)
     asking = "?" in answer or (details and re.search(r"\b(?:please|tell me|i need|bitte|nenne|ich brauche)\b", answer, re.I))
     if not any(part in ctx.calendar_targets for part in unfinished) and not asking:
@@ -700,7 +718,7 @@ async def choice_for_clarification(ctx, answer: str) -> CalendarChoice | None:
         if inherited and inherited.appointments:
             continue
         if part not in targets:
-            targets[part] = await stated_destination(owner_selection(part, entries=entries), entries, inherited)
+            targets[part] = await stated_destination(owner_selection(part, entries=entries), entries, inherited, limit)
         choice = targets[part] or inherited
         if entries and (choice is None or (not choice.source_id and not choice.error)):
             default_id = (await calendar_settings.get()).default_source_id
@@ -714,4 +732,4 @@ async def choice_for_clarification(ctx, answer: str) -> CalendarChoice | None:
             appointments.append(binding)
             if inherited and len(unfinished) == 1:
                 selected = binding
-    return await _clarification(appointments, sequence_id, answer, ctx.calendar_source_ids, entries, selected)
+    return await _clarification(appointments, sequence_id, answer, ctx.calendar_source_ids, entries, selected, limit)

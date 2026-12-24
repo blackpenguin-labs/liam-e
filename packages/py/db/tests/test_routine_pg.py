@@ -331,6 +331,41 @@ def test_a_routine_turn_leaves_out_calendars_that_are_no_longer_readable(pg_db):
     asyncio.run(run())
 
 
+def test_a_calendar_outside_a_routines_selection_is_no_name_and_holds_no_appointment(pg_db):
+    """The two lookups a routine turn limits to its calendars: the names that are recognized in its
+    prompt, and the appointment an update or a deletion names."""
+    async def run():
+        from db.accessors import calendar_occurrence, calendar_source
+        from db.engine import get_session_maker
+        from db.models.calendar_occurrence import CalendarOccurrence
+        from db.models.calendar_source import CalendarSource
+
+        instant = datetime(2027, 3, 26, 9, tzinfo=UTC)
+        ids = {}
+        async with get_session_maker().begin() as session:
+            for key, active in (('work', True), ('home', True), ('paused', False)):
+                session.add(CalendarSource(id=key, name=key.title() + ' ', provider='google', connection_ref='synthetic-' + key,
+                                           external_id=key, capabilities_json='["read"]', timezone='UTC', is_active=active))
+                row = CalendarOccurrence(source_id=key, event_id='event-' + key, external_id=key, start_at=instant, end_at=instant, timezone='UTC')
+                session.add(row)
+                ids[key] = row.id
+
+        assert await calendar_source.configured_names() == {'work', 'home', 'paused'}
+        # A paused calendar the routine stores is still a name; one outside the selection is not.
+        assert await calendar_source.configured_names(['work', 'paused', 'removed']) == {'work', 'paused'}
+        assert await calendar_source.configured_names(['home']) == {'home'}
+        assert await calendar_source.configured_names([]) == set()
+
+        assert (await calendar_occurrence.get_visible(ids['home'])).id == ids['home']
+        assert (await calendar_occurrence.get_visible(ids['home'], source_ids=['home', 'work'])).id == ids['home']
+        # Outside the calendars, in none, unknown and in a paused calendar: all the same answer.
+        for occurrence_id, source_ids in ((ids['home'], ['work']), (ids['home'], []), ('unknown', ['home', 'work']),
+                                          (ids['paused'], ['paused'])):
+            assert await calendar_occurrence.get_visible(occurrence_id, source_ids=source_ids) is None
+
+    asyncio.run(run())
+
+
 async def _task_card(*, routine_run_id, conversation_id='synthetic'):
     """A pending local task card; a conversation holds one open card, so each card names its own."""
     from db.accessors import chat_settings

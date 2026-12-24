@@ -257,16 +257,95 @@ async def test_a_routine_turn_learns_nothing_about_calendars_its_routine_does_no
     assert "-other" not in json.dumps(fake.requests[-1]["messages"])
 
 
-async def test_a_run_or_routine_that_is_gone_leaves_no_calendar_to_learn_about(lane):
-    row = daily(lane, calendar_source_ids=["c"])
-    run = await lane.routines.run_now(row.id, now=lane.now)
-    assert await agent._routine_calendar_limit(run.id) == ["c"]
-    row.calendar_source_ids = None
-    assert await agent._routine_calendar_limit(run.id) is None
-    del lane.routines.routines[row.id]
-    # Not None: without the routine nothing says the turn may learn about every calendar.
-    assert await agent._routine_calendar_limit(run.id) == []
-    assert await agent._routine_calendar_limit("unknown-run") == []
+async def test_the_calendar_ceiling_and_the_event_scope_come_from_one_read_of_the_routine(lane, monkeypatch):
+    """The owner saves another selection after the lane read the routine: the turn keeps the
+    selection its calendar scope was resolved from, and never reads the routine a second time."""
+    unreadable_calendars(monkeypatch, default="paused-other")
+    row = daily(lane, calendar_source_ids=["paused-own"])
+    resolve = context_resolver.resolve_context
+
+    async def resolve_then_save(**kw):
+        resolved = await resolve(**kw)
+        # What a second read would return from here on: a new row with the newer selection.
+        lane.routines.routines[row.id] = row.model_copy(update={"calendar_source_ids": ["paused-other", "cut-other"], "version": row.version + 1})
+        return resolved
+
+    monkeypatch.setattr(context_resolver, "resolve_context", resolve_then_save)
+    fake = lane.model([[chunk("search_calendar", {"from": "2027-03-26", "to": "2027-03-27"})], ["Keine Termine."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "")
+    assert lane.resolved[0]["calendar_source_ids"] == ["paused-own"]
+    told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
+    assert (told["unavailable_source_counts"], told["write_default_status"]) == ({"paused": 1}, "missing")
+    assert "-other" not in json.dumps(fake.requests[-1]["messages"])
+
+
+def test_a_routine_turn_without_the_row_of_its_own_routine_learns_about_no_calendar(lane):
+    row, every, other = (lane.routines.add(calendar_source_ids=ids) for ids in (["c"], None, ["d"]))
+    assert agent._routine_calendar_limit(NS(routine_id=row.id), row) == ["c"]
+    assert agent._routine_calendar_limit(NS(routine_id=every.id), every) is None
+    # Not None: without its routine nothing says the turn may learn about every calendar.
+    assert agent._routine_calendar_limit(NS(routine_id=row.id), None) == []
+    assert agent._routine_calendar_limit(NS(routine_id=row.id), every) == []
+    assert agent._routine_calendar_limit(NS(routine_id=None), other) == []
+
+
+@pytest.mark.parametrize("limited", [True, False])
+async def test_a_routine_limited_to_some_accounts_is_told_no_rule_for_every_account(lane, monkeypatch, limited):
+    """Through the lane: the ``limit`` of the turn's account scope reaches the rule tools."""
+    from db.accessors import mail_rule
+    from db.models.mail_rule import MailRule
+
+    account_id = lane.chat.account.id
+    monkeypatch.setattr(mail_rule, "list_rules", AsyncMock(return_value=[
+        MailRule(id="shared", name="Alle Konten", sender_domain="example.test", folder_id="f1")]))
+    row = daily(lane, account_ids=[account_id] if limited else None)
+    resolve = context_resolver.resolve_context
+
+    async def resolve_with_scope(**kw):
+        conversation, snapshot, template = await resolve(**kw)
+        scope = {"account_ids": [account_id], "selection": None}
+        if kw["routine"][2] is not None:
+            scope["limit"] = kw["routine"][2]
+        snapshot.account_scope_json = json.dumps(scope)
+        return conversation, snapshot, template
+
+    monkeypatch.setattr(context_resolver, "resolve_context", resolve_with_scope)
+    fake = lane.model([[chunk("list_rules", {})], ["Fertig."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("done", "")
+    told = json.loads(next(m for m in fake.requests[-1]["messages"] if m["role"] == "tool")["content"])
+    # The limited routine reads the same whether or not another active account exists; the routine
+    # that follows the whole grant reads what the owner's own turn reads.
+    assert [rule["id"] for rule in told["untrusted_rules"]] == ([] if limited else ["shared"])
+
+
+async def test_a_routine_turn_without_a_mail_account_cannot_tell_an_app_folder_from_a_missing_one(lane, monkeypatch):
+    """Filing is refused before a destination id is read, so the answer says nothing about folders."""
+    from api.mail import agent_tools
+    from db.accessors import mail_filing
+
+    listing = AsyncMock(return_value=[NS(id="f1", name="Steuer", kind="folder"), NS(id="l1", name="Wichtig", kind="label")])
+    monkeypatch.setattr(mail_filing, "list_destinations", listing)
+    monkeypatch.setattr(agent_tools.chat_context, "is_live", AsyncMock(return_value=True))
+    day = date(2027, 3, 26)
+    ctx = TurnContext("chat", None, day, unattended=True, context_id="context")
+    answers = set()
+    for destination in ({"folder_id": "f1"}, {"folder_id": "unknown"}, {"add_labels": ["l1"]}, {"add_labels": ["unknown"]},
+                        {"folder_id": "l1"}, {"new_destination": {"kind": "folder", "name": "Neu"}}):
+        answers.add((await execute_tool("propose_filing", {"search": {"query": "Rechnung"}, **destination}, ctx)).content)
+    assert answers == {json.dumps({"error": "no_valid_items"})}
+    listing.assert_not_awaited()
+    # Negative case: the owner's own turn still checks the destination it names.
+    owner = TurnContext("chat", None, day, context_id="context")
+    assert json.loads((await execute_tool("propose_filing", {"search": {"query": "Rechnung"}, "folder_id": "unknown"}, owner)).content) == {"error": "filing_invalid"}
+    listing.assert_awaited_once()
 
 
 async def test_a_routine_turn_without_a_mail_account_learns_no_app_folder_or_label(lane, monkeypatch):

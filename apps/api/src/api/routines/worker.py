@@ -141,7 +141,10 @@ async def _turn(row: Routine, run: RoutineRun, attempt: _Attempt) -> None:
         await chat_conversation.delete_routine_conversation(resolved[0].id)
         attempt.conversation_id, attempt.code = None, "interrupted"
         return
-    events = run_turn_events(conversation_id=None, text=row.prompt, calendar_timezone=row.timezone, resolved_context=resolved)
+    # The same row as for the context above: the calendars the turn reads and the ceiling for what
+    # it learns about other calendars come from one version of the routine.
+    events = run_turn_events(conversation_id=None, text=row.prompt, calendar_timezone=row.timezone, resolved_context=resolved,
+                             routine_row=row)
     async with aclosing(events) as stream:
         async for event in stream:
             if isinstance(event, DoneEvent):

@@ -7,7 +7,7 @@ from db.accessors import calendar_occurrence, calendar_settings, calendar_source
 from pydantic import ValidationError
 
 from api.calendar import writes
-from api.calendar.chat_target import CalendarChoice, appointment_destination, appointment_part, appointment_parts, named_choice, owner_selection, stated_destination
+from api.calendar.chat_target import CalendarChoice, appointment_destination, appointment_part, appointment_parts, name_limit, named_choice, owner_selection, stated_destination
 from api.calendar.proposals import CalendarCommand, CalendarValues, values
 
 
@@ -24,13 +24,15 @@ async def _create_source(arguments, ctx):
     entries = await calendar_source.catalog(ids=ctx.calendar_source_ids)
     selection = owner_selection(part, arguments.get("title"), entries=entries, location=arguments.get("location"))
     previous = ctx.requested_calendar
+    # A routine turn recognizes the names of the calendars its routine stores and no other (#304).
+    named_within = name_limit(ctx)
     if previous is None:
         previous, target = await appointment_destination(ctx.calendar_choice, part, arguments.get("title"),
-            first=part == parts[0], selection=selection, entries=entries)
+            first=part == parts[0], selection=selection, entries=entries, source_limit=named_within)
         if ctx.calendar_choice and ctx.calendar_choice.appointments:
             ctx.calendar_continuations[part] = previous
     else:
-        target = await stated_destination(selection, entries, previous)
+        target = await stated_destination(selection, entries, previous, named_within)
     if previous and previous.appointments:
         raise writes.WriteError("calendar_appointment_ambiguous", 422)
     if (previous and target and previous.source_id and previous.source_id == target.source_id
@@ -100,7 +102,12 @@ async def prepare(arguments: dict, ctx) -> CalendarCommand:
     if action == "create":
         source_id = await _create_source(arguments, ctx)
     if action in {"update", "delete"}:
-        row = await calendar_occurrence.get_visible(occurrence_id or "")
+        if getattr(ctx, "unattended", False):
+            # The lookup of a routine turn is limited to its calendars: an appointment outside them
+            # answers exactly like one that does not exist, whatever source the model names (#304).
+            row = await calendar_occurrence.get_visible(occurrence_id or "", source_ids=ctx.calendar_source_ids)
+        else:
+            row = await calendar_occurrence.get_visible(occurrence_id or "")
         if row is None:
             raise writes.WriteError("calendar_event_gone", 404)
         if source_id and source_id != row.source_id:

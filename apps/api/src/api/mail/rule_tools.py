@@ -19,19 +19,27 @@ class RuleRefused(Exception):
 _ABSENT = object()
 
 
-async def _scope(account_ids: list[str]) -> set[str | None]:
-    """A rule with no account affects every active account, including those outside chat."""
+async def _scope(account_ids: list[str], every_account: bool = True) -> set[str | None]:
+    """A rule with no account affects every active account, including those outside chat.
+
+    ``every_account=False`` is the turn of a routine limited to some accounts. Whether its accounts
+    are every active one depends on the accounts outside its limit, which do not exist for that
+    turn, so the accounts are not read: it never lists, changes or proposes a rule for every
+    account (#304).
+    """
     permitted: set[str | None] = set(account_ids)
+    if not every_account:
+        return permitted
     active = {a.id for a in await mail_account.list_accounts() if a.is_active}
     if active and active <= permitted:
         permitted.add(None)
     return permitted
 
 
-async def list_rules(account_ids: list[str]) -> list[dict]:
+async def list_rules(account_ids: list[str], *, every_account: bool = True) -> list[dict]:
     if not account_ids:
         return []
-    scope = await _scope(account_ids)
+    scope = await _scope(account_ids, every_account)
     listed = []
     for row in await mail_rule.list_rules():
         if row.account_id not in scope:
@@ -123,7 +131,7 @@ def _replace_stored_move(merged: dict, supplied: dict, folder_name) -> None:
         merged["provider_folder_name"] = ""
 
 
-async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
+async def prepare(arguments: dict, account_ids: list[str], *, every_account: bool = True) -> RuleCommand:
     fields = arguments.copy()
     fields.pop("reason", None)
     action = fields.pop("action", "create")
@@ -136,7 +144,7 @@ async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
     if fields.pop("provider_folder", None) is not None or fields.pop("provider_label_id", None) is not None:
         raise RuleRefused("rule_invalid")
     names_supplied = folder_name is not _ABSENT or label_name is not _ABSENT
-    scope = await _scope(account_ids)
+    scope = await _scope(account_ids, every_account)
     previous = None
     if action != "create":
         rule_id = fields.pop("rule_id", None)

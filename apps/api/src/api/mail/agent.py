@@ -13,7 +13,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from db.accessors import chat_conversation as conversation_access, chat_message as message_access
 from db.accessors import mail_account, mail_insight, mail_job, mail_message, mail_sync_state, chat_context, calendar_occurrence, calendar_source, preference_revision
-from db.accessors import routine, routine_run
 from api.calendar.chat_target import choice_for_clarification, previous_choice
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.context_resolver import resolve_context
@@ -193,21 +192,29 @@ UNATTENDED_NOTE = ('\nDieser Turn ist ein geplanter Lauf einer Routine: Niemand 
                    'bis der Nutzer sie später selbst bestätigt; stelle nichts als erledigt dar.')
 
 
-async def _routine_calendar_limit(run_id: str) -> list[str] | None:
+def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
     """The calendars the routine of this run stores: the ceiling for calendar metadata in its turn.
 
     The turn context holds only the stored calendars that were readable. Counts of paused,
-    disconnected or unreadable calendars and the write default are scoped by the stored selection
-    instead, so the turn learns nothing about a calendar the routine does not name. ``None`` means
-    the routine follows every calendar; a run or routine that is gone leaves nothing.
+    disconnected or unreadable calendars, the write default and the calendar names that are
+    recognized in the prompt are scoped by the stored selection instead, so the turn learns nothing
+    about a calendar the routine does not name. ``None`` means the routine follows every calendar.
+
+    ``routine_row`` is the row the lane read once for this run. The same row gave
+    ``resolve_context`` the selection the turn's calendar scope was resolved from, so the ceiling
+    and the scope never come from two versions of the routine, whatever the owner saves meanwhile.
+    A routine turn that was started without the row of its own routine leaves nothing.
     """
-    run = await routine_run.get(run_id)
-    stored = await routine.get(run.routine_id) if run is not None else None
-    return [] if stored is None else stored.calendar_source_ids
+    if routine_row is None or routine_row.id != getattr(conversation, 'routine_id', None):
+        return []
+    return routine_row.calendar_source_ids
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
-    """All rounds share one persisted snapshot; revocation is checked at each boundary."""
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None) -> AsyncIterator[ChatEvent]:
+    """All rounds share one persisted snapshot; revocation is checked at each boundary.
+
+    ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
+    routine as the lane read it for ``resolved_context``."""
     try:
         effective_locale = resolved_locale or await resolve_locale(locale)
     except SQLAlchemyError as error:
@@ -363,8 +370,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
                           active_skill_revision_id=active_skill.revision_id if active_skill else None,
-                          unattended=unattended,
-                          calendar_source_limit=await _routine_calendar_limit(snapshot.routine_run_id) if unattended else None)
+                          unattended=unattended, account_limit=account_scope.get('limit') if unattended else None,
+                          calendar_source_limit=_routine_calendar_limit(conversation, routine_row) if unattended else None)
         history = await message_access.list_messages(conversation.id)
         context_ids = {row.context_id for row in history if row.context_id}
         contexts = await chat_context.get_contexts(context_ids)

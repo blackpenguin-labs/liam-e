@@ -254,6 +254,41 @@ async def test_global_rule_requires_all_active_accounts_and_a_live_turn(stored_u
     assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"error": "context_revoked"}
 
 
+@pytest.mark.parametrize("others", [(), ("other",)])
+async def test_a_routine_limited_to_some_accounts_never_reads_or_proposes_a_rule_for_every_account(
+    stored_user_message, monkeypatch, others,
+):
+    """Whether its accounts are every active account depends on the accounts outside its limit,
+    so the answers must be the same with and without such an account (#304)."""
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    shared = MailRule(id="shared", name="Work", sender_domain="example.test", folder_id=FOLDER_ID)
+    own = MailRule(id="own", account_id=ACCOUNT_ID, name="Own", sender_domain="example.org", folder_id=FOLDER_ID)
+    accounts = AsyncMock(return_value=[SimpleNamespace(id=account_id, is_active=True) for account_id in (ACCOUNT_ID, *others)])
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", accounts)
+    monkeypatch.setattr("db.accessors.mail_rule.list_rules", AsyncMock(return_value=[shared, own]))
+    monkeypatch.setattr("db.accessors.mail_rule.get", AsyncMock(side_effect=lambda rule_id: {"shared": shared, "own": own}.get(rule_id)))
+    stored_user_message.content = "Create a rule"
+    ctx = TurnContext(conversation_id=CONVERSATION_ID, account_id=None, today=date(2026, 12, 22), account_ids=[ACCOUNT_ID],
+                      context_id=CONTEXT_ID, source_message_id=MESSAGE_ID, unattended=True, account_limit=[ACCOUNT_ID])
+
+    async def listed(turn):
+        return [rule["id"] for rule in json.loads((await execute_tool("list_rules", {}, turn)).content)["untrusted_rules"]]
+
+    assert await listed(ctx) == ["own"]
+    for_every_account = {"name": "All", "sender_domain": "example.org", "folder_id": FOLDER_ID, "reason": "Test"}
+    answers = [json.loads((await execute_tool("propose_rule", args, ctx)).content).get("error") for args in (
+        for_every_account, {"action": "pause", "rule_id": "shared", "expected_version": 1},
+        {"action": "pause", "rule_id": "unknown", "expected_version": 1})]
+    assert answers == ["account_out_of_scope", "rule_not_found", "rule_not_found"]
+    accounts.assert_not_awaited()
+    # Negative cases: a routine that follows the whole grant and the owner's own turn are unchanged.
+    for unlimited in (replace(ctx, account_limit=None), replace(ctx, unattended=False, account_limit=None)):
+        assert await listed(unlimited) == (["own"] if others else ["shared", "own"])
+
+
 @pytest.mark.parametrize("provider,fields,error", [
     ("imap", {"trash": True}, None),
     ("imap", {"provider_folder_name": "Work"}, None),

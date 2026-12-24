@@ -47,6 +47,9 @@ class TurnContext:
     # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
     # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
     calendar_source_limit: list[str] | None = None
+    # The accounts the routine of an unattended turn stores (``limit`` of its account scope). None
+    # outside a routine, and for one that follows the whole chat grant.
+    account_limit: list[str] | None = None
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
@@ -701,10 +704,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
+        # A routine limited to some accounts never reads or proposes a rule for every account:
+        # whether it could would say whether an active account exists outside its limit (#304).
+        every_account = not (ctx.unattended and ctx.account_limit is not None)
         if name == 'list_rules':
-            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids)})
+            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids, every_account=every_account)})
         try:
-            rule = await rule_tools.prepare(arguments, ctx.account_ids)
+            rule = await rule_tools.prepare(arguments, ctx.account_ids, every_account=every_account)
         except rule_tools.RuleRefused as error:
             return result({'error': error.code})
         except ValidationError:
@@ -900,9 +906,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # cannot mistake a destructive card for a creation.
         return await _proposal(ctx, proposals.Proposal(
             kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
-    if ctx.unattended and not scope and name in ('list_folders', 'propose_destination_rename', 'propose_destination_delete'):
+    if ctx.unattended and not scope and name in ('list_folders', 'propose_destination_rename', 'propose_destination_delete', 'propose_filing'):
         # App folders and labels belong to no account, so nothing above scopes them. A routine
-        # that may read no mail account learns no mail folder or label name either (#304).
+        # that may read no mail account learns no mail folder or label name either (#304), and
+        # no id: filing is refused here, before a destination is read, with the code it would
+        # end with anyway because there is no mail to file.
+        if name == 'propose_filing':
+            return result({'error': 'no_valid_items'})
         return result({'untrusted_folders': [], 'mail_scope_empty': True} if name == 'list_folders' else {'error': 'destination_not_found'})
     if name in ('propose_destination_rename', 'propose_destination_delete'):
         from db.accessors import mail_filing

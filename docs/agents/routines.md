@@ -29,20 +29,42 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
     never falls back to other accounts.
   - `calendar_source_ids`: stored calendars that are no longer readable are left out (`null` means
     every readable calendar). The stored selection also bounds what the turn learns about calendars
-    it cannot read (`TurnContext.calendar_source_limit`, read from the routine when the turn
-    starts; a run or routine that is gone leaves nothing). `search_calendar`,
-    `get_calendar_occurrence` and `collect_daily_briefing` count a paused, disconnected or
-    unreadable calendar only if the routine stores it, and a write default outside the selection
-    reads as not set (`write_default_status: missing`, `calendar_default_missing`). With zero
-    stored calendars the turn learns nothing about the installation's calendars. A routine that
-    follows every calendar gets what the owner's own turn gets.
+    it cannot read (`TurnContext.calendar_source_limit`). The lane reads the routine once per run
+    and hands that row to both `resolve_context` and `run_turn_events(routine_row=)`, so the
+    calendars the turn reads and this ceiling come from one version of the routine, whatever the
+    owner saves meanwhile; a routine turn started without the row of its own routine gets an empty
+    ceiling. `search_calendar`, `get_calendar_occurrence` and `collect_daily_briefing` count a
+    paused, disconnected or unreadable calendar only if the routine stores it, and a write default
+    outside the selection reads as not set (`write_default_status: missing`,
+    `calendar_default_missing`). The names that are recognized as calendars in the prompt are the
+    names of the stored calendars and no other (`chat_target.name_limit`,
+    `calendar_source.configured_names(ids)`), so the prompt is read the same whether or not a
+    calendar outside the selection exists. An appointment that `propose_calendar_change` is to
+    update or delete is looked up within the turn's calendars
+    (`calendar_occurrence.get_visible(source_ids=)`): outside them it answers `calendar_event_gone`
+    like one that does not exist, whatever source the model names. With zero stored calendars the
+    turn learns nothing about the installation's calendars. A routine that follows every calendar
+    gets what the owner's own turn gets.
   - `task_source` and `task_source_account_id`: the local task scope of a turn (`none`, `all`,
     `unlinked`, `account`); a task account outside the run's accounts fails the run.
   - App folders and labels belong to no account, so the account scope does not cover them: a
-    routine turn without a mail account gets no name from `list_folders`, and
-    `propose_destination_rename` and `propose_destination_delete` answer `destination_not_found`.
-    Every other count or name a tool returns (account states, mail, newsletter senders, rules,
-    tasks) is already read through the turn's accounts and task scope.
+    routine turn without a mail account gets no name from `list_folders`,
+    `propose_destination_rename` and `propose_destination_delete` answer `destination_not_found`,
+    and `propose_filing` answers `no_valid_items` before a destination id is read.
+  - A rule without an account applies to every active account, so the rule tools offer it only
+    while the turn's accounts are all the active ones (`rule_tools._scope`). For a routine with
+    stored `account_ids` that would depend on the accounts outside its limit. Such a turn
+    (`TurnContext.account_limit`, the `limit` of its account scope) therefore never lists, changes
+    or proposes a rule for every account, and does not read the accounts to decide it: `list_rules`
+    leaves those rules out, and `propose_rule` answers `rule_not_found` or `account_out_of_scope`.
+    A routine that follows the whole grant gets what the owner's own turn gets.
+  - Every other lookup a routine turn can reach already answers for excluded data as for missing
+    data, because it reads through the turn's accounts, calendars and task scope and has one code
+    for both: mail and senders (`message_not_found`, `sender_not_found`), an account id the model
+    names (`account_out_of_scope`), tasks (`task_not_found`, `task_invalid_or_out_of_scope`), an
+    account's rules (`rule_not_found`), a calendar id (`calendar_out_of_scope`) and an occurrence
+    (`occurrence_not_found`). Account states, newsletter senders, the briefing and the scope note
+    of the system prompt count only what is in scope.
   - A change of the grant, a calendar or the skill while the run is under way revokes its context
     like any other turn's, and the run fails with `context_revoked`.
 - **No tools that need the owner.** Google Tasks needs the bound owner's session, so a routine
@@ -179,7 +201,10 @@ the live contracts for planning (with the version check), claiming, settling tog
 notification, the scope ceiling, the refused standing claim and retention are in
 `packages/py/db/tests/test_routine_pg.py`. The calendar ceiling of a routine turn is covered in
 `test_calendar_chat_tools.py` (counts, write default, briefing), `test_calendar_proposals.py` (the
-default of a proposed appointment) and `test_routines_worker.py` (through the lane, and the app
-folders of a turn without a mail account). The narrowed calendar scope, the account limit and the
+default of a proposed appointment, the calendar names recognized in the prompt, and the lookup of
+an appointment to update or delete) and `test_routines_worker.py` (through the lane with one read
+of the routine, and the app folders and filing of a turn without a mail account). The rules for
+every account are covered in `test_mail_rule_request_gate.py` and through the lane, the two
+scoped accessors live in `test_routine_pg.py`. The narrowed calendar scope, the account limit and the
 calendar list that is still loading or failed in the web app are covered in
 `apps/web/src/chat/conversation.test.tsx`.

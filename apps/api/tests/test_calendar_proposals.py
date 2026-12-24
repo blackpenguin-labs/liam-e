@@ -424,6 +424,100 @@ async def test_a_write_default_outside_a_routines_calendars_does_not_exist_for_i
         await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work', 'personal']))
 
 
+@pytest.mark.parametrize('other_name,text,code', [
+    # A bare destination is a calendar name only where the turn may know a calendar of that name.
+    ('Private', 'Create a reminder titled Review in Private tomorrow at ten', 'calendar_name_unknown'),
+    # A list after the calendar ends at a scheduling option unless one of its words names a calendar.
+    ('Monday', 'Put the review in the Work calendar, Friday or Monday', 'calendar_name_ambiguous'),
+])
+async def test_a_routine_prompt_is_read_with_the_names_of_its_own_calendars_only(monkeypatch, other_name, text, code):
+    """Both configured-name lookups: a calendar outside the routine's selection reads like none (#304)."""
+    from dataclasses import replace
+    from db.accessors import calendar_settings, calendar_source
+    from db.models.calendar_source import CalendarSource
+    from unittest.mock import AsyncMock
+
+    work = CalendarSource(id='work', name='Work', provider='google', connection_ref='test', external_id='work',
+                          capabilities_json='["read","write"]', timezone='UTC')
+    installation = {'work': 'Work', 'other': other_name}
+    lookups = []
+    async def catalog(*, ids):
+        return [(work, None)] if 'work' in ids else []
+    async def configured_names(ids=None):
+        lookups.append(ids)
+        return {name.casefold() for id, name in installation.items() if ids is None or id in ids}
+    monkeypatch.setattr(calendar_source, 'catalog', catalog)
+    monkeypatch.setattr(calendar_source, 'configured_names', configured_names)
+    monkeypatch.setattr(calendar_settings, 'get', AsyncMock(return_value=SimpleNamespace(default_source_id='work')))
+    ctx = TurnContext('synthetic', None, date(2026, 11, 20), calendar_source_ids=['work'], user_text=text)
+    args = {'action': 'create', 'title': 'Review', 'start_date': '2026-11-21', 'end_date': '2026-11-22'}
+
+    # The owner's own turn recognizes the paused calendar's name and asks which one is meant.
+    with pytest.raises(writes.WriteError, match=code):
+        await chat.prepare(args, replace(ctx))
+    # The routine stores only "work": the same prompt prepares the same card ...
+    excluded = await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work']))
+    assert lookups[-1] == ['work']
+    # ... as in an installation where the other calendar does not exist at all.
+    del installation['other']
+    missing = await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work']))
+    assert excluded.source_id == missing.source_id == 'work'
+    assert excluded.after == missing.after
+    # Negative case: a calendar the routine stores but cannot read now is its own, and its name counts.
+    installation['other'] = other_name
+    with pytest.raises(writes.WriteError, match=code):
+        await chat.prepare(args, replace(ctx, unattended=True, calendar_source_limit=['work', 'other']))
+    assert lookups[-1] == ['other', 'work']
+
+
+async def test_the_clarification_of_a_routine_turn_reads_names_within_its_calendars_only(monkeypatch):
+    from db.accessors import calendar_source
+    from api.calendar import chat_target
+    from unittest.mock import AsyncMock
+
+    seen = []
+    async def configured_names(ids=None):
+        seen.append(ids)
+        return set()
+    monkeypatch.setattr(calendar_source, 'configured_names', configured_names)
+    monkeypatch.setattr(calendar_source, 'catalog', AsyncMock(return_value=[]))
+    text = 'Schedule a review in Private tomorrow at ten'
+    for limit, expected in ((['work'], ['work']), ([], []), (None, None)):
+        ctx = TurnContext('synthetic', None, date(2026, 11, 20), user_text=text, unattended=True, calendar_source_limit=limit)
+        await chat_target.choice_for_clarification(ctx, 'When should it start?')
+        assert seen and set(map(repr, seen)) == {repr(expected)}
+        seen.clear()
+
+
+async def test_an_appointment_outside_a_routines_calendars_answers_like_one_that_does_not_exist(context, monkeypatch):
+    """Update and delete targets are filtered at the lookup of a routine turn (#304)."""
+    from dataclasses import replace
+    from db.accessors import calendar_occurrence
+
+    stored = {'synthetic-occurrence': 'synthetic-source', 'excluded-occurrence': 'excluded-source'}
+    async def get_visible(occurrence_id, *, source_ids=None):
+        source_id = stored.get(occurrence_id)
+        if source_id is None or (source_ids is not None and source_id not in source_ids):
+            return None
+        return SimpleNamespace(source_id=source_id)
+    monkeypatch.setattr(calendar_occurrence, 'get_visible', get_visible)
+    routine_turn = replace(context, unattended=True, calendar_source_limit=['synthetic-source'])
+    for action in ('update', 'delete'):
+        answers = set()
+        for occurrence_id in ('excluded-occurrence', 'unknown-occurrence'):
+            # Whatever source the model names: the excluded one, a made-up one or none.
+            for named in ({}, {'source_id': 'excluded-source'}, {'source_id': 'unknown-source'}, {'source_id': 'synthetic-source'}):
+                with pytest.raises(writes.WriteError) as refusal:
+                    await chat.prepare({'action': action, 'occurrence_id': occurrence_id, 'title': 'After', **named}, routine_turn)
+                answers.add((refusal.value.code, refusal.value.status))
+        assert answers == {('calendar_event_gone', 404)}
+        # Negative cases: its own appointment is still found, and the owner's own turn is unchanged.
+        own = {'action': action, 'occurrence_id': 'synthetic-occurrence', 'title': 'After'}
+        assert (await chat.prepare(own, routine_turn)).source_id == 'synthetic-source'
+        with pytest.raises(writes.WriteError, match='calendar_out_of_scope'):
+            await chat.prepare({**own, 'occurrence_id': 'excluded-occurrence'}, context)
+
+
 async def test_duplicate_calendar_needs_an_identifier_in_the_owner_request(monkeypatch):
     from dataclasses import replace
     from db.accessors import calendar_source
