@@ -36,7 +36,14 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
     ceiling. `search_calendar`, `get_calendar_occurrence` and `collect_daily_briefing` count a
     paused, disconnected or unreadable calendar only if the routine stores it, and a write default
     outside the selection reads as not set (`write_default_status: missing`,
-    `calendar_default_missing`). The names that are recognized as calendars in the prompt are the
+    `calendar_default_missing`). `propose_calendar_change` resolves the default within the stored
+    selection before it compares anything with it (`calendar/chat.py`, `scoped_default`): a
+    `source_id` the model names on its own gets `calendar_default_missing` or
+    `calendar_default_unavailable` exactly like a call without one, and `calendar_name_required`
+    only where a usable default exists and is another calendar. The other reads of the default on
+    the create path look it up among the turn's own calendars
+    (`chat_target.appointment_destination`, `choice_for_clarification`), and update and delete read
+    no default. The names that are recognized as calendars in the prompt are the
     names of the stored calendars and no other (`chat_target.name_limit`,
     `calendar_source.configured_names(ids)`), so the prompt is read the same whether or not a
     calendar outside the selection exists. An appointment that `propose_calendar_change` is to
@@ -175,7 +182,11 @@ model never holds up a mail job. `routine_run` rows are the queue. Each tick:
    routine is still open is recorded as `skipped` (`previous_run_active`). The lane plans nothing
    while it runs a turn, so `execute` plans once more right before it settles a run: a planned
    time that arrived during the run, scheduled or manual, meets the run still open and is skipped
-   instead of queued behind it. A run that is given back (access pause, shutdown) stays open, so
+   instead of queued behind it. Planning takes time too, so the time of the settlement is read
+   after it (`_plan_before_settling`): if the routine has a planned time at or before that read,
+   the lane plans again first, at most `SETTLE_PLANS` (3) times. A planned time that is queued
+   behind a run is therefore later than the run's `finished_at`; only the commit of the settlement
+   itself lies after that read. A run that is given back (access pause, shutdown) stays open, so
    the next tick skips the same way.
 2. **Sweep** (every minute). A run that is `running` for longer than `STALE_AFTER` lost its
    worker; it fails as `interrupted` and is not run again.
@@ -250,9 +261,9 @@ the live contracts for planning (with the version check), claiming, settling tog
 notification, the scope ceiling, the refused standing claim and retention are in
 `packages/py/db/tests/test_routine_pg.py`. The calendar ceiling of a routine turn is covered in
 `test_calendar_chat_tools.py` (counts, write default, briefing), `test_calendar_proposals.py` (the
-default of a proposed appointment, the calendar names recognized in the prompt, and the lookup of
-an appointment to update or delete) and `test_routines_worker.py` (through the lane with one read
-of the routine, and the app folders and filing of a turn without a mail account). The rules for
+default of a proposed appointment, with and without a `source_id` from the model, the calendar
+names recognized in the prompt, and the lookup of an appointment to update or delete) and
+`test_routines_worker.py` (through the lane with one read of the routine, and the app folders and filing of a turn without a mail account). The rules for
 every account are covered in `test_mail_rule_request_gate.py` (with and without an active account
 outside the turn's accounts) and through the lane (for a routine with stored accounts and for one
 that follows the whole grant), the two scoped accessors live in `test_routine_pg.py`. The list of
@@ -260,6 +271,6 @@ card kinds a routine run may store is pinned in `test_routines_worker.py`: every
 allowed or named as installation-wide, every proposing tool is mapped to its kinds, the refused
 tools answer before any read, `_proposal` refuses a card outside the list, and a run through the
 lane stores no card for a shared folder. The same file covers a planned time that arrives while
-the lane runs the routine. The narrowed
+the lane runs the routine, and one that arrives while it plans before the settlement. The narrowed
 calendar scope, the account limit and the calendar list that is still loading or failed in the web
 app are covered in `apps/web/src/chat/conversation.test.tsx`.

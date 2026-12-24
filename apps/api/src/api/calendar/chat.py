@@ -24,7 +24,8 @@ async def _create_source(arguments, ctx):
     entries = await calendar_source.catalog(ids=ctx.calendar_source_ids)
     selection = owner_selection(part, arguments.get("title"), entries=entries, location=arguments.get("location"))
     previous = ctx.requested_calendar
-    # A routine turn recognizes the names of the calendars its routine stores and no other (#304).
+    # A routine turn recognizes the names of the calendars its routine stores and no other, and
+    # knows the write default only within them (#304). None in the owner's own turn.
     named_within = name_limit(ctx)
     if previous is None:
         previous, target = await appointment_destination(ctx.calendar_choice, part, arguments.get("title"),
@@ -69,23 +70,30 @@ async def _create_source(arguments, ctx):
         ctx.calendar_targets[part] = pending
         if pending.error:
             raise writes.WriteError(pending.error, 422)
+
+    async def scoped_default():
+        # The default is resolved within the turn's calendars before anything is compared with it:
+        # one outside the calendars a routine stores does not exist for its turn (#304).
+        default = (await calendar_settings.get()).default_source_id
+        return default if default and (named_within is None or default in named_within) else None
+
     using_default = pending is None or pending.source_id is None
     if using_default:
-        chosen = (await calendar_settings.get()).default_source_id
-        if source_id and source_id != chosen:
-            raise writes.WriteError("calendar_name_required", 422)
-        limit = getattr(ctx, "calendar_source_limit", None)
-        # A default outside the calendars a routine stores does not exist for its turn (#304).
-        if not chosen or (limit is not None and chosen not in limit and chosen not in ctx.calendar_source_ids):
+        chosen = await scoped_default()
+        if not chosen:
             raise writes.WriteError("calendar_default_missing", 422)
         if chosen not in ctx.calendar_source_ids:
             raise writes.WriteError("calendar_default_unavailable", 409)
+        # The state of the default answers before a source the model names on its own is compared
+        # with it, so that source cannot turn a missing default into a question for a name.
+        if source_id and source_id != chosen:
+            raise writes.WriteError("calendar_name_required", 422)
     else:
         if pending.source_id not in ctx.calendar_source_ids or (source_id and source_id != pending.source_id):
             raise writes.WriteError("calendar_out_of_scope", 403)
         chosen = pending.source_id
     if pending and (chosen in pending.excluded_source_ids or
-                    pending.exclude_default and (using_default or chosen == (await calendar_settings.get()).default_source_id)):
+                    pending.exclude_default and (using_default or chosen == await scoped_default())):
         ctx.calendar_targets[part] = pending.model_copy(update={"error": "calendar_name_required"})
         raise writes.WriteError("calendar_name_required", 422)
     return chosen

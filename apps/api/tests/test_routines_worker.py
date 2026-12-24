@@ -153,6 +153,72 @@ async def test_a_planned_time_that_arrives_while_the_lane_runs_the_routine_is_sk
     assert len(fake.requests) == 1 and len(lane.notifications) == 1
 
 
+@pytest.mark.parametrize("origin", ["manual", "schedule"])
+async def test_a_planned_time_that_arrives_while_the_lane_plans_before_the_settlement_is_skipped(lane, monkeypatch, origin):
+    """The settlement takes its time from a read after the planning. Settled at the time read before
+    it, the run would be closed "before" 06:00 and the next tick would queue 06:00 right behind it."""
+    row = daily(lane)
+    fake = lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-26T05:59")
+    if origin == "manual":
+        await lane.routines.run_now(row.id, now=lane.now)
+    else:
+        lane.routines.runs["late"] = RoutineRun(id="late", routine_id=row.id, origin="schedule", planned_at=utc("2027-03-25T06:00"))
+    run = await lane.routines.claim_next(lane.now)
+    plan_due, planned_for = worker.plan_due, []
+
+    async def plan(now):
+        planned_for.append(now)
+        queued = await plan_due(now)
+        # The turn ended at 05:59; 06:00 (07:00 in Berlin) passes while the lane plans.
+        lane.now = utc("2027-03-26T06:00:30")
+        return queued
+
+    monkeypatch.setattr(worker, "plan_due", plan)
+    await worker.execute(run, lane.stop, clock=lane.clock)
+
+    assert planned_for == [utc("2027-03-26T05:59"), utc("2027-03-26T06:00:30")]
+    spanning, planned = sorted(lane.routines.runs.values(), key=lambda run: run.planned_at)
+    assert (spanning.origin, spanning.status, spanning.finished_at) == (origin, "done", utc("2027-03-26T06:00:30"))
+    assert (planned.origin, planned.status, planned.error_code, planned.planned_at) == (
+        "schedule", "skipped", "previous_run_active", utc("2027-03-26T06:00"))
+    assert row.next_run_at == utc("2027-03-27T06:00")
+    # Nothing is left to run: one turn, one notification.
+    assert await lane.tick() is False
+    assert len(fake.requests) == 1 and len(lane.notifications) == 1
+
+
+async def test_a_run_without_a_planned_time_during_it_plans_once_and_is_settled_at_the_later_read(lane, monkeypatch):
+    row = daily(lane)
+    lane.model([["Guten Morgen."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    run = await lane.routines.claim_next(lane.now)
+    plan_due, planned_for = worker.plan_due, []
+
+    async def plan(now):
+        planned_for.append(now)
+        lane.now += timedelta(seconds=5)
+        return await plan_due(now)
+
+    monkeypatch.setattr(worker, "plan_due", plan)
+    await worker.execute(run, lane.stop, clock=lane.clock)
+    assert planned_for == [utc("2027-03-26T00:00")]
+    assert [(run.status, run.finished_at) for run in lane.routines.runs.values()] == [("done", utc("2027-03-26T00:00:05"))]
+
+
+async def test_planning_that_does_not_advance_the_routine_still_settles_the_run(lane, monkeypatch):
+    row = daily(lane)
+    lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-26T06:30")  # the planned time of 06:00 is due and stays due
+    await lane.routines.run_now(row.id, now=lane.now)
+    run = await lane.routines.claim_next(lane.now)
+    plan = AsyncMock(return_value=0)
+    monkeypatch.setattr(worker, "plan_due", plan)
+    await worker.execute(run, lane.stop, clock=lane.clock)
+    assert plan.await_count == worker.SETTLE_PLANS
+    assert (lane.routines.runs[run.id].status, len(lane.notifications)) == ("done", 1)
+
+
 async def test_a_planning_failure_before_the_settlement_leaves_no_run_unsettled(lane, monkeypatch):
     row = daily(lane)
     lane.model([["Guten Morgen."]])

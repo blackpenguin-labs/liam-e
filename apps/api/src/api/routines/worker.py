@@ -10,7 +10,9 @@ queued run.
 run, however many times were missed. While an earlier run of the routine is still open, the new
 one is recorded as ``skipped`` (``db.accessors.routine.plan_run``). The lane plans nothing while
 it runs a turn, so it plans once more before it settles a run: a planned time that arrived during
-the run, also during a manual one, meets the run still open.
+the run, also during a manual one, meets the run still open. The time of the settlement is read
+after that planning, and a planned time that arrived during it is planned first
+(:func:`_plan_before_settling`).
 
 **Running.** The run is an ordinary turn in a new conversation: ``resolve_context`` with the
 routine marker, then ``run_turn_events``. No request and no caller identity are involved; the
@@ -57,6 +59,8 @@ _LOG = logging.getLogger(__name__)
 RUN_TIME_LIMIT = timedelta(minutes=10)
 STALE_AFTER = RUN_TIME_LIMIT + timedelta(minutes=5)
 RETENTION = timedelta(days=30)
+# How often a run plans before it is settled; more than one only when a planned time arrives meanwhile.
+SETTLE_PLANS = 3
 ACCESS_ERROR_CODES = frozenset({"model_access", "model_server_access"})
 # Consecutive access errors and when the lane may call the model again.
 _access_pause: dict[str, tuple[int, datetime]] = {}
@@ -205,14 +209,37 @@ async def execute(run: RoutineRun, stop: asyncio.Event, *, clock: Callable[[], d
         return
     if not attempt.code:
         clear_access_pause()
-    # The lane plans nothing while it runs a turn. A planned time of this routine that arrived
-    # meanwhile is therefore planned here, while the run is still open, and recorded as skipped
-    # (``previous_run_active``). Planned after the settlement it would be a second run right behind.
-    try:
-        await plan_due(now)
-    except Exception as error:  # noqa: BLE001 — a planning failure must not leave the run unsettled
-        _LOG.warning("routine_lane=failed cause=%s", type(error).__name__)
-    await _settle(run, "failed" if attempt.code else "done", attempt.code, attempt.conversation_id, now)
+    await _settle(run, "failed" if attempt.code else "done", attempt.code, attempt.conversation_id,
+                  await _plan_before_settling(run, clock))
+
+
+async def _plan_before_settling(run: RoutineRun, clock: Callable[[], datetime]) -> datetime:
+    """Plan what became due during the run and return the time the run is settled at.
+
+    The lane plans nothing while it runs a turn. A planned time of this routine that arrived
+    meanwhile is therefore planned here, while the run is still open, and recorded as skipped
+    (``previous_run_active``). Planned after the settlement it would be a second run right behind.
+
+    Planning takes time itself, so the clock is read again after it: the run is settled at a time
+    at which the routine has no planned time left to plan, and a time that arrived during the
+    planning is planned first. A planned time that is queued behind the run is therefore always
+    later than the run's ``finished_at``; only the commit of the settlement lies after that read.
+    """
+    planned = clock()
+    for remaining in reversed(range(SETTLE_PLANS)):
+        try:
+            await plan_due(planned)
+            row = await routine.get(run.routine_id)
+        except Exception as error:  # noqa: BLE001 — a planning failure must not leave the run unsettled
+            _LOG.warning("routine_lane=failed cause=%s", type(error).__name__)
+            break
+        now = clock()
+        if row is None or not row.is_active or row.next_run_at is None or row.next_run_at > now:
+            return now
+        if remaining:
+            planned = now
+    # Planning failed or did not advance the routine: settle at the last time that was planned for.
+    return planned
 
 
 async def run_next(stop: asyncio.Event, *, clock: Callable[[], datetime]) -> bool:
