@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api import notifications
-from api.mail import service, sync, sync_imap, sync_types
+from api.mail import connector_mailbox, service, sync, sync_imap, sync_types
 from conftest import build_app
 from db.accessors import agent_access
 from db.models.mail_account import MailAccount
@@ -57,6 +57,69 @@ async def test_expiring_again_after_reconnecting_creates_a_new_entry(expiring, f
     assert (await sync.sync_account("acct-1")).status == "ok"
     assert fake_store.states["acct-1"].last_error == ""
     expiring.works = False
+    await failing_sync(fake_store)
+
+    assert len(fake_store.notifications) == 2
+
+
+@pytest.mark.anyio
+async def test_a_connector_identity_failure_notifies_although_it_supersedes_the_poll(expiring, fake_store, monkeypatch):
+    async def fetch(*_, **__):
+        # What chat_settings.invalidate_connector does: a newer generation and the stored error.
+        # The fake hands out the live row; a copy makes this poll's claim stale, as the database does.
+        state = fake_store.states["acct-1"]
+        fake_store.states["acct-1"] = state.model_copy(update={"connector_generation": state.connector_generation + 1, "status": "error", "last_error": "auth_expired"})
+        raise connector_mailbox.MailboxUnavailable()
+
+    monkeypatch.setattr(sync_imap, "fetch_changes", fetch)
+
+    assert await failing_sync(fake_store) == "auth_expired"
+    assert await failing_sync(fake_store) == "auth_expired"
+
+    [row] = fake_store.notifications.values()
+    assert (row.kind, row.params_json, row.read_at) == ("account_auth_expired", {"account_id": "acct-1"}, None)
+
+
+@pytest.mark.anyio
+async def test_a_superseded_poll_without_an_expired_sign_in_notifies_nothing(expiring, fake_store, monkeypatch):
+    async def fetch(*_, **__):
+        state = fake_store.states["acct-1"]
+        fake_store.states["acct-1"] = state.model_copy(update={"connector_generation": state.connector_generation + 1})
+        raise service.CredentialError("expired")
+
+    monkeypatch.setattr(sync_imap, "fetch_changes", fetch)
+
+    assert await failing_sync(fake_store) == "auth_expired"
+    assert fake_store.notifications == {}
+
+
+@pytest.mark.anyio
+async def test_a_timeout_between_two_expiries_does_not_start_a_new_entry(expiring, fake_store, monkeypatch):
+    await failing_sync(fake_store)
+
+    async def down(*_, **__):
+        raise OSError("down")
+
+    monkeypatch.setattr(sync_imap, "fetch_changes", down)
+    assert await failing_sync(fake_store) == "unreachable"
+    assert fake_store.states["acct-1"].last_error == "unreachable"
+
+    async def expired(*_, **__):
+        raise service.CredentialError("expired")
+
+    monkeypatch.setattr(sync_imap, "fetch_changes", expired)
+    assert await failing_sync(fake_store) == "auth_expired"
+    assert await failing_sync(fake_store) == "auth_expired"
+
+    assert len(fake_store.notifications) == 1
+
+
+@pytest.mark.anyio
+async def test_a_reconnect_allows_a_new_entry_before_any_sync_succeeds(expiring, fake_store):
+    await failing_sync(fake_store)
+
+    await service.upsert_account(provider="imap", auth_type="imap_password", email_address="me@example.org")
+    await failing_sync(fake_store)
     await failing_sync(fake_store)
 
     assert len(fake_store.notifications) == 2

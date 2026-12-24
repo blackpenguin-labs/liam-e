@@ -70,13 +70,16 @@ class alone and answers `False`, so a producer's job or request never fails beca
 parameters hold IDs and counts, not mail text; `/api/v1/notifications` renders the current subject
 (an account's name) from live data and answers `null` once it is gone.
 
-The first producer is a sync that ends in `auth_expired`. `sync_account` reads the account's
-previous `last_error` before it claims the poll (the claim clears it) and notifies only when the
-poll published `auth_expired` as the new error and the previous one was not already
-`auth_expired`. Later failing syncs create nothing. A sync that succeeds clears the error, so
-expiring again is a new change and a new entry; its key carries the poll's number
-(`account_auth_expired:<account>:<generation>`), which is also what makes a retry of the same poll
-harmless. A poll that lost its claim (`fail_poll` answers `False`) notifies nothing.
+The first producer is a sync that ends in `auth_expired`. The dedupe key is the account alone
+(`account_auth_expired:<account>`), so the unique key holds one entry for the whole expiry, whatever
+`last_error` later polls write in between (a timeout turns it into `unreachable`, the next
+`auth_expired` still finds the key taken). Only recovery frees the key: a sync that succeeds
+(`notifications.account_recovered`, at the end of `sync_account`) or a reconnect
+(`service.upsert_account`) renames the stored entry's key to `<key>#<id>` (`notification.release`).
+The entry stays in the list, and expiring again is a new entry. A poll that lost its claim
+(`fail_poll` answers `False`) notifies only when the stored state already says `auth_expired`: that
+is what a lost mailbox proof leaves behind, because `invalidate_connector` sets the error and bumps
+the generation, which supersedes the poll that found it. Any other lost claim notifies nothing.
 
 The routes are browser-only: the list is in `BROWSER_ONLY_GET_OPERATIONS`, marking read is in
 `MUTATING_OPERATIONS`, and `/api/mcp` serves only its four mail tools. The worker's hourly cleanup

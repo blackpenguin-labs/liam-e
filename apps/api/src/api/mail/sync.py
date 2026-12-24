@@ -85,9 +85,6 @@ async def _sync_account(account: MailAccount) -> SyncResult:
     if is_seed_account(account_id):
         state = await sync_state_access.get_state(account_id)
         return SyncResult("ok", 0, state.cursor if state else "", "")
-    # The claim below clears the error, so read it first: only a change to auth_expired is news.
-    before = await sync_state_access.get_state(account_id)
-    was_expired = before is not None and before.last_error == "auth_expired"
     previous = await sync_state_access.save_state(account_id=account_id, cursor=None, status="syncing", claim_poll=True)
     cursor = previous.cursor
     try:
@@ -211,6 +208,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             raise
         except Exception as error:  # noqa: BLE001 — retry HTML without losing text refresh results
             logger.warning("HTML refresh failed: %s", type(error).__name__)
+        await notifications.account_recovered(account_id)
         return SyncResult("ok", len(changes.upserts), stored_progress, "", new_ids, bool(invalidated or reread) and not verified)
     except sync_state_access.StaleMailSync:
         return SyncResult("error", 0, cursor, "provider_error")
@@ -218,11 +216,22 @@ async def _sync_account(account: MailAccount) -> SyncResult:
         code = _error_code(error)
         logger.warning("%s", type(error).__name__)
         published = await sync_state_access.fail_poll(account_id, previous, code)
-        if published and code == "auth_expired" and not was_expired:
-            # The poll's own number makes the key unique per expiry; reconnecting and expiring again
-            # is a later poll and so a new entry. notify never raises, so the job's result stays as is.
-            await notifications.notify_account_auth_expired(account_id, episode=str(previous.connector_generation))
+        # A lost mailbox proof invalidates the connector and so supersedes this poll: fail_poll then
+        # answers False, but the row already says auth_expired. Any other lost claim notifies nothing.
+        if code == "auth_expired" and (published or await _expired(account_id)):
+            # One entry per expiry: the key is the account until a sync succeeds or it reconnects.
+            # notify never raises, so the job's result stays as is.
+            await notifications.notify_account_auth_expired(account_id)
         return SyncResult("error", 0, cursor, code)
+
+
+async def _expired(account_id: str) -> bool:
+    """Whether the stored state already carries ``auth_expired``; a failed read counts as no."""
+    try:
+        state = await sync_state_access.get_state(account_id)
+    except Exception:  # noqa: BLE001 — only the notification depends on this read
+        return False
+    return state is not None and state.last_error == "auth_expired"
 
 
 async def _check_native_returns(account, changes):

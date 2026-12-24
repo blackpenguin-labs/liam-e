@@ -49,6 +49,22 @@ def test_the_unique_constraint_refuses_a_second_row_directly(pg_db):
     asyncio.run(run())
 
 
+def test_releasing_a_key_keeps_the_entry_and_lets_the_next_event_in(pg_db):
+    async def run():
+        from db.accessors import notification
+
+        first = await notification.create('k', {}, '/accounts', 'episode', now=T0)
+        assert await notification.create('k', {}, '/accounts', 'episode') is None
+        assert await notification.release('episode') == 1
+        assert await notification.release('episode') == 0
+        second = await notification.create('k', {}, '/accounts', 'episode', now=T0 + timedelta(minutes=1))
+        assert second is not None and second.id != first.id
+        assert {row.id for row in await _rows()} == {first.id, second.id}
+        assert await notification.unread_count() == 2
+
+    asyncio.run(run())
+
+
 def test_the_page_runs_newest_first_and_the_cursor_continues_after_the_last_row(pg_db):
     async def run():
         from db.accessors import notification

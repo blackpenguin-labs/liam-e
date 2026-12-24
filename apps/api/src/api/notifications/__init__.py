@@ -36,10 +36,28 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         return False
 
 
-async def notify_account_auth_expired(account_id: str, *, episode: str) -> bool:
-    """Tell the owner that an account needs a new sign-in; ``episode`` separates one expiry from the next."""
-    return await notify(ACCOUNT_AUTH_EXPIRED, {"account_id": account_id}, "/accounts",
-                        f"{ACCOUNT_AUTH_EXPIRED}:{account_id}:{episode}")
+def _auth_expired_key(account_id: str) -> str:
+    return f"{ACCOUNT_AUTH_EXPIRED}:{account_id}"
+
+
+async def notify_account_auth_expired(account_id: str) -> bool:
+    """Tell the owner that an account needs a new sign-in, once until the account recovers.
+
+    The key is the account alone, so the unique key keeps one entry for the whole expiry, whatever
+    error a later poll reports in between. :func:`account_recovered` ends that expiry.
+    """
+    return await notify(ACCOUNT_AUTH_EXPIRED, {"account_id": account_id}, "/accounts", _auth_expired_key(account_id))
+
+
+async def account_recovered(account_id: str) -> None:
+    """A successful sync or a reconnect ended the expiry: the next ``auth_expired`` is a new entry.
+
+    Never raises, like :func:`notify`. The old entry keeps its place in the list.
+    """
+    try:
+        await notification.release(_auth_expired_key(account_id))
+    except Exception as error:  # noqa: BLE001 — a notification must never fail its producer
+        _LOG.warning("notification=release_failed cause=%s", type(error).__name__)
 
 
 async def subject_of(row: Any) -> str | None:

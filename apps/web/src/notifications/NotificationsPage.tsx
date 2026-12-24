@@ -1,9 +1,9 @@
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { notificationRead, notificationsReadAll } from '../api/generated/sdk.gen'
 import type { NotificationOut } from '../api/generated/types.gen'
-import { notificationsInfiniteQuery } from '../api/queries'
+import { notificationsCountQuery, notificationsInfiniteQuery } from '../api/queries'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate } from '../i18n/format'
@@ -21,9 +21,18 @@ export function NotificationsPage() {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), breakpoint = useBreakpoint()
   const list = useInfiniteQuery(notificationsInfiniteQuery())
+  const { data: count, dataUpdatedAt: countAt } = useQuery(notificationsCountQuery())
   const [failed, setFailed] = useState(false), [pending, setPending] = useState(false)
   const items = list.data?.pages.flatMap(page => page.items) ?? []
   const unread = list.data?.pages[0]?.unread_count ?? 0
+  // The badge polls and the list does not, so an open list follows the same poll: when the count
+  // query sees another unread count or another newest entry, the list asks again. The page never
+  // shows a list that disagrees with the badge for longer than one poll. Only a count read that is
+  // newer than the list counts, so a failing count query cannot make the list ask in a loop.
+  const loaded = list.data?.pages[0]
+  const stale = count !== undefined && loaded !== undefined && countAt > list.dataUpdatedAt && (count.unread_count !== loaded.unread_count || count.items[0]?.id !== loaded.items[0]?.id)
+  const { isFetching, refetch } = list
+  useEffect(() => { if (stale && !isFetching) void refetch() }, [stale, isFetching, refetch])
   const refresh = () => client.invalidateQueries({ queryKey: ['notifications'] })
   const markRead = async (id: string) => {
     try { await notificationRead({ path: { notification_id: id }, throwOnError: true }) } catch { /* the entry stays unread; the next refetch says so */ }

@@ -74,6 +74,14 @@ class FakeStore:
                 row.read_at = now or datetime.now(UTC)
             return len(unread)
 
+        async def release_notification(dedupe_key):
+            row = self.notifications.pop(dedupe_key, None)
+            if row is not None:
+                row.dedupe_key = f"{dedupe_key}#{row.id}"
+                self.notifications[row.dedupe_key] = row
+            return int(row is not None)
+
+        monkeypatch.setattr(notification, "release", release_notification)
         monkeypatch.setattr(notification, "create", create_notification)
         monkeypatch.setattr(notification, "page", page_notifications)
         monkeypatch.setattr(notification, "unread_count", count_unread_notifications)

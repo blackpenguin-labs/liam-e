@@ -102,6 +102,37 @@ test('marking all read calls the server and refreshes the list; a failure shows 
   await settle()
 })
 
+test('an open list follows the count poll: a new entry and the badge appear together', async () => {
+  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
+  expect(await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  await settle()
+  const calls = list.mock.calls.length
+  list.mockImplementation((async () => ({ data: page([entry('b', { subject: 'Fresh', created_at: '2026-12-02T08:00:00Z' }), entry('a')]) })) as never)
+  // The poll of the badge fires; nothing touches the list directly.
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
+  expect(await screen.findByText('Für „Fresh“ ist eine neue Anmeldung nötig.')).toBeTruthy()
+  const link = screen.getByRole('link', { name: /Benachrichtigungen/ })
+  await waitFor(() => expect(link.textContent).toContain('2'))
+  expect(document.querySelectorAll('.le-notification--unread')).toHaveLength(2)
+  // One count read and one list read, then the page rests: no loop.
+  const after = list.mock.calls.length
+  await settle()
+  expect(list.mock.calls.length).toBe(after)
+  expect(after).toBeGreaterThan(calls)
+})
+
+test('a failing count poll does not make the list ask again', async () => {
+  const { list, client } = setup(page([entry('a')]), { withSidebar: true })
+  await screen.findByText('Für „Work“ ist eine neue Anmeldung nötig.')
+  await settle()
+  list.mockImplementation((async (options?: { query?: { limit?: number } }) => options?.query?.limit === 1 ? Promise.reject(new Error('offline')) : { data: page([entry('a')]) }) as never)
+  await act(async () => { await client.invalidateQueries({ queryKey: ['notifications', 'count'] }) })
+  await settle()
+  const after = list.mock.calls.length
+  await settle()
+  expect(list.mock.calls.length).toBe(after)
+})
+
 test('an empty list says so', async () => {
   setup(page([]))
   expect(await screen.findByText('Nichts Neues.')).toBeTruthy()

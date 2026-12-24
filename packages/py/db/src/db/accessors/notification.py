@@ -29,6 +29,16 @@ async def create(kind: str, params: dict[str, Any], target: str, dedupe_key: str
         return result
 
 
+async def release(dedupe_key: str) -> int:
+    """Free a dedupe key for the next event by renaming the stored entry's key; the entry stays listed.
+
+    The new key carries the entry's ID, so it is as unique as the row and never collides.
+    """
+    stmt = update(Notification).where(Notification.dedupe_key == dedupe_key).values(dedupe_key=Notification.dedupe_key + "#" + Notification.id)
+    async with get_session_maker().begin() as session:
+        return (await session.execute(stmt)).rowcount
+
+
 async def page(cursor: tuple[datetime, str] | None, limit: int) -> tuple[list[Notification], bool]:
     """Newest first, without dismissed entries; the flag says whether older entries follow."""
     query = select(Notification).where(Notification.dismissed_at.is_(None)).order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit + 1)

@@ -23,8 +23,10 @@ export const SUMMARY_SYNCING_POLL_MS = 3_000
 export const SUMMARY_IDLE_POLL_MS = 60_000
 export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chatScope ? ['summary', 'chat'] : ['summary'], queryFn: ({ signal }) => unwrap(mailSummary({ query: chatScope ? { chat_scope: true } : undefined, signal, throwOnError: true })), refetchInterval: query => !query.state.data ? false : identityPauseRemaining() || (query.state.data.accounts.some(a => a.state === 'syncing') ? SUMMARY_SYNCING_POLL_MS : SUMMARY_IDLE_POLL_MS) })
 // The shell indicator asks for one entry only: the page answers with the unread count across every
-// page, so the badge and the list state the same number. The list pages through its own query. Both
-// poll slowly and refetch on focus; marking entries read invalidates the whole `notifications` key.
+// page, so the badge and the list state the same number. Only this query polls. The list pages
+// through its own query and, while open, asks again whenever this one sees a different count or
+// newest entry (`NotificationsPage`). Both refetch on focus; marking entries read invalidates the
+// whole `notifications` key.
 export const NOTIFICATIONS_POLL_MS = 60_000
 export const notificationsCountQuery = () => queryOptions<NotificationPageOut>({
   queryKey: ['notifications', 'count'],

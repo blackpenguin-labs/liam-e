@@ -19,6 +19,7 @@ from db.accessors import mail_account as account_access
 from db.accessors import mail_credential as credential_access
 from db.models.mail_account import MailAccount
 
+from api import notifications
 from api.mail import crypto, providers, secrets, transport
 
 
@@ -49,6 +50,8 @@ async def upsert_account(
     if account.provider != provider or account.auth_type != auth_type:
         raise AccountConflictError("Account already uses another connection type")
     account.is_active = True
+    # Reconnecting ends an expired sign-in: a later expiry is a new notification.
+    await notifications.account_recovered(account.id)
     return await account_access.touch_account(account)
 
 
