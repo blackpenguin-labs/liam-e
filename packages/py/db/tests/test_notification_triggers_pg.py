@@ -100,7 +100,7 @@ def test_open_tasks_due_up_to_a_local_day_are_counted_and_archived_or_finished_o
                 (live, '2026-12-25', 'open'), (live, '2026-12-24', 'completed'), (live, '2026-12-22', 'cancelled'),
                 (archived, '2026-12-24', 'open'), (other, '2026-12-24', 'open'),
             ):
-                session.add(TaskOccurrence(series_id=series.id, revision_id='revision', occurrence_key=f'{status}:{due}', due_local=due, status=status))
+                session.add(TaskOccurrence(series_id=series.id, revision_id=series.id, occurrence_key=f'{status}:{due}', due_local=due, status=status))
             await session.commit()
 
         assert await task_occurrence.count_open_due(scope='app', before_local='2026-12-25') == 3
