@@ -5,6 +5,7 @@ import { useI18n } from '../i18n/I18n'
 import { useRestorePageAfterKeyboard } from '../shell/useRestorePageAfterKeyboard'
 import { Icon } from './Icon'
 import { Tooltip } from './Tooltip'
+import { coveredByDialog } from './useFocusTrap'
 
 type TextareaAccessibility = Pick<AriaAttributes, 'aria-autocomplete' | 'aria-controls' | 'aria-activedescendant' | 'aria-expanded'> & { role?: string; 'data-input-kept'?: '' }
 
@@ -71,7 +72,8 @@ export function Composer({
       })
       if (!optionsButton.current?.contains(target) && !optionsPopup.current?.contains(target) && !nested) closeOptions()
     }
-    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape' && !event.defaultPrevented) closeOptions(true) }
+    // Beneath an open dialog the key is the dialog's (`useFocusTrap.ts`).
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape' && !event.defaultPrevented && !coveredByDialog(optionsButton.current)) closeOptions(true) }
     document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [showControls, compact])

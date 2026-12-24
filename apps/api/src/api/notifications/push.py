@@ -41,6 +41,9 @@ the attempt and keeps the subscription. All subscriptions of a job are tried at 
 the job itself is bounded by that one deadline. :func:`send` answers every failure of the request
 with an outcome and raises none of them: an error that escaped would fail the test route with a
 500, or fail the whole job, whose next run would message the devices already reached once more.
+The same holds for removing a gone subscription: when the database refuses that, the device still
+counts as gone for this message, and its row is removed the next time a message for it is answered
+with 404 or 410.
 """
 
 import asyncio
@@ -281,7 +284,8 @@ def _request(config: PushConfig, row: PushSubscription, message: bytes, kind: st
 async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: str) -> Outcome:
     """Encrypt ``message`` for one subscription and post it; a gone subscription is removed.
 
-    No failure of the request leaves this function as an exception; see the module docstring.
+    No failure of the request or of that removal leaves this function as an exception; see the
+    module docstring.
     """
     try:
         endpoint, body, headers = _request(config, row, message, kind)
@@ -312,7 +316,11 @@ async def send(config: PushConfig, row: PushSubscription, message: bytes, kind: 
         _LOG.warning("push=failed cause=%s", type(error).__name__)
         return Outcome.RETRY
     if status in (404, 410):
-        await push_subscription.remove_by_id(row.id)
+        try:
+            await push_subscription.remove_by_id(row.id)
+        except Exception as error:  # noqa: BLE001 — the answer stands; the row goes the next time it is answered so
+            _LOG.warning("push=gone status=%d kept cause=%s", status, type(error).__name__)
+            return Outcome.GONE
         _LOG.info("push=gone status=%d", status)
         return Outcome.GONE
     if 200 <= status < 300:

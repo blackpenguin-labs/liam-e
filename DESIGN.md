@@ -699,7 +699,8 @@ The quoted key label is UI text.
   without exception for fields: the input shows it itself (plus `accent` border), the composer
   as a whole as soon as its text field has focus; there is no separate glow instead of the ring.
   Logical order, Escape closes menus and drawers, focus stays in open drawers and dialogs and
-  returns to the trigger afterwards.
+  returns to the trigger afterwards. When dialogs are stacked (a question over an editor), Escape
+  and Tab belong to the one on top alone; the one beneath stays open with what was entered.
 - **Inbox keyboard shortcuts**, only on `desktop` and `wide`, not in fields and menus and never
   while a dialog is open (even if focus is not currently inside it): j and k next and previous
   mail, Enter open, e archive, u read/unread, Entf or # trash, x select, Esc end selection,

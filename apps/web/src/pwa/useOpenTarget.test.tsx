@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider, useBlocker, useLocation } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState, type ReactNode } from 'react'
+import type { SourceOut } from '../api/generated/types.gen'
+import { EventDialog } from '../calendar/EventDialog'
 import { AudioRecorder } from '../chat/AudioRecorder'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -221,6 +223,41 @@ test('a dictation that is not sent yet holds the window, and a sent one lets it 
     Object.assign(globalThis, { MediaRecorder: original.recorder })
     Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: original.media })
   }
+})
+
+test('over the open calendar editor, Escape and a click beside the question answer only the question', async () => {
+  const closed: string[] = []
+  const sources = [{ id: 's', name: 'Planung', is_active: true, capabilities: ['read', 'write'] }] as SourceOut[]
+  const CalendarPage = () => <EventDialog mode="create" initial={{ date: '2026-11-20', minute: 540 }} sources={sources} onClose={() => { closed.push('editor') }} />
+  const { router } = setup('/calendar', { '/calendar': CalendarPage })
+  const editor = await screen.findByRole('dialog', { name: de.calendar.newEvent })
+  const title = () => screen.getByLabelText(de.calendar.eventTitle) as HTMLInputElement
+  fireEvent.change(title(), { target: { value: 'Not saved yet' } })
+  title().focus()
+
+  for (const answer of [
+    (question: HTMLElement) => fireEvent.keyDown(question, { key: 'Escape' }),
+    (question: HTMLElement) => fireEvent.mouseDown(question.parentElement!),
+  ]) {
+    await click('/accounts')
+    const question = await screen.findByRole('dialog', { name: t.openTitle })
+    // The question is on top and holds the focus; the editor beneath is the older dialog.
+    expect(screen.getAllByRole('dialog')).toEqual([editor, question])
+    expect(question.contains(document.activeElement)).toBe(true)
+
+    answer(question)
+
+    // Only the question is gone. The editor is still open with what was entered, and has the focus back.
+    expect(screen.getAllByRole('dialog')).toEqual([editor])
+    expect(closed).toEqual([])
+    expect(title().value).toBe('Not saved yet')
+    expect(document.activeElement).toBe(title())
+    expect(router.state.location.pathname).toBe('/calendar')
+  }
+
+  // With the question gone the key is the editor's own again.
+  fireEvent.keyDown(title(), { key: 'Escape' })
+  expect(closed).toEqual(['editor'])
 })
 
 test('what was entered counts until the owner leaves that page themselves', async () => {

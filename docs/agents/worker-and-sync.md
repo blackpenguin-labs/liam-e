@@ -172,7 +172,10 @@ stored, the routes report the feature as unavailable and the list above works un
   turns every failure of the request into one of these outcomes and raises none: the pinned
   transport passes HTTP Core's errors on as they are, not as `httpx` errors
   (`push._TRANSPORT_ERRORS`), and an error that escaped would answer the test route with a 500 or
-  fail the job, whose next run would message the devices it had already reached again.
+  fail the job, whose next run would message the devices it had already reached again. Removing
+  a gone subscription is part of that: when the database refuses it, `send` logs
+  `push=gone … kept`, still answers gone, and the row is removed the next time a message for it
+  is answered with 404 or 410.
 - **Logs** carry fixed codes, an HTTP status and an exception class: never an endpoint, a key, a
   name or a payload.
 - **Routes.** `/api/v1/notifications/push` and its `subscribe`, `check`, `details`, `unsubscribe`

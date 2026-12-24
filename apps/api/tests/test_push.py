@@ -545,6 +545,64 @@ async def test_the_job_removes_a_gone_subscription_and_does_not_try_it_again(cli
     assert set(fake_store.push_subscriptions) == {push.endpoint_hash(OTHER_ENDPOINT)}
 
 
+class DatabaseDown(Exception):
+    """Stands for any error of the database while a gone subscription is removed."""
+
+
+@pytest.fixture
+def failing_removal(monkeypatch) -> list[str]:
+    """Removing a subscription fails once, then works again; the IDs it was asked to remove."""
+    asked: list[str] = []
+    remove = push_subscription.remove_by_id
+
+    async def failing(subscription_id: str):
+        asked.append(subscription_id)
+        if len(asked) == 1:
+            raise DatabaseDown("connection lost")
+        return await remove(subscription_id)
+
+    monkeypatch.setattr(push_subscription, "remove_by_id", failing)
+    return asked
+
+
+@pytest.mark.anyio
+async def test_a_failed_removal_of_a_gone_subscription_does_not_message_the_reached_device_again(client, fake_store, service, vapid, failing_removal, caplog):
+    """Escaping the per-device send, the error would fail the job, and its next run would post to every device again."""
+    subscribe(client, Browser(ENDPOINT))
+    subscribe(client, Browser(OTHER_ENDPOINT))
+    gone = fake_store.push_subscriptions[push.endpoint_hash(ENDPOINT)]
+    service.answer(ENDPOINT, 410)
+
+    await store_expiry(fake_store)
+    with caplog.at_level(logging.INFO):
+        assert await jobs.run_once() is True
+
+    # The job is through: nothing is left to run, and each device was posted to exactly once.
+    assert push_jobs(fake_store)[0].status == "done"
+    assert await jobs.run_once() is False
+    assert len(service.sent_to(ENDPOINT)) == 1 and len(service.sent_to(OTHER_ENDPOINT)) == 1
+    assert failing_removal == [gone.id] and len(fake_store.push_subscriptions) == 2
+    assert "push=gone status=410 kept cause=DatabaseDown" in caplog.text
+    assert "push.example" not in caplog.text and "connection lost" not in caplog.text
+
+    # The row that could not be removed goes with the next message that is answered the same way.
+    await store_expiry(fake_store, "account_auth_expired:acct-1:1")
+    assert await jobs.run_once() is True
+
+    assert failing_removal == [gone.id, gone.id]
+    assert set(fake_store.push_subscriptions) == {push.endpoint_hash(OTHER_ENDPOINT)}
+
+
+def test_a_failed_removal_of_a_gone_subscription_still_answers_the_test_as_gone(client, fake_store, service, vapid, failing_removal):
+    subscribe(client, Browser(ENDPOINT))
+    service.answer(ENDPOINT, 404)
+
+    response = client.post(f"{BASE}/test", json={"endpoint": ENDPOINT})
+
+    assert (response.status_code, code(response)) == (410, "push_subscription_gone")
+    assert len(service.requests) == 1 and len(failing_removal) == 1
+
+
 @pytest.mark.anyio
 async def test_only_the_unreachable_subscription_is_tried_again_and_only_so_often(client, fake_store, service, vapid, monkeypatch):
     monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
