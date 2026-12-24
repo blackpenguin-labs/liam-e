@@ -540,7 +540,10 @@ def test_skill_http_crud_validation_and_error_privacy(skill_runtime):
 
     list_res = client.get("/api/v1/skills")
     assert list_res.status_code == 200
-    assert [item["slug"] for item in list_res.json()] == ["skill_creator", "daily_briefing"]
+    assert [item["slug"] for item in list_res.json()] == [
+        "replies", "mail_rules", "newsletters", "folders_labels", "inbox_cleanup",
+        "skill_creator", "daily_briefing", "plan_from_mail",
+    ]
     builtin = next(item for item in list_res.json() if item["slug"] == "daily_briefing")
     assert builtin["origin"] == "builtin" and builtin["status"] == "active"
 

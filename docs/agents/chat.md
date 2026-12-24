@@ -165,7 +165,8 @@ recovery text names the right place to fix it.
 Executable tools are registered only in trusted server application code (`api/skills/registry.py`,
 `api/mail/agent_tools.py`). Built-in skills (`api/skills/catalog.py`, currently `daily_briefing`
 with the domain aggregation tool `collect_daily_briefing` in `api/skills/briefing.py`, and
-`skill_creator`) and custom
+`skill_creator`, and the everyday skills `mail_rules`, `folders_labels`, `inbox_cleanup`,
+`newsletters`, `replies` and `plan_from_mail`, which use only existing tools) and custom
 skills live in `skill_definition`/`skill_revision` and reference registered tools explicitly.
 Turns activate a skill only when `skill_id` or `skill_revision_id` is passed on that turn request
 (turn-scoped, never sticky to later turns or other chats); `chat_context` records `skill_id`,
@@ -187,6 +188,15 @@ card pending. Slugs are unique and names unique case-insensitively (`skill_name_
 and `skill_creator` are reserved. The web offers the creator only as the „Skill erstellen“ slash
 action, which starts a new conversation; built-in skill names are localized by slug. A created
 skill is an ordinary custom skill and may use its read tools within the turn's scopes.
+
+Everyday built-in skills (#306): `propose_rule` normally needs a word for "rule" in the current
+user message (`_mentions_rule`). A turn that runs the active built-in `mail_rules` skill counts as
+that explicit request (`_rule_skill_active` in `api/mail/agent_tools.py` rechecks the stored row's
+origin, slug and status); the server-resolved skill binding decides, never mail text. Every other
+turn keeps the word check. The sync keeps an existing custom skill with one of the built-in slugs
+untouched. A custom skill that only shares a built-in's name stays a separate entry; the `/` menu
+shows each entry's `/slug`, so the two stay distinguishable. A skill lasts one turn, so the
+instructions tell the model that follow-ups continue in the standard chat.
 
 ## Chat mail access (#80)
 

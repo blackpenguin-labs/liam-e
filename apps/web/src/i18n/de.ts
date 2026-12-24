@@ -374,6 +374,54 @@ export const de = {
           summarize_and_propose: { title: 'Überblick geben', description: 'Getrennt nach Terminen, Aufgaben und Mailfristen antworten, Lücken nennen und Aufgabenänderungen nur zur Bestätigung vorschlagen.' },
         },
       },
+      mail_rules: {
+        name: 'Mailregeln', description: 'Legt Mailregeln an, ändert, pausiert, setzt fort oder löscht sie und prüft vorher auf Duplikate.',
+        steps: {
+          check_existing: { title: 'Vorhandene Regeln prüfen', description: 'Konten und bestehende Regeln lesen, um Duplikate zu vermeiden.' },
+          check_targets: { title: 'Ziele und Beispiele prüfen', description: 'Ordner und Labels lesen und an Beispielmails prüfen, ob die Bedingung passt.' },
+          propose_rule: { title: 'Regel zur Bestätigung vorlegen', description: 'Anlegen, Ändern, Pausieren, Fortsetzen oder Löschen als Karte vorschlagen.' },
+        },
+      },
+      folders_labels: {
+        name: 'Ordner und Labels', description: 'Legt Anbieterordner und Labels an, benennt App- und Anbieterordner und Labels um, löscht sie und ordnet Mails zu. App-Ordner entstehen beim Einsortieren von Mails.',
+        steps: {
+          read_existing: { title: 'Bestand lesen', description: 'Konten, Ordner und Labels lesen, bevor etwas vorgeschlagen wird.' },
+          propose_destinations: { title: 'Ordner und Labels ändern', description: 'Anbieterordner und Labels anlegen, App- und Anbieterziele umbenennen und löschen als Karte vorschlagen. App-Ordner entstehen beim Einsortieren von Mails.' },
+          assign_mail: { title: 'Mails zuordnen', description: 'Passende Mails suchen und Ablage oder Anbieteraktion als Karte vorschlagen.' },
+        },
+      },
+      inbox_cleanup: {
+        name: 'Posteingang aufräumen', description: 'Sortiert den Posteingang in Antwort nötig, Frist und erledigt und schlägt Archivieren, Einsortieren, Gelesen-Markieren oder Papierkorb vor.',
+        steps: {
+          collect_inbox: { title: 'Posteingang sichten', description: 'Konten lesen und den Posteingang durchsuchen.' },
+          sort_mail: { title: 'Mails sortieren', description: 'Zusammenfassungen und einzelne Mails lesen und in Antwort, Frist und erledigt einteilen.' },
+          propose_cleanup: { title: 'Aufräumen vorschlagen', description: 'Archivieren, Einsortieren, als gelesen markieren oder Papierkorb als Karte vorschlagen.' },
+        },
+      },
+      newsletters: {
+        name: 'Newsletter abbestellen', description: 'Listet Newsletter-Absender mit Menge und Ungelesenen und schlägt Abbestellen oder Aufräumen vor.',
+        steps: {
+          find_senders: { title: 'Newsletter-Absender finden', description: 'Absender mit Menge und Ungelesenen auflisten.' },
+          inspect_samples: { title: 'Beispiele prüfen', description: 'Einzelne Mails eines Absenders nachsehen.' },
+          propose_unsubscribe: { title: 'Abbestellen oder Aufräumen vorschlagen', description: 'Abbestellen oder Aufräumen als Karte vorschlagen und eine Regel anbieten.' },
+        },
+      },
+      replies: {
+        name: 'Antworten schreiben', description: 'Findet Mails, die auf eine Antwort warten, und entwirft Antworten zur Bestätigung.',
+        steps: {
+          find_waiting: { title: 'Offene Mails finden', description: 'Mails suchen, die auf eine Antwort warten.' },
+          read_context: { title: 'Inhalt und Termine lesen', description: 'Mail, Zusammenfassung und passende Termine nachlesen.' },
+          draft_reply: { title: 'Antwort entwerfen', description: 'Die Antwort als Entwurf zur Bestätigung vorlegen.' },
+        },
+      },
+      plan_from_mail: {
+        name: 'Termine und Aufgaben aus Mails', description: 'Macht aus Fristen und Terminen in Mails Vorschläge für Kalender und Aufgaben und prüft vorher auf vorhandene Einträge.',
+        steps: {
+          find_deadlines: { title: 'Fristen und Termine finden', description: 'Mails mit Fristen oder Terminen suchen und lesen.' },
+          check_existing: { title: 'Vorhandene Einträge prüfen', description: 'Kalender, Aufgaben und Google-Aufgaben auf bestehende Einträge prüfen.' },
+          propose_entries: { title: 'Einträge vorschlagen', description: 'Neue Termine und Aufgaben als Karte zur Bestätigung vorschlagen.' },
+        },
+      },
       skill_creator: { name: 'Skill erstellen', description: 'Entwirft im Gespräch einen eigenen Skill und legt ihn erst nach deiner Bestätigung an.' },
     },
     createSkillHint: 'Beschreib im Chat, was der Skill erledigen soll. Startet eine neue Unterhaltung.',
@@ -420,6 +468,14 @@ export const de = {
       search_tasks: 'Aufgaben durchsuchen',
       show_mails: 'Mails anzeigen',
       suggest_followups: 'Folgefragen vorschlagen',
+      propose_rule: 'Mailregel vorschlagen',
+      propose_provider_destination: 'Ordner oder Label beim Anbieter vorschlagen',
+      propose_provider_destination_rename: 'Umbenennen beim Anbieter vorschlagen',
+      propose_provider_destination_delete: 'Löschen beim Anbieter vorschlagen',
+      propose_destination_rename: 'Umbenennen vorschlagen',
+      propose_destination_delete: 'Löschen vorschlagen',
+      search_google_tasks: 'Google-Aufgaben durchsuchen',
+      propose_google_task: 'Google-Aufgabe vorschlagen',
     },
     safety: 'Der Skill nutzt nur diese Werkzeuge. Was er ändern oder senden will, schlägt er weiterhin als Karte zur Bestätigung vor.',
     save: 'Skill speichern',

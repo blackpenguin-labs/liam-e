@@ -131,6 +131,22 @@ def _mentions_rule(text: str) -> bool:
     return bool(_RULE_WORD.search(text))
 
 
+async def _rule_skill_active(ctx: TurnContext) -> bool:
+    """Whether this turn runs the active built-in mail-rules skill the owner chose.
+
+    The binding comes from the server-resolved skill of the turn, never from message text, so mail
+    content cannot activate it. The stored row is checked again for origin, slug and status.
+    """
+    from api.skills.types import MAIL_RULES_SLUG
+    from db.accessors import skill_definition as skill_access
+
+    if not ctx.active_skill_id:
+        return False
+    skill = await skill_access.get_skill(ctx.active_skill_id)
+    return bool(skill and skill.id == ctx.active_skill_id and skill.origin == 'builtin'
+                and skill.slug == MAIL_RULES_SLUG and skill.status == 'active')
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
@@ -656,7 +672,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
 
         if name == 'propose_rule':
             source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id:
+                return result({'error': 'explicit_rule_request_required'})
+            # Choosing the mail-rules skill is the explicit request; every other turn needs the word.
+            if not _mentions_rule(source.content) and not await _rule_skill_active(ctx):
                 return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})

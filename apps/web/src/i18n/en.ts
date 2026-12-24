@@ -383,6 +383,54 @@ export const en = {
           summarize_and_propose: { title: 'Give the overview', description: 'Answer by appointments, tasks and email deadlines, name any gaps and propose task changes only for your confirmation.' },
         },
       },
+      mail_rules: {
+        name: 'Email rules', description: 'Creates, changes, pauses, resumes and deletes email rules, checking for duplicates first.',
+        steps: {
+          check_existing: { title: 'Check existing rules', description: 'Read accounts and current rules to avoid duplicates.' },
+          check_targets: { title: 'Check targets and examples', description: 'Read folders and labels and compare the condition with example emails.' },
+          propose_rule: { title: 'Present the rule for confirmation', description: 'Propose creating, changing, pausing, resuming or deleting a rule as a card.' },
+        },
+      },
+      folders_labels: {
+        name: 'Folders and labels', description: 'Creates provider folders and labels, renames and deletes app and provider folders and labels, and assigns email to them. App folders are created when email is filed into them.',
+        steps: {
+          read_existing: { title: 'Read what exists', description: 'Read accounts, folders and labels before proposing anything.' },
+          propose_destinations: { title: 'Change folders and labels', description: 'Propose creating provider folders and labels, and renaming and deleting app and provider ones, as a card. App folders are created when email is filed into them.' },
+          assign_mail: { title: 'Assign email', description: 'Find matching email and propose filing or a provider action as a card.' },
+        },
+      },
+      inbox_cleanup: {
+        name: 'Clean up inbox', description: 'Sorts the inbox into needs a reply, has a deadline or can go, then proposes archive, file, mark read or trash.',
+        steps: {
+          collect_inbox: { title: 'Look through the inbox', description: 'Read accounts and search the inbox.' },
+          sort_mail: { title: 'Sort email', description: 'Read summaries and single emails and sort them into reply, deadline and done.' },
+          propose_cleanup: { title: 'Propose cleanup', description: 'Propose archive, file, mark read or trash as a card.' },
+        },
+      },
+      newsletters: {
+        name: 'Unsubscribe from newsletters', description: 'Lists newsletter senders with volume and unread count and proposes unsubscribe or cleanup.',
+        steps: {
+          find_senders: { title: 'Find newsletter senders', description: 'List senders with volume and unread count.' },
+          inspect_samples: { title: 'Check examples', description: 'Look at single emails from a sender.' },
+          propose_unsubscribe: { title: 'Propose unsubscribe or cleanup', description: 'Propose unsubscribe or cleanup as a card and offer a rule.' },
+        },
+      },
+      replies: {
+        name: 'Write replies', description: 'Finds email waiting for a reply and drafts answers for your confirmation.',
+        steps: {
+          find_waiting: { title: 'Find open email', description: 'Search for email that waits for a reply.' },
+          read_context: { title: 'Read content and appointments', description: 'Read the email, its summary and matching appointments.' },
+          draft_reply: { title: 'Draft the reply', description: 'Present the reply as a draft for your confirmation.' },
+        },
+      },
+      plan_from_mail: {
+        name: 'Appointments and tasks from email', description: 'Turns deadlines and appointments in email into proposals for your calendar and tasks, checking for existing entries first.',
+        steps: {
+          find_deadlines: { title: 'Find deadlines and appointments', description: 'Search and read email with deadlines or appointments.' },
+          check_existing: { title: 'Check existing entries', description: 'Check calendar, tasks and Google tasks for existing entries.' },
+          propose_entries: { title: 'Propose entries', description: 'Propose new appointments and tasks as a card for your confirmation.' },
+        },
+      },
       skill_creator: { name: 'Create a skill', description: 'Drafts your own skill in the conversation and saves it only after you confirm.' },
     },
     createSkillHint: 'Describe in the chat what the skill should do. Starts a new conversation.',
@@ -429,6 +477,14 @@ export const en = {
       search_tasks: 'Search tasks',
       show_mails: 'Show emails',
       suggest_followups: 'Suggest follow-ups',
+      propose_rule: 'Propose email rule',
+      propose_provider_destination: 'Propose folder or label at the provider',
+      propose_provider_destination_rename: 'Propose rename at the provider',
+      propose_provider_destination_delete: 'Propose delete at the provider',
+      propose_destination_rename: 'Propose rename',
+      propose_destination_delete: 'Propose delete',
+      search_google_tasks: 'Search Google tasks',
+      propose_google_task: 'Propose Google task',
     },
     safety: 'The skill uses only these tools. Anything it wants to change or send still comes as a card for you to confirm.',
     save: 'Save skill',

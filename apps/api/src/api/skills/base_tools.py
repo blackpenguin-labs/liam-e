@@ -47,7 +47,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         parameters=_params({})),
     RegisteredTool(name="propose_rule", kind="propose", status_code="preparing_proposal",
         description=(
-            "Only on an explicit request in the current user message. Check list_rules first. "
+            "Only on an explicit rule request: the current user message asks for a rule, or the owner selected the mail_rules skill for this turn. Check list_rules first. "
             "For create (default), provide name, conditions and at least one action. Use new_destination to create a missing app folder or label. "
             "Match any value within a field and all specified fields together. Subject values are literal substrings. "
             "Any matching except_ value skips the email. Exceptions alone are insufficient. "

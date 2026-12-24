@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from db.models.chat_message import ChatMessage
 
 SKILL_CREATOR_SLUG = "skill_creator"
+# Choosing this built-in skill for a turn counts as the owner's explicit request for a rule.
+MAIL_RULES_SLUG = "mail_rules"
 
 ToolKind = Literal["read", "propose", "ui"]
 SkillOrigin = Literal["builtin", "custom"]
