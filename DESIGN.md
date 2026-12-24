@@ -675,6 +675,10 @@ Quoted German labels in this section are UI text.
   current name of what it is about, so an entry about something that is gone reads neutral
   („Für ein Konto ist eine neue Anmeldung nötig.“). A kind the app does not know reads „Es gibt
   etwas Neues.“ Read entries disappear after 30 days.
+- „Wichtige Mails“ and „Fällige Aufgaben“ entries state a count, never a sender or subject: one entry
+  per account and fetch („3 wichtige Mails in „Arbeit“.“, which opens the unread important mail of that
+  account) and one task summary per day („2 Aufgaben sind fällig oder überfällig.“, which opens the
+  tasks). Both kinds are off until turned on under „Einstellungen → Benachrichtigungen“.
 - A device the owner turned on under „Einstellungen → Benachrichtigungen“ also shows a new entry as
   a system notification, titled „liam-e“. By default its text names only the kind and the count
   („Für ein Konto ist eine neue Anmeldung nötig.“, „Für 2 Konten ist eine neue Anmeldung nötig.“),
@@ -1106,6 +1110,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   why in one neutral notice and offers no control: the app has no keys yet, the browser cannot
   receive notifications, the owner blocked them in the browser, or, on iPhone and iPad outside the
   Home Screen app, how to get there („Teilen“, „Zum Home-Bildschirm“).
+  Below it, „Worüber du Bescheid bekommst“ (approved by the owner on 2026-12-24 for exactly these controls)
+  holds two switches on `surface-soft` cards, both off until the owner turns them on: „Wichtige
+  Mails“ and „Fällige Aufgaben“. Each applies at once and answers with a notice. Turning one on
+  reports only what happens afterwards: no old mail, and the task summary starts the next day. The
+  browser's time zone is sent with the change, because the summary comes every day at 8:00 local
+  time.
 - „Kalender“ (`/settings/calendar`) starts with the default calendar as a chip menu: choices that
   cannot take new appointments stay disabled and name the reason as their hint, and the save bar
   commits the choice. Below it, „Verbundene Kalender“ lists the Google calendars and subscriptions
@@ -1220,6 +1230,7 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | language | `/settings/language` | Sprache der App | App language |
 | controls | `/settings/controls` | Wischgesten | Swipe gestures |
 | notifications | `/settings/notifications` | Auf diesem Gerät | On this device |
+| notifications | `/settings/notifications` | Worüber du Bescheid bekommst | What you get notified about |
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |

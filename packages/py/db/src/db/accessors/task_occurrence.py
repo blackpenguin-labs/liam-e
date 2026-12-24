@@ -86,3 +86,17 @@ async def transition(session: AsyncSession, occurrence_id: str, *, version: int,
         ).values(status=target, version=version + 1, updated_at=utcnow()).returning(TaskOccurrence.id)
     )
     return result.scalar_one_or_none() is not None
+
+
+async def count_open_due(*, scope: str, before_local: str) -> int:
+    """Open occurrences of live series whose local due value sorts before ``before_local``.
+
+    ``before_local`` is the first local day after the wanted window (an ISO date), so a date and a
+    date-time on that window's last day both count, and everything overdue counts too.
+    """
+    from db.engine import get_session_maker
+
+    query = select(func.count()).select_from(TaskOccurrence).join(TaskSeries, TaskOccurrence.series_id == TaskSeries.id).where(
+        TaskSeries.scope == scope, TaskSeries.archived.is_(False), TaskOccurrence.status == 'open', TaskOccurrence.due_local < before_local)
+    async with get_session_maker()() as session:
+        return (await session.execute(query)).scalar_one()

@@ -17,7 +17,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from api.errors import quiet_validation_route, refuse
-from api.notifications import subjects_of
+from api.notifications import count_of, subjects_of
 
 router = APIRouter(route_class=quiet_validation_route("notification_invalid", "Diese Anfrage ist ungültig."))
 # The web app shows the list and the unread count from one response: it asks for the newest
@@ -33,6 +33,8 @@ class NotificationOut(BaseModel):
     created_at: datetime
     read_at: datetime | None
     subject: str | None
+    # How many mails or tasks the entry reports; null for a kind that counts nothing.
+    count: int | None = None
 
 
 class NotificationPageOut(BaseModel):
@@ -66,7 +68,8 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
 async def notifications_list(cursor: str | None = Query(default=None, max_length=200), limit: int = Query(default=20, ge=1, le=MAX_LIMIT)) -> NotificationPageOut:
     rows, more, unread = await notification.listing(decode_cursor(cursor) if cursor else None, limit)
     subjects = await subjects_of(rows)
-    items = [NotificationOut(id=row.id, kind=row.kind, target=row.target, created_at=row.created_at, read_at=row.read_at, subject=subjects[row.id]) for row in rows]
+    items = [NotificationOut(id=row.id, kind=row.kind, target=row.target, created_at=row.created_at, read_at=row.read_at, subject=subjects[row.id],
+                             count=count_of(row)) for row in rows]
     return NotificationPageOut(items=items, next_cursor=encode_cursor(rows[-1]) if more and rows else None, unread_count=unread)
 
 

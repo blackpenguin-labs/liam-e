@@ -639,6 +639,19 @@ export const en = {
       access: { label: 'Outside access', description: 'Outside assistants and MCP clients' },
     },
   },
+  notificationKinds: {
+    title: 'What you get notified about',
+    description: 'Both are off until you turn them on. They add an entry to the list of notifications, and a message on devices where you turned notifications on. Only what happens after you turn one on is reported.',
+    loading: 'Loading the settings …',
+    loadError: 'The settings can’t be loaded right now.',
+    importantMail: { label: 'Important mail', description: 'Once per account and fetch: unread inbox mail with a deadline or a request to reply. liam-e reads only the summaries it already has.' },
+    dueTasks: { label: 'Tasks due today', description: 'One summary every day at 8:00 in your time zone: open tasks due that day or overdue. It starts the next day.' },
+    importantMailOn: 'You’ll be notified about important mail.',
+    importantMailOff: 'Important mail no longer notifies you.',
+    dueTasksOn: 'The summary of due tasks starts tomorrow.',
+    dueTasksOff: 'The daily summary of due tasks is off.',
+    errorUnavailable: 'That didn’t work. Try again in a moment.',
+  },
   pushSettings: {
     title: 'On this device',
     description: 'liam-e notifies you on this device when something new happens, even while the app is closed. The list of notifications in the app works either way.',
@@ -989,6 +1002,9 @@ export const en = {
     push_endpoint_refused: 'This browser names an address liam-e isn’t allowed to send to. Notifications can’t be turned on here.',
     push_invalid: 'The browser sent incomplete details. Reload the page and try again.',
     push_key_changed: 'Notifications for this app were set up again. Reload the page and turn them on once more.',
+    notification_settings_conflict: 'These settings have changed. They’re reloaded now. Choose again.',
+    notification_settings_invalid: 'The summary needs your time zone, and this browser didn’t give one that liam-e knows.',
+    notification_settings_unavailable: 'The settings aren’t reachable right now. Try again in a moment.',
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
     model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
@@ -1346,6 +1362,12 @@ export const en = {
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.
       account_auth_expired: subject => subject ? '“' + subject + '” needs a new sign-in.' : 'An account needs a new sign-in.',
+      // The count is the number of mails or tasks the entry reported; null for an entry without one.
+      important_mail: (subject, count) => {
+        const mails = plural(count ?? 1, { one: '# important email', other: '# important emails' })
+        return subject ? mails + ' in “' + subject + '”.' : mails + ' in an account.'
+      },
+      due_tasks: (_subject, count) => plural(count ?? 1, { one: '# task is due or overdue.', other: '# tasks are due or overdue.' }),
       unknown: 'Something new happened.',
     },
   },

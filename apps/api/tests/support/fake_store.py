@@ -160,6 +160,10 @@ class FakeStore:
         monkeypatch.setattr(push_subscription, "set_details", set_subscription_details)
         monkeypatch.setattr(push_subscription, "remove", remove_subscription)
         monkeypatch.setattr(push_subscription, "remove_by_id", remove_subscription_by_id)
+        async def notification_has_key(dedupe_key):
+            return dedupe_key in self.notifications
+
+        monkeypatch.setattr(notification, "has_key", notification_has_key)
         monkeypatch.setattr(notification, "unread_of_kind", unread_notification_of_kind)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "create", create_notification)

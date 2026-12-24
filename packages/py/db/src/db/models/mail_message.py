@@ -106,6 +106,8 @@ class MailMessage(SQLModel, table=True):
         default=None, sa_column=utc_datetime_column(nullable=True)
     )
     has_attachments: bool = False
+    # Set once the "important mail" notification counted this mail, so it is never counted twice.
+    important_notified_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
     is_read: bool = False
     labels_json: str = "[]"
     created_at: datetime = Field(

@@ -81,6 +81,7 @@ const responses: Record<string, unknown> = {
   '/settings/chat/model': { app_default_model: 'test-only', default_model: null, effective_default_model: 'test-only', status: 'app_default', version: 1 },
   '/settings/mcp': { account_ids: [], version: 1 },
   '/notifications/push': { available: false, public_key: null },
+  '/notifications/settings': { important_mail: false, due_tasks: false, timezone: null, version: 1 },
   '/settings/agent-access': { enabled: false, owner_bound: true, verifier_configured: true, revision: 1, changed_at: null },
   '/settings/calendar': { default_source_id: null, version: 1 },
   '/calendar/google-account': { configured: true, connected: false, needs_reconnect: false, revision: 1 },

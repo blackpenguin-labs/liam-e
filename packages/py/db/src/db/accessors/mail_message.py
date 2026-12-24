@@ -968,3 +968,31 @@ async def delete_message(message_id: str) -> bool:
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == message_id))
         await session.execute(delete(MailMessage).where(MailMessage.id == message_id))
         return True
+
+
+async def important_unnotified(account_id: str, *, since: datetime, limit: int = 500) -> list[str]:
+    """IDs of unread inbox mail that stored insights mark as important and no notification counted yet.
+
+    Important means the stored insight names a deadline or asks for a reply; nothing is generated
+    here. Mail delivered before ``since`` is never listed, nor mail without a delivery date, nor
+    mail a connector has not verified.
+    """
+    insight = select(MailInsight.id).where(
+        MailInsight.message_id == MailMessage.id, or_(MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True)))
+    stmt = select(MailMessage.id).where(
+        MailMessage.account_id == account_id, MailMessage.folder == "INBOX", MailMessage.is_read.is_(False),
+        MailMessage.unverified_connector.is_(False), MailMessage.important_notified_at.is_(None),
+        MailMessage.internal_date >= since, exists(insight),
+    ).order_by(MailMessage.id).limit(limit)
+    async with get_session_maker()() as session:
+        return list((await session.execute(stmt)).scalars().all())
+
+
+async def mark_important_notified(message_ids: Collection[str], now: datetime) -> int:
+    """Remember that a notification counted these messages; a message already marked keeps its time."""
+    if not message_ids:
+        return 0
+    stmt = update(MailMessage).where(MailMessage.id.in_(sorted(message_ids)), MailMessage.important_notified_at.is_(None)).values(
+        important_notified_at=now)
+    async with get_session_maker().begin() as session:
+        return (await session.execute(stmt)).rowcount

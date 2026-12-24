@@ -43,6 +43,12 @@ async def create(
         return result
 
 
+async def has_key(dedupe_key: str) -> bool:
+    """Whether an entry with this key exists, read or not."""
+    async with get_session_maker()() as session:
+        return (await session.execute(select(Notification.id).where(Notification.dedupe_key == dedupe_key))).first() is not None
+
+
 async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datetime | None = None) -> tuple[list[Notification], bool, int]:
     """One page, whether older entries follow, and the unread count, all from one snapshot.
 

@@ -11,10 +11,10 @@ import type { Catalogue } from '../i18n/catalogue'
 import { useBreakpoint } from '../shell/useBreakpoint'
 
 /** The sentence of one entry, from its kind and the current name of what it is about. */
-export function notificationText(texts: Catalogue, item: Pick<NotificationOut, 'kind' | 'subject'>): string {
+export function notificationText(texts: Catalogue, item: Pick<NotificationOut, 'kind' | 'subject' | 'count'>): string {
   const kinds: Record<string, unknown> = texts.notifications.kinds
   const render = Object.hasOwn(kinds, item.kind) ? kinds[item.kind] : undefined
-  return typeof render === 'function' ? (render as (subject: string | null) => string)(item.subject) : texts.notifications.kinds.unknown
+  return typeof render === 'function' ? (render as (subject: string | null, count: number | null) => string)(item.subject, item.count ?? null) : texts.notifications.kinds.unknown
 }
 
 export function NotificationsPage() {

@@ -115,6 +115,7 @@ its note; the rules in this file apply everywhere.
   (`ALWAYS_ALLOWED_OPERATIONS`); `audio_settings_get` is browser-only. None of them is in the read list.
   The audio, device-check and live-voice boundaries are in
   [docs/agents/audio.md](docs/agents/audio.md).
+  The notification switches (`notification_settings_get`, `notification_settings_update`) are browser-only and not in the read list.
   The Web Push routes (#468: `push_get`, `push_subscribe`, `push_subscription_check`, `push_details_update`,
   `push_unsubscribe`, `push_test`) are browser-only and none is in the read list. A push endpoint comes
   from the browser: it is only ever reached through the checks in `api/mail/netguard.py`

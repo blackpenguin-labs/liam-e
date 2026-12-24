@@ -131,6 +131,36 @@ removes its row, unless the row carries the key of an account's current episode
 (`expiry.held_keys`): that row is the only record that the ongoing expiry was reported, so it stays,
 hidden, until a recovery or the account's removal ends the episode.
 
+### Important mail and due tasks
+
+Two more producers (`api/notifications/triggers.py`) report what the app already stores. Each kind
+is off until the owner turns it on under „Einstellungen → Benachrichtigungen“
+(`/api/v1/notifications/settings`, browser-only; `notification_settings_get` is in
+`BROWSER_ONLY_GET_OPERATIONS`, `notification_settings_update` in `MUTATING_OPERATIONS`). Turning a
+kind on stores that moment in `notification_settings`; with the kind off nothing is stored, sent or
+marked. Neither producer calls a model.
+
+- **Important mail** (`notify_important_mail`) runs at the end of every insight job for its account,
+  after the insights were stored. It counts the account's unread INBOX mail whose stored
+  `mail_insight` names a deadline or asks for a reply (the stored signals of "important"; there is
+  no separate priority field) and stores one `important_mail` entry for the account and the run:
+  `{account_id, count}`, target the unread important mail of that account. Never counted: mail of a
+  seed account, mail a connector has not verified (`unverified_connector`), mail without a delivery
+  date, mail delivered before the kind was turned on, and mail delivered before the account was
+  created, so connecting an account never reports its old mail. Counted mail gets
+  `mail_message.important_notified_at`; the dedupe key is
+  `important_mail:<account>:<hash of the counted message IDs>`. A repeated sync finds nothing
+  unmarked. A retried job that died between storing and marking finds the same set, the same key
+  and only writes the missing marker (`notification.has_key`). The function never raises.
+- **Due tasks** (`notify_due_tasks`) is an idempotent check in the worker loop, every minute. From
+  `SUMMARY_HOUR` (8:00) on the owner's local wall clock (`notification_settings.timezone`, sent with
+  the switch) it stores `due_tasks` `{count, date}` for the open tasks of live series due that local
+  day or earlier (`task_occurrence.count_open_due`), target `/tasks`, key `due_tasks:<local date>`.
+  The local date is the only thing that counts, so a daylight saving change neither skips nor repeats
+  a day. A day without due tasks stores nothing; a kind turned on after that day's hour starts the
+  next day; without a stored zone nothing is reported. A failed write is made up by the next check.
+- A push for a single entry also carries `items` (the entry's count), see Web Push below.
+
 ### Web Push
 
 `notify` passes `push.job_kind()` to `notification.create`, which writes the new row and one

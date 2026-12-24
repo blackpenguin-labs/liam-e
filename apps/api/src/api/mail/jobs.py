@@ -11,7 +11,7 @@ from env.mail import env as mail_env
 
 from api.locales import resolve_locale
 from api.mail import insights, sync
-from api.notifications import push
+from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
 _claim_handlers: dict[str, Callable[[dict[str, Any], str, int], Awaitable[None]]] = {}
@@ -93,6 +93,9 @@ async def _insights(payload: dict[str, Any]) -> None:
         # A pause lasts at least five minutes, longer than every retry; the skipped work must survive it.
         # Syncs meanwhile join a waiting plain job, so after the pause it drains what piled up.
         raise JobDeferred(paused.until, None if verified_ids is not None else {**payload, "drain": True}) from None
+    if isinstance(account_id, str):
+        # Reads stored insights only and never raises; a repeated or retried run stores nothing new.
+        await triggers.notify_important_mail(account_id)
     if payload.get("drain") and verified_ids is None and filled.read >= limit and filled.stored:
         # A full batch may leave older mail behind. A run that stored nothing ends the drain, so mail
         # that keeps failing cannot hold the job in a loop; an access error defers it above instead.
@@ -225,6 +228,7 @@ async def worker_loop(
     last_calendar_poll = None
     last_filing_cleanup = None
     last_expiry_check = None
+    last_task_summary_check = None
     while not stop.is_set():
         now = clock()
         if poll_due(now, last_filing_cleanup, 60):
@@ -248,6 +252,11 @@ async def worker_loop(
                 await expiry.reconcile()
             except Exception:
                 _logger.warning("Expiry notification check failed")
+        if poll_due(now, last_task_summary_check, 1):
+            last_task_summary_check = now
+            # Stores the day's summary once and never raises; every minute, so a write that failed
+            # and a worker that was down at the summary hour are both made up for by a later tick.
+            await triggers.notify_due_tasks(now=now)
         if poll_due(now, last_calendar_poll, 1):
             last_calendar_poll = now
             try:

@@ -94,6 +94,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "chat_approval_enable",
         "notification_read",  # The owner's notifications: browser-only, never an agent action.
         "notifications_read_all",
+        "notification_settings_update",  # Which notifications the owner turned on: browser-only, never an agent action.
         "push_subscribe",  # Web Push for the owner's own browsers: never an agent action.
         "push_subscription_check",
         "push_details_update",
