@@ -2,16 +2,14 @@
 /**
  * Where a notification leads, shared by the service worker and the page it talks to.
  *
- * The worker never navigates an open window: that reloads the document and drops what the owner
- * typed there. It sends the page `OPEN_TARGET_MESSAGE` with a message port instead. The page
- * answers `OPEN_TARGET_ACK` on that port once it has taken the target over. A page that shows
- * something else then asks the owner and goes there through the router only on their choice
- * (`useOpenTarget.ts`). Without that answer in time the worker opens a window, because a window
- * that came to the front proves nothing about a page in it that listens.
+ * The worker never navigates an open window or falls back to `clients.openWindow` while an app
+ * window exists: both can replace that window and drop what the owner entered there. It brings an
+ * open window to the front and sends it `OPEN_TARGET_MESSAGE` instead. A page that shows something
+ * else then asks the owner and goes there through the router only on their choice
+ * (`useOpenTarget.ts`). Only when no app window is open does the worker open the target directly.
  */
 
 export const OPEN_TARGET_MESSAGE = 'liam-e:open-target'
-export const OPEN_TARGET_ACK = 'liam-e:open-target-ack'
 export const DEFAULT_TARGET = '/notifications'
 const MAX_TARGET = 200
 
