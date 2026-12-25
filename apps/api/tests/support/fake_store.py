@@ -179,6 +179,7 @@ class FakeStore:
         # holds the IDs of mail in an app folder.
         self.notification_settings = NotificationSettings()
         self.filed = set()
+        self.batches = 0
 
         async def get_notification_settings():
             return self.notification_settings
@@ -192,6 +193,8 @@ class FakeStore:
             since = self.notification_settings.important_mail_since
             cutoff = since if since is None or not_before is None else max(since, not_before)
             marked = 0
+            # One call is one sync run: its candidates share a batch.
+            self.batches += 1
             for message_id, delivered_at in deliveries.items():
                 row = self.messages.get(message_id)
                 if since is None or row is None or delivered_at is None or delivered_at < cutoff or row.is_read or row.unverified_connector:
@@ -203,45 +206,73 @@ class FakeStore:
                     for other in self.messages.values())
                 if held or row.important_notified_at is not None:
                     continue
-                row.important_candidate_at = delivered_at
+                row.important_candidate_at, row.important_batch, row.important_waiting_since = delivered_at, f"batch-{self.batches}", None
                 marked += 1
             return marked
 
-        async def settle_important_candidates(account_id, *, not_before, summarized_from, entry_of, now):
+        async def settle_important_candidates(account_id, *, not_before, patience, entry_of, now):
             since = self.notification_settings.important_mail_since
             if since is None:
                 return mail_message.ImportantReport()
             cutoff = max(since, not_before)
-            reported, decided, waiting = [], [], 0
+            important, open_batches, dropped, first_wait, waiting = {}, set(), [], [], 0
             for row in sorted(self.messages.values(), key=lambda row: row.id):
                 if row.account_id != account_id or row.important_candidate_at is None:
                     continue
                 insight = self.insights.get(row.id)
+                batch = row.important_batch or ""
                 listed = row.folder == "INBOX" and not row.is_read and not row.unverified_connector and row.id not in self.filed
                 if not listed or row.important_candidate_at < cutoff:
-                    decided.append(row)
+                    dropped.append(row)
                 elif row.is_flagged or (insight is not None and (insight.deadline is not None or insight.needs_reply)):
-                    reported.append(row)
-                elif insight is not None or row.important_candidate_at < summarized_from:
-                    decided.append(row)
-                elif row.internal_date is not None and row.internal_date >= summarized_from:
+                    important.setdefault(batch, []).append(row)
+                elif insight is not None or (row.important_waiting_since is not None and row.important_waiting_since + patience <= now):
+                    dropped.append(row)
+                else:
                     waiting += 1
-            stored = False
-            if reported:
-                # One transaction, as in the accessor: a store that fails changes no marker.
-                entry = entry_of(sorted(row.id for row in reported))
-                stored = await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
-            for row in reported:
-                row.important_candidate_at, row.important_notified_at = None, now
-            for row in decided:
-                row.important_candidate_at = None
-            return mail_message.ImportantReport(reported=len(reported), stored=stored, waiting=waiting)
+                    open_batches.add(batch)
+                    if row.important_waiting_since is None:
+                        first_wait.append(row)
+            # A batch is reported once none of its candidates waits; until then its mails keep their marker.
+            finished = [rows for batch, rows in important.items() if batch not in open_batches]
+            # One transaction, as in the accessor: a store that fails changes no marker.
+            stored = 0
+            for rows in finished:
+                entry = entry_of(sorted(row.id for row in rows))
+                stored += await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+            for rows in finished:
+                for row in rows:
+                    row.important_notified_at = now
+            for row in [row for rows in finished for row in rows] + dropped:
+                row.important_candidate_at = row.important_batch = row.important_waiting_since = None
+            for row in first_wait:
+                row.important_waiting_since = now
+            return mail_message.ImportantReport(reported=sum(len(rows) for rows in finished), stored=stored, waiting=waiting)
 
         async def important_candidate_accounts():
             return sorted({row.account_id for row in self.messages.values() if row.important_candidate_at is not None})
 
         async def job_has_open(dedupe_key):
             return any(job.dedupe_key == dedupe_key and job.status in ("queued", "running") for job in self.jobs.values())
+
+        async def queue_insights(session, account_id):
+            """The accessor's rule: with the sync's commit; an open job stays, a waiting one is moved to now."""
+            if self.queue_insights_failure is not None:
+                raise self.queue_insights_failure
+            now = datetime.now(UTC)
+            job = next((job for job in self.jobs.values() if job.dedupe_key == f"insights:{account_id}" and job.status in ("queued", "running")), None)
+            if job is None:
+                await self.job_enqueue("insights", {"account_id": account_id}, dedupe_key=f"insights:{account_id}")
+            elif job.status == "queued" and job.run_after > now:
+                job.run_after = now
+
+        @asynccontextmanager
+        async def writing():
+            yield None
+
+        self.queue_insights_failure = None
+        monkeypatch.setattr(mail_job, "queue_insights", queue_insights)
+        monkeypatch.setattr(mail_message, "writing", writing)
 
         monkeypatch.setattr(notification_settings, "get", get_notification_settings)
         monkeypatch.setattr(notification_settings, "store_due_summary", store_due_summary)

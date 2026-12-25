@@ -14,8 +14,11 @@ periodic sync covers the account again. `MAIL_SYNC_STALE_MINUTES` (default `10`)
 when a locked job is stale. A sync that ends with an error fails its job instead of finishing it: connection and
 provider errors, including a failed name lookup, run again 30 and then 60 seconds after the failed run ends (three attempts in all), while `auth_expired`,
 a missing or unreadable workspace secret, missing Mistral access and a mail host outside the
-allowlist fail at once, because only the owner can fix them. The job records the sync error code. After a successful sync with new mails, an insight job is enqueued
-to fill in missing summaries. The worker uses the saved language, or the last confirmed browser hint in browser mode;
+allowlist fail at once, because only the owner can fix them. The job records the sync error code. A sync that stores new mail, or drops an insight because the
+text changed, stores the account's insight job in the same transaction (`mail_job.queue_insights`,
+key `insights:<account>`), so the mail and the job that fills in its summary exist together or not
+at all; never queue it in a second step after the commit. An open job is kept, and one that waits
+for a later moment is moved to now. The worker uses the saved language, or the last confirmed browser hint in browser mode;
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
 batch and insight jobs pause: the wait starts at five minutes, doubles per consecutive access error
@@ -153,7 +156,10 @@ marked. Neither producer calls a model.
 
 - **Important mail** works on new deliveries only, never on a scan of the account.
   - *Marking.* The sync that indexes a mail marks it as a candidate in the same transaction
-    (`mail_message.mark_important_candidates` sets `important_candidate_at`). Only a row that sync
+    (`mail_message.mark_important_candidates` sets `important_candidate_at` and gives every mail
+    of that sync run the same `important_batch`). The insight job is stored in that transaction
+    too. These columns are the only record of what is still to report: no job payload carries
+    message IDs, so a lost or failed job loses nothing. Only a row that sync
     inserted can be one (`upsert_message(created=...)`), and never mail of an IMAP mailbox that was
     reset. A mail is marked only while the kind is on, when it arrived unread and verified
     (`unverified_connector` is false), and when the provider delivered it at or after both the
@@ -172,27 +178,41 @@ marked. Neither producer calls a model.
     account already holds in a row from before that sync is not marked. A mail that was reported
     once (`important_notified_at`) is never marked again.
   - *Deciding.* `notify_important_mail` runs at the end of every insight job for its account, also
-    when the model is paused. `mail_message.settle_important_candidates` decides each candidate
-    once: reported when it is still unread INBOX mail outside every app folder (what the entry's
+    when the model is paused. `mail_message.settle_important_candidates` gives each candidate one
+    verdict: reported when it is still unread INBOX mail outside every app folder (what the entry's
     target lists) and important as the Important filter defines it (`mail_message._important`:
     flagged by the provider, or a stored `mail_insight` with a deadline or a reply request);
     dropped when it was read, moved or filed, was delivered before the kind was turned on again or
-    before the account was created, or has an insight that does not make it important. A candidate
-    without an insight waits, for at most `MAIL_INSIGHT_DAYS` after its delivery. Never reported:
-    mail of a seed account or of an inactive account.
-  - *One transaction.* The step empties the markers, sets `important_notified_at` on the reported
-    mail and stores one `important_mail` entry `{account_id, count}` for the account and the run
-    (key `important_mail:<account>:<hash of the reported message IDs>`, with its push job) in one
-    transaction, under row locks and a shared lock on the switch. A failure leaves every candidate
-    as it was, so a retry reports each mail exactly once, and mail marked unread again is never
-    looked at twice. With the kind off the step changes nothing.
+    before the account was created, or has an insight that does not make it important; waiting
+    while it has no insight. Never reported: mail of a seed account or of an inactive account.
+  - *One entry per sync run.* A batch is reported once none of its candidates waits. Its important
+    mails are then one `important_mail` entry `{account_id, count}` (key
+    `important_mail:<account>:<hash of the reported message IDs>`, with its push job). Two syncs
+    that one insight job summarizes stay two entries, and a sync larger than one insight batch
+    stays one. Until then the important mails of an open batch keep their marker and are judged
+    again by the step that finishes it, so mail read meanwhile is not counted.
+  - *Bounded wait.* The first step that finds a candidate without an insight stores that moment
+    (`important_waiting_since`). After `triggers.INSIGHT_PATIENCE` (one hour) from then the mail
+    is ruled out for good, so mail no model run can summarize never holds its batch back for
+    longer. With `MAIL_INSIGHT_BATCH_LIMIT=0` nothing waits past the next step.
+  - *Summaries for candidates.* `mail_message.unread_without_insight` reads a candidate whatever
+    its date says and before other mail: the marker holds the delivery time, while `internal_date`
+    is the sender's `Date` header for IMAP and may be far older than `MAIL_INSIGHT_DAYS` or
+    missing. While candidates wait, the insight job does not finish: it defers itself by
+    `INSIGHT_FOLLOW_UP` after a run that stored summaries and by `INSIGHT_RETRY` (five minutes)
+    after a run in which the model summarized none, without spending an attempt. A passing model
+    failure is therefore retried until the patience ends.
+  - *One transaction.* The step empties the markers of what it reported or dropped, sets
+    `important_notified_at` on the reported mail and stores the entries in one transaction, under
+    row locks and a shared lock on the switch. A failure leaves every candidate as it was, so a
+    retry reports each mail exactly once, and mail marked unread again is never looked at twice.
+    With the kind off the step changes nothing.
   - *Retries.* The step raises when it failed; the insight job then fails with
     `notification_failed` and is tried again. The worker also runs
     `triggers.reconcile_important_mail` every minute: while the kind is on, it decides the
-    candidates of every account that has no open `insights:<account>` job (`mail_job.has_open`),
-    which covers a job that failed for good. An insight job that filled its batch while candidates
-    still wait defers itself (`INSIGHT_FOLLOW_UP`) until none is left, so mail beyond one batch is
-    reported too.
+    candidates of every account that has no open `insights:<account>` job (`mail_job.has_open`)
+    and queues that job again where candidates still wait for their summary. That covers a job
+    that failed for good or never ran.
 - **Due tasks** (`notify_due_tasks`) is an idempotent check in the worker loop, every minute. From
   `SUMMARY_HOUR` (8:00) on the owner's local wall clock (`notification_settings.timezone`, sent with
   the switch) it stores `due_tasks` `{count, date}`, target `/tasks`, key `due_tasks:<local date>`.

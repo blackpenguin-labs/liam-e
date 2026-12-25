@@ -1060,6 +1060,35 @@ async def test_html_refresh_failure_preserves_text_refresh_insight_signal(monkey
     assert result.status == "ok" and result.refresh_insights
     assert "m1" not in fake_store.insights
     assert "RuntimeError" in caplog.text and "private content" not in caplog.text
+    # The job that computes the dropped insight again is stored by the re-read itself.
+    assert [(job.kind, job.status, job.dedupe_key) for job in fake_store.jobs.values()] == [("insights", "queued", "insights:a")]
+
+
+@pytest.mark.anyio
+async def test_a_reread_that_drops_no_insight_queues_no_insight_job(monkeypatch, fake_store):
+    refresh_store(monkeypatch, fake_store, [stored("m1", "5", body="same")], AsyncMock(return_value={"5": read("same")}))
+    result = await sync.sync_account("a")
+    assert result.status == "ok" and not result.refresh_insights
+    assert fake_store.jobs == {}
+
+
+@pytest.mark.anyio
+async def test_new_mail_and_its_insight_job_are_stored_by_the_same_sync_step(monkeypatch, fake_store):
+    """A sync that cannot queue the job publishes nothing: the cursor stays, so the mail comes again."""
+    row = {"folder": "INBOX", "provider_uid": "5", "body_text": "text"}
+    refresh_store(monkeypatch, fake_store, [], AsyncMock(return_value={}), upserts=[row])
+    monkeypatch.setattr(sync.message_access, "upsert_message", AsyncMock(return_value=SimpleNamespace(id="local-new")))
+    fake_store.queue_insights_failure = RuntimeError("down")
+
+    failed = await sync.sync_account("a")
+
+    assert (failed.status, failed.error_code) == ("error", "provider_error")
+    assert fake_store.states["a"].cursor == "" and fake_store.jobs == {}
+
+    fake_store.queue_insights_failure = None
+    result = await sync.sync_account("a")
+    assert result.status == "ok" and result.new_message_ids == ["local-new"] and fake_store.states["a"].cursor == "7:9"
+    assert [(job.kind, job.dedupe_key) for job in fake_store.jobs.values()] == [("insights", "insights:a")]
 
 
 @pytest.mark.anyio

@@ -112,6 +112,12 @@ class MailMessage(SQLModel, table=True):
     # kind is on stores the provider's delivery time here; the notification step decides the mail
     # once and empties it again, so no mail is ever decided twice.
     important_candidate_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
+    # The sync run that marked this candidate. One notification counts the candidates of one run,
+    # and only once none of them waits for its summary any more.
+    important_batch: str | None = None
+    # When a notification step first found this candidate without a summary; it waits a bounded
+    # time from then on and is ruled out after that.
+    important_waiting_since: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
     # When a notification counted this mail; written in the transaction that stores that entry.
     important_notified_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
     is_read: bool = False

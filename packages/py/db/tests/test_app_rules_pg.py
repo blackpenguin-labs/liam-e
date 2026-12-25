@@ -8,6 +8,18 @@ import pytest
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
 
+@pytest.fixture(autouse=True)
+def no_insight_jobs(monkeypatch):
+    """A sync stores its insight job with the mail it indexes. These contracts are about rule jobs,
+    and ``jobs.run_once`` has to find those alone, so that job is left out here
+    (``test_notification_triggers_pg.py`` checks it)."""
+    from unittest.mock import AsyncMock
+
+    from db.accessors import mail_job
+
+    monkeypatch.setattr(mail_job, "queue_insights", AsyncMock())
+
+
 def test_create_rule_from_message_checks_source_and_verified_alias_in_same_transaction(pg_db):
     async def run():
         import httpx

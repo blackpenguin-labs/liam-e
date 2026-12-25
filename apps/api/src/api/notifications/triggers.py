@@ -11,15 +11,21 @@ so turning a kind off and on again neither sends what was queued before nor coun
 while the kind is on and only for mail delivered after that moment and after the account was added.
 The delivery time alone separates old from new, so the old mail of a first import marks nothing and
 what arrived since the account was added is marked. Mail that returns from the archive or the trash
-is no delivery and is not marked. :func:`notify_important_mail` decides those candidates for
-one account: what is still unread inbox mail outside app folders and important as the Important
-filter defines it (flagged by the provider, or a stored insight with a deadline or a reply request)
-is counted in one entry per account and run. Deciding a mail empties its marker in the transaction
-that stores the entry, so every new delivery is reported at most once, whatever is retried, and
-mail that was read and marked unread again is never looked at twice. A candidate without an insight
-waits. The function raises when the store failed: the insight job that called it fails and is
-tried again, and :func:`reconcile_important_mail`, which the worker repeats every minute, decides
-what no open insight job is going to decide.
+is no delivery and is not marked. The marker, the batch that names the sync run and the insight job
+commit with the mail, so the per-message state is the only record of what is still to report: no
+job payload carries IDs. :func:`notify_important_mail` decides those candidates for one account:
+what is still unread inbox mail outside app folders and important as the Important filter defines it
+(flagged by the provider, or a stored insight with a deadline or a reply request) is counted in one
+entry per account and sync run, stored once none of that run's candidates waits for its summary any
+more. So two syncs never share an entry and one sync is never split, however the insight job
+batches its work. Deciding a mail empties its marker in the transaction that stores the entry, so
+every new delivery is reported at most once, whatever is retried, and mail that was read and marked
+unread again is never looked at twice. A candidate without an insight waits, for at most
+``INSIGHT_PATIENCE`` after the first step that found it so; the insight job stays open and asks the
+model again meanwhile. The function raises when the store failed: the insight job that called it
+fails and is tried again, and :func:`reconcile_important_mail`, which the worker repeats every
+minute, decides what no open insight job is going to decide and queues that job again for what
+still waits.
 
 **Due tasks** (:func:`notify_due_tasks`) is an idempotent check the worker repeats every minute.
 From ``SUMMARY_HOUR`` o'clock on the owner's local clock it stores one summary of the open tasks due
@@ -53,6 +59,10 @@ DUE_TASKS = "due_tasks"
 SWITCHES = {IMPORTANT_MAIL: "important_mail_since", DUE_TASKS: "due_tasks_since"}
 # The local time of day from which the task summary of that day is stored.
 SUMMARY_HOUR = 8
+# How long a new delivery waits for its summary, counted from the first notification step that
+# found none. The insight job asks the model again meanwhile; after that the mail is ruled out, so
+# one mail no model run can summarize never holds back the entry of its sync run for longer.
+INSIGHT_PATIENCE = timedelta(hours=1)
 
 
 def mail_target(account_id: str) -> str:
@@ -84,7 +94,7 @@ def _mail_entry(account_id: str, message_ids: list[str]) -> notification.Entry:
 
 
 async def notify_important_mail(account_id: str, *, now: datetime | None = None) -> ImportantReport:
-    """Decide this account's new deliveries and store one entry for the important ones.
+    """Decide this account's new deliveries and store one entry per finished sync run.
 
     Raises when reading or storing failed. Nothing is lost then: the candidates keep their marker,
     and the caller tries again.
@@ -95,8 +105,10 @@ async def notify_important_mail(account_id: str, *, now: datetime | None = None)
     account = await mail_account.get_account(account_id)
     if account is None or not account.is_active:
         return ImportantReport()
+    # Without background insights no summary is going to come: nothing waits past the next step.
+    patience = INSIGHT_PATIENCE if mail_env.mail_insight_batch_limit > 0 else timedelta(0)
     return await mail_message.settle_important_candidates(
-        account_id, not_before=account.created_at, summarized_from=stamp - timedelta(days=mail_env.mail_insight_days),
+        account_id, not_before=account.created_at, patience=patience,
         entry_of=lambda message_ids: _mail_entry(account_id, message_ids), now=stamp)
 
 
@@ -104,8 +116,9 @@ async def reconcile_important_mail(*, now: datetime | None = None) -> int:
     """Decide the candidates no insight job is going to decide; the number of entries stored.
 
     The worker repeats it every minute, so a notification step that failed for good, or a job that
-    died before it, is made up for. An account with an open insight job is left to that job, which
-    reports once per run. Never raises.
+    died before it, is made up for. An account with an open insight job is left to that job. Where
+    candidates still wait for their summary and no job is open (it failed for good, or was lost),
+    the job is queued again. Never raises.
     """
     stored = 0
     try:
@@ -120,7 +133,10 @@ async def reconcile_important_mail(*, now: datetime | None = None) -> int:
         try:
             if await mail_job.has_open(f"insights:{account_id}"):
                 continue
-            stored += (await notify_important_mail(account_id, now=now)).stored
+            report = await notify_important_mail(account_id, now=now)
+            stored += report.stored
+            if report.waiting > 0:
+                await mail_job.enqueue_insights(account_id)
         except Exception as error:  # noqa: BLE001 — one account must not hold up the others
             _LOG.warning("notification=failed kind=%s cause=%s", IMPORTANT_MAIL, type(error).__name__)
     return stored

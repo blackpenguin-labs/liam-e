@@ -23,7 +23,7 @@ from api.mail.sync_types import SyncChanges
 from api.notifications import triggers
 from api.tasks import due
 from conftest import build_app
-from db.accessors import mail_message, notification_settings, task_occurrence, task_schedule_revision
+from db.accessors import mail_job, mail_message, notification_settings, task_occurrence, task_schedule_revision
 from db.accessors.prompt_template import StaleVersion
 from db.models.mail_account import MailAccount
 from db.models.mail_insight import MailInsight
@@ -130,13 +130,26 @@ class World:
         self.store.messages[mail_id] = row
         return row
 
-    async def deliver(self, mail_id, *, delivered=NOW - timedelta(hours=1), important=True, insight=True, **fields):
-        """A new delivery: indexed by a sync, which hands it to the candidate rule in its transaction."""
-        row = self.index(mail_id, **{"dated": delivered, **fields})
-        if insight:
-            self.summarize(mail_id, needs_reply=important)
-        await mail_message.mark_important_candidates(None, {mail_id: delivered})
-        return row
+    async def deliver(self, mail_id, **fields):
+        """A sync run that delivers one new mail."""
+        return (await self.sync({mail_id: fields}))[0]
+
+    async def sync(self, mails, **shared):
+        """One sync run: it indexes its new mails and hands them to the candidate rule in its transaction.
+
+        ``mails`` lists mail IDs, or maps each to its own fields; ``shared`` applies to all of them.
+        """
+        rows, deliveries = [], {}
+        for mail_id, own in (mails.items() if isinstance(mails, dict) else ((mail_id, {}) for mail_id in mails)):
+            fields = {**shared, **own}
+            delivered = fields.pop("delivered", NOW - timedelta(hours=1))
+            important, insight = fields.pop("important", True), fields.pop("insight", True)
+            rows.append(self.index(mail_id, **{"dated": delivered, **fields}))
+            if insight:
+                self.summarize(mail_id, needs_reply=important)
+            deliveries[mail_id] = delivered
+        await mail_message.mark_important_candidates(None, deliveries)
+        return rows
 
     def task(self, due_local, *, zone=None, status="open", revision_id="r", key=None):
         due_at = datetime.fromisoformat(due_local).replace(tzinfo=ZoneInfo(zone)).astimezone(UTC) if zone else None
@@ -175,13 +188,11 @@ def world(monkeypatch, fake_store):
 @pytest.mark.anyio
 async def test_three_new_important_mails_in_one_sync_give_one_notification_with_count_three(world):
     world.turn_on()
-    for index in range(3):
-        await world.deliver(f"m{index}")
-    await world.deliver("quiet", important=False)
+    await world.sync({"m0": {}, "m1": {}, "m2": {}, "quiet": {"important": False}})
 
     report = await triggers.notify_important_mail(ACCOUNT, now=NOW)
 
-    assert (report.reported, report.stored, report.waiting) == (3, True, 0)
+    assert (report.reported, report.stored, report.waiting) == (3, 1, 0)
     [entry] = world.stored.values()
     assert (entry.kind, entry.params_json, entry.target) == (
         "important_mail", {"account_id": ACCOUNT, "count": 3}, f"/mail?account=%5B%22{ACCOUNT}%22%5D&unread=true&important=true")
@@ -196,11 +207,10 @@ async def test_three_new_important_mails_in_one_sync_give_one_notification_with_
 @pytest.mark.anyio
 async def test_a_repeated_sync_or_a_retried_job_stores_no_second_notification(world):
     world.turn_on()
-    await world.deliver("a")
-    await world.deliver("b")
-    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).stored is True
+    await world.sync(["a", "b"])
+    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).stored == 1
     again = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(minutes=5))
-    assert (again.reported, again.stored) == (0, False)
+    assert (again.reported, again.stored) == (0, 0)
     assert world.counts == [2]
 
 
@@ -209,10 +219,44 @@ async def test_later_mail_is_reported_alone_and_not_with_what_was_already_counte
     world.turn_on()
     await world.deliver("a")
     await triggers.notify_important_mail(ACCOUNT, now=NOW)
-    await world.deliver("b")
-    await world.deliver("c")
+    await world.sync(["b", "c"])
     await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(hours=1))
     assert world.counts == [1, 2]
+
+
+@pytest.mark.anyio
+async def test_two_syncs_before_one_notification_step_are_two_notifications(world):
+    """Third rework, finding 1: an entry counts the mail of one sync run, never of two."""
+    world.turn_on()
+    await world.sync(["a", "b", "c"])
+    await world.sync(["d", "e"])
+
+    report = await triggers.notify_important_mail(ACCOUNT, now=NOW)
+
+    assert (report.reported, report.stored) == (5, 2)
+    assert world.counts == [2, 3]
+
+
+@pytest.mark.anyio
+async def test_a_sync_is_reported_in_one_entry_once_none_of_its_mail_waits_for_a_summary(world):
+    """Third rework, finding 1: what is already known to be important waits for the rest of its sync."""
+    world.turn_on()
+    await world.sync({"a": {}, "flagged": {"flagged": True, "insight": False}, "late": {"insight": False}, "quiet": {"important": False}})
+    await world.sync(["other"])
+
+    first = await triggers.notify_important_mail(ACCOUNT, now=NOW)
+
+    # The second sync is complete and reported; the first still has a mail without a summary.
+    assert (first.reported, first.stored, first.waiting) == (1, 1, 1)
+    assert world.notified() == {"other"} and world.pending() == {"a", "flagged", "late"}
+
+    # Read before the summary came: it is not counted, as the entry's target would not list it.
+    world.store.messages["a"].is_read = True
+    world.summarize("late")
+    second = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(minutes=1))
+
+    assert (second.reported, second.stored, second.waiting) == (2, 1, 0)
+    assert world.counts == [1, 2] and world.notified() == {"other", "flagged", "late"} and world.pending() == set()
 
 
 @pytest.mark.anyio
@@ -260,40 +304,125 @@ async def _run_jobs(world, start, *, runs=10):
 
 
 @pytest.mark.anyio
-async def test_new_mail_beyond_one_insight_batch_is_reported_by_follow_up_runs(world, monkeypatch):
-    """Finding 1: a fetch can index more mail than one job summarizes; the rest is not dropped."""
+async def test_a_sync_beyond_one_insight_batch_is_one_notification_after_the_follow_up_runs(world, monkeypatch):
+    """Third rework, finding 1: a sync can index more mail than one job run summarizes; its
+    notification is neither split across the runs nor short of the mail beyond the first one."""
     now = datetime.now(UTC)
     world.turn_on(at=now - timedelta(days=1))
-    for index in range(5):
-        await world.deliver(f"m{index}", delivered=now - timedelta(minutes=index + 1), insight=False)
+    await world.sync({f"m{index}": {"delivered": now - timedelta(minutes=index + 1)} for index in range(5)}, insight=False)
     _fill_batches(world, monkeypatch, limit=2)
 
     assert await jobs.enqueue_insights(ACCOUNT) is True
-    await _run_jobs(world, now)
-
     [job] = world.store.jobs.values()
+    assert await jobs.run_once(job.run_after) is True
+    # Two of five are summarized: nothing is reported yet, and the job comes back for the rest.
+    assert world.stored == {} and job.status == "queued" and len(world.pending()) == 5
+    await _run_jobs(world, job.run_after)
+
     assert job.status == "done"
-    assert world.counts == [1, 2, 2]
+    assert world.counts == [5]
     assert world.notified() == {f"m{index}" for index in range(5)} and world.pending() == set()
 
 
 @pytest.mark.anyio
-async def test_mail_that_keeps_failing_to_summarize_does_not_hold_the_job_in_a_loop(world, monkeypatch):
+async def test_two_syncs_summarized_by_one_deferred_job_stay_two_notifications(world, monkeypatch):
+    """Third rework, finding 1: the insight job's batches cut across the syncs; the entries do not."""
+    now = datetime.now(UTC)
+    world.turn_on(at=now - timedelta(days=1))
+    await world.sync(["a1", "a2", "a3"], delivered=now - timedelta(minutes=5), insight=False)
+    await world.sync(["b1", "b2"], delivered=now - timedelta(minutes=1), insight=False)
+    _fill_batches(world, monkeypatch, limit=4)
+
+    await jobs.enqueue_insights(ACCOUNT)
+    [job] = world.store.jobs.values()
+    assert await jobs.run_once(job.run_after) is True
+    # The first run summarized a1 to b1: the first sync is complete, the second is not.
+    assert world.counts == [3] and world.pending() == {"b1", "b2"}
+    await _run_jobs(world, job.run_after)
+
+    assert world.counts == [2, 3] and world.pending() == set()
+
+
+def _failing_model(monkeypatch, world, *, failing):
+    """An insight job whose model summarizes every mail except those in ``failing`` (a mutable set)."""
+    calls = []
+
+    async def fill(*, limit, days, locale, account_id, verified_ids):
+        todo = [row for row in world.store.messages.values()
+                if row.account_id == account_id and not row.is_read and row.id not in world.store.insights][:limit]
+        calls.append([row.id for row in todo])
+        done = [row for row in todo if row.id not in failing]
+        for row in done:
+            world.summarize(row.id)
+        return insights.Filled(stored=len(done), read=len(todo))
+
+    monkeypatch.setattr(jobs.insights, "fill_missing", fill)
+    monkeypatch.setattr(jobs, "resolve_locale", AsyncMock(return_value="en"))
+    return calls
+
+
+@pytest.mark.anyio
+async def test_a_passing_model_failure_is_retried_and_the_mail_is_reported(world, monkeypatch):
+    """Third rework, finding 5: the job no longer finishes over mail the model failed to summarize."""
     now = datetime.now(UTC)
     world.turn_on(at=now - timedelta(days=1))
     await world.deliver("a", delivered=now - timedelta(minutes=1), insight=False)
-    monkeypatch.setattr(jobs.mail_env, "mail_insight_batch_limit", 1)
-    # The model fails for this mail: a full batch read, nothing stored.
-    monkeypatch.setattr(jobs.insights, "fill_missing", AsyncMock(return_value=insights.Filled(stored=0, read=1)))
-    monkeypatch.setattr(jobs, "resolve_locale", AsyncMock(return_value="en"))
+    failing = {"a"}
+    calls = _failing_model(monkeypatch, world, failing=failing)
 
     await jobs.enqueue_insights(ACCOUNT)
-    await _run_jobs(world, now)
-
     [job] = world.store.jobs.values()
-    assert job.status == "done" and world.stored == {}
-    # The mail stays a candidate: a later run that summarizes it still reports it.
-    assert world.pending() == {"a"}
+    assert await jobs.run_once(job.run_after) is True
+
+    # Not done and not failed: the job waits and asks the model again, without spending an attempt.
+    assert (job.status, job.attempts, job.last_error) == ("queued", 0, "")
+    assert job.run_after >= now + jobs.INSIGHT_RETRY
+    assert world.stored == {} and world.pending() == {"a"}
+
+    failing.clear()
+    assert await jobs.run_once(job.run_after) is True
+    assert job.status == "done" and calls == [["a"], ["a"]]
+    assert world.counts == [1] and world.notified() == {"a"}
+
+
+@pytest.mark.anyio
+async def test_mail_no_model_run_can_summarize_is_ruled_out_and_holds_nothing_up_for_good(world, monkeypatch):
+    """Third rework, finding 5: the retries end, and the rest of the sync is reported then."""
+    now = datetime.now(UTC)
+    world.turn_on(at=now - timedelta(days=1))
+    await world.sync({"good": {}, "bad": {"insight": False}}, delivered=now - timedelta(minutes=1))
+    calls = _failing_model(monkeypatch, world, failing={"bad"})
+
+    await jobs.enqueue_insights(ACCOUNT)
+    [job] = world.store.jobs.values()
+    for _ in range(3):
+        assert await jobs.run_once(job.run_after) is True
+        assert job.status == "queued" and world.stored == {} and world.pending() == {"good", "bad"}
+    # The wait is counted from the first step that found the mail without a summary.
+    first_wait = world.store.messages["bad"].important_waiting_since
+    assert first_wait is not None and first_wait <= datetime.now(UTC)
+
+    # Longer than the patience ago: the mail is ruled out for good, its sync is reported without it.
+    world.store.messages["bad"].important_waiting_since = first_wait - triggers.INSIGHT_PATIENCE
+    assert await jobs.run_once(job.run_after) is True
+
+    assert job.status == "done" and len(calls) == 4
+    assert world.counts == [1] and world.notified() == {"good"} and world.pending() == set()
+
+
+@pytest.mark.anyio
+async def test_without_background_insights_nothing_waits_for_a_summary(world, monkeypatch):
+    """A batch limit of zero turns the insight job off: only stored data decides, at once."""
+    monkeypatch.setattr(mail_env, "mail_insight_batch_limit", 0)
+    world.turn_on()
+    await world.sync({"flagged": {"flagged": True}, "bare": {}}, insight=False)
+
+    first = await triggers.notify_important_mail(ACCOUNT, now=NOW)
+    assert (first.reported, first.waiting) == (0, 1)
+    second = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(seconds=30))
+
+    assert (second.reported, second.waiting) == (1, 0)
+    assert world.notified() == {"flagged"} and world.pending() == set()
 
 
 @pytest.mark.anyio
@@ -342,6 +471,30 @@ async def test_the_workers_check_reports_what_a_job_that_failed_for_good_left_be
     assert world.counts == [1] and world.notified() == {"a"}
     assert await triggers.reconcile_important_mail(now=at + timedelta(minutes=1)) == 0
     assert world.counts == [1]
+
+
+@pytest.mark.anyio
+async def test_the_workers_check_queues_the_insight_job_again_for_mail_that_still_waits(world, monkeypatch):
+    """Third rework, findings 5 and 6: the marker on the mail is the record, not a job that may be gone."""
+    now = datetime.now(UTC)
+    world.turn_on(at=now - timedelta(days=1))
+    await world.deliver("a", delivered=now - timedelta(minutes=1), insight=False)
+    assert world.store.jobs == {}
+
+    # No job is open for the account (it was lost, or failed for good): the check brings it back.
+    assert await triggers.reconcile_important_mail(now=now) == 0
+    [job] = world.store.jobs.values()
+    assert (job.kind, job.status, json.loads(job.payload_json)) == ("insights", "queued", {"account_id": ACCOUNT})
+    # An open job is left alone: no second one, and the check does not decide in its place.
+    assert await triggers.reconcile_important_mail(now=now + timedelta(minutes=1)) == 0
+    assert len(world.store.jobs) == 1
+
+    _failing_model(monkeypatch, world, failing=set())
+    assert await jobs.run_once(now + timedelta(minutes=2)) is True
+    assert job.status == "done" and world.counts == [1] and world.notified() == {"a"}
+    # Nothing waits any more, so nothing is queued.
+    assert await triggers.reconcile_important_mail(now=now + timedelta(minutes=3)) == 0
+    assert [job.kind for job in world.store.jobs.values() if job.kind == "insights"] == ["insights"]
 
 
 @pytest.mark.anyio
@@ -432,7 +585,7 @@ def test_internaldate_is_parsed_from_the_answers_items_only(items, expected):
     assert sync_imap._internal_date([(b"1 (BODY[] {3}", literal), items + b")"]) == expected
 
 
-async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=None, message_ids=None, google=False):
+async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=None, message_ids=None, google=False, summarize=True, status="ok"):
     """One poll through the real sync; ``rows`` maps a UID to (Date header, INTERNALDATE).
 
     ``message_ids`` gives a UID its Message-ID. With ``google`` the account is a Gmail account: its
@@ -476,9 +629,10 @@ async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=Non
     monkeypatch.setattr(sync, "refresh_bodies", AsyncMock(return_value=[]))
     monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
     result = await sync.sync_account(account_id)
-    assert result.status == "ok"
-    for uid in rows:
-        world.summarize(f"m-{uid}")
+    assert result.status == status
+    if summarize:
+        for uid in rows:
+            world.summarize(f"m-{uid}")
     return result
 
 
@@ -536,6 +690,76 @@ async def test_a_repeated_poll_of_known_mail_marks_nothing_again(world, monkeypa
     assert again.new_message_ids == [] and world.pending() == set()
     assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).reported == 0
     assert world.counts == [1]
+
+
+def _insight_jobs(world):
+    return [job for job in world.store.jobs.values() if job.kind == "insights"]
+
+
+@pytest.mark.anyio
+async def test_the_sync_stores_the_insight_job_with_the_mail_and_its_markers(world, monkeypatch):
+    """Third rework, finding 6: nothing is queued after the commit any more, so no failure between
+    the two can leave marked mail without the job that summarizes and reports it."""
+    world.turn_on()
+    # The step the sync job used to take after the sync returned. It may fail now without loss.
+    monkeypatch.setattr(mail_job, "enqueue", AsyncMock(side_effect=RuntimeError("down")))
+    delivered = NOW - timedelta(hours=1)
+
+    await _imap_poll(world, monkeypatch, cursor="7:1", rows={"5": (delivered, delivered), "6": (delivered, delivered)}, summarize=False)
+
+    assert world.pending() == {"m-5", "m-6"}
+    [job] = _insight_jobs(world)
+    assert (job.status, job.dedupe_key, json.loads(job.payload_json)) == ("queued", f"insights:{ACCOUNT}", {"account_id": ACCOUNT})
+    # The sync job itself has nothing left to queue.
+    await jobs._sync({"account_id": ACCOUNT})
+    assert len(_insight_jobs(world)) == 1
+
+    # That job summarizes both mails and reports the sync in one entry.
+    _failing_model(monkeypatch, world, failing=set())
+    assert await jobs.run_once(datetime.now(UTC) + timedelta(minutes=1)) is True
+    assert job.status == "done" and world.counts == [2]
+
+
+@pytest.mark.anyio
+async def test_a_sync_that_cannot_store_the_insight_job_fails_as_a_whole_and_is_retried(world, monkeypatch):
+    """Third rework, finding 6: the cursor does not move past mail whose job was not stored."""
+    world.turn_on()
+    world.store.queue_insights_failure = RuntimeError("down")
+    delivered = NOW - timedelta(hours=1)
+    world.store.states[ACCOUNT] = MailSyncState(account_id=ACCOUNT, cursor="7:1")
+    await _imap_poll(world, monkeypatch, rows={"5": (delivered, delivered)}, status="error")
+
+    assert world.store.states[ACCOUNT].cursor == "7:1" and world.store.states[ACCOUNT].last_error == "provider_error"
+    assert _insight_jobs(world) == []
+    # The stand-in store has no transactions: what the failed one wrote is taken back by hand.
+    world.store.messages.clear()
+    with pytest.raises(jobs.JobFailed) as failed:
+        await jobs._sync({"account_id": ACCOUNT})
+    assert failed.value.retry is True and world.store.states[ACCOUNT].cursor == "7:1"
+
+    world.store.messages.clear()
+    world.store.queue_insights_failure = None
+    await jobs._sync({"account_id": ACCOUNT})
+    assert world.store.states[ACCOUNT].cursor == "7:9" and world.pending() == {"m-5"} and len(_insight_jobs(world)) == 1
+
+
+@pytest.mark.anyio
+async def test_new_mail_moves_a_waiting_insight_job_to_now_and_leaves_a_running_one_alone(world, monkeypatch):
+    """An insight job that waits for a retry must not keep new mail waiting with it."""
+    world.turn_on()
+    later = datetime.now(UTC) + timedelta(hours=1)
+    waiting = await world.store.job_enqueue("insights", {"account_id": ACCOUNT, "drain": True}, dedupe_key=f"insights:{ACCOUNT}", run_after=later)
+    delivered = NOW - timedelta(hours=1)
+
+    await _imap_poll(world, monkeypatch, cursor="7:1", rows={"5": (delivered, delivered)})
+
+    assert _insight_jobs(world) == [waiting] and waiting.run_after <= datetime.now(UTC)
+    assert json.loads(waiting.payload_json) == {"account_id": ACCOUNT, "drain": True}
+
+    running = await world.store.job_claim_next(datetime.now(UTC), stale_after=timedelta(minutes=5))
+    claimed_for = running.run_after
+    await _imap_poll(world, monkeypatch, rows={"6": (delivered, delivered)})
+    assert _insight_jobs(world) == [running] and (running.status, running.run_after) == ("running", claimed_for)
 
 
 @pytest.mark.anyio
@@ -652,23 +876,22 @@ async def test_mail_filed_into_an_app_folder_is_not_counted_because_the_target_h
 async def test_a_failed_store_changes_no_marker_and_the_retry_counts_each_mail_once(world):
     """Finding 9: the entry and the markers are one step, so a retry on a changed set repeats nothing."""
     world.turn_on()
-    await world.deliver("a")
-    await world.deliver("b")
+    await world.sync(["a", "b", "c"])
     world.store.notification_failure = RuntimeError("down")
     with pytest.raises(RuntimeError):
         await triggers.notify_important_mail(ACCOUNT, now=NOW)
-    assert world.pending() == {"a", "b"} and world.notified() == set()
+    assert world.pending() == {"a", "b", "c"} and world.notified() == set()
 
-    # Before the retry one mail is read and another arrives.
+    # Before the retry one mail is read and another sync delivers one more.
     world.store.notification_failure = None
     world.store.messages["b"].is_read = True
-    await world.deliver("c")
-    report = await triggers.notify_important_mail(ACCOUNT, now=NOW)
-    assert report.reported == 2 and world.notified() == {"a", "c"}
-
     await world.deliver("d")
+    report = await triggers.notify_important_mail(ACCOUNT, now=NOW)
+    assert (report.reported, report.stored) == (3, 2) and world.notified() == {"a", "c", "d"}
+
+    await world.deliver("e")
     await triggers.notify_important_mail(ACCOUNT, now=NOW)
-    assert world.counts == [1, 2] and world.pending() == set()
+    assert world.counts == [1, 1, 2] and world.pending() == set()
 
 
 @pytest.mark.anyio
@@ -707,17 +930,23 @@ async def test_turning_the_kind_off_and_on_again_drops_what_waited_from_before(w
 
 
 @pytest.mark.anyio
-async def test_a_mail_that_never_got_a_summary_stops_waiting_once_no_insight_job_reaches_it(world, monkeypatch):
-    monkeypatch.setattr(mail_env, "mail_insight_days", 30)
+async def test_a_mail_that_never_got_a_summary_stops_waiting_after_the_patience(world):
     world.turn_on(at=NOW - timedelta(days=60))
     await world.deliver("unsummarized", insight=False)
 
-    waits = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(days=29))
+    # The wait starts with the first step that finds the mail without a summary, whenever that is.
+    start = NOW + timedelta(days=3)
+    waits = await triggers.notify_important_mail(ACCOUNT, now=start)
     assert waits.waiting == 1 and world.pending() == {"unsummarized"}
+    still = await triggers.notify_important_mail(ACCOUNT, now=start + triggers.INSIGHT_PATIENCE - timedelta(seconds=1))
+    assert still.waiting == 1 and world.pending() == {"unsummarized"}
 
     # Otherwise the markers of an app without a model would grow with every unread mail.
-    late = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(days=31))
+    late = await triggers.notify_important_mail(ACCOUNT, now=start + triggers.INSIGHT_PATIENCE)
     assert (late.reported, late.waiting) == (0, 0) and world.pending() == set() and world.stored == {}
+    # Ruled out for good: a summary that comes later reports nothing.
+    world.summarize("unsummarized")
+    assert (await triggers.notify_important_mail(ACCOUNT, now=start + timedelta(days=1))).reported == 0
 
 
 @pytest.mark.anyio
@@ -1111,8 +1340,7 @@ def test_a_stale_version_answers_409(client):
 def test_the_list_carries_the_count_and_the_account_name(client, world):
     async def two_new_mails():
         world.turn_on()
-        await world.deliver("a")
-        await world.deliver("b")
+        await world.sync(["a", "b"])
         await triggers.notify_important_mail(ACCOUNT, now=NOW)
 
     asyncio.run(two_new_mails())

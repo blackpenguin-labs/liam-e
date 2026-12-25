@@ -178,6 +178,10 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             suppress_import_page = bool(import_id) and (not is_connector or scan_active)
             new_ids, invalidated = await _apply_changes(account, changes, session, verified, native_moves,
                 initial_import_id=import_id, suppress_import_page=suppress_import_page)
+            if new_ids or (invalidated and not verified):
+                # With the mail, its candidate markers and the cursor: a failure after this commit
+                # can no longer leave new mail without the job that summarizes and reports it.
+                await mail_job.queue_insights(session, account_id)
             if checks and proof:
                 await sync_connector.apply_label_checks(session, account, proof[0], checks)
             if deferred_label_uids and proof:
@@ -441,7 +445,12 @@ async def refresh_bodies(account, provider) -> list[str]:
             mail_job.queue_verified_insights(session, account.id, dropped, mail_env.mail_insight_batch_limit)
             return dropped
     found = await provider.fetch_bodies(account, stale, max_body_chars=mail_env.mail_sync_max_body_chars)
-    return await _apply_bodies(stale, found, now)
+    async with message_access.writing() as session:
+        dropped = await _apply_bodies(stale, found, now, session=session)
+        if dropped:
+            # The dropped insights and the job that computes them again commit together.
+            await mail_job.queue_insights(session, account.id)
+        return dropped
 
 
 async def refresh_html_bodies(account, provider) -> None:
