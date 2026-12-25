@@ -30,6 +30,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
       item('prompts', '/settings/prompts', 'file-text'),
       item('skills', '/settings/skills', 'puzzle'),
       item('preferences', '/settings/preferences', 'user-round-cog'),
+      item('routines', '/settings/routines', 'clock'),
     ] },
     { id: 'privacy', label: n.groups.privacy, items: [
       item('chat', '/settings/chat', 'message-circle'),

@@ -7245,6 +7245,7 @@
               "calendar",
               "filing",
               "rule",
+              "routine",
               "skill",
               "flag",
               "unflag",
@@ -7301,6 +7302,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ProposalResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "routine": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoutineCommand"
               },
               {
                 "type": "null"
@@ -7699,6 +7710,17 @@
               }
             ],
             "title": "Preferences Enabled"
+          },
+          "routine_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routine Id"
           },
           "rule_id": {
             "anyOf": [
@@ -8370,6 +8392,159 @@
         "title": "Revision",
         "type": "object"
       },
+      "RoutineCommand": {
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "action": {
+            "default": "create",
+            "enum": [
+              "create",
+              "update",
+              "pause",
+              "resume",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoutineSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "skill_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Name"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "default": "none",
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "RoutineCommand",
+        "type": "object"
+      },
       "RoutineCreateIn": {
         "additionalProperties": false,
         "properties": {
@@ -8634,6 +8809,60 @@
         "title": "RoutineOut",
         "type": "object"
       },
+      "RoutinePreviewIn": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 5,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "RoutinePreviewIn",
+        "type": "object"
+      },
+      "RoutinePreviewOut": {
+        "properties": {
+          "times": {
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "title": "Times",
+            "type": "array"
+          }
+        },
+        "required": [
+          "times"
+        ],
+        "title": "RoutinePreviewOut",
+        "type": "object"
+      },
       "RoutineRunOut": {
         "properties": {
           "conversation_id": {
@@ -8726,6 +8955,137 @@
           "created_at"
         ],
         "title": "RoutineRunOut",
+        "type": "object"
+      },
+      "RoutineSnapshot": {
+        "description": "The routine as it was when the card was prepared.",
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "default": "none",
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule",
+          "id",
+          "version"
+        ],
+        "title": "RoutineSnapshot",
         "type": "object"
       },
       "RoutineUpdateIn": {
@@ -19053,6 +19413,37 @@
           }
         },
         "summary": "Create an active routine"
+      }
+    },
+    "/api/v1/routines/preview": {
+      "post": {
+        "operationId": "routine_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutinePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutinePreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Invalid schedule; user content is not echoed"
+          }
+        },
+        "summary": "Preview the next planned times of a routine schedule"
       }
     },
     "/api/v1/routines/{routine_id}": {

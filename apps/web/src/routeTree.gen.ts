@@ -42,6 +42,9 @@ import { Route as AppSettingsPreferencesNewRouteImport } from './routes/_app/set
 import { Route as AppSettingsPromptsIndexRouteImport } from './routes/_app/settings/prompts/index'
 import { Route as AppSettingsPromptsPromptIdRouteImport } from './routes/_app/settings/prompts/$promptId'
 import { Route as AppSettingsPromptsNewRouteImport } from './routes/_app/settings/prompts/new'
+import { Route as AppSettingsRoutinesIndexRouteImport } from './routes/_app/settings/routines/index'
+import { Route as AppSettingsRoutinesRoutineIdRouteImport } from './routes/_app/settings/routines/$routineId'
+import { Route as AppSettingsRoutinesNewRouteImport } from './routes/_app/settings/routines/new'
 import { Route as AppSettingsRulesIndexRouteImport } from './routes/_app/settings/rules/index'
 import { Route as AppSettingsRulesRuleIdRouteImport } from './routes/_app/settings/rules/$ruleId'
 import { Route as AppSettingsRulesNewRouteImport } from './routes/_app/settings/rules/new'
@@ -220,6 +223,23 @@ const AppSettingsPromptsNewRoute = AppSettingsPromptsNewRouteImport.update({
   path: '/prompts/new',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsRoutinesIndexRoute =
+  AppSettingsRoutinesIndexRouteImport.update({
+    id: '/routines/',
+    path: '/routines/',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
+const AppSettingsRoutinesRoutineIdRoute =
+  AppSettingsRoutinesRoutineIdRouteImport.update({
+    id: '/routines/$routineId',
+    path: '/routines/$routineId',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
+const AppSettingsRoutinesNewRoute = AppSettingsRoutinesNewRouteImport.update({
+  id: '/routines/new',
+  path: '/routines/new',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsRulesIndexRoute = AppSettingsRulesIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -267,6 +287,8 @@ export interface FileRoutesByFullPath {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access/': typeof AppSettingsAccessIndexRoute
@@ -281,6 +303,7 @@ export interface FileRoutesByFullPath {
   '/settings/notifications/': typeof AppSettingsNotificationsIndexRoute
   '/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
+  '/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
   '/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks/': typeof AppSettingsTasksIndexRoute
@@ -302,6 +325,8 @@ export interface FileRoutesByTo {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access': typeof AppSettingsAccessIndexRoute
@@ -316,6 +341,7 @@ export interface FileRoutesByTo {
   '/settings/notifications': typeof AppSettingsNotificationsIndexRoute
   '/settings/preferences': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
+  '/settings/routines': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
   '/settings/skills': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks': typeof AppSettingsTasksIndexRoute
@@ -343,6 +369,8 @@ export interface FileRoutesById {
   '/_app/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/_app/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/_app/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/_app/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/_app/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/_app/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/_app/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/_app/settings/access/': typeof AppSettingsAccessIndexRoute
@@ -357,6 +385,7 @@ export interface FileRoutesById {
   '/_app/settings/notifications/': typeof AppSettingsNotificationsIndexRoute
   '/_app/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
+  '/_app/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
   '/_app/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/_app/settings/tasks/': typeof AppSettingsTasksIndexRoute
@@ -384,6 +413,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/routines/$routineId'
+    | '/settings/routines/new'
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access/'
@@ -398,6 +429,7 @@ export interface FileRouteTypes {
     | '/settings/notifications/'
     | '/settings/preferences/'
     | '/settings/prompts/'
+    | '/settings/routines/'
     | '/settings/rules/'
     | '/settings/skills/'
     | '/settings/tasks/'
@@ -419,6 +451,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/routines/$routineId'
+    | '/settings/routines/new'
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access'
@@ -433,6 +467,7 @@ export interface FileRouteTypes {
     | '/settings/notifications'
     | '/settings/preferences'
     | '/settings/prompts'
+    | '/settings/routines'
     | '/settings/rules'
     | '/settings/skills'
     | '/settings/tasks'
@@ -459,6 +494,8 @@ export interface FileRouteTypes {
     | '/_app/settings/preferences/new'
     | '/_app/settings/prompts/$promptId'
     | '/_app/settings/prompts/new'
+    | '/_app/settings/routines/$routineId'
+    | '/_app/settings/routines/new'
     | '/_app/settings/rules/$ruleId'
     | '/_app/settings/rules/new'
     | '/_app/settings/access/'
@@ -473,6 +510,7 @@ export interface FileRouteTypes {
     | '/_app/settings/notifications/'
     | '/_app/settings/preferences/'
     | '/_app/settings/prompts/'
+    | '/_app/settings/routines/'
     | '/_app/settings/rules/'
     | '/_app/settings/skills/'
     | '/_app/settings/tasks/'
@@ -716,6 +754,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsPromptsNewRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/routines/': {
+      id: '/_app/settings/routines/'
+      path: '/routines'
+      fullPath: '/settings/routines/'
+      preLoaderRoute: typeof AppSettingsRoutinesIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/routines/$routineId': {
+      id: '/_app/settings/routines/$routineId'
+      path: '/routines/$routineId'
+      fullPath: '/settings/routines/$routineId'
+      preLoaderRoute: typeof AppSettingsRoutinesRoutineIdRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/routines/new': {
+      id: '/_app/settings/routines/new'
+      path: '/routines/new'
+      fullPath: '/settings/routines/new'
+      preLoaderRoute: typeof AppSettingsRoutinesNewRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/rules/': {
       id: '/_app/settings/rules/'
       path: '/'
@@ -805,6 +864,8 @@ interface AppSettingsRouteChildren {
   AppSettingsPreferencesNewRoute: typeof AppSettingsPreferencesNewRoute
   AppSettingsPromptsPromptIdRoute: typeof AppSettingsPromptsPromptIdRoute
   AppSettingsPromptsNewRoute: typeof AppSettingsPromptsNewRoute
+  AppSettingsRoutinesRoutineIdRoute: typeof AppSettingsRoutinesRoutineIdRoute
+  AppSettingsRoutinesNewRoute: typeof AppSettingsRoutinesNewRoute
   AppSettingsAccessIndexRoute: typeof AppSettingsAccessIndexRoute
   AppSettingsAudioIndexRoute: typeof AppSettingsAudioIndexRoute
   AppSettingsCalendarIndexRoute: typeof AppSettingsCalendarIndexRoute
@@ -817,6 +878,7 @@ interface AppSettingsRouteChildren {
   AppSettingsNotificationsIndexRoute: typeof AppSettingsNotificationsIndexRoute
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
+  AppSettingsRoutinesIndexRoute: typeof AppSettingsRoutinesIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
   AppSettingsTasksIndexRoute: typeof AppSettingsTasksIndexRoute
 }
@@ -829,6 +891,8 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsPreferencesNewRoute: AppSettingsPreferencesNewRoute,
   AppSettingsPromptsPromptIdRoute: AppSettingsPromptsPromptIdRoute,
   AppSettingsPromptsNewRoute: AppSettingsPromptsNewRoute,
+  AppSettingsRoutinesRoutineIdRoute: AppSettingsRoutinesRoutineIdRoute,
+  AppSettingsRoutinesNewRoute: AppSettingsRoutinesNewRoute,
   AppSettingsAccessIndexRoute: AppSettingsAccessIndexRoute,
   AppSettingsAudioIndexRoute: AppSettingsAudioIndexRoute,
   AppSettingsCalendarIndexRoute: AppSettingsCalendarIndexRoute,
@@ -841,6 +905,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsNotificationsIndexRoute: AppSettingsNotificationsIndexRoute,
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
+  AppSettingsRoutinesIndexRoute: AppSettingsRoutinesIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,
   AppSettingsTasksIndexRoute: AppSettingsTasksIndexRoute,
 }

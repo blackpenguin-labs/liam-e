@@ -41,7 +41,8 @@ async def history(
         raise agent_operation_refused()
     rows = await message_access.list_messages(conversation_id)
     # Assistant replies can quote the private inventory even when tool rows are hidden.
-    if external and any(row.tool_name in {"list_rules", "propose_rule"} for row in rows):
+    # Routines are browser-only (#304, #305): their names and prompts are the owner's private text.
+    if external and any(row.tool_name in {"list_rules", "propose_rule", "list_routines", "propose_routine"} for row in rows):
         raise agent_operation_refused()
     messages = visible_messages(rows)
     contexts = await context_access.get_contexts({m.context_id for m in messages if m.context_id})
@@ -51,7 +52,7 @@ async def history(
     result = []
     for message in messages:
         output = to_message_out(message)
-        if external and output.proposal and output.proposal.kind == "rule":
+        if external and output.proposal and output.proposal.kind in {"rule", "routine"}:
             raise agent_operation_refused()
         context = contexts.get(message.context_id)
         if context:

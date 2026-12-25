@@ -1454,3 +1454,48 @@ test('rule update card separates alternatives, newsletter and exceptions on both
   expect(screen.getByText('Ausnahme – Absenderdomain: other.example')).toBeTruthy()
   expect(screen.getByText('Ausnahme – Empfängeradresse: work@example.org')).toBeTruthy()
 })
+
+const routineCard = (action: 'create' | 'delete' = 'create') => {
+  const initial = message()
+  initial.proposal = {
+    kind: 'routine', reason: 'Jeden Morgen', items: [],
+    routine: {
+      action, name: 'Morgenlage', prompt: 'Fasse neue Mails zusammen.', start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin',
+      rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', account_ids: ['a'], calendar_source_ids: null, task_source: 'none', task_source_account_id: null, skill_id: null, is_active: true,
+    },
+  }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  spyOn(sdk, 'routinePreview').mockResolvedValue({ data: { times: ['2027-03-02T06:00:00Z'] } } as never)
+  return initial
+}
+
+test('a routine card shows schedule, time zone, accounts and prompt, offers no standing approval and creates nothing before the click', async () => {
+  const initial = routineCard()
+  const create = spyOn(sdk, 'routineCreate')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, routine_id: 'r1' } } } })) as never)
+  setup(initial)
+  expect(await screen.findByText('Routine anlegen?')).toBeTruthy()
+  expect(await screen.findByText('Zeitplan: Montag bis Freitag um 07:00')).toBeTruthy()
+  expect(screen.getByText('Zeitzone: Europe/Berlin')).toBeTruthy()
+  expect(await screen.findByText('Konten: Work')).toBeTruthy()
+  expect(screen.getByText('Auftrag: Fasse neue Mails zusammen.')).toBeTruthy()
+  expect(screen.getByText(/Es ändert sich nichts, bis du bestätigst/)).toBeTruthy()
+  expect(screen.queryByText(/immer erlauben/)).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+  expect(create).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Routine anlegen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText('Routine angelegt.')).toBeTruthy()
+  expect(create).not.toHaveBeenCalled()
+})
+
+test('a routine card says a stale version needs a new proposal, and a deletion warns first', async () => {
+  const initial = routineCard('delete')
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'routine_version_conflict', message: 'x' } } as never)
+  setup(initial)
+  expect(await screen.findByText('Routine löschen?')).toBeTruthy()
+  expect(screen.getByText(/lässt sich nicht rückgängig machen/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Routine löschen' }))
+  expect(await screen.findByText(/Die Routine wurde inzwischen geändert/)).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Routine löschen' }) as HTMLButtonElement).disabled).toBe(true)
+})

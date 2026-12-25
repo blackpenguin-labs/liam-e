@@ -115,6 +115,9 @@ small { font-size: var(--font-size-small); }
 .le-conv { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: 36px; padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; text-decoration: none; transition: background-color var(--le-dur) ease; }
 .le-conv:hover { background: var(--surface-soft); }
 .le-conv[aria-current="true"], .le-conv[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
+/* A run of a routine (#305): a small clock before the title marks it. */
+.le-conv--routine { align-items: center; }
+.le-conv--routine .le-ico { flex: none; color: var(--ink-muted); }
 .le-conv-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .le-conv-when { font-size: var(--font-size-caption); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .le-topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 16px 24px; }

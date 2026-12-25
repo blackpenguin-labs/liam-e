@@ -189,6 +189,11 @@ and `skill_creator` are reserved. The web offers the creator only as the „Skil
 action, which starts a new conversation; built-in skill names are localized by slug. A created
 skill is an ordinary custom skill and may use its read tools within the turn's scopes.
 
+Routines (#305): `list_routines` and `propose_routine` store or read routines for the owner's own
+turns only; both are not `authorable`, and a routine run gets neither. `propose_routine` stores a
+`routine` card that is never approvable and that agent callers cannot read in the history
+([routines.md](routines.md#web-and-chat)).
+
 Everyday built-in skills (#306): `propose_rule` normally needs a word for "rule" in the current
 user message (`_mentions_rule`). A turn that runs the active built-in `mail_rules` skill counts as
 that explicit request (`_rule_skill_active` in `api/mail/agent_tools.py` rechecks the stored row's
