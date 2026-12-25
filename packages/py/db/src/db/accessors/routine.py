@@ -14,7 +14,8 @@ the new schedule has the same next occurrence.
 Advisory lock ``380304`` serializes the changes that count active routines (create, update,
 resume), so the limit holds under concurrent requests. Pausing takes no version check, like the
 other turn-off operations: it always succeeds and always advances the version, so an update or a
-resume that read the earlier state goes stale.
+resume that read the earlier state goes stale. It also settles the routine's queued scheduled runs
+as ``skipped`` (``routine_paused``), so a resume before they are claimed does not execute them.
 """
 
 from datetime import datetime
@@ -129,6 +130,13 @@ async def pause_in_session(session: AsyncSession, routine_id: str, *, expected_v
     row.next_run_at = None
     row.version += 1
     row.updated_at = utcnow()
+    # A scheduled run planned before the pause and not claimed yet is settled here, under the same
+    # row lock as the pause: resuming before a claim must not execute a time the owner paused
+    # through. Manual runs are the owner's own request and stay queued; a claimed run is settled by
+    # the lane (it checks the routine again).
+    await session.execute(sql_update(RoutineRun).where(
+        RoutineRun.routine_id == routine_id, RoutineRun.status == "queued", RoutineRun.origin == "schedule",
+    ).values(status="skipped", error_code="routine_paused", finished_at=row.updated_at))
     await session.flush()
     return row
 

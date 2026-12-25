@@ -173,6 +173,64 @@ def test_a_routine_has_one_open_run_whoever_asks(pg_db):
     asyncio.run(run())
 
 
+def test_pausing_settles_queued_scheduled_runs_but_leaves_manual_and_claimed_ones(pg_db):
+    async def run():
+        from db.accessors import routine, routine_run
+
+        row = await _routine()
+        scheduled = await routine.plan_run(row.id, expected_next_run_at=T0, expected_version=1, planned_at=T0, next_run_at=T0 + timedelta(days=1))
+        assert scheduled.status == 'queued'
+        paused = await routine.pause(row.id)
+        settled = await routine_run.get(scheduled.id)
+        assert (settled.status, settled.error_code) == ('skipped', 'routine_paused') and settled.finished_at is not None
+        # Resuming before any claim finds nothing of the old plan to execute.
+        await routine.resume(row.id, paused.version, next_run_at=T0 + timedelta(days=2))
+        assert await routine_run.claim_next(T0 + timedelta(days=3)) is None
+        # Negative cases: a queued manual run still executes, and a claimed scheduled run is the lane's to settle.
+        manual = await routine.run_now(row.id, now=T0)
+        await routine.pause(row.id)
+        assert (await routine_run.get(manual.id)).status == 'queued'
+        assert (await routine_run.claim_next(T0)).id == manual.id
+        assert await routine_run.finish(manual.id, 1, status='done', now=T0)
+        await routine.resume(row.id, (await routine.get(row.id)).version, next_run_at=T0 + timedelta(days=4))
+        second = await routine.plan_run(row.id, expected_next_run_at=T0 + timedelta(days=4), expected_version=(await routine.get(row.id)).version,
+                                        planned_at=T0 + timedelta(days=4), next_run_at=T0 + timedelta(days=5))
+        claimed = await routine_run.claim_next(T0 + timedelta(days=4))
+        assert claimed.id == second.id
+        await routine.pause(row.id)
+        assert (await routine_run.get(second.id)).status == 'running'
+
+    asyncio.run(run())
+
+
+def test_a_run_is_not_settled_while_the_routine_has_a_planned_time_at_the_settlement_time(pg_db):
+    async def run():
+        from db.accessors import routine, routine_run
+
+        row = await _routine()
+        manual = await routine.run_now(row.id, now=T0 - timedelta(hours=1))
+        claimed = await routine_run.claim_next(T0 - timedelta(hours=1))
+        # The settlement time is read inside the transaction: T0 is the routine's planned time.
+        with pytest.raises(routine_run.PlanDue):
+            await routine_run.finish(claimed.id, claimed.attempts, status='done', settle_clock=lambda: T0 + timedelta(seconds=30))
+        assert (await routine_run.get(manual.id)).status == 'running'
+        # Planned first (recorded as skipped behind the open run), the run can be settled at that time.
+        skipped = await routine.plan_run(row.id, expected_next_run_at=T0, expected_version=1, planned_at=T0, next_run_at=T0 + timedelta(days=1))
+        assert skipped.status == 'skipped'
+        assert await routine_run.finish(claimed.id, claimed.attempts, status='done', settle_clock=lambda: T0 + timedelta(seconds=31))
+        settled = await routine_run.get(manual.id)
+        assert (settled.status, settled.finished_at) == ('done', T0 + timedelta(seconds=31))
+        # A claim that was lost settles nothing, and a paused routine has no planned time to wait for.
+        assert not await routine_run.finish(claimed.id, claimed.attempts, status='done', settle_clock=lambda: T0)
+        await routine.pause(row.id)
+        later = await routine.run_now(row.id, now=T0)
+        again = await routine_run.claim_next(T0)
+        assert await routine_run.finish(again.id, again.attempts, status='done', settle_clock=lambda: T0 + timedelta(days=9))
+        assert (await routine_run.get(later.id)).status == 'done'
+
+    asyncio.run(run())
+
+
 def test_a_run_is_claimed_once_and_only_its_current_claim_can_settle_it(pg_db):
     async def run():
         from db.accessors import routine, routine_run

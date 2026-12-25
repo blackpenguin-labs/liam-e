@@ -463,6 +463,35 @@ async def test_a_source_the_model_names_is_compared_with_the_default_of_the_rout
         await chat.prepare({**args, 'source_id': 'work'}, replace(ctx))
 
 
+@pytest.mark.parametrize('unattended', [False, True])
+async def test_a_default_that_is_readable_but_not_writable_answers_before_a_named_source(monkeypatch, unattended):
+    """The default lost write access but stays readable, and the model names another calendar of
+    the scope: the answer is ``calendar_not_writable``, not a question for a name (#304)."""
+    from dataclasses import replace
+    from db.accessors import calendar_settings, calendar_source
+    from db.models.calendar_source import CalendarSource
+    from unittest.mock import AsyncMock
+
+    calendars = {'work': '["read","write"]', 'team': '["read","write"]'}
+    rows = [CalendarSource(id=key, name=key.title(), provider='google', connection_ref='test', external_id=key,
+                           capabilities_json=rights, timezone='UTC') for key, rights in calendars.items()]
+    async def catalog(*, ids):
+        return [(row, None) for row in rows if row.id in ids]
+    monkeypatch.setattr(calendar_source, 'catalog', catalog)
+    monkeypatch.setattr(calendar_settings, 'get', AsyncMock(return_value=SimpleNamespace(default_source_id='team')))
+    ctx = TurnContext('synthetic', None, date(2026, 11, 20), calendar_source_ids=['work', 'team'], unattended=unattended,
+                      calendar_source_limit=['work', 'team'] if unattended else None,
+                      user_text='Create a reminder titled Review for tomorrow at ten')
+    args = {'action': 'create', 'title': 'Review', 'start_date': '2026-11-21', 'end_date': '2026-11-22'}
+    # Negative case: while the default is writable, another named source still asks for a name.
+    with pytest.raises(writes.WriteError, match='calendar_name_required'):
+        await chat.prepare({**args, 'source_id': 'work'}, replace(ctx))
+    rows[1].capabilities_json = '["read"]'
+    for named in ({}, {'source_id': 'team'}, {'source_id': 'work'}):
+        with pytest.raises(writes.WriteError, match='calendar_not_writable'):
+            await chat.prepare({**args, **named}, replace(ctx))
+
+
 async def test_the_state_of_the_default_answers_before_a_named_source_in_the_owners_own_turn(monkeypatch):
     from dataclasses import replace
     from db.accessors import calendar_settings, calendar_source

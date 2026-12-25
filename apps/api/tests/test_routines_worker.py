@@ -219,6 +219,42 @@ async def test_planning_that_does_not_advance_the_routine_still_settles_the_run(
     assert (lane.routines.runs[run.id].status, len(lane.notifications)) == ("done", 1)
 
 
+@pytest.mark.parametrize("origin", ["manual", "schedule"])
+async def test_a_planned_time_that_arrives_between_the_last_clock_read_and_the_commit_is_skipped(lane, monkeypatch, origin):
+    """The settlement reads its own time inside its transaction. A time that arrives after the
+    lane's last read but before the commit is refused there and planned first, so one due time
+    never gives a second run right behind the one that spans it."""
+    from db.accessors import routine_run
+
+    row = daily(lane)
+    fake = lane.model([["Guten Morgen."]])
+    lane.now = utc("2027-03-26T05:59")
+    if origin == "manual":
+        await lane.routines.run_now(row.id, now=lane.now)
+    else:
+        lane.routines.runs["late"] = RoutineRun(id="late", routine_id=row.id, origin="schedule", planned_at=utc("2027-03-25T06:00"))
+    run = await lane.routines.claim_next(lane.now)
+    finish, attempts = routine_run.finish, []
+
+    async def finish_later(*args, **kwargs):
+        # 06:00 (07:00 in Berlin) passes after every read the lane made and before the commit.
+        attempts.append(kwargs.get("settle_clock") is not None)
+        lane.now = utc("2027-03-26T06:00:30")
+        return await finish(*args, **kwargs)
+
+    monkeypatch.setattr(routine_run, "finish", finish_later)
+    await worker.execute(run, lane.stop, clock=lane.clock)
+
+    assert attempts == [True, True]  # refused once, planned, settled
+    spanning, planned = sorted(lane.routines.runs.values(), key=lambda item: item.planned_at)
+    assert (spanning.origin, spanning.status, spanning.finished_at) == (origin, "done", utc("2027-03-26T06:00:30"))
+    assert (planned.origin, planned.status, planned.error_code, planned.planned_at) == (
+        "schedule", "skipped", "previous_run_active", utc("2027-03-26T06:00"))
+    assert row.next_run_at == utc("2027-03-27T06:00")
+    assert await lane.tick() is False
+    assert len(fake.requests) == 1 and len(lane.notifications) == 1
+
+
 async def test_a_planning_failure_before_the_settlement_leaves_no_run_unsettled(lane, monkeypatch):
     row = daily(lane)
     lane.model([["Guten Morgen."]])
@@ -852,13 +888,35 @@ async def test_a_schedule_changed_while_it_was_planned_is_not_advanced_with_the_
     assert row.next_run_at == utc("2027-04-02T05:00") and row.version == 2
 
 
-async def test_a_scheduled_run_of_a_routine_paused_meanwhile_is_skipped_but_a_manual_one_runs(lane):
+async def test_pausing_settles_the_queued_scheduled_run_so_resuming_before_a_claim_runs_nothing(lane):
     row = daily(lane)
     fake = lane.model([["Fertig."]])
     lane.now = utc("2027-03-26T06:30")
     await worker.plan_due(lane.now)
+    planned, = lane.routines.runs.values()
+    assert planned.status == "queued"
+    paused = await lane.routines.pause(row.id)
+    assert (planned.status, planned.error_code) == ("skipped", "routine_paused") and planned.finished_at is not None
+    await lane.routines.resume(row.id, paused.version, next_run_at=utc("2027-03-27T06:00"))
+    # The run planned before the pause is not executed once the routine is active again.
+    assert await worker.run_next(lane.stop, clock=lane.clock) is False
+    assert not fake.requests and not lane.notifications
+    # Negative case: a manual run that is queued survives the pause and still executes.
+    await lane.routines.run_now(row.id, now=lane.now)
     await lane.routines.pause(row.id)
     assert await worker.run_next(lane.stop, clock=lane.clock) is True
+    manual, = [run for run in lane.routines.runs.values() if run.origin == "manual"]
+    assert (manual.status, len(fake.requests)) == ("done", 1)
+
+
+async def test_a_scheduled_run_claimed_before_the_routine_was_paused_is_skipped_but_a_manual_one_runs(lane):
+    row = daily(lane)
+    fake = lane.model([["Fertig."]])
+    lane.now = utc("2027-03-26T06:30")
+    await worker.plan_due(lane.now)
+    claimed = await lane.routines.claim_next(lane.now)
+    await lane.routines.pause(row.id)
+    await worker.execute(claimed, lane.stop, clock=lane.clock)
     run, = lane.routines.runs.values()
     assert (run.status, run.error_code) == ("skipped", "routine_paused")
     assert not fake.requests and not lane.notifications
