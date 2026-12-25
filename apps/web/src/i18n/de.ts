@@ -724,6 +724,19 @@ export const de = {
       access: { label: 'Zugriff von außen', description: 'Assistenten von außen und MCP-Clients' },
     },
   },
+  notificationKinds: {
+    title: 'Worüber du Bescheid bekommst',
+    description: 'Beides ist aus, bis du es einschaltest. Es legt einen Eintrag in der Liste der Benachrichtigungen an und meldet sich auf Geräten, auf denen du Benachrichtigungen eingeschaltet hast. Gemeldet wird nur, was nach dem Einschalten passiert.',
+    loading: 'Einstellungen werden geladen …',
+    loadError: 'Die Einstellungen sind gerade nicht abrufbar.',
+    importantMail: { label: 'Wichtige Mails', description: 'Einmal pro Konto und Abruf: neue ungelesene Mails im Posteingang, die als wichtig markiert sind oder eine Frist oder Bitte um Antwort enthalten. liam-e liest nur die Zusammenfassungen, die schon vorliegen.' },
+    dueTasks: { label: 'Fällige Aufgaben', description: 'Jeden Tag um 8:00 Uhr in deiner Zeitzone eine Zusammenfassung: offene Aufgaben, die an dem Tag fällig oder überfällig sind. Sie beginnt am nächsten Tag.' },
+    importantMailOn: 'Bei wichtigen Mails bekommst du Bescheid.',
+    importantMailOff: 'Wichtige Mails melden sich nicht mehr.',
+    dueTasksOn: 'Die Zusammenfassung fälliger Aufgaben beginnt morgen.',
+    dueTasksOff: 'Die tägliche Zusammenfassung fälliger Aufgaben ist aus.',
+    errorUnavailable: 'Das hat nicht geklappt. Versuch es gleich noch mal.',
+  },
   pushSettings: {
     title: 'Auf diesem Gerät',
     description: 'liam-e meldet sich auf diesem Gerät, wenn es etwas Neues gibt, auch wenn die App geschlossen ist. Die Liste der Benachrichtigungen in der App gibt es unabhängig davon.',
@@ -1074,6 +1087,9 @@ export const de = {
     push_endpoint_refused: 'Dieser Browser nennt eine Adresse, an die liam-e nichts senden darf. Benachrichtigungen lassen sich hier nicht einschalten.',
     push_invalid: 'Der Browser hat unvollständige Angaben geschickt. Lade die Seite neu und versuch es noch mal.',
     push_key_changed: 'Die Benachrichtigungen dieser App wurden neu eingerichtet. Lade die Seite neu und schalte sie noch einmal ein.',
+    notification_settings_conflict: 'Diese Einstellungen haben sich geändert. Sie sind jetzt neu geladen. Wähle noch einmal.',
+    notification_settings_invalid: 'Für die Zusammenfassung braucht liam-e deine Zeitzone, und dieser Browser nennt keine, die liam-e kennt.',
+    notification_settings_unavailable: 'Die Einstellungen sind gerade nicht erreichbar. Versuch es gleich noch mal.',
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
     model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',
@@ -1420,6 +1436,12 @@ export const de = {
     kinds: {
       // The subject is the account's current name; it is null once the account is gone.
       account_auth_expired: (subject: string | null) => subject ? `Für „${subject}“ ist eine neue Anmeldung nötig.` : 'Für ein Konto ist eine neue Anmeldung nötig.',
+      // The count is the number of mails or tasks the entry reported; null for an entry without one.
+      important_mail: (subject: string | null, count: number | null) => {
+        const mails = plural(count ?? 1, { one: '# wichtige Mail', other: '# wichtige Mails' })
+        return subject ? `${mails} in „${subject}“.` : `${mails} in einem Konto.`
+      },
+      due_tasks: (_subject: string | null, count: number | null) => plural(count ?? 1, { one: '# Aufgabe ist fällig oder überfällig.', other: '# Aufgaben sind fällig oder überfällig.' }),
       // The subject is the routine's current name; a failed run names no result.
       routine_run_done: (subject: string | null) => subject ? `„${subject}“ ist durchgelaufen.` : 'Eine Routine ist durchgelaufen.',
       routine_run_failed: (subject: string | null) => subject ? `„${subject}“ ist fehlgeschlagen.` : 'Eine Routine ist fehlgeschlagen.',

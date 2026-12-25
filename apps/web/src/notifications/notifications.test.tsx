@@ -9,6 +9,7 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import type { Locale } from '../i18n/locales'
+import { inboxSearchSchema } from '../mail/filters'
 import { Sidebar } from '../shell/Sidebar'
 import { NotificationsPage, notificationText } from './NotificationsPage'
 
@@ -39,7 +40,8 @@ function setup(first: NotificationPageOut, { locale = 'de', mobile = false, with
   const root = createRootRoute({ component: () => <QueryClientProvider client={client}><I18nProvider locale={locale}>{withSidebar && <Sidebar />}<Outlet /></I18nProvider></QueryClientProvider> })
   const notifications = createRoute({ getParentRoute: () => root, path: '/notifications', component: NotificationsPage })
   const accounts = createRoute({ getParentRoute: () => root, path: '/accounts', component: () => <p>Konten-Seite</p> })
-  const mail = createRoute({ getParentRoute: () => root, path: '/mail', component: () => null })
+  // The inbox reads its filters from the search parameters, with the schema of the real route.
+  const mail = createRoute({ getParentRoute: () => root, path: '/mail', validateSearch: inboxSearchSchema, component: () => null })
   const index = createRoute({ getParentRoute: () => root, path: '/', component: () => null })
   const tasks = createRoute({ getParentRoute: () => root, path: '/tasks', component: () => null })
   const calendar = createRoute({ getParentRoute: () => root, path: '/calendar', component: () => null })
@@ -103,6 +105,47 @@ test('opening an entry marks it read and goes to its target', async () => {
   await waitFor(() => expect(read).toHaveBeenCalledWith({ path: { notification_id: 'a' }, throwOnError: true }))
   await waitFor(() => expect(router.state.location.pathname).toBe('/accounts'))
   await settle()
+})
+
+test('opening an important-mail entry goes to the inbox filtered to its account, unread and important', async () => {
+  // Fourth rework after PR #480: the target carries search parameters. Taken as a path, it gave
+  // the link an address no route matches (`/mail?account=[…]…` as one path, brackets unescaped),
+  // and the inbox was reached only where the history happened to split that address again.
+  const read = spyOn(sdk, 'notificationRead').mockResolvedValue({} as never)
+  // The target as `mail_target` in `api/notifications/triggers.py` stores it.
+  const target = '/mail?account=%5B%22acc-1%22%5D&unread=true&important=true'
+  const { router } = setup(page([entry('m', { kind: 'important_mail', target, count: 3 })]))
+  const link = await screen.findByRole('link', { name: /3 wichtige Mails in „Work“/ })
+  const address = link.getAttribute('href')
+  fireEvent.click(link)
+  await waitFor(() => expect(router.state.location.pathname).toBe('/mail'))
+  expect(router.state.location.search).toEqual({ account: ['acc-1'], unread: true, important: true })
+  expect(router.state.matches.at(-1)?.routeId as string).toBe('/mail')
+  // The same address a push click compares with (`pwa/useOpenTarget.ts`), so a window that shows
+  // this inbox is recognised as showing the target.
+  expect(router.state.location.href).toBe(target)
+  expect(read).toHaveBeenCalledWith({ path: { notification_id: 'm' }, throwOnError: true })
+  // The address of the link is the target itself, so opening it in a new tab leads there too.
+  expect(address).toBe(target)
+  await settle()
+})
+
+test('a target with a fragment or without parameters opens as it is, and one that leaves the app opens the list', async () => {
+  spyOn(sdk, 'notificationRead').mockResolvedValue({} as never)
+  const first = setup(page([entry('a', { target: '/settings#top' })]))
+  fireEvent.click(await screen.findByRole('link', { name: /Für „Work“/ }))
+  await waitFor(() => expect(first.router.state.location.href).toBe('/settings#top'))
+  await settle()
+  cleanup()
+  for (const target of ['//other.example.test/mail', 'https://other.example.test/', '/api/v1/mail/summary']) {
+    const { router } = setup(page([entry('a', { target })]))
+    const link = await screen.findByRole('link', { name: /Für „Work“/ })
+    expect(link.getAttribute('href')).toBe('/notifications')
+    fireEvent.click(link)
+    await settle()
+    expect(router.state.location.href).toBe('/notifications')
+    cleanup()
+  }
 })
 
 test('marking all read calls the server and refreshes badge and list together; a failure shows a notice', async () => {

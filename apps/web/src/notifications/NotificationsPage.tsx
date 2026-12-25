@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useRouter } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { notificationRead, notificationsReadAll } from '../api/generated/sdk.gen'
 import type { NotificationOut } from '../api/generated/types.gen'
@@ -8,18 +8,31 @@ import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate } from '../i18n/format'
 import type { Catalogue } from '../i18n/catalogue'
+import { safeTarget } from '../pwa/target'
 import { useBreakpoint } from '../shell/useBreakpoint'
 
 /** The sentence of one entry, from its kind and the current name of what it is about. */
-export function notificationText(texts: Catalogue, item: Pick<NotificationOut, 'kind' | 'subject'>): string {
+export function notificationText(texts: Catalogue, item: Pick<NotificationOut, 'kind' | 'subject' | 'count'>): string {
   const kinds: Record<string, unknown> = texts.notifications.kinds
   const render = Object.hasOwn(kinds, item.kind) ? kinds[item.kind] : undefined
-  return typeof render === 'function' ? (render as (subject: string | null) => string)(item.subject) : texts.notifications.kinds.unknown
+  return typeof render === 'function' ? (render as (subject: string | null, count: number | null) => string)(item.subject, item.count ?? null) : texts.notifications.kinds.unknown
+}
+
+/**
+ * An entry's target as the parts a link takes. A target is a whole address inside the app: the one
+ * of `important_mail` carries search parameters, which `to` alone would read as part of the path.
+ * It gets the same check as on a push click (`pwa/useOpenTarget.ts`), and the router's own parser
+ * reads the parameters, so the link leads where the address leads when the app opens at it.
+ */
+function targetLink(target: string, origin: string, parseSearch: (search: string) => Record<string, unknown>) {
+  const url = new URL(safeTarget(target, origin), origin)
+  return { to: url.pathname, search: parseSearch(url.search), hash: url.hash.slice(1) || undefined }
 }
 
 export function NotificationsPage() {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), breakpoint = useBreakpoint()
+  const { origin, options: { parseSearch } } = useRouter()
   // The same query as the badge in the shell: the list and the count are one response, and its
   // poll is the only thing that asks again on its own, also after a load that failed.
   const list = useQuery(notificationsQuery())
@@ -52,7 +65,7 @@ export function NotificationsPage() {
       {list.data && items.length === 0 && <p className="le-hint">{texts.notifications.empty}</p>}
       {items.length > 0 && <ul className="le-notifications" aria-label={texts.notifications.list}>{items.map(item => {
         const isUnread = item.read_at === null
-        return <li key={item.id}><Link to={item.target} className={`le-notification${isUnread ? ' le-notification--unread' : ''}`} onClick={() => { if (isUnread) void markRead(item.id) }}>
+        return <li key={item.id}><Link {...targetLink(item.target, origin, parseSearch)} className={`le-notification${isUnread ? ' le-notification--unread' : ''}`} onClick={() => { if (isUnread) void markRead(item.id) }}>
           {isUnread ? <><span className="le-dot le-dot--accent" aria-hidden="true" /><span className="le-sr">{texts.notifications.unreadMark}</span></> : <span className="le-notification-mark" aria-hidden="true" />}
           <span className="le-notification-text">{notificationText(texts, item)}</span>
           <span className="le-conv-when">{formatListDate(new Date(item.created_at), new Date(), undefined, locale)}</span>

@@ -23,12 +23,20 @@ from db.accessors import mail_account, notification, routine
 _LOG = logging.getLogger(__name__)
 
 ACCOUNT_AUTH_EXPIRED = "account_auth_expired"
+# Kinds that are about one account; their subject is the account's current name.
+ACCOUNT_KINDS = frozenset({ACCOUNT_AUTH_EXPIRED, "important_mail"})
 # A routine run ended (#304); the entry opens the run's conversation and is about the routine.
 ROUTINE_RUN_DONE = "routine_run_done"
 ROUTINE_RUN_FAILED = "routine_run_failed"
 _ROUTINE_KINDS = frozenset({ROUTINE_RUN_DONE, ROUTINE_RUN_FAILED})
 # A target is an in-app path the entry opens; anything else would leave the app.
 _MAX_TARGET = 200
+
+
+def count_of(row: Any) -> int | None:
+    """The number an entry reports (mails or tasks), or ``None`` for a kind without one."""
+    value = (row.params_json or {}).get("count")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _valid_target(target: str) -> bool:
@@ -77,7 +85,7 @@ async def cleanup(now: datetime | None = None) -> int:
 
 async def subjects_of(rows: Sequence[Any]) -> dict[str, str | None]:
     """By entry ID, the current name of what each entry is about; ``None`` once that is gone or unknown."""
-    wanted = {row.id: (row.params_json or {}).get("account_id") for row in rows if row.kind == ACCOUNT_AUTH_EXPIRED}
+    wanted = {row.id: (row.params_json or {}).get("account_id") for row in rows if row.kind in ACCOUNT_KINDS}
     accounts = {account.id: account for account in await mail_account.list_accounts()} if wanted else {}
     subjects: dict[str, str | None] = {row.id: None for row in rows}
     for row_id, account_id in wanted.items():

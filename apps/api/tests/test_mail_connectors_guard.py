@@ -163,15 +163,35 @@ async def test_incoming_only_labels_verify_the_target_message_without_allowing_s
 
 
 @pytest.mark.anyio
-async def test_insights_removed_from_existing_mail_are_rescheduled(monkeypatch):
+async def test_insights_removed_from_existing_mail_are_rescheduled(fake_store, monkeypatch):
+    """An unverified connector sync that rewrites a stored text queues the insight job with that change."""
     from unittest.mock import AsyncMock
-    from api.mail import jobs
-    from api.mail.sync_types import SyncResult
-    queue = AsyncMock()
-    monkeypatch.setattr(jobs, 'enqueue_insights', queue)
-    monkeypatch.setattr(jobs.sync, 'sync_account', AsyncMock(return_value=SyncResult('ok', 1, '25', '', [], True)))
-    await jobs._sync({'account_id': 'synthetic'})
-    queue.assert_awaited_once_with('synthetic')
+    from api.mail import connector_mailbox, sync, sync_connector
+    from api.mail.sync_types import SyncChanges
+    from db.accessors import mail_message
+    from db.models.mail_message import MailMessage
+    account = await fake_store.create_account(provider='gmail', auth_type=connectors.CONNECTOR, email_address='known@example.test')
+    await fake_store.save_state(account_id=account.id, cursor='19')
+    # Text from an older extraction: the sync that rewrites it drops the insight that summarized it.
+    row = MailMessage(id='m1', account_id=account.id, provider_uid='5', body_text='old', body_version=sync.BODY_VERSION - 1)
+    fake_store.messages[row.id] = row
+
+    async def upsert(*, invalidated_insights=None, drop_insight=False, **fields):
+        if drop_insight:
+            invalidated_insights.append(row.id)
+        return row
+
+    monkeypatch.setattr(connector_mailbox, 'inbox_only', lambda account: True)
+    monkeypatch.setattr(sync_connector, 'fetch_changes', AsyncMock(return_value=SyncChanges(
+        upserts=[{'folder': 'INBOX', 'provider_uid': '5', 'body_text': 'new'}], cursor='25')))
+    monkeypatch.setattr(mail_message, 'trash_conflicts', AsyncMock(return_value={}))
+    monkeypatch.setattr(mail_message, 'reconcile_label_folders', AsyncMock(return_value=(set(), {})))
+    monkeypatch.setattr(mail_message, 'upsert_message', upsert)
+    monkeypatch.setattr(sync, 'refresh_bodies', AsyncMock(return_value=[]))
+    monkeypatch.setattr(sync, 'refresh_html_bodies', AsyncMock())
+    result = await sync.sync_account(account.id)
+    assert result.status == 'ok' and result.new_message_ids == [] and result.refresh_insights
+    assert [(job.kind, job.dedupe_key) for job in fake_store.jobs.values()] == [('insights', f'insights:{account.id}')]
 
 
 @pytest.mark.anyio

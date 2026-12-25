@@ -208,7 +208,8 @@ async def test_failed_sync_poll_succeeds_on_retry(fake_store, monkeypatch):
     assert job.status == "queued"
     assert await jobs.run_once(job.run_after)
     assert job.status == "done"
-    assert [j.kind for j in fake_store.jobs.values()] == ["sync", "insights"]
+    # The insight job for new mail is stored by the sync itself, in its transaction, not by this job.
+    assert [j.kind for j in fake_store.jobs.values()] == ["sync"]
 
 
 @pytest.mark.anyio

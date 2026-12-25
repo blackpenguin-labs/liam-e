@@ -27,7 +27,7 @@ export interface WorkerScopeLike {
 }
 
 /** What the API sends: a kind and a count, never mail text. `subject` only with details turned on. */
-export interface PushMessage { kind: string; count: number; target: string; tag: string; subject: string | null }
+export interface PushMessage { kind: string; count: number; target: string; tag: string; subject: string | null; items: number | null }
 
 /** The message of a push event. Unreadable data still gives a message, because every push must show one. */
 export function readPushMessage(data: { json(): unknown } | null | undefined, origin: string): PushMessage {
@@ -43,13 +43,15 @@ export function readPushMessage(data: { json(): unknown } | null | undefined, or
     target: safeTarget(raw.target, origin),
     tag: typeof raw.tag === 'string' && raw.tag ? raw.tag : kind,
     subject: typeof raw.subject === 'string' && raw.subject ? raw.subject : null,
+    // How many mails or tasks a single entry reports.
+    items: typeof raw.items === 'number' && Number.isInteger(raw.items) && raw.items > 0 ? raw.items : null,
   }
 }
 
 export function pushText(lang: Locale, message: PushMessage): string {
   const kinds = push[lang].kinds
   const render = Object.hasOwn(kinds, message.kind) ? kinds[message.kind as keyof typeof kinds] : kinds.unknown
-  return render(message.count, message.subject)
+  return render(message.count, message.subject, message.items)
 }
 
 function preferredLanguages(navigatorLike: WorkerScopeLike['navigator']): readonly string[] {

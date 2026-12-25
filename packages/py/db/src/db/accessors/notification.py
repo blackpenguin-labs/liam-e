@@ -8,7 +8,7 @@ A job that announces a new entry is written in the entry's own transaction, so a
 two can never leave an entry that is stored but never announced.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -20,6 +20,8 @@ from db.accessors import mail_job
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.notification import Notification
+from db.models.notification_settings import NotificationSettings
+from db.models.prompt_template import OWNER_SCOPE
 
 # A read or dismissed entry is listed this long. After that it is hidden, and the worker cleanup
 # removes it unless its row still guards an ongoing event. Unread entries stay.
@@ -64,6 +66,12 @@ async def create(
         return result
 
 
+async def has_key(dedupe_key: str) -> bool:
+    """Whether an entry with this key exists, read or not."""
+    async with get_session_maker()() as session:
+        return (await session.execute(select(Notification.id).where(Notification.dedupe_key == dedupe_key))).first() is not None
+
+
 async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datetime | None = None) -> tuple[list[Notification], bool, int]:
     """One page, whether older entries follow, and the unread count, all from one snapshot.
 
@@ -85,10 +93,16 @@ async def listing(cursor: tuple[datetime, str] | None, limit: int, *, now: datet
     return rows[:limit], len(rows) > limit, unread
 
 
-async def unread_of_kind(notification_id: str) -> tuple[Notification, int] | None:
+async def unread_of_kind(notification_id: str, *, switches: Mapping[str, str] | None = None) -> tuple[Notification, int] | None:
     """One unread entry and how many unread entries of its kind exist; ``None`` once it is read or gone.
 
     A push message announces an entry by its kind and this count, so both come from one snapshot.
+
+    ``switches`` names, for each kind the owner can turn off, the ``notification_settings`` column
+    that holds the moment the kind was last turned on. An entry of such a kind belongs to the
+    activation that stored it: the answer is ``None`` while the kind is off and also once the kind
+    was turned off and on again after the entry was stored, and the count leaves out the entries of
+    earlier activations. The switch is read in the same snapshot.
     """
     async with get_session_maker()() as session:
         await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -97,6 +111,12 @@ async def unread_of_kind(notification_id: str) -> tuple[Notification, int] | Non
             return None
         count = select(func.count()).select_from(Notification).where(
             Notification.kind == row.kind, Notification.read_at.is_(None), Notification.dismissed_at.is_(None))
+        column = (switches or {}).get(row.kind)
+        if column is not None:
+            since = await session.scalar(select(getattr(NotificationSettings, column)).where(NotificationSettings.owner_scope == OWNER_SCOPE))
+            if since is None or row.created_at < since:
+                return None
+            count = count.where(Notification.created_at >= since)
         return row, (await session.execute(count)).scalar_one()
 
 

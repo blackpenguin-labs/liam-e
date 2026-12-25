@@ -6233,6 +6233,17 @@
       },
       "NotificationOut": {
         "properties": {
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Count"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -6316,6 +6327,91 @@
           "unread_count"
         ],
         "title": "NotificationPageOut",
+        "type": "object"
+      },
+      "NotificationSettingsOut": {
+        "properties": {
+          "due_tasks": {
+            "title": "Due Tasks",
+            "type": "boolean"
+          },
+          "important_mail": {
+            "title": "Important Mail",
+            "type": "boolean"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "important_mail",
+          "due_tasks",
+          "timezone",
+          "version"
+        ],
+        "title": "NotificationSettingsOut",
+        "type": "object"
+      },
+      "NotificationSettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "due_tasks": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due Tasks"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "important_mail": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Important Mail"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "NotificationSettingsUpdate",
         "type": "object"
       },
       "OAuthAuthorizeOut": {
@@ -18846,6 +18942,62 @@
           }
         },
         "summary": "Mark every unread notification read"
+      }
+    },
+    "/api/v1/notifications/settings": {
+      "get": {
+        "operationId": "notification_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Expected version is stale"
+          },
+          "422": {
+            "description": "Invalid fields; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Which notifications are turned on"
+      },
+      "patch": {
+        "operationId": "notification_settings_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Expected version is stale"
+          },
+          "422": {
+            "description": "Invalid fields; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Turn a kind of notification on or off"
       }
     },
     "/api/v1/notifications/{notification_id}/read": {

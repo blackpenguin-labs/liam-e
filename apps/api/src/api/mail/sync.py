@@ -178,6 +178,10 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             suppress_import_page = bool(import_id) and (not is_connector or scan_active)
             new_ids, invalidated = await _apply_changes(account, changes, session, verified, native_moves,
                 initial_import_id=import_id, suppress_import_page=suppress_import_page)
+            if new_ids or (invalidated and not verified):
+                # With the mail, its candidate markers and the cursor: a failure after this commit
+                # can no longer leave new mail without the job that summarizes and reports it.
+                await mail_job.queue_insights(session, account_id)
             if checks and proof:
                 await sync_connector.apply_label_checks(session, account, proof[0], checks)
             if deferred_label_uids and proof:
@@ -352,6 +356,14 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in changes.upserts], session=session)
     new_ids = []
     rule_ids = []
+    # New deliveries by local id, with the provider's own delivery time: IMAP's INTERNALDATE, never
+    # the sender's Date header; elsewhere the row's date (Gmail internalDate, Graph
+    # receivedDateTime, the connector's date).
+    imap = account.provider == providers.IMAP and not connector
+    deliveries = {}
+    # Rows this run inserted. A row it only refreshed is mail the index already held, also when
+    # it was outside the inbox until now: a label provider moves the stored row back in.
+    created: set[str] = set()
     for parsed in changes.upserts:
         uid = parsed["provider_uid"]
         if uid not in known and (local_id := changes.imap_undeleted.get(uid)):
@@ -364,11 +376,17 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
                 parsed["is_flagged"] = changes.flag_updates[uid]
         outdated = uid in old_texts and insight_outdated(old_texts[uid], parsed.get("body_text", ""))
         row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
-                                                  unverified_connector=unverified, invalidated_insights=invalidated, session=session)
+                                                  unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
         if uid not in known and not imap_reset:
             new_ids.append(row.id)
             if not suppress_import_page and uid not in changes.initial_history_uids:
                 rule_ids.append(row.id)
+            # Not bound to the import guard above: a first import and an initial history page also
+            # hold mail that arrived after the account was added, and the delivery time tells it
+            # from the old mail around it. Mail that returns from the archive or the trash is no
+            # delivery: its row is refreshed, not inserted.
+            if row.id in created:
+                deliveries[row.id] = changes.imap_delivered_at.get(uid) if imap else parsed.get("internal_date")
         if changes.full_rebuild or label_folders:
             known[parsed["provider_uid"]] = row.id
     known.update(restored_ids)
@@ -396,6 +414,10 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         await mail_rule_run.record_import_notice(session, account_id,
             f'first-import:{account_id}:{initial_import_id}', 'skipped_initial_import')
     await mail_job.queue_mail_rules(session, account_id, rule_ids)
+    # The accessor keeps what the "important mail" notification may report later: kind on,
+    # delivered after that moment and after the account was added, unread, verified, and not a
+    # mail the account already holds under another row (a provider that renumbers on a move).
+    await message_access.mark_important_candidates(session, deliveries, not_before=account.created_at)
     return new_ids, invalidated
 
 
@@ -423,7 +445,12 @@ async def refresh_bodies(account, provider) -> list[str]:
             mail_job.queue_verified_insights(session, account.id, dropped, mail_env.mail_insight_batch_limit)
             return dropped
     found = await provider.fetch_bodies(account, stale, max_body_chars=mail_env.mail_sync_max_body_chars)
-    return await _apply_bodies(stale, found, now)
+    async with message_access.writing() as session:
+        dropped = await _apply_bodies(stale, found, now, session=session)
+        if dropped:
+            # The dropped insights and the job that computes them again commit together.
+            await mail_job.queue_insights(session, account.id)
+        return dropped
 
 
 async def refresh_html_bodies(account, provider) -> None:

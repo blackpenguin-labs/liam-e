@@ -3502,6 +3502,10 @@ export type NewsletterView = {
  */
 export type NotificationOut = {
     /**
+     * Count
+     */
+    count?: number | null;
+    /**
      * Created At
      */
     created_at: string;
@@ -3543,6 +3547,50 @@ export type NotificationPageOut = {
      * Unread Count
      */
     unread_count: number;
+};
+
+/**
+ * NotificationSettingsOut
+ */
+export type NotificationSettingsOut = {
+    /**
+     * Due Tasks
+     */
+    due_tasks: boolean;
+    /**
+     * Important Mail
+     */
+    important_mail: boolean;
+    /**
+     * Timezone
+     */
+    timezone: string | null;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * NotificationSettingsUpdate
+ */
+export type NotificationSettingsUpdate = {
+    /**
+     * Due Tasks
+     */
+    due_tasks?: boolean | null;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Important Mail
+     */
+    important_mail?: boolean | null;
+    /**
+     * Timezone
+     */
+    timezone?: string | null;
 };
 
 /**
@@ -10664,6 +10712,60 @@ export type NotificationsReadAllResponses = {
 };
 
 export type NotificationsReadAllResponse = NotificationsReadAllResponses[keyof NotificationsReadAllResponses];
+
+export type NotificationSettingsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/settings';
+};
+
+export type NotificationSettingsGetErrors = {
+    /**
+     * Expected version is stale
+     */
+    409: unknown;
+    /**
+     * Invalid fields; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type NotificationSettingsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationSettingsOut;
+};
+
+export type NotificationSettingsGetResponse = NotificationSettingsGetResponses[keyof NotificationSettingsGetResponses];
+
+export type NotificationSettingsUpdateData = {
+    body: NotificationSettingsUpdate;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/settings';
+};
+
+export type NotificationSettingsUpdateErrors = {
+    /**
+     * Expected version is stale
+     */
+    409: unknown;
+    /**
+     * Invalid fields; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type NotificationSettingsUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationSettingsOut;
+};
+
+export type NotificationSettingsUpdateResponse = NotificationSettingsUpdateResponses[keyof NotificationSettingsUpdateResponses];
 
 export type NotificationReadData = {
     body?: never;

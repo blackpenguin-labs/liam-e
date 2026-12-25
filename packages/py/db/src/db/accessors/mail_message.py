@@ -1,17 +1,18 @@
 """Accessor for ``mail_message`` rows: upsert during sync, search for the chat agent."""
 
 import json
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import batched
 
 from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state
+from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -19,8 +20,11 @@ from db.models.mail_filing import MailFiling
 from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
+from db.models._common import new_id
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from db.models.mail_sync_state import MailSyncState
+from db.models.notification_settings import NotificationSettings
+from db.models.prompt_template import OWNER_SCOPE
 
 
 @asynccontextmanager
@@ -84,9 +88,12 @@ async def upsert_message(
     unverified_connector: bool = False,
     session: AsyncSession | None = None,
     invalidated_insights: list[str] | None = None,
+    created: set[str] | None = None,
 ) -> MailMessage:
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
-    removes its insight in the same transaction (the summarized text changed)."""
+    removes its insight in the same transaction (the summarized text changed). `created` collects
+    the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
+    folder it was before."""
     async with _writer(session) as session:
         result = await session.execute(
             select(MailMessage).where(
@@ -137,6 +144,8 @@ async def upsert_message(
             _connector_labels("[]" if new or reverified else message.labels_json,
                               folder=folder, is_read=is_read, is_flagged=is_flagged))
         session.add(message)
+        if new and created is not None:
+            created.add(message.id)
         if drop_insight and message.id:
             removed = await _drop_insight(session, message.id)
             if (removed or reverified) and not message.is_read and invalidated_insights is not None:
@@ -294,6 +303,13 @@ def _listed_folder(folder: str):
     return MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)) if folder == "ARCHIVE" else MailMessage.folder == folder
 
 
+def _important():
+    """What the Important filter shows: mail the provider flags, or mail whose stored insight names a
+    deadline or asks for a reply. The "important mail" notification uses the same rule."""
+    insight = select(MailInsight.id).where(MailInsight.message_id == MailMessage.id, or_(MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True)))
+    return or_(MailMessage.is_flagged.is_(True), exists(insight))
+
+
 def _text_matches(query: str):
     return MailMessage.search_tsv.op("@@")(func.websearch_to_tsquery("german", query))
 
@@ -368,7 +384,7 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
     if unread_only:
         stmt = stmt.where(MailMessage.is_read.is_(False))
     if important_only:
-        stmt = stmt.where(or_(MailMessage.is_flagged.is_(True), exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id, or_(MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True))))))
+        stmt = stmt.where(_important())
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
     if query:
@@ -506,16 +522,30 @@ async def message_ids_from_sender(account_id: str, sender_address: str, *, folde
 
 async def unread_without_insight(*, since: datetime, limit: int, exclude_account_ids: Collection[str] = (),
                                  account_id: str | None = None, verified_ids: Collection[str] | None = None) -> list[MailMessage]:
-    stmt = select(MailMessage).where(MailMessage.folder != "SPAM", MailMessage.is_read.is_(False), MailMessage.internal_date >= since, ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
+    """Unread mail without an insight; what the "important mail" notification waits for comes first.
+
+    ``since`` bounds ordinary mail by its date, which is the sender's ``Date`` header for IMAP. A
+    candidate of the notification is read whatever that date says: its marker holds the provider's
+    delivery time, and a late delivery carries an old date or none at all.
+    """
+    candidate = MailMessage.important_candidate_at.is_not(None)
+    stmt = select(MailMessage).where(MailMessage.folder != "SPAM", MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
     if account_id is not None:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if verified_ids is not None:
         stmt = stmt.where(matches_ids(verified_ids), MailMessage.unverified_connector.is_(False))
     if exclude_account_ids:
         stmt = stmt.where(MailMessage.account_id.not_in(list(exclude_account_ids)))
-    stmt = stmt.order_by(MailMessage.internal_date.desc()).limit(limit)
+    stmt = stmt.order_by(candidate.desc(), MailMessage.internal_date.desc().nulls_last()).limit(limit)
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
+
+
+@asynccontextmanager
+async def writing():
+    """One transaction for a caller that stores several rows and the job for them together."""
+    async with get_session_maker().begin() as session:
+        yield session
 
 
 async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None) -> dict[str, str]:
@@ -968,3 +998,151 @@ async def delete_message(message_id: str) -> bool:
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == message_id))
         await session.execute(delete(MailMessage).where(MailMessage.id == message_id))
         return True
+
+
+@dataclass(frozen=True)
+class ImportantReport:
+    """What one notification step did for an account's new deliveries."""
+
+    # Mails the entries of this step count.
+    reported: int = 0
+    # Entries newly stored: one per sync run whose candidates are all decided.
+    stored: int = 0
+    # Candidates that still wait for their summary; an insight job has to run for them.
+    waiting: int = 0
+
+
+async def mark_important_candidates(
+    session: AsyncSession, deliveries: Mapping[str, datetime | None], *, not_before: datetime | None = None,
+) -> int:
+    """Remember mail a sync just stored for the first time as a new delivery, for the "important mail" notification.
+
+    ``deliveries`` maps the IDs of the rows the sync inserted to the provider's own delivery time.
+    A mail becomes a candidate only while the kind is on, when it was delivered at or after both
+    the moment the kind was turned on and ``not_before``, and when it arrived unread and verified;
+    mail without a delivery time is never one. ``not_before`` is the moment the account was added:
+    the delivery time, not the kind of sync, separates the old mail of a first import from what
+    arrived since.
+
+    A mail the account already holds is no delivery either. A provider that renumbers a message
+    when it moves (IMAP, Graph) hands mail that returns from the archive or the trash to the sync
+    as a new row with its old delivery time; the row it left behind carries the same Message-ID,
+    so such a mail is not marked. Only rows from before this sync count for that: two new rows
+    with one Message-ID are both marked. A mail that was reported once is never marked again.
+
+    Every mail of one call gets the same new batch ID (``important_batch``): the call is one sync
+    run, and one notification counts the candidates of one run.
+
+    Runs in the sync's transaction, so a mail is indexed and marked together or not at all.
+    """
+    if not deliveries:
+        return 0
+    since = await session.scalar(select(NotificationSettings.important_mail_since).where(NotificationSettings.owner_scope == OWNER_SCOPE))
+    if since is None:
+        return 0
+    cutoff = since if not_before is None else max(since, not_before if not_before.tzinfo else not_before.replace(tzinfo=UTC))
+    # The session does not flush on its own, and the rows of this sync have to exist for the update.
+    await session.flush()
+    earlier = aliased(MailMessage)
+    held = exists(select(earlier.id).where(
+        earlier.account_id == MailMessage.account_id, earlier.rfc_message_id == MailMessage.rfc_message_id,
+        earlier.id.not_in(sorted(deliveries))).correlate(MailMessage))
+    marked = 0
+    batch = new_id()
+    for message_id, delivered_at in deliveries.items():
+        if delivered_at is None:
+            continue
+        if delivered_at.tzinfo is None:
+            delivered_at = delivered_at.replace(tzinfo=UTC)
+        if delivered_at < cutoff:
+            continue
+        result = await session.execute(
+            update(MailMessage).where(
+                MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False),
+                MailMessage.important_notified_at.is_(None), or_(MailMessage.rfc_message_id == "", ~held))
+            .values(important_candidate_at=delivered_at, important_batch=batch, important_waiting_since=None)
+            .execution_options(synchronize_session=False))
+        marked += result.rowcount
+    return marked
+
+
+async def settle_important_candidates(
+    account_id: str, *, not_before: datetime, patience: timedelta,
+    entry_of: Callable[[list[str]], notification.Entry], now: datetime,
+) -> ImportantReport:
+    """Decide the account's candidates and store one entry per finished sync run, in one transaction.
+
+    Each candidate gets one verdict:
+
+    - *reported* when it is still unread, verified inbox mail outside every app folder (what the
+      entry's target lists), was delivered at or after both the moment the kind was turned on and
+      ``not_before``, and is important as the Important filter defines it;
+    - *dropped* when it left that list, is older than the cut-off, has a stored insight that does
+      not make it important, or has waited for its insight longer than ``patience``;
+    - *waiting* otherwise: it has no insight yet. The first step that finds it so stores the moment
+      (``important_waiting_since``), and ``patience`` counts from there, so a mail no model run can
+      summarize is ruled out for good and holds nothing up for longer.
+
+    The candidates of one sync run share a batch. A batch is reported once none of its candidates
+    waits: its important mails become one entry (``entry_of`` gets their IDs), whether one insight
+    job summarized them or several, and two runs never share an entry. Until then its important
+    mails keep their marker and are judged again by the step that finishes the batch. A dropped
+    mail loses its marker at once. ``waiting`` counts the candidates still waiting.
+
+    Markers and entries commit together: a failure leaves every candidate as it was, and a later
+    call reports each mail exactly once. With the kind off nothing is read or changed.
+    """
+    filed = exists(select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id, MailFiling.folder_id.is_not(None)))
+    summarized = exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id))
+    listed = and_(MailMessage.folder == "INBOX", MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False), ~filed)
+    candidates = select(
+        MailMessage.id, MailMessage.important_candidate_at, MailMessage.important_batch, MailMessage.important_waiting_since,
+        listed.label("listed"), _important().label("important"), summarized.label("summarized"),
+    ).where(MailMessage.account_id == account_id, MailMessage.important_candidate_at.is_not(None)).order_by(MailMessage.id).with_for_update(of=MailMessage)
+    switch = select(NotificationSettings.important_mail_since).where(NotificationSettings.owner_scope == OWNER_SCOPE).with_for_update(read=True)
+    cleared = dict(important_candidate_at=None, important_batch=None, important_waiting_since=None)
+    async with get_session_maker().begin() as session:
+        # The shared lock holds a concurrent change of the switch back until this step is through.
+        since = await session.scalar(switch)
+        if since is None:
+            return ImportantReport()
+        cutoff = max(since, not_before)
+        important: dict[str, list[str]] = {}
+        open_batches: set[str] = set()
+        dropped: list[str] = []
+        first_wait: list[str] = []
+        waiting = 0
+        # The row locks make a second step for this account wait and then skip what this one decided.
+        for message_id, delivered_at, batch, waiting_since, is_listed, is_important, is_summarized in (await session.execute(candidates)).all():
+            # A marker from before batches existed: those of one account are one batch.
+            batch = batch or ""
+            if not is_listed or delivered_at < cutoff:
+                dropped.append(message_id)
+            elif is_important:
+                important.setdefault(batch, []).append(message_id)
+            elif is_summarized or (waiting_since is not None and waiting_since + patience <= now):
+                dropped.append(message_id)
+            else:
+                waiting += 1
+                open_batches.add(batch)
+                if waiting_since is None:
+                    first_wait.append(message_id)
+        finished = [sorted(ids) for batch, ids in important.items() if batch not in open_batches]
+        reported = [message_id for ids in finished for message_id in ids]
+        for values, ids in ((dict(cleared, important_notified_at=now), reported), (cleared, dropped), (dict(important_waiting_since=now), first_wait)):
+            for chunk in batched(ids, 1_000):
+                await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(**values)
+                                      .execution_options(synchronize_session=False))
+        stored = 0
+        for ids in finished:
+            # Never dated before the kind was turned on: delivery tells by the date which activation
+            # an entry belongs to (``notification.unread_of_kind``).
+            stored += await notification.create_in_session(session, *entry_of(ids), now=max(now, since)) is not None
+        return ImportantReport(reported=len(reported), stored=stored, waiting=waiting)
+
+
+async def important_candidate_accounts() -> list[str]:
+    """Accounts that hold mail the "important mail" notification has not decided yet."""
+    stmt = select(MailMessage.account_id).where(MailMessage.important_candidate_at.is_not(None)).distinct()
+    async with get_session_maker()() as session:
+        return sorted((await session.execute(stmt)).scalars().all())

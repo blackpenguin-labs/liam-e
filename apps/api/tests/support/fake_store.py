@@ -5,8 +5,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
-from db.accessors import mail_unsubscribe_attempt, notification, push_subscription
+from db.accessors import mail_unsubscribe_attempt, notification, notification_settings, push_subscription
 from db.models.notification import Notification
+from db.models.notification_settings import NotificationSettings
 from db.models.push_subscription import PushSubscription
 from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
@@ -111,11 +112,19 @@ class FakeStore:
         monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
         monkeypatch.setattr(mail_sync_state, "renew_sign_in", renew_sign_in)
         monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
-        async def unread_notification_of_kind(notification_id):
+        async def unread_notification_of_kind(notification_id, *, switches=None):
+            """The accessor's rule: an entry of a switched kind belongs to the activation that stored it."""
             row = next((row for row in listed() if row.id == notification_id and row.read_at is None), None)
             if row is None:
                 return None
-            return row, sum(1 for other in listed() if other.kind == row.kind and other.read_at is None)
+            unread = [other for other in listed() if other.kind == row.kind and other.read_at is None]
+            column = (switches or {}).get(row.kind)
+            if column is not None:
+                since = getattr(self.notification_settings, column)
+                if since is None or row.created_at < since:
+                    return None
+                unread = [other for other in unread if other.created_at >= since]
+            return row, len(unread)
 
         # Web Push subscriptions by endpoint hash, bounded like the accessor's table.
         self.push_subscriptions = {}
@@ -160,6 +169,117 @@ class FakeStore:
         monkeypatch.setattr(push_subscription, "set_details", set_subscription_details)
         monkeypatch.setattr(push_subscription, "remove", remove_subscription)
         monkeypatch.setattr(push_subscription, "remove_by_id", remove_subscription_by_id)
+        async def notification_has_key(dedupe_key):
+            return dedupe_key in self.notifications
+
+        monkeypatch.setattr(notification, "has_key", notification_has_key)
+
+        # The owner's notification switches, and the "important mail" rules of the accessors: which
+        # new deliveries become candidates and how a notification step decides them. ``filed``
+        # holds the IDs of mail in an app folder.
+        self.notification_settings = NotificationSettings()
+        self.filed = set()
+        self.batches = 0
+
+        async def get_notification_settings():
+            return self.notification_settings
+
+        async def store_due_summary(entry, *, now=None):
+            if self.notification_settings.due_tasks_since is None:
+                return False
+            return await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+
+        async def mark_important_candidates(session, deliveries, *, not_before=None):
+            since = self.notification_settings.important_mail_since
+            cutoff = since if since is None or not_before is None else max(since, not_before)
+            marked = 0
+            # One call is one sync run: its candidates share a batch.
+            self.batches += 1
+            for message_id, delivered_at in deliveries.items():
+                row = self.messages.get(message_id)
+                if since is None or row is None or delivered_at is None or delivered_at < cutoff or row.is_read or row.unverified_connector:
+                    continue
+                # Mail the account already holds under another row is no delivery, and neither is
+                # mail that was reported once.
+                held = row.rfc_message_id and any(
+                    other.account_id == row.account_id and other.rfc_message_id == row.rfc_message_id and other.id not in deliveries
+                    for other in self.messages.values())
+                if held or row.important_notified_at is not None:
+                    continue
+                row.important_candidate_at, row.important_batch, row.important_waiting_since = delivered_at, f"batch-{self.batches}", None
+                marked += 1
+            return marked
+
+        async def settle_important_candidates(account_id, *, not_before, patience, entry_of, now):
+            since = self.notification_settings.important_mail_since
+            if since is None:
+                return mail_message.ImportantReport()
+            cutoff = max(since, not_before)
+            important, open_batches, dropped, first_wait, waiting = {}, set(), [], [], 0
+            for row in sorted(self.messages.values(), key=lambda row: row.id):
+                if row.account_id != account_id or row.important_candidate_at is None:
+                    continue
+                insight = self.insights.get(row.id)
+                batch = row.important_batch or ""
+                listed = row.folder == "INBOX" and not row.is_read and not row.unverified_connector and row.id not in self.filed
+                if not listed or row.important_candidate_at < cutoff:
+                    dropped.append(row)
+                elif row.is_flagged or (insight is not None and (insight.deadline is not None or insight.needs_reply)):
+                    important.setdefault(batch, []).append(row)
+                elif insight is not None or (row.important_waiting_since is not None and row.important_waiting_since + patience <= now):
+                    dropped.append(row)
+                else:
+                    waiting += 1
+                    open_batches.add(batch)
+                    if row.important_waiting_since is None:
+                        first_wait.append(row)
+            # A batch is reported once none of its candidates waits; until then its mails keep their marker.
+            finished = [rows for batch, rows in important.items() if batch not in open_batches]
+            # One transaction, as in the accessor: a store that fails changes no marker.
+            stored = 0
+            for rows in finished:
+                entry = entry_of(sorted(row.id for row in rows))
+                stored += await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+            for rows in finished:
+                for row in rows:
+                    row.important_notified_at = now
+            for row in [row for rows in finished for row in rows] + dropped:
+                row.important_candidate_at = row.important_batch = row.important_waiting_since = None
+            for row in first_wait:
+                row.important_waiting_since = now
+            return mail_message.ImportantReport(reported=sum(len(rows) for rows in finished), stored=stored, waiting=waiting)
+
+        async def important_candidate_accounts():
+            return sorted({row.account_id for row in self.messages.values() if row.important_candidate_at is not None})
+
+        async def job_has_open(dedupe_key):
+            return any(job.dedupe_key == dedupe_key and job.status in ("queued", "running") for job in self.jobs.values())
+
+        async def queue_insights(session, account_id):
+            """The accessor's rule: with the sync's commit; an open job stays, a waiting one is moved to now."""
+            if self.queue_insights_failure is not None:
+                raise self.queue_insights_failure
+            now = datetime.now(UTC)
+            job = next((job for job in self.jobs.values() if job.dedupe_key == f"insights:{account_id}" and job.status in ("queued", "running")), None)
+            if job is None:
+                await self.job_enqueue("insights", {"account_id": account_id}, dedupe_key=f"insights:{account_id}")
+            elif job.status == "queued" and job.run_after > now:
+                job.run_after = now
+
+        @asynccontextmanager
+        async def writing():
+            yield None
+
+        self.queue_insights_failure = None
+        monkeypatch.setattr(mail_job, "queue_insights", queue_insights)
+        monkeypatch.setattr(mail_message, "writing", writing)
+
+        monkeypatch.setattr(notification_settings, "get", get_notification_settings)
+        monkeypatch.setattr(notification_settings, "store_due_summary", store_due_summary)
+        monkeypatch.setattr(mail_message, "mark_important_candidates", mark_important_candidates)
+        monkeypatch.setattr(mail_message, "settle_important_candidates", settle_important_candidates)
+        monkeypatch.setattr(mail_message, "important_candidate_accounts", important_candidate_accounts)
+        monkeypatch.setattr(mail_job, "has_open", job_has_open)
         monkeypatch.setattr(notification, "unread_of_kind", unread_notification_of_kind)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "create", create_notification)

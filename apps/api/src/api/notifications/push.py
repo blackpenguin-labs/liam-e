@@ -74,7 +74,7 @@ from py_vapid import Vapid
 from pywebpush import WebPusher
 
 from api.mail import crypto, netguard
-from api.notifications import subjects_of
+from api.notifications import count_of, subjects_of, triggers
 
 _LOG = logging.getLogger(__name__)
 
@@ -250,8 +250,11 @@ async def subscribe(config: PushConfig, endpoint: str, p256dh: str, auth: str, p
     return await push_subscription.store(endpoint_hash(endpoint), sealed, keep=MAX_SUBSCRIPTIONS)
 
 
-def _message(kind: str, count: int, target: str, subject: str | None = None) -> bytes:
+def _message(kind: str, count: int, target: str, subject: str | None = None, items: int | None = None) -> bytes:
     body: dict[str, Any] = {"v": 1, "kind": kind, "count": count, "target": target, "tag": kind}
+    if items is not None:
+        # How many mails or tasks the single entry reports: a number, never text.
+        body["items"] = items
     if subject:
         body["subject"] = subject[:_MAX_SUBJECT]
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
@@ -340,12 +343,16 @@ def job_kind() -> str | None:
 async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
     """Run one push job; the payload for its next run when some subscriptions should be tried again.
 
-    An entry that was read or removed in the meantime is not announced any more.
+    An entry that was read or removed in the meantime is not announced any more, and neither is an
+    entry of a kind the owner turned off since it was stored: the switch is read at every run, so a
+    queued job and a retry both stop there. Turning the kind on again does not bring such an entry
+    back: an entry belongs to the activation that stored it, so a job queued before stays silent and
+    the count covers only the entries stored since the kind was last turned on.
     """
     config = configuration()
     if config is None:
         return None
-    found = await notification.unread_of_kind(job["notification_id"])
+    found = await notification.unread_of_kind(job["notification_id"], switches=triggers.SWITCHES)
     if found is None:
         return None
     row, count = found
@@ -357,10 +364,11 @@ async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
         return None
     # Several unread entries of one kind are one message that leads to the list.
     target = row.target if count == 1 else "/notifications"
-    generic = _message(row.kind, count, target)
+    items = count_of(row) if count == 1 else None
+    generic = _message(row.kind, count, target, items=items)
     detailed = generic
     if count == 1 and any(item.details for item in rows):
-        detailed = _message(row.kind, count, target, (await subjects_of([row]))[row.id])
+        detailed = _message(row.kind, count, target, (await subjects_of([row]))[row.id], items)
     outcomes = await asyncio.gather(*(send(config, item, detailed if item.details else generic, row.kind) for item in rows))
     again = [item.id for item, outcome in zip(rows, outcomes, strict=True) if outcome is Outcome.RETRY]
     tries = int(job.get("tries", 0)) + 1
