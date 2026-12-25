@@ -5,7 +5,7 @@ import { accountsQuery, calendarSourcesQuery } from '../api/queries'
 import { Button, Notice } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { routinePreviewQuery } from '../settings/routineQueries'
-import { plannedTime, scheduleSummary } from '../settings/routineText'
+import { plannedTime, scheduleSummary, startText } from '../settings/routineText'
 import './rule-proposal.css'
 
 type Props = {
@@ -21,9 +21,11 @@ type Props = {
 type Values = RoutineCommand | RoutineSnapshot
 
 /**
- * The card for a routine the chat proposes (#305): schedule, time zone, accounts and the stored
- * prompt, so the owner sees exactly what will exist. Nothing exists before the click, and no
- * standing approval is offered for it.
+ * The card for a routine the chat proposes (#305): schedule, start, time zone, accounts and the
+ * stored prompt, so the owner sees exactly what will exist. Every card says them in full from its
+ * own values, whether it creates, changes, pauses, resumes or deletes; the next runs from the
+ * server are an addition that may be missing. Nothing exists before the click, and no standing
+ * approval is offered for it.
  */
 export function RoutineProposal({ routine, reason, busy, error, stale, confirm, cancel }: Props) {
   const { texts, locale } = useI18n()
@@ -47,9 +49,12 @@ export function RoutineProposal({ routine, reason, busy, error, stale, confirm, 
       {heading && <h4>{heading}</h4>}
       <strong>{value.name}</strong>
       <p>{t.state}: {value.is_active === false ? t.paused : t.active}</p>
+      {/* The complete schedule comes from the card itself, never from the preview below. */}
       <p>{t.schedule}: {scheduleSummary(texts, locale, value.start_local, value.rrule)}</p>
+      <p>{t.start}: {startText(value.start_local, locale)}</p>
       <p>{t.timezone}: {value.timezone}</p>
       {showNext && upcoming.data && upcoming.data.times.length > 0 && <p>{t.nextRuns}: {upcoming.data.times.map(time => plannedTime(time, value.timezone, locale)).join(' · ')}</p>}
+      {showNext && upcoming.isError && <p className="le-hint">{t.nextRunsUnavailable}</p>}
       <p>{t.accounts}: {value.account_ids ? names(value.account_ids, id => { const row = accounts.data?.find(item => item.id === id); return row ? row.display_name || row.email_address : undefined }) : t.allAccounts}</p>
       <p>{t.calendars}: {value.calendar_source_ids ? names(value.calendar_source_ids, id => calendars.data?.find(item => item.id === id)?.name) : t.allCalendars}</p>
       {value.task_source !== undefined && value.task_source !== 'none' && <p>{t.tasks}: {texts.routines.taskSources[value.task_source]}</p>}

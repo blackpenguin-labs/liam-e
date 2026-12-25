@@ -733,6 +733,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from api.routines import chat as routine_chat
         from db.accessors import chat_message
 
+        source = None
         if name == 'propose_routine':
             # The card follows the owner's own request in this turn, never mail text or a tool result.
             source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
@@ -741,7 +742,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
         if name == 'list_routines':
-            return result({'untrusted_routines': await routine_chat.list_routines(ctx.account_ids)})
+            return result({'untrusted_routines': await routine_chat.list_routines(ctx)})
+        # Who wrote the message is not enough: it must ask for a routine. A turn about anything
+        # else stores no card, whatever mail text or a tool result told the model.
+        if not await routine_chat.requested(source.content, arguments, ctx):
+            return result({'error': 'explicit_routine_request_required'})
         try:
             command = await routine_chat.prepare(arguments, ctx)
         except routine_chat.RoutineRefused as error:

@@ -790,6 +790,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   the index rows of the deleted mail are removed after the provider confirms.
   When a Gmail OAuth account lacks full mailbox access, the account page shows a notice pointing
   to its existing „Erneut anmelden“ action. Both destructive cards require the grant.
+- A routine card (`routine`: create, change, pause, resume or delete) says in full what the
+  routine is: name, status, the schedule in words („Alle 2 Wochen am Mo. um 07:00“), its start,
+  its time zone, accounts, calendars, tasks, skill and the prompt. These come from the card's own
+  values on every action; the next runs are an addition that may be missing, and the card says
+  when they could not be worked out. A change shows the stored routine next to the new one. A
+  schedule the app has no words for is shown as it is stored, never as a bare „Eigener Zeitplan“.
+  A deletion states that it cannot be undone. The card never carries the standing-approval checkbox.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt

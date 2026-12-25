@@ -1101,11 +1101,14 @@ async def _confirm_routine(message: ChatMessage) -> ChatMessage:
 
     Never reached by a standing approval (``routine`` is not an approvable kind). The values are
     checked against the current grant, calendars and skills before the claim, so a refusal leaves
-    the card pending; a refusal after the claim rolls the transaction back and does the same.
+    the card pending; a refusal after the claim rolls the transaction back and does the same. That
+    includes a card whose routine reaches beyond the scopes of its own turn (``routines/chat.py``).
     """
     from datetime import UTC
+    from db.accessors import calendar_source
     from db.accessors import routine as routine_access
 
+    from api.routines import chat as routine_chat
     from api.routines import service
 
     stored = proposal_view(message)
@@ -1131,9 +1134,13 @@ async def _confirm_routine(message: ChatMessage) -> ChatMessage:
         context = await context_access.get_context_in_session(session, claimed.context_id) if claimed.context_id else None
         if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
             raise ProposalContextRevokedError
-        # A routine of this turn's own accounts only: a card cannot reach further than the turn did.
-        permitted = set(json.loads(context.account_scope_json)["account_ids"])
-        if command.account_ids is not None and not set(command.account_ids) <= permitted:
+        # A card cannot reach further than its turn did. The routine it names and the one it
+        # changes stay inside the accounts, calendars and task scope stored on the turn context:
+        # "every account" needs a turn that followed the whole grant, "every calendar" one whose
+        # calendars are still all the chat can read.
+        held = routine_chat.scopes(json.loads(context.account_scope_json), json.loads(context.calendar_scope_json),
+                                   await calendar_source.readable_ids(session), json.loads(context.task_scope_json))
+        if any(routine_chat.scope_refusal(named, held) is not None for named in (command, previous) if named is not None):
             raise ProposalContextRevokedError
         try:
             if previous is None:

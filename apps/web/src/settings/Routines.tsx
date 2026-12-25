@@ -1,7 +1,7 @@
 // i18n-exempt: API keys, route paths and CSS classes.
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { routineCreate, routineDelete, routinePause, routineResume, routineRunNow, routineUpdate } from '../api/generated/sdk.gen'
 import type { RoutineCreateIn, RoutineOut, RoutineUpdateIn } from '../api/generated/types.gen'
 import { accountsQuery, calendarSourcesQuery, chatSettingsQuery, skillsQuery } from '../api/queries'
@@ -70,6 +70,16 @@ export function Routines() {
   const t = texts.routines
   const query = useQuery(routinesQuery())
   const actions = useRoutineActions()
+  const client = useQueryClient()
+  // A run that was open and no longer is has left a new conversation: the sidebar reads its list
+  // again, like this list did (`routinesQuery` polls while a run is open).
+  const openRuns = useRef(new Set<string>())
+  useEffect(() => {
+    if (!query.data) return
+    const open = new Set(query.data.flatMap(row => row.last_run && (row.last_run.status === 'queued' || row.last_run.status === 'running') ? [row.last_run.id] : []))
+    if ([...openRuns.current].some(id => !open.has(id))) void client.invalidateQueries({ queryKey: ['conversations'] })
+    openRuns.current = open
+  }, [client, query.data])
   return <section className="le-prompts le-routines">
     <div className="le-prompt-actions"><h2 className="heading">{t.title}</h2><Link className="le-btn le-btn--primary" to="/settings/routines/new">{t.add}</Link></div>
     <p className="le-hint">{t.description}</p>
@@ -131,9 +141,10 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
   const [draft, setDraft] = useState<Draft>(() => draftOf(initial))
   const [busy, setBusy] = useState(false), [error, setError] = useState<string>(), [conflict, setConflict] = useState(false)
   const [saved, setSaved] = useState(false), [deleting, setDeleting] = useState(false), [templated, setTemplated] = useState(false)
+  const [templateMissing, setTemplateMissing] = useState<'off' | 'error'>()
   const lock = useRef(false)
   const actions = useRoutineActions(row => { if (row) { setBase(row) } })
-  const set = (change: Partial<Draft>) => { setDraft(current => ({ ...current, ...change })); setSaved(false); setTemplated(false) }
+  const set = (change: Partial<Draft>) => { setDraft(current => ({ ...current, ...change })); setSaved(false); setTemplated(false); setTemplateMissing(undefined) }
 
   const granted = new Set(chatSettings.data?.account_ids ?? [])
   const accountOptions = (accountsList.data ?? []).filter(account => granted.has(account.id))
@@ -200,27 +211,41 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
       await navigate({ to: '/settings/routines' })
     } catch (cause) { fail(cause); setDeleting(false) } finally { lock.current = false; setBusy(false) }
   }
+  // The briefing template is the built-in skill plus the tasks its prompt asks about. Without the
+  // skill there is no briefing, so nothing is filled in and the reason is said instead.
+  const briefingName = texts.skills.builtin.daily_briefing.name
   const applyTemplate = () => {
-    const briefing = skills.data?.find(skill => skill.slug === 'daily_briefing' && skill.status === 'active')
-    setDraft(current => ({ ...current, name: t.templateName, prompt: t.templatePrompt, skillId: briefing?.id ?? null, schedule: { ...defaultSchedule } }))
-    setSaved(false); setTemplated(true)
+    const briefing = skills.data?.find(skill => skill.origin === 'builtin' && skill.slug === 'daily_briefing' && skill.status === 'active')
+    setSaved(false)
+    if (!briefing) { setTemplated(false); setTemplateMissing(skills.data ? 'off' : 'error'); return }
+    setDraft(current => ({ ...current, name: t.templateName, prompt: t.templatePrompt, skillId: briefing.id, taskSource: 'all', taskAccount: null, schedule: { ...defaultSchedule } }))
+    setTemplateMissing(undefined); setTemplated(true)
   }
 
   const form = draft.schedule
   const freq = (frequency: Frequency) => set({ schedule: { ...(form ?? defaultSchedule), frequency } })
   const toggleDay = (day: Day) => form && set({ schedule: { ...form, days: form.days.includes(day) ? form.days.filter(item => item !== day) : [...form.days, day] } })
-  const toggleId = (list: string[] | null, id: string, options: string[]) => {
-    const current = (list ?? []).filter(item => options.includes(item))
+  // Only the chosen entry changes. A saved account or calendar that is not offered right now (a
+  // paused calendar, an account without the chat grant) stays in the selection, so it is read
+  // again once it is back.
+  const toggleId = (list: string[] | null, id: string) => {
+    const current = list ?? []
     return current.includes(id) ? current.filter(item => item !== id) : [...current, id]
   }
+  const keptCount = (list: string[] | null, options: { id: string }[] | undefined) => options ? (list ?? []).filter(id => !options.some(option => option.id === id)).length : 0
+  const keptAccounts = keptCount(draft.accounts, accountsList.data && chatSettings.data ? accountOptions : undefined)
+  const keptCalendars = keptCount(draft.calendars, calendars.data ? calendarOptions : undefined)
   const number = (value: string, max: number, fallback: number) => Math.min(max, Math.max(1, Math.floor(Number(value)) || fallback))
   const taskItems = (['none', 'all', 'unlinked'] as const).map(source => ({ label: t.taskSources[source], checked: draft.taskSource === source, onSelect: () => set({ taskSource: source, taskAccount: null }) }))
   if (base?.task_source === 'account') taskItems.push({ label: t.taskSources.account, checked: draft.taskSource === 'account', onSelect: () => set({ taskSource: 'account', taskAccount: base.task_source_account_id }) })
 
   return <form className="le-prompts le-routine-form" onSubmit={event => { event.preventDefault(); void save() }}>
     <h2 className="heading">{base ? t.editTitle : t.newTitle}</h2>
-    {!base && <div className="le-prompt-actions"><Button variant="secondary" disabled={busy || skills.isPending} onClick={applyTemplate}>{t.template}</Button></div>}
-    {templated && <Notice tone="info">{t.templateApplied}</Notice>}
+    {/* The template needs the skill list: the button waits for the first load and for a retry. */}
+    {!base && <div className="le-prompt-actions"><Button variant="secondary" disabled={busy || (skills.isFetching && !skills.data)} onClick={applyTemplate}>{t.template}</Button></div>}
+    {templated && <Notice tone="info">{t.templateApplied(briefingName)}</Notice>}
+    {templateMissing === 'off' && <Notice tone="danger">{t.templateSkillOff(briefingName)}</Notice>}
+    {templateMissing === 'error' && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setTemplateMissing(undefined); void skills.refetch() } }}>{t.templateSkillError(briefingName)}</Notice>}
     <TextField label={t.name} value={draft.name} maxLength={NAME_MAX} required disabled={busy} onChange={event => set({ name: event.target.value })} />
     <TextField multiline rows={6} label={t.prompt} value={draft.prompt} maxLength={PROMPT_MAX} required disabled={busy} onChange={event => set({ prompt: event.target.value })}
       hint={`${t.promptHint} ${t.count(Array.from(draft.prompt).length, PROMPT_MAX)}`} />
@@ -239,7 +264,7 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
           <TextField type="time" label={t.time} value={form.time} required disabled={busy} onChange={event => set({ schedule: { ...form, time: event.target.value } })} />
         </>}
       </> : <>
-        <p>{base ? `${scheduleSummary(texts, locale, base.start_local, base.rrule)} · ${base.rrule}` : ''}</p>
+        <p>{base ? scheduleSummary(texts, locale, base.start_local, base.rrule) : ''}</p>
         <Notice tone="info" action={{ label: t.resetSchedule, onClick: () => set({ schedule: { ...defaultSchedule } }) }}>{t.customSchedule}</Notice>
       </>}
     </div>
@@ -256,16 +281,18 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
       <Switch checked={draft.accounts === null} label={t.allAccounts} disabled={busy} onChange={all => set({ accounts: all ? null : accountOptions.map(account => account.id) })} />
       {draft.accounts !== null && <div className="le-routine-chips" role="group" aria-labelledby="routine-accounts">
         {accountOptions.map(account => <Chip key={account.id} pressed={draft.accounts?.includes(account.id)} disabled={busy}
-          onClick={() => set({ accounts: toggleId(draft.accounts, account.id, accountOptions.map(item => item.id)) })}>{account.display_name || account.email_address}</Chip>)}
+          onClick={() => set({ accounts: toggleId(draft.accounts, account.id) })}>{account.display_name || account.email_address}</Chip>)}
       </div>}
+      {keptAccounts > 0 && <span className="le-hint">{t.accountsKept(keptAccounts)}</span>}
       {!accountsOk && <span className="le-error">{t.accountsNone}</span>}
     </div>
     <div className="le-field"><span className="le-label" id="routine-calendars">{t.calendars}</span>
       <Switch checked={draft.calendars === null} label={t.allCalendars} disabled={busy} onChange={all => set({ calendars: all ? null : calendarOptions.map(source => source.id) })} />
       {draft.calendars !== null && <div className="le-routine-chips" role="group" aria-labelledby="routine-calendars">
         {calendarOptions.map(source => <Chip key={source.id} pressed={draft.calendars?.includes(source.id)} disabled={busy}
-          onClick={() => set({ calendars: toggleId(draft.calendars, source.id, calendarOptions.map(item => item.id)) })}>{source.name}</Chip>)}
+          onClick={() => set({ calendars: toggleId(draft.calendars, source.id) })}>{source.name}</Chip>)}
       </div>}
+      {keptCalendars > 0 && <span className="le-hint">{t.calendarsKept(keptCalendars)}</span>}
     </div>
     <div className="le-field"><span className="le-label">{t.tasksLabel}</span>
       <Menu trigger={props => <Chip {...props} quiet disabled={busy} aria-label={`${t.tasksLabel}: ${t.taskSources[draft.taskSource]}`}>{t.taskSources[draft.taskSource]}</Chip>} items={taskItems} /></div>

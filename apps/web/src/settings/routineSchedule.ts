@@ -23,6 +23,53 @@ export const defaultSchedule: ScheduleForm = { frequency: 'weekdays', time: '07:
 const isDay = (value: string): value is Day => (DAYS as readonly string[]).includes(value)
 const parts = (rule: string) => Object.fromEntries(rule.split(';').map(part => part.split('=') as [string, string]))
 
+export type RuleParts = {
+  frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'HOURLY'
+  interval: number
+  days: Day[] // BYDAY, Monday first
+  monthDays: number[] // BYMONTHDAY; negative values count from the end of the month
+  months: number[] // BYMONTH, 1..12
+}
+
+const numberList = (value: string | undefined, min: number, max: number): number[] | null => {
+  if (value === undefined) return []
+  const items = value.split(',')
+  if (!items.every(item => /^-?\d{1,2}$/u.test(item))) return null
+  const numbers = [...new Set(items.map(Number))]
+  return numbers.every(item => item !== 0 && item >= min && item <= max) ? numbers : null
+}
+
+/**
+ * The parts of every recurrence rule the API stores on a routine (`api/routines/schedule.py`):
+ * daily, weekly and monthly rules with an interval, weekdays, days of the month and months, and
+ * hourly rules with an interval. `null` for anything else, so the caller shows the rule as it is.
+ */
+export function parseRule(rule: string): RuleParts | null {
+  const found = new Map<string, string>()
+  for (const part of rule.split(';')) {
+    const at = part.indexOf('=')
+    if (at < 1 || at === part.length - 1 || found.has(part.slice(0, at))) return null
+    found.set(part.slice(0, at), part.slice(at + 1))
+  }
+  const frequency = found.get('FREQ')
+  if (frequency !== 'DAILY' && frequency !== 'WEEKLY' && frequency !== 'MONTHLY' && frequency !== 'HOURLY') return null
+  const allowed = frequency === 'HOURLY' ? ['FREQ', 'INTERVAL'] : ['FREQ', 'INTERVAL', 'BYDAY', 'BYMONTHDAY', 'BYMONTH']
+  if ([...found.keys()].some(key => !allowed.includes(key))) return null
+  const step = found.get('INTERVAL')
+  const interval = step === undefined ? 1 : /^\d{1,4}$/u.test(step) ? Number(step) : 0
+  const days = found.get('BYDAY')?.split(',') ?? []
+  const monthDays = numberList(found.get('BYMONTHDAY'), -31, 31), months = numberList(found.get('BYMONTH'), 1, 12)
+  if (interval < 1 || !days.every(isDay) || !monthDays || !months) return null
+  // A weekly rule limited to days of the month has no plain wording.
+  if (frequency === 'WEEKLY' && monthDays.length) return null
+  // Within a month: the 1st to the 31st, then the days counted from its end, the last one last.
+  const position = (day: number) => day > 0 ? day : 100 + day
+  return {
+    frequency, interval, days: DAYS.filter(day => days.includes(day)),
+    monthDays: monthDays.sort((a, b) => position(a) - position(b)), months: months.sort((a, b) => a - b),
+  }
+}
+
 /** The rule of a form; `weekly` needs at least one day. */
 export function ruleOf(form: ScheduleForm): string {
   switch (form.frequency) {

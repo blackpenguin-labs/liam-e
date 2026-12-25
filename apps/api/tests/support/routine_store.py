@@ -23,6 +23,10 @@ class RoutineStore:
         self.retention_calls: list[datetime] = []
         for name in ("list_routines", "get", "create", "update", "pause", "resume", "delete_routine", "due", "plan_run", "run_now"):
             monkeypatch.setattr(routine, name, getattr(self, name))
+        # The writes of a confirmed chat card run in the card's own transaction (#305).
+        for name, write in (("create_in_session", self.create), ("update_in_session", self.update), ("resume_in_session", self.resume),
+                            ("delete_in_session", self.delete_routine), ("pause_in_session", self.pause)):
+            monkeypatch.setattr(routine, name, lambda session, *args, _write=write, **kwargs: _write(*args, **kwargs))
         for name in ("claim_next", "set_conversation", "finish", "defer", "fail_stale", "list_for_routine", "latest_by_routine", "cleanup"):
             monkeypatch.setattr(routine_run, name, getattr(self, name))
         monkeypatch.setattr(routine_run, "get", self.get_run)
@@ -69,8 +73,10 @@ class RoutineStore:
         row.version += 1
         return row
 
-    async def pause(self, routine_id):
+    async def pause(self, routine_id, *, expected_version=None):
         row = self._locked(routine_id)
+        if expected_version is not None and row.version != expected_version:
+            raise routine.VersionConflict
         row.is_active, row.next_run_at, row.version = False, None, row.version + 1
         return row
 

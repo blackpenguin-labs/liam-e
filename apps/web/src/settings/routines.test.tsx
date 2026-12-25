@@ -4,11 +4,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
+import type { Catalogue } from '../i18n/catalogue'
 import { de } from '../i18n/de'
+import { en } from '../i18n/en'
 import { RoutineEditor, Routines } from './Routines'
-import { defaultSchedule, formOf, ruleOf, startOf, validForm } from './routineSchedule'
+import { RUN_POLL_MS, runPollInterval } from './routineQueries'
+import { defaultSchedule, formOf, parseRule, ruleOf, startOf, validForm } from './routineSchedule'
+import { scheduleSummary, startText } from './routineText'
 
 const original = globalThis.fetch, config = api.getConfig()
+const briefing = de.skills.builtin.daily_briefing.name
+const briefingSkill = { id: 's1', slug: 'daily_briefing', name: 'Daily briefing', origin: 'builtin', status: 'active', description: '', version: 1, allowed_tools: [] }
 const routine = {
   id: 'r1', name: 'Morgenlage', prompt: 'Fasse neue Mails zusammen.', skill_id: null, account_ids: null, calendar_source_ids: null, task_source: 'none', task_source_account_id: null,
   start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin', rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', is_active: true, version: 1,
@@ -17,6 +23,7 @@ const routine = {
 }
 let requests: { method: string; path: string; body: any }[]
 let current: typeof routine[]
+let queries: QueryClient
 
 function setup(path: string, rows = [routine], respond?: (request: Request) => Response | undefined) {
   requests = []
@@ -44,10 +51,10 @@ function setup(path: string, rows = [routine], respond?: (request: Request) => R
     if (path === '/routines/r1' && req.method === 'DELETE') return new Response(null, { status: 204 })
     if (path === '/mail/accounts') return Response.json([{ id: 'a1', display_name: 'Privat', email_address: 'me@example.test' }, { id: 'a2', display_name: 'Arbeit', email_address: 'work@example.test' }])
     if (path === '/settings/chat') return Response.json({ account_ids: ['a1', 'a2'], version: 1 })
-    if (path === '/skills') return Response.json([{ id: 's1', slug: 'daily_briefing', name: 'Daily briefing', origin: 'builtin', status: 'active', description: '', version: 1, allowed_tools: [] }])
+    if (path === '/skills') return Response.json([briefingSkill])
     return Response.json([])
   }) as typeof fetch
-  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const query = queries = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const root = createRootRoute({ component: () => <QueryClientProvider client={query}><Outlet /></QueryClientProvider> })
   const routes = [
     createRoute({ getParentRoute: () => root, path: '/settings/routines', component: Routines }),
@@ -106,17 +113,143 @@ test('a new routine from the briefing template is saved with the skill, the sche
   // The briefing skill is looked up when the button is used, so it waits for the skill list.
   await waitFor(() => expect(template.disabled).toBe(false))
   fireEvent.click(template)
-  expect(await screen.findByText(de.routines.templateApplied)).toBeTruthy()
+  expect(await screen.findByText(de.routines.templateApplied(briefing))).toBeTruthy()
   expect((screen.getByLabelText(de.routines.name) as HTMLInputElement).value).toBe(de.routines.templateName)
+  // The briefing asks about due tasks, so the template reads them.
+  expect(screen.getByRole('button', { name: `${de.routines.tasksLabel}: ${de.routines.taskSources.all}` })).toBeTruthy()
   // The preview names the next runs in the routine's own zone.
   expect(await screen.findByText(de.routines.preview)).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: de.routines.save }))
   await waitFor(() => expect(requests.some(request => request.method === 'POST' && request.path === '/routines')).toBe(true))
   const body = requests.find(request => request.method === 'POST' && request.path === '/routines')!.body
-  expect(body).toMatchObject({ name: de.routines.templateName, prompt: de.routines.templatePrompt, skill_id: 's1', account_ids: null, calendar_source_ids: null, task_source: 'none', rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR' })
+  expect(body).toMatchObject({ name: de.routines.templateName, prompt: de.routines.templatePrompt, skill_id: 's1', account_ids: null, calendar_source_ids: null, task_source: 'all', task_source_account_id: null, rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR' })
   expect(body.start_local).toMatch(/^\d{4}-\d{2}-\d{2}T07:00$/u)
   expect(body.timezone.length).toBeGreaterThan(0)
   await waitFor(() => expect(router.state.location.pathname).toBe('/settings/routines'))
+})
+
+const isSkills = (request: Request) => new URL(request.url).pathname === '/api/v1/skills'
+
+test('the briefing template fills in nothing while its skill is turned off, and says why', async () => {
+  setup('/settings/routines/new', [routine], request => isSkills(request) ? Response.json([{ ...briefingSkill, status: 'disabled' }]) : undefined)
+  const template = await screen.findByRole('button', { name: de.routines.template }) as HTMLButtonElement
+  await waitFor(() => expect(template.disabled).toBe(false))
+  fireEvent.click(template)
+  expect(await screen.findByText(de.routines.templateSkillOff(briefing))).toBeTruthy()
+  // Nothing was filled in, so nothing can be saved as a briefing without its skill.
+  expect((screen.getByLabelText(de.routines.name) as HTMLInputElement).value).toBe('')
+  expect((screen.getByLabelText(de.routines.prompt) as HTMLTextAreaElement).value).toBe('')
+  expect(screen.getByRole('button', { name: `${de.routines.tasksLabel}: ${de.routines.taskSources.none}` })).toBeTruthy()
+  expect((screen.getByRole('button', { name: de.routines.save }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.queryByText(de.routines.templateApplied(briefing))).toBeNull()
+  expect(requests.some(request => request.method === 'POST' && request.path === '/routines')).toBe(false)
+})
+
+test('the briefing template waits for the skills when they did not load, and works after a retry', async () => {
+  let failing = true
+  setup('/settings/routines/new', [routine], request => isSkills(request) && failing ? Response.json({ detail: { code: 'unavailable', message: 'x' } }, { status: 503 }) : undefined)
+  const template = await screen.findByRole('button', { name: de.routines.template }) as HTMLButtonElement
+  await waitFor(() => expect(template.disabled).toBe(false))
+  fireEvent.click(template)
+  expect(await screen.findByText(de.routines.templateSkillError(briefing))).toBeTruthy()
+  expect((screen.getByLabelText(de.routines.name) as HTMLInputElement).value).toBe('')
+  failing = false
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  await waitFor(() => expect(screen.queryByText(de.routines.templateSkillError(briefing))).toBeNull())
+  await waitFor(() => expect(template.disabled).toBe(false))
+  fireEvent.click(template)
+  expect(await screen.findByText(de.routines.templateApplied(briefing))).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.save }))
+  await waitFor(() => expect(requests.find(request => request.method === 'POST' && request.path === '/routines')?.body).toMatchObject({ skill_id: 's1', task_source: 'all' }))
+})
+
+test('changing one account or calendar keeps the saved ones that are not offered right now', async () => {
+  // The routine stores an account that lost the chat grant and a calendar that is paused.
+  const saved = { ...routine, account_ids: ['a1', 'gone'] as string[] | null, calendar_source_ids: ['c1', 'paused'] as string[] | null }
+  const sources = [
+    { id: 'c1', name: 'Privatkalender', is_active: true, chat_access: 'read_only' }, { id: 'c2', name: 'Teamkalender', is_active: true, chat_access: 'writable' },
+    { id: 'paused', name: 'Vereinskalender', is_active: false, chat_access: 'paused' },
+  ]
+  setup('/settings/routines/r1', [saved as never], request => new URL(request.url).pathname === '/api/v1/calendar/sources' ? Response.json(sources) : undefined)
+  expect(await screen.findByText(de.routines.accountsKept(1))).toBeTruthy()
+  expect(await screen.findByText(de.routines.calendarsKept(1))).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Vereinskalender' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Arbeit' })) // adds a2
+  fireEvent.click(screen.getByRole('button', { name: 'Privatkalender' })) // takes c1 off
+  fireEvent.click(screen.getByRole('button', { name: 'Teamkalender' })) // adds c2
+  // What is not offered is still part of the routine, and the editor keeps saying so.
+  expect(screen.getByText(de.routines.accountsKept(1))).toBeTruthy()
+  expect(screen.getByText(de.routines.calendarsKept(1))).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.save }))
+  await waitFor(() => expect(requests.find(request => request.method === 'PATCH')?.body).toEqual({
+    expected_version: 1, account_ids: ['a1', 'gone', 'a2'], calendar_source_ids: ['paused', 'c2'],
+  }))
+})
+
+test('after „Jetzt ausführen“ the list is read again until the run is finished', async () => {
+  const waiting = { ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', status: 'queued', conversation_id: null as never, finished_at: null as never } }
+  setup('/settings/routines', [routine], request => {
+    if (request.url.endsWith('/routines/r1/run')) current = [waiting]
+    return undefined
+  })
+  queries.setQueryData(['conversations'], [])
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(/Letzter Lauf: wartet/)).toBeTruthy()
+  expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(false)
+  // The worker finishes the run; nothing tells the browser, and the page stays open and focused.
+  current = [{ ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', conversation_id: 'c2' } }]
+  await waitFor(() => expect(screen.getByText(/Letzter Lauf: erledigt/)).toBeTruthy(), { timeout: RUN_POLL_MS + 2500 })
+  expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c2')
+  // The run left a new conversation, so the sidebar's list is read again as well.
+  await waitFor(() => expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(true))
+}, RUN_POLL_MS + 6000)
+
+test('the list is read again only while a run waits or runs', () => {
+  const row = (status?: string) => ({ last_run: status ? { ...routine.last_run, status } : null }) as never
+  expect(runPollInterval(undefined)).toBe(false)
+  expect(runPollInterval([])).toBe(false)
+  expect(runPollInterval([row(), row('done'), row('failed'), row('skipped')])).toBe(false)
+  expect(runPollInterval([row('done'), row('queued')])).toBe(RUN_POLL_MS)
+  expect(runPollInterval([row('running')])).toBe(RUN_POLL_MS)
+})
+
+test('the schedule in words covers every rule a routine can store, with its start time', () => {
+  const summary = (rule: string, start = '2027-03-01T07:00', catalogue: Catalogue = de, locale: 'de' | 'en' = 'de') => scheduleSummary(catalogue, locale, start, rule)
+  // The shapes the editor offers keep their short wording.
+  expect(summary('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR')).toBe('Montag bis Freitag um 07:00')
+  expect(summary('FREQ=DAILY')).toBe('Jeden Tag um 07:00')
+  // An hourly rule counts from its start, so the summary names it.
+  expect(summary('FREQ=HOURLY;INTERVAL=4')).toBe('Alle 4 Stunden ab 07:00')
+  expect(summary('FREQ=HOURLY')).toBe('Jede Stunde ab 07:00')
+  expect(summary('FREQ=HOURLY;INTERVAL=48')).toBe('Alle 48 Stunden ab 07:00')
+  // Rules the editor cannot show are still said in full.
+  expect(summary('FREQ=WEEKLY;INTERVAL=2;BYDAY=MO')).toBe('Alle 2 Wochen am Mo. um 07:00')
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=31')).toBe('Jeden Monat am 31. um 07:00')
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=-1,1,15')).toBe('Jeden Monat am 1., 15., letzten Tag um 07:00')
+  expect(summary('FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=-2')).toBe('Alle 3 Monate am 2.-letzten Tag um 07:00')
+  expect(summary('FREQ=DAILY;INTERVAL=2')).toBe('Alle 2 Tage um 07:00')
+  expect(summary('FREQ=DAILY;BYDAY=SA,SU')).toBe('Jeden Tag nur am Sa., So. um 07:00')
+  expect(summary('FREQ=MONTHLY;BYDAY=FR')).toBe('Jeden Monat an jedem Fr. um 07:00')
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=13;BYDAY=FR')).toBe('Jeden Monat am 13., nur am Fr. um 07:00')
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=1;BYMONTH=1,7')).toBe('Jeden Monat am 1. um 07:00, nur im Januar, Juli')
+  // A rule that names no day repeats the day it starts on: 1 March 2027 is a Monday.
+  expect(summary('FREQ=WEEKLY')).toBe('Jede Woche am Mo. um 07:00')
+  expect(summary('FREQ=WEEKLY;INTERVAL=3')).toBe('Alle 3 Wochen am Mo. um 07:00')
+  expect(summary('FREQ=MONTHLY;INTERVAL=2', '2027-03-15T18:30')).toBe('Alle 2 Monate am 15. um 18:30')
+  expect(summary('FREQ=WEEKLY;INTERVAL=2;BYDAY=MO', '2027-03-01T07:00', en, 'en')).toBe('Every 2 weeks on Mon at 07:00 AM')
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=31,-1', '2027-03-01T07:00', en, 'en')).toBe('Every month on day 31, the last day at 07:00 AM')
+  // Anything else is shown as it is stored, never as a bare label.
+  for (const rule of ['FREQ=YEARLY', 'FREQ=WEEKLY;BYMONTHDAY=1', 'FREQ=DAILY;BYSETPOS=1', 'FREQ=DAILY;INTERVAL=x', 'nonsense']) expect(summary(rule)).toBe(`Eigener Zeitplan (${rule})`)
+  expect(summary('FREQ=DAILY', 'soon')).toBe('Eigener Zeitplan (FREQ=DAILY)')
+  expect(parseRule('FREQ=MONTHLY;BYMONTHDAY=-1,15,1;BYMONTH=7,1')).toEqual({ frequency: 'MONTHLY', interval: 1, days: [], monthDays: [1, 15, -1], months: [1, 7] })
+  expect(startText('2027-03-01T07:00', 'de', new Date('2027-01-05T12:00:00Z'))).toBe('Mo., 1.3., 07:00')
+  expect(startText('2027-03-01T07:00', 'de', new Date('2026-12-25T12:00:00Z'))).toBe('Mo., 1.3.2027, 07:00')
+})
+
+test('a stored schedule of another shape is said in words in the list and in the editor', async () => {
+  setup('/settings/routines', [{ ...routine, rrule: 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO' }])
+  expect(await screen.findByText('Alle 2 Wochen am Mo. um 07:00 · Europe/Berlin')).toBeTruthy()
+  expect(screen.queryByText(/Eigener Zeitplan/)).toBeNull()
 })
 
 test('saving needs a name, a prompt and at least one account when accounts are chosen', async () => {

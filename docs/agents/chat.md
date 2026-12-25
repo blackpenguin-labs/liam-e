@@ -191,8 +191,10 @@ skill is an ordinary custom skill and may use its read tools within the turn's s
 
 Routines (#305): `list_routines` and `propose_routine` store or read routines for the owner's own
 turns only; both are not `authorable`, and a routine run gets neither. `propose_routine` stores a
-`routine` card that is never approvable and that agent callers cannot read in the history
-([routines.md](routines.md#web-and-chat)).
+`routine` card that is never approvable and that agent callers cannot read in the history. The
+card needs the current user message to ask for a routine or a repetition, or to name the routine
+it changes, and a routine the turn lists, proposes or confirms stays inside the turn's accounts,
+calendars and task scope ([routines.md](routines.md#web-and-chat)).
 
 Everyday built-in skills (#306): `propose_rule` normally needs a word for "rule" in the current
 user message (`_mentions_rule`). A turn that runs the active built-in `mail_rules` skill counts as

@@ -1,23 +1,55 @@
 // i18n-exempt: day codes.
 import type { Catalogue } from '../i18n/catalogue'
-import { formatMinuteOfDay, formatMailTime } from '../i18n/format'
-import type { Locale } from '../i18n/locales'
-import { formOf } from './routineSchedule'
+import { formatDeadline, formatMinuteOfDay, formatMailTime } from '../i18n/format'
+import { intlLocale, type Locale } from '../i18n/locales'
+import { DAYS, formOf, parseRule, type Day } from './routineSchedule'
 
-/** „Montag bis Freitag um 07:00“: the schedule in words, or „Eigener Zeitplan“ for a rule the editor cannot show. */
+const START = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/u
+
+/**
+ * The complete schedule in words: „Montag bis Freitag um 07:00“, „Alle 2 Wochen am Mo. um 07:00“,
+ * „Jeden Monat am 31. um 07:00“. It covers every rule the API stores on a routine, so a card and
+ * the list never depend on a preview to say when a routine runs. A rule of another shape is shown
+ * as it is stored („Eigener Zeitplan (…)“), never hidden behind a label.
+ */
 export function scheduleSummary(texts: Catalogue, locale: Locale, startLocal: string, rrule: string): string {
   const t = texts.routines.summary
+  const start = START.exec(startLocal), rule = parseRule(rrule)
+  if (!start || !rule) return t.custom(rrule)
+  const time = formatMinuteOfDay(Number(start[4]) * 60 + Number(start[5]), locale)
+  // The shapes the editor offers keep their short wording.
   const form = formOf(startLocal, rrule)
-  if (!form) return t.custom
-  const [hour, minute] = form.time.split(':').map(Number) as [number, number]
-  const time = formatMinuteOfDay(hour * 60 + minute, locale)
-  switch (form.frequency) {
-    case 'daily': return t.daily(time)
-    case 'weekdays': return t.weekdays(time)
-    case 'weekly': return t.weekly(form.days.map(day => texts.routines.weekdayShort[day]).join(', '), time)
-    case 'monthly': return t.monthly(form.monthDay, time)
-    case 'hourly': return t.hourly(form.hours)
+  if (form) {
+    switch (form.frequency) {
+      case 'daily': return t.daily(time)
+      case 'weekdays': return t.weekdays(time)
+      case 'weekly': return t.weekly(form.days.map(day => texts.routines.weekdayShort[day]).join(', '), time)
+      case 'monthly': return t.monthly(form.monthDay, time)
+      case 'hourly': return t.hourly(form.hours, time)
+    }
   }
+  if (rule.frequency === 'HOURLY') return t.hourly(rule.interval, time)
+  // A rule that names no day repeats the day it starts on.
+  const first = new Date(Date.UTC(Number(start[1]), Number(start[2]) - 1, Number(start[3])))
+  const weekdays: Day[] = rule.days.length ? rule.days : rule.frequency === 'WEEKLY' ? [DAYS[(first.getUTCDay() + 6) % 7]!] : []
+  const monthDays = rule.monthDays.length ? rule.monthDays : rule.frequency === 'MONTHLY' && !rule.days.length ? [first.getUTCDate()] : []
+  const days: string[] = []
+  if (monthDays.length) days.push((rule.frequency === 'MONTHLY' ? t.on : t.onlyOn)(monthDays.map(day => t.monthDay(day)).join(', ')))
+  if (weekdays.length) {
+    // Weekdays are the days of a weekly rule, every such day of a monthly one, and a limit otherwise.
+    const wording = rule.frequency === 'WEEKLY' ? t.on : rule.frequency === 'MONTHLY' && !monthDays.length ? t.onEvery : t.onlyOn
+    days.push(wording(weekdays.map(day => texts.routines.weekdayShort[day]).join(', ')))
+  }
+  const month = new Intl.DateTimeFormat(intlLocale[locale], { month: 'long', timeZone: 'UTC' })
+  const months = rule.months.map(item => month.format(new Date(Date.UTC(2024, item - 1, 1)))).join(', ')
+  return [t.every[rule.frequency](rule.interval), days.join(', '), t.at(time)].filter(Boolean).join(' ') + (months ? `, ${t.onlyIn(months)}` : '')
+}
+
+/** The first planned time as the wall time it is stored in: „Mo., 29.3., 07:00“. The time zone stands next to it. */
+export function startText(startLocal: string, locale: Locale, now = new Date()): string {
+  const start = START.exec(startLocal)
+  if (!start) return startLocal
+  return `${formatDeadline(startLocal.slice(0, 10), now, locale)}, ${formatMinuteOfDay(Number(start[4]) * 60 + Number(start[5]), locale)}`
 }
 
 /** A planned time in the routine's own time zone, so „7 Uhr“ reads as 7 whatever zone the browser is in. */

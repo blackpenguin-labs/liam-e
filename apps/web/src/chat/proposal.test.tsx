@@ -6,6 +6,7 @@ import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
+import { startText } from '../settings/routineText'
 import { ProposalCard } from './ProposalCard'
 import { ChatSessionProvider, useChatSession } from './session'
 
@@ -1455,14 +1456,18 @@ test('rule update card separates alternatives, newsletter and exceptions on both
   expect(screen.getByText('Ausnahme – Empfängeradresse: work@example.org')).toBeTruthy()
 })
 
-const routineCard = (action: 'create' | 'delete' = 'create') => {
+type RoutineAction = 'create' | 'update' | 'pause' | 'resume' | 'delete'
+const routineValues = {
+  name: 'Morgenlage', prompt: 'Fasse neue Mails zusammen.', start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin',
+  rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', account_ids: ['a'], calendar_source_ids: null, task_source: 'none' as const, task_source_account_id: null, skill_id: null, is_active: true,
+}
+/** A routine card as the server stores it: a change carries the routine it starts from. */
+const routineCard = (action: RoutineAction = 'create', values: Partial<typeof routineValues> = {}, before: Partial<typeof routineValues> = values) => {
   const initial = message()
+  const previous = action === 'create' ? null : { ...routineValues, ...before, id: 'r1', version: 1, is_active: action !== 'resume' }
   initial.proposal = {
     kind: 'routine', reason: 'Jeden Morgen', items: [],
-    routine: {
-      action, name: 'Morgenlage', prompt: 'Fasse neue Mails zusammen.', start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin',
-      rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', account_ids: ['a'], calendar_source_ids: null, task_source: 'none', task_source_account_id: null, skill_id: null, is_active: true,
-    },
+    routine: { ...routineValues, ...values, action, previous, is_active: action !== 'pause' },
   }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
   spyOn(sdk, 'routinePreview').mockResolvedValue({ data: { times: ['2027-03-02T06:00:00Z'] } } as never)
@@ -1498,4 +1503,43 @@ test('a routine card says a stale version needs a new proposal, and a deletion w
   fireEvent.click(screen.getByRole('button', { name: 'Routine löschen' }))
   expect(await screen.findByText(/Die Routine wurde inzwischen geändert/)).toBeTruthy()
   expect((screen.getByRole('button', { name: 'Routine löschen' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+const routineConfirm = { create: 'Routine anlegen', update: 'Routine ändern', pause: 'Pausieren', resume: 'Fortsetzen', delete: 'Routine löschen' }
+for (const action of ['create', 'pause', 'resume', 'delete'] as const) {
+  test(`a routine card that asks to ${action} says the complete schedule, start and time zone, whatever the preview does`, async () => {
+    // Every other Monday: a recurrence the editor cannot show, and one the card must still say.
+    const initial = routineCard(action, { rrule: 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO' })
+    const preview = spyOn(sdk, 'routinePreview').mockRejectedValue({ detail: { code: 'unavailable', message: 'x' } } as never)
+    setup(initial)
+    expect(await screen.findByText('Zeitplan: Alle 2 Wochen am Mo. um 07:00')).toBeTruthy()
+    expect(screen.getByText(`Beginn: ${startText('2027-03-01T07:00', 'de')}`)).toBeTruthy()
+    expect(screen.getByText('Zeitzone: Europe/Berlin')).toBeTruthy()
+    expect(screen.queryByText(/Eigener Zeitplan/)).toBeNull()
+    if (action === 'pause' || action === 'delete') expect(preview).not.toHaveBeenCalled()
+    // The failed preview is said, and the card stays complete without it.
+    else expect(await screen.findByText(/Die nächsten Läufe lassen sich gerade nicht berechnen/)).toBeTruthy()
+    expect(screen.queryByText(/Nächste Läufe:/)).toBeNull()
+    await waitFor(() => expect((screen.getByRole('button', { name: routineConfirm[action] }) as HTMLButtonElement).disabled).toBe(false))
+  })
+}
+
+test('a routine card that changes the schedule says the stored one and the new one in full', async () => {
+  const initial = routineCard('update', { rrule: 'FREQ=MONTHLY;BYMONTHDAY=31', start_local: '2027-03-31T18:30' }, { rrule: 'FREQ=HOURLY;INTERVAL=4' })
+  spyOn(sdk, 'routinePreview').mockReturnValue(new Promise(() => {}) as never)
+  setup(initial)
+  // An hourly rule counts from its start; the 31st is not a day the editor offers.
+  expect(await screen.findByText('Zeitplan: Alle 4 Stunden ab 07:00')).toBeTruthy()
+  expect(screen.getByText('Zeitplan: Jeden Monat am 31. um 18:30')).toBeTruthy()
+  expect(screen.getByText(`Beginn: ${startText('2027-03-01T07:00', 'de')}`)).toBeTruthy()
+  expect(screen.getByText(`Beginn: ${startText('2027-03-31T18:30', 'de')}`)).toBeTruthy()
+  expect(screen.getAllByText('Zeitzone: Europe/Berlin')).toHaveLength(2)
+  // The preview is still loading: nothing on the card waits for it.
+  expect(screen.queryByText(/Nächste Läufe/)).toBeNull()
+  expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('a routine card shows a rule it has no words for as it is stored', async () => {
+  setup(routineCard('create', { rrule: 'FREQ=YEARLY;BYMONTH=3' }))
+  expect(await screen.findByText('Zeitplan: Eigener Zeitplan (FREQ=YEARLY;BYMONTH=3)')).toBeTruthy()
 })

@@ -121,14 +121,28 @@ def test_update_changes_only_what_was_sent_and_needs_the_current_version(client,
 
 
 def test_update_checks_only_the_scopes_it_changes(client, routines):
-    """An account that lost its grant stays stored (its runs leave it out); naming it anew is refused."""
-    row = routines.add(account_ids=["granted", "revoked-since"])
+    """An account that lost its grant and a calendar that is paused stay stored (the runs leave them
+    out), also when the selection around them changes. Anything the routine does not store is checked."""
+    row = routines.add(account_ids=["granted", "revoked-since"], calendar_source_ids=["cal", "paused"])
     assert client.patch(f"{BASE}/{row.id}", json={"expected_version": 1, "prompt": "Neu"}).status_code == 200
-    again = client.patch(f"{BASE}/{row.id}", json={"expected_version": 2, "account_ids": ["granted", "revoked-since"]})
+    # Taking one account and one calendar off keeps the two that are unavailable at the moment.
+    kept = client.patch(f"{BASE}/{row.id}", json={"expected_version": 2, "account_ids": ["revoked-since", "other"], "calendar_source_ids": ["paused"]})
+    assert kept.status_code == 200
+    assert (row.account_ids, row.calendar_source_ids, row.version) == (["other", "revoked-since"], ["paused"], 3)
+    for change, status, expected in (
+        ({"account_ids": ["other", "revoked-since", "stranger"]}, 403, "chat_account_not_granted"),
+        ({"calendar_source_ids": None, "account_ids": ["stranger"]}, 403, "chat_account_not_granted"),
+        ({"rrule": "FREQ=SECONDLY"}, 422, "schedule_too_frequent"),
+    ):
+        refused = client.patch(f"{BASE}/{row.id}", json={"expected_version": 3, **change})
+        assert (refused.status_code, code(refused)) == (status, expected)
+    # Once taken off, they are no longer stored: naming them anew is refused like any other.
+    assert client.patch(f"{BASE}/{row.id}", json={"expected_version": 3, "account_ids": ["granted"], "calendar_source_ids": ["cal"]}).status_code == 200
+    again = client.patch(f"{BASE}/{row.id}", json={"expected_version": 4, "account_ids": ["granted", "revoked-since"]})
     assert (again.status_code, code(again)) == (403, "chat_account_not_granted")
-    invalid = client.patch(f"{BASE}/{row.id}", json={"expected_version": 2, "rrule": "FREQ=SECONDLY"})
-    assert (invalid.status_code, code(invalid)) == (422, "schedule_too_frequent")
-    assert row.version == 2
+    paused = client.patch(f"{BASE}/{row.id}", json={"expected_version": 4, "calendar_source_ids": ["cal", "paused"]})
+    assert (paused.status_code, code(paused)) == (422, "routine_calendar_unavailable")
+    assert (row.account_ids, row.calendar_source_ids, row.version) == (["granted"], ["cal"], 4)
 
 
 def test_pause_needs_no_version_and_makes_an_earlier_read_stale(client, routines):
