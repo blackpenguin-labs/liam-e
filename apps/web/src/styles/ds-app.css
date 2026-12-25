@@ -1,9 +1,9 @@
 .le-tooltip-anchor, .le-menu-anchor { position: relative; display: inline-flex; }
-.le-tooltip { position: fixed; z-index: 60; width: max-content; max-width: 240px; max-height: calc(100dvh - 2 * var(--space-2)); overflow: hidden; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--tip-bg); color: var(--tip-ink); font-size: var(--font-size-caption); pointer-events: none; animation: le-fade var(--le-dur-fast) ease; }
+.le-tooltip { position: fixed; z-index: var(--le-z-tooltip); width: max-content; max-width: 240px; max-height: calc(100dvh - 2 * var(--space-2)); overflow: hidden; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--tip-bg); color: var(--tip-ink); font-size: var(--font-size-caption); pointer-events: none; animation: le-fade var(--le-dur-fast) ease; }
 /* Hangs in <body> (Tooltip.tsx sets left/top); above the scrim and dialogs (z-index 50). */
 /* Menus hang in <body>: Menu.tsx sets left/top and the room they have (floating.ts), the default room only
    holds until then. They scroll within at most 60 % of the screen; above the scrim (50), below tooltips (60). */
-.le-menu { position: fixed; z-index: 55; --le-menu-room: 100dvh; max-width: calc(100vw - 2 * var(--space-4)); max-height: min(60dvh, var(--le-menu-room)); overflow-y: auto; overscroll-behavior: contain; }
+.le-menu { position: fixed; z-index: var(--le-z-menu); --le-menu-room: 100dvh; max-width: calc(100vw - 2 * var(--space-4)); max-height: min(60dvh, var(--le-menu-room)); overflow-y: auto; overscroll-behavior: contain; }
 /* Menus for triggers at the bottom of the screen open upwards and size to their items. */
 .le-menu--up-start, .le-menu--up-end { width: max-content; min-width: calc(3 * var(--space-8)); }
 .le-menu-item--danger, .le-menu-item--danger .le-ico { color: var(--danger); }
@@ -25,7 +25,7 @@
 .le-menu-item[aria-disabled="true"], .le-menu-item[aria-disabled="true"] .le-ico { color: var(--ink-muted); cursor: not-allowed; }
 .le-menu-item[aria-disabled="true"]:hover { background: transparent; }
 .le-tag--warm { background: var(--warm-soft); color: var(--warm); }
-.le-scrim { position: fixed; inset: 0; z-index: 50; background: var(--scrim); animation: le-fade var(--le-dur) ease; }
+.le-scrim { position: fixed; inset: 0; z-index: var(--le-z-scrim); background: var(--scrim); animation: le-fade var(--le-dur) ease; }
 .le-drawer { display: flex; flex-direction: column; height: 100%; width: min(308px, 100vw - 48px); padding: var(--space-3); box-sizing: border-box; background: var(--surface); border-radius: 0 var(--radius-lg) var(--radius-lg) 0; box-shadow: var(--shadow-overlay); overflow: auto; animation: le-drawer-in var(--le-dur) ease; }
 .le-crumb--center { justify-content: center; text-align: center; }
 /* As wide as the icon button it stands in for, so the title stays centred. */
@@ -55,10 +55,10 @@
 }
 .le-audio-status { font-size: var(--font-size-small); color: var(--ink-muted); }
 .le-audio-status:empty { display: none; }
-.le-voice-overlay { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: var(--scrim); padding: var(--space-4); }
+.le-voice-overlay { position: fixed; inset: 0; z-index: var(--le-z-voice); display: grid; place-items: center; background: var(--scrim); padding: var(--space-4); }
 /* The question after a notification click (pwa/OpenTargetPrompt.tsx) can open over anything, also over the
    voice dialog (70). It sits above every other level of the app; pwa/useOpenTarget.test.tsx checks that. */
-.le-scrim--top { z-index: 80; }
+.le-scrim--top { z-index: var(--le-z-top); }
 .le-voice-panel { box-sizing: border-box; width: min(100%, 540px); min-height: min(560px, 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-4); padding: var(--space-6); text-align: center; border-radius: var(--radius-lg); background: var(--surface); color: var(--ink); box-shadow: var(--shadow-overlay); }
 .le-voice-panel h2, .le-voice-panel p { margin: 0; }
 .le-voice-indicator { display: flex; align-items: center; justify-content: center; gap: var(--space-2); width: 144px; height: 144px; border-radius: 50%; background: var(--accent-soft); }
@@ -83,11 +83,11 @@
 .le-confirm-attachments { margin-top: var(--space-3); }
 .le-confirm-upload { margin: var(--space-3) 0 0; }
 .le-confirm-quote { margin: var(--space-3) 0 0; }
-.le-confirm-quote blockquote { margin: 4px 0 0; max-height: 12rem; overflow: auto; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink-muted); font-size: var(--font-size-small); white-space: pre-wrap; overflow-wrap: anywhere; }
+.le-confirm-quote blockquote { margin: var(--space-1) 0 0; max-height: 12rem; overflow: auto; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--surface); color: var(--ink-muted); font-size: var(--font-size-small); white-space: pre-wrap; overflow-wrap: anywhere; }
 .le-mailrow-link { border: 0; padding: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
 .le-mailrow-side { grid-column: 3; }
 .le-mailrow-marks { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--ink-muted); }
-.le-mailrow-more { display: none; position: relative; z-index: 3; align-self: flex-end; }
+.le-mailrow-more { display: none; position: relative; z-index: var(--le-z-row-menu); align-self: flex-end; }
 .le-mailrow-more--coarse { display: flex; }
 @media (max-width: 639px), (pointer: coarse) { .le-mailrow-more { display: flex; } .le-mailrow:hover .le-mailrow-actions, .le-mailrow:focus-within .le-mailrow-actions, .le-mailrow.is-hover .le-mailrow-actions, .le-mailrow[aria-current="true"] .le-mailrow-actions { display: none; } }
 @media (pointer: coarse) { .le-composer .le-send, .le-composer .le-chip, .le-account-actions .le-icon-btn, .le-menu-item, .le-confirm-foot .le-btn, .le-chat-suggestions .le-chip, .le-chat-header .le-menu-anchor .le-chip, .le-chat-topbar .le-menu-anchor .le-chip, .le-model-control .le-chip, .le-chat-end .le-btn, .le-chat-retry .le-btn, .le-chat-reference .le-icon-btn { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
@@ -163,7 +163,7 @@
 .le-shell-status--collapsed { padding: var(--space-1) var(--space-1) 0; }
 .le-shell-status--collapsed .le-menu-anchor { margin-left: 0; }
 .le-side .le-shell-conversations { flex: 1; min-height: 0; overflow-y: auto; margin-inline: calc(-1 * var(--space-1)); padding-inline: var(--space-1); padding-bottom: var(--space-1); }
-.le-shell-conversations > .le-side-label { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+.le-shell-conversations > .le-side-label { position: sticky; top: 0; z-index: var(--le-z-raised); background: var(--surface); }
 .le-sheet:has(.le-chat-view) { min-height: 0; }
 .le-page-fade { animation: le-fade var(--le-dur) var(--le-ease) both; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .le-chat-view { display: flex; flex-direction: column; flex: 1; min-height: 0; width: 100%; }
@@ -186,8 +186,15 @@
 .le-mailref--compact { align-items: center; text-align: start; border: 0; color: var(--ink); font: inherit; cursor: pointer; min-height: var(--control-height-lg); }
 .le-mailref--compact strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .le-mailref--compact small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.le-mailref-dot { margin-top: 8px; }
+.le-mailref-dot { margin-top: var(--space-2); }
 .le-mailref-dot--none { visibility: hidden; }
+/* Device test page (audio/DeviceChecks.tsx, routes/audio-device-test.tsx). */
+.le-device-page { display: grid; gap: var(--space-5); box-sizing: border-box; max-width: 36rem; margin-inline: auto; padding: var(--space-6) var(--space-5); }
+.le-device-page h1 { margin: 0; font-size: var(--font-size-title); font-weight: 700; }
+.le-device-section { display: grid; gap: var(--space-3); }
+.le-device-section h2 { margin: 0; font-size: var(--font-size-heading); font-weight: 700; }
+.le-device-stack { display: grid; gap: var(--space-2); }
+.le-device-list { display: grid; gap: var(--space-1); }
 .le-chat-end { align-self: center; padding: var(--space-2); }
 @media (max-width: 639px) { .le-chat-quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .le-chat-entry { display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-5); }
@@ -266,11 +273,11 @@
 .le-inbox-mobile-status .le-inbox-controls { flex-basis: 100%; justify-content: space-between; }
 .le-inbox-scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: calc(var(--control-height-lg) + 2 * var(--space-4)); }
 .le-inbox-scroll > .le-hint, .le-inbox-scroll > .le-notice { margin: var(--space-4); }
-.le-inbox-toast { display: grid; gap: var(--space-1); position: absolute; z-index: 10; left: var(--space-4); right: var(--space-4); bottom: var(--space-4); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
+.le-inbox-toast { display: grid; gap: var(--space-1); position: absolute; z-index: var(--le-z-toast); left: var(--space-4); right: var(--space-4); bottom: var(--space-4); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast .le-inbox-toast-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-inbox-toast .le-inbox-toast-text--wrap { white-space: normal; overflow: visible; text-overflow: clip; }
 /* The app-wide identity pause (#229): one calm overlay notice above the page, never over the inbox toast. */
-.le-identity-pause { position: fixed; z-index: 20; top: var(--space-3); left: 50%; transform: translateX(-50%); width: max-content; max-width: min(36rem, calc(100vw - 2 * var(--space-4))); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
+.le-identity-pause { position: fixed; z-index: var(--le-z-banner); top: var(--space-3); left: 50%; transform: translateX(-50%); width: max-content; max-width: min(36rem, calc(100vw - 2 * var(--space-4))); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast--inline { position: static; flex: 0 0 auto; margin: 0 var(--space-3) var(--space-2); }
 @media (pointer: coarse) { .le-inbox-filters .le-chip, .le-inbox-control { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }
 .le-mailrow--placeholder { min-height: var(--space-7); align-items: center; }

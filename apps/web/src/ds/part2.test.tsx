@@ -41,7 +41,7 @@ test('confirm checkbox alignment and coarse mail reference targets', async () =>
   const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
   const appCss = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
   const nameRule = css.match(/\.le-confirm-item-name \{([^}]+)\}/u)?.[1]
-  for (const property of ['display: inline-flex', 'align-items: center', 'gap: 12px']) expect(nameRule).toContain(property)
+  for (const property of ['display: inline-flex', 'align-items: center', 'gap: var(--space-3)']) expect(nameRule).toContain(property)
   const touchRule = appCss.match(/@media \(pointer: coarse\) \{ \.le-mailref-actions \.le-icon-btn, \.le-confirm-item label \{([^}]+)\} \}/u)?.[1]
   expect(touchRule).toContain('min-width: var(--control-height-lg)')
   expect(touchRule).toContain('min-height: var(--control-height-lg)')

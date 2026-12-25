@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useRootScreens } from "./root-screens";
 import type { NotFoundScreenProps } from "./root-screens";
 
+// Tailwind classes stay: this fallback runs when no screen is contributed and must work without the app's `ds/` styles.
 const PlainNotFound = ({ texts }: NotFoundScreenProps) => (
   <div className="flex flex-col items-start gap-2 p-8">
     <h1 className="font-semibold">{texts.notFound}</h1>
