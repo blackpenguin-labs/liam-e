@@ -35,7 +35,7 @@ approval and still deviates is listed in issues #492 to #494; do not copy it.
 1. **Values come from tokens** (`apps/web/src/styles/tokens.css`): colors, type, spacing, radii
    and shadows. No hex colors, free font sizes, spacing or radii outside the token files (§3 to
    §5). Component sizes (widths, icons, and heights of things that are not controls) are exempt
-   (§5). Motion values live in `apps/web/src/styles/ds.css`; do not invent new ones.
+   (§5). CSS animation and transition values live in `apps/web/src/styles/ds.css`; do not invent new ones.
 2. **Building blocks come from `apps/web/src/ds/`.** A view defines no own button, input or
    select (§6). A missing building block is added to `ds/`.
 3. **At most one primary action per surface** (§1).
@@ -54,7 +54,9 @@ approval and still deviates is listed in issues #492 to #494; do not copy it.
 10. **Texts sound spoken:** address the user as „du“, label buttons with verb and object, and add
     every text to both the German and the English catalogue (§2).
 
-Control heights are 32, 38 and 44 px; no other height is added.
+Buttons, chips, icon buttons and navigation items are 32, 38 or 44 px tall; no other height is
+added for them. Not meant by this: the 26 px switch track with its 44 px touch target (§6) and the
+calendar's time grid cells.
 
 ---
 
