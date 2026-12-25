@@ -9,7 +9,7 @@ from urllib.parse import quote
 import httpx
 from db.accessors import chat_settings, mail_sync_state
 from db.models.mail_account import inbox_only
-from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX
+from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from api.mail import connectors
 
 logger = logging.getLogger(__name__)
@@ -138,15 +138,17 @@ async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool =
         connectors.mailbox_credential.reset(token)
 
 
-async def sync_sign_in_works(account) -> bool:
+async def sync_sign_in_works(account, *, state: MailSyncState | None = None) -> bool:
     """Whether the credential a sync of this account uses reads the account's own mailbox right now.
 
     A sync stays on the credential pinned in its verified cursor and otherwise pins the connector's
     default one, exactly as :func:`bound_mailbox` selects it; a read on any other credential says
     nothing about that sync. Unlike :func:`bound_mailbox` this only reads: a failed proof changes
     nothing here, and the next sync records it. An account that never synced has nothing to prove.
+    When ``state`` is given, the proof uses that snapshot instead of reading the row again.
     """
-    state = await mail_sync_state.get_state(account.id)
+    if state is None:
+        state = await mail_sync_state.get_state(account.id)
     if state is None:
         return False
     try:
