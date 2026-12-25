@@ -65,12 +65,12 @@ async def _mail(uid, *, account='a', dated=T0, is_read=False, folder='INBOX', un
     return row.id
 
 
-async def _mark(deliveries):
+async def _mark(deliveries, *, not_before=None):
     from db.accessors import mail_message
     from db.engine import get_session_maker
 
     async with get_session_maker().begin() as session:
-        return await mail_message.mark_important_candidates(session, deliveries)
+        return await mail_message.mark_important_candidates(session, deliveries, not_before=not_before)
 
 
 async def _markers(*message_ids):
@@ -136,6 +136,75 @@ def test_a_mail_indexed_in_the_same_transaction_is_marked_with_its_delivery_time
 
         assert await _markers(row.id) == [(delivered, None)]
         assert await mail_message.important_candidate_accounts() == ['a']
+
+    asyncio.run(run())
+
+
+def test_a_sync_marks_only_mail_delivered_after_the_account_was_added(pg_db):
+    async def run():
+        await _turn_on(important_mail=True)
+        added = T0 + timedelta(hours=1)
+        before, at, after = [await _mail(uid) for uid in ('before', 'at', 'after')]
+        deliveries = {before: added - timedelta(seconds=1), at: added, after: added + timedelta(minutes=5)}
+
+        # A first import: the delivery time decides, mail for mail.
+        assert await _mark(deliveries, not_before=added) == 2
+        assert await _markers(before, at, after) == [(None, None), (added, None), (added + timedelta(minutes=5), None)]
+
+        # An account older than the switch: the moment the kind was turned on is the later cut-off.
+        early, late = await _mail('early'), await _mail('late')
+        assert await _mark({early: T0 - timedelta(minutes=1), late: T0}, not_before=T0 - timedelta(days=30)) == 1
+        assert await _markers(early, late) == [(None, None), (T0, None)]
+
+    asyncio.run(run())
+
+
+def test_mail_the_account_already_holds_is_not_marked_as_a_delivery(pg_db):
+    async def run():
+        from db.accessors import mail_message
+        from db.engine import get_session_maker
+
+        async def stored(uid, message_id, *, account='a', folder='INBOX', session=None):
+            row = await mail_message.upsert_message(account_id=account, folder=folder, provider_uid=uid, internal_date=T0,
+                                                    is_read=False, rfc_message_id=message_id, session=session)
+            return row.id
+
+        await _turn_on(important_mail=True)
+        # Rows a mail left behind when it was moved out of the inbox, in whatever folder they are now.
+        await stored('inbox:7:5', '<archived@example.org>', folder='ARCHIVE')
+        await stored('t-6', '<trashed@example.org>', folder='TRASH')
+        await stored('1', '<elsewhere@example.org>', account='b')
+
+        # The provider renumbered them on the way back: new rows, with the old delivery time.
+        async with get_session_maker().begin() as session:
+            from_archive = await stored('8', '<archived@example.org>', session=session)
+            from_trash = await stored('9', '<trashed@example.org>', session=session)
+            fresh = await stored('10', '<fresh@example.org>', session=session)
+            # Another account holding the same Message-ID says nothing about this one.
+            foreign = await stored('11', '<elsewhere@example.org>', session=session)
+            # Two new rows with one Message-ID, and mail without one: nothing held them before.
+            twin_a, twin_b = await stored('12', '<twin@example.org>', session=session), await stored('13', '<twin@example.org>', session=session)
+            bare_a, bare_b = await stored('14', '', session=session), await stored('15', '', session=session)
+            everything = [from_archive, from_trash, fresh, foreign, twin_a, twin_b, bare_a, bare_b]
+            assert await mail_message.mark_important_candidates(session, {message_id: T0 for message_id in everything}) == 6
+
+        assert await _markers(from_archive, from_trash) == [(None, None), (None, None)]
+        assert await _markers(fresh, foreign, twin_a, twin_b, bare_a, bare_b) == [(T0, None)] * 6
+
+    asyncio.run(run())
+
+
+def test_a_mail_that_was_reported_once_is_never_marked_again(pg_db):
+    async def run():
+        await _turn_on(important_mail=True)
+        reported, plain = await _mail('1', needs_reply=True), await _mail('2', needs_reply=True)
+        assert await _mark({reported: T0}) == 1
+        assert (await _settle()).reported == 1
+        assert await _markers(reported) == [(None, LATER)]
+
+        # A sync that hands the same row over once more, for whatever reason.
+        assert await _mark({reported: T0, plain: T0}) == 1
+        assert await _markers(reported, plain) == [(None, LATER), (T0, None)]
 
     asyncio.run(run())
 
@@ -503,6 +572,99 @@ def test_the_task_summary_is_stored_once_and_only_while_its_kind_is_on(pg_db):
         next_day = notification.Entry('due_tasks', {'count': 1, 'date': '2026-12-03'}, '/tasks', 'due_tasks:2026-12-03')
         assert await notification_settings.store_due_summary(next_day, now=LATER) is False
         assert len(await _entries()) == 1
+
+    asyncio.run(run())
+
+
+SWITCHES = {'important_mail': 'important_mail_since', 'due_tasks': 'due_tasks_since'}
+
+
+def test_a_push_belongs_to_the_activation_that_stored_its_entry(pg_db):
+    async def run():
+        from db.accessors import notification
+
+        async def announced(row):
+            found = await notification.unread_of_kind(row.id, switches=SWITCHES)
+            return None if found is None else found[1]
+
+        # A kind without a switch is announced whatever the switches say, also before any were saved.
+        plain = await notification.create('account_auth_expired', {'account_id': 'a'}, '/accounts', 'key-1', now=T0)
+        assert await announced(plain) == 1
+
+        await _turn_on(important_mail=True, due_tasks=True, now=T0)
+        first = await notification.create('important_mail', {'account_id': 'a', 'count': 1}, '/mail', 'mail-1', now=T0 + timedelta(minutes=10))
+        second = await notification.create('important_mail', {'account_id': 'a', 'count': 2}, '/mail', 'mail-2', now=T0 + timedelta(minutes=20))
+        summary = await notification.create('due_tasks', {'count': 1, 'date': '2026-12-01'}, '/tasks', 'tasks-1', now=T0 + timedelta(minutes=30))
+        assert [await announced(row) for row in (first, second, summary)] == [2, 2, 1]
+
+        # Off: nothing of that kind is announced; the other kind is not touched.
+        await _turn_on(important_mail=False, now=T0 + timedelta(hours=1))
+        assert [await announced(row) for row in (first, second, summary, plain)] == [None, None, 1, 1]
+
+        # On again: what was stored before stays silent and is not counted with what comes now.
+        again = T0 + timedelta(hours=2)
+        await _turn_on(important_mail=True, now=again)
+        assert [await announced(row) for row in (first, second)] == [None, None]
+        third = await notification.create('important_mail', {'account_id': 'a', 'count': 3}, '/mail', 'mail-3', now=again)
+        assert [await announced(row) for row in (first, second, third, summary)] == [None, None, 1, 1]
+        # Without the switches the accessor counts every unread entry of the kind, as before.
+        assert (await notification.unread_of_kind(third.id))[1] == 3
+
+    asyncio.run(run())
+
+
+def test_an_entry_is_never_dated_before_its_kind_was_turned_on(pg_db):
+    async def run():
+        from db.accessors import notification, notification_settings
+
+        # The producer took its clock before the owner turned the kind on (again).
+        on = LATER + timedelta(minutes=5)
+        await _turn_on(important_mail=True, due_tasks=True, now=on)
+        important = await _mail('1', needs_reply=True)
+        assert await _mark({important: on}) == 1
+        assert (await _settle(now=LATER)).stored is True
+        summary = notification.Entry('due_tasks', {'count': 1, 'date': '2026-12-01'}, '/tasks', 'due_tasks:2026-12-01')
+        assert await notification_settings.store_due_summary(summary, now=LATER) is True
+
+        rows, _, _ = await notification.listing(None, 50, now=on)
+        assert [row.created_at for row in rows] == [on, on]
+        for row in rows:
+            assert (await notification.unread_of_kind(row.id, switches=SWITCHES))[1] == 1
+
+    asyncio.run(run())
+
+
+def test_a_task_stored_while_the_count_runs_is_still_counted(pg_db, monkeypatch):
+    async def run():
+        from zoneinfo import ZoneInfo
+
+        from api.tasks import due
+        from api.tasks.create import create
+        from db.accessors import task_occurrence
+        from db.engine import get_session_maker
+        from db.models.task_occurrence import TaskOccurrence
+
+        day = date(2026, 3, 10)
+        async with get_session_maker().begin() as session:
+            series, _ = await create(session, creation_key='once', title='Example', start=day, zone='Europe/Berlin', rule=None)
+        series_id = series.id
+        assert await due.count_open_due(day=day, zone=ZoneInfo('Europe/Berlin')) == 1
+
+        original = task_occurrence.existing_keys
+
+        async def stored_in_between(session, revision_id, keys):
+            # A reconcile commits the occurrence after the stored ones were counted and before the
+            # lookup of what exists.
+            async with get_session_maker().begin() as other:
+                other.add(TaskOccurrence(series_id=series_id, revision_id=revision_id, occurrence_key=keys[0], due_local=keys[0]))
+            return await original(session, revision_id, keys)
+
+        monkeypatch.setattr(task_occurrence, 'existing_keys', stored_in_between)
+        # Not zero: the count did not see the row, so the lookup must not see it either.
+        assert await due.count_open_due(day=day, zone=ZoneInfo('Europe/Berlin')) == 1
+
+        monkeypatch.setattr(task_occurrence, 'existing_keys', original)
+        assert await due.count_open_due(day=day, zone=ZoneInfo('Europe/Berlin')) == 1
 
     asyncio.run(run())
 

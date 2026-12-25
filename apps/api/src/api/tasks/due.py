@@ -9,7 +9,13 @@ never stored. Such an occurrence has no state yet, so it is open.
 
 Due means due by the end of the owner's local day. A timed occurrence is compared by its instant,
 whatever zone its schedule is in; a date-only occurrence has no instant and counts when its date is
-that day or earlier.
+that day or earlier. A schedule is expanded by wall time, and wall time runs backwards where a zone
+repeats an hour, so the expansion reaches :data:`_OVERLAP` past the wall time of the cut-off and
+the instant alone decides what is due.
+
+Stored and never stored occurrences are read from one snapshot. A reconcile that stores an
+occurrence while the count runs is then either seen by both reads or by neither, so the occurrence
+is counted once, never left out as "stored meanwhile".
 """
 
 import logging
@@ -28,6 +34,9 @@ _SCOPE = "app"
 _PAGE = 1000
 # A daily rule reaches this after more than a century; a stored rule cannot ask for more work.
 _MAX_PAGES = 50
+# No zone has ever set its clock back by more than a day: an occurrence that is due before an
+# instant has a wall time at most this far past the wall time of that instant.
+_OVERLAP = timedelta(days=1)
 
 
 def day_end(day: date, zone: ZoneInfo) -> datetime:
@@ -43,7 +52,9 @@ def due_keys(revision: TaskScheduleRevision, *, day: date, end: datetime) -> lis
     """
     timed = "T" in revision.start_local.upper()
     zone = ZoneInfo(revision.timezone or "UTC")
-    through = end.astimezone(zone).replace(tzinfo=None) if timed else day
+    # Where the zone repeats an hour, the wall time of ``end`` can be earlier than the wall time of
+    # an occurrence that is due before it. Expand past it; the instants are compared below.
+    through = end.astimezone(zone).replace(tzinfo=None) + _OVERLAP if timed else day
     last_date = through.date() if timed else day
     if complete_in_window([revision], last_date, last_date):
         return None
@@ -65,6 +76,8 @@ async def count_open_due(*, day: date, zone: ZoneInfo) -> int:
     """Open tasks of live series due on the owner's local ``day`` or earlier, stored or not."""
     end = day_end(day, zone)
     async with get_session_maker()() as session:
+        # Every read below must see the same rows, whatever a reconcile stores in between.
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         count = await task_occurrence.count_open_due(session, scope=_SCOPE, before=end, before_date=(day + timedelta(days=1)).isoformat())
         # No zone is more than two local dates ahead of the owner's: a later start cannot be due yet.
         revisions = await task_schedule_revision.open_ended(session, scope=_SCOPE, starts_before=(day + timedelta(days=3)).isoformat())

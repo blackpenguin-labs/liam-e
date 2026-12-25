@@ -13,7 +13,7 @@ import base64
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import http_ece
@@ -538,10 +538,18 @@ SWITCHED_KINDS = [
 ]
 
 
-def switch(store, kind: str, on: bool) -> None:
+FIRST_ON = datetime(2026, 11, 19, 9, tzinfo=timezone.utc)
+
+
+def switch(store, kind: str, on: bool, *, at: datetime = FIRST_ON) -> None:
     """Store the owner's switch of one kind the way the settings route leaves it."""
-    since = datetime(2026, 11, 19, 9, tzinfo=timezone.utc) if on else None
-    store.notification_settings = NotificationSettings(**{f"{kind}_since": since}, timezone="Europe/Berlin", version=2)
+    store.notification_settings = NotificationSettings(**{f"{kind}_since": at if on else None}, timezone="Europe/Berlin", version=2)
+
+
+async def store_switched(store, kind: str, params: dict, target: str, name: str, *, at: datetime) -> None:
+    """Store an entry of a switched kind and date it, as its producer does with its own clock."""
+    assert await notifications.notify(kind, params, target, f"{kind}:{name}") is True
+    store.notifications[f"{kind}:{name}"].created_at = at
 
 
 @pytest.mark.anyio
@@ -587,6 +595,65 @@ async def test_a_push_that_is_tried_again_stops_once_its_kind_is_turned_off(clie
     assert await jobs.run_once() is True
 
     assert job.status == "done" and len(service.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_turning_a_kind_on_again_does_not_send_what_was_queued_before(client, fake_store, service, vapid, kind, params, target):
+    """Third rework, finding 7: a queued job belongs to the activation that stored its entry."""
+    subscribe(client, Browser(ENDPOINT))
+    switch(fake_store, kind, on=True)
+    await store_switched(fake_store, kind, params, target, "one", at=FIRST_ON + timedelta(hours=1))
+    switch(fake_store, kind, on=False)
+    switch(fake_store, kind, on=True, at=FIRST_ON + timedelta(hours=2))
+
+    assert await jobs.run_once() is True
+
+    assert service.requests == [] and push_jobs(fake_store)[0].status == "done"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_a_push_that_is_tried_again_stops_once_its_kind_was_turned_off_and_on(client, fake_store, service, vapid, monkeypatch, kind, params, target):
+    """Third rework, finding 7: the retry of an older activation is not revived either."""
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    subscribe(client, Browser(ENDPOINT))
+    service.answer(ENDPOINT, 503)
+    switch(fake_store, kind, on=True)
+    await store_switched(fake_store, kind, params, target, "one", at=FIRST_ON + timedelta(hours=1))
+    [job] = push_jobs(fake_store)
+    assert await jobs.run_once() is True
+    assert job.status == "queued" and len(service.requests) == 1
+
+    switch(fake_store, kind, on=False)
+    switch(fake_store, kind, on=True, at=FIRST_ON + timedelta(hours=2))
+    assert await jobs.run_once() is True
+
+    assert job.status == "done" and len(service.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_the_count_leaves_out_the_entries_of_an_earlier_activation(client, fake_store, service, vapid, kind, params, target):
+    """Third rework, finding 7: an unread entry from before the kind was turned on again is not counted."""
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    switch(fake_store, kind, on=True)
+    await store_switched(fake_store, kind, params, target, "old", at=FIRST_ON + timedelta(hours=1))
+    switch(fake_store, kind, on=False)
+    again = FIRST_ON + timedelta(hours=2)
+    switch(fake_store, kind, on=True, at=again)
+    # Stored at the very moment the kind was turned on again: it belongs to the new activation.
+    await store_switched(fake_store, kind, params, target, "new", at=again)
+
+    assert await jobs.run_once() is True
+    assert await jobs.run_once() is True
+
+    # One message, for the new entry alone: its own target, not the list of two.
+    [request] = service.requests
+    message = browser.read(request.content)
+    assert (message["count"], message["target"], message["items"]) == (1, target, 2)
+    assert [job.status for job in push_jobs(fake_store)] == ["done", "done"]
 
 
 @pytest.mark.anyio

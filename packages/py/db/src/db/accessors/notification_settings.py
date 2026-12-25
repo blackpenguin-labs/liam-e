@@ -57,10 +57,13 @@ async def store_due_summary(entry: notification.Entry, *, now: datetime | None =
     """Store the daily task summary while that kind is still on; ``True`` when a new entry was written.
 
     The switch is read under a shared lock in the entry's own transaction, so a summary is never
-    stored after the owner turned the kind off, however close the two are.
+    stored after the owner turned the kind off, however close the two are. The entry is never dated
+    before the moment the kind was turned on: delivery tells by the date which activation an entry
+    belongs to (``notification.unread_of_kind``).
     """
     switch = select(NotificationSettings.due_tasks_since).where(NotificationSettings.owner_scope == OWNER_SCOPE).with_for_update(read=True)
     async with get_session_maker().begin() as session:
-        if await session.scalar(switch) is None:
+        since = await session.scalar(switch)
+        if since is None:
             return False
-        return await notification.create_in_session(session, *entry, now=now) is not None
+        return await notification.create_in_session(session, *entry, now=max(now or utcnow(), since)) is not None

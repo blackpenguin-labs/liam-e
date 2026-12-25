@@ -2,12 +2,16 @@
 
 Both read stored data only: ``mail_insight`` rows and task schedules. Neither calls a model. Each
 kind is off until the owner turns it on (``notification_settings``). A kind that is off stores
-nothing, and :func:`kind_on` lets push delivery drop what was queued before it was turned off.
+nothing. An entry belongs to the activation that stored it: push delivery reads the switch behind
+the entry's kind (:data:`SWITCHES`) and drops what was stored before the kind was last turned on,
+so turning a kind off and on again neither sends what was queued before nor counts older entries.
 
-**Important mail.** A sync marks the mail it indexes as a new delivery
+**Important mail.** A sync marks the mail it stores for the first time as a new delivery
 (``mail_message.important_candidate_at``, the provider's delivery time) in its own transaction,
-while the kind is on and only for mail delivered after that moment, so old mail, a first import and
-a newly connected account mark nothing. :func:`notify_important_mail` decides those candidates for
+while the kind is on and only for mail delivered after that moment and after the account was added.
+The delivery time alone separates old from new, so the old mail of a first import marks nothing and
+what arrived since the account was added is marked. Mail that returns from the archive or the trash
+is no delivery and is not marked. :func:`notify_important_mail` decides those candidates for
 one account: what is still unread inbox mail outside app folders and important as the Important
 filter defines it (flagged by the provider, or a stored insight with a deadline or a reply request)
 is counted in one entry per account and run. Deciding a mail empties its marker in the transaction
@@ -44,8 +48,9 @@ _LOG = logging.getLogger(__name__)
 
 IMPORTANT_MAIL = "important_mail"
 DUE_TASKS = "due_tasks"
-# The switch behind each kind the owner can turn off; every other kind is always delivered.
-_SWITCHES = {IMPORTANT_MAIL: "important_mail_since", DUE_TASKS: "due_tasks_since"}
+# The switch behind each kind the owner can turn off: the ``notification_settings`` column with the
+# moment the kind was last turned on. Every other kind is always delivered.
+SWITCHES = {IMPORTANT_MAIL: "important_mail_since", DUE_TASKS: "due_tasks_since"}
 # The local time of day from which the task summary of that day is stored.
 SUMMARY_HOUR = 8
 
@@ -67,7 +72,7 @@ def zone_of(name: str | None) -> ZoneInfo | None:
 
 async def kind_on(kind: str) -> bool:
     """Whether entries of this kind may still be announced: its switch is on, or it has none."""
-    field = _SWITCHES.get(kind)
+    field = SWITCHES.get(kind)
     return field is None or getattr(await notification_settings.get(), field) is not None
 
 

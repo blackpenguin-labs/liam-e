@@ -40,13 +40,22 @@ BERLIN = "Europe/Berlin"
 
 
 class _NoSession:
-    """Stands in for the session the task count opens; the faked accessors ignore it."""
+    """Stands in for the session the task count opens; the faked accessors ignore it.
+
+    ``isolation`` keeps the isolation level the count asked for, by session, in the order opened.
+    """
+
+    isolation: list[str | None] = []
 
     async def __aenter__(self):
-        return None
+        self.isolation.append(None)
+        return self
 
     async def __aexit__(self, *_):
         return False
+
+    async def connection(self, execution_options=None):
+        self.isolation[-1] = (execution_options or {}).get("isolation_level")
 
 
 class World:
@@ -56,6 +65,9 @@ class World:
         self.store = store
         self.tasks: list[SimpleNamespace] = []
         self.revisions: list[TaskScheduleRevision] = []
+        # Each read of the task count, with the isolation level its session had by then.
+        self.reads: list[tuple[str, str | None]] = []
+        _NoSession.isolation = []
         self.account(ACCOUNT, NOW - timedelta(days=30))
 
         async def update(expected_version, *, important_mail=None, due_tasks=None, timezone=None, now=None):
@@ -76,14 +88,17 @@ class World:
         async def count_open_due(session, *, scope, before, before_date):
             """The accessor's rule: a timed task by its instant, a date-only task by its date."""
             assert scope == "app"
+            self.reads.append(("count_open_due", session.isolation[-1]))
             return sum(1 for task in self.tasks if task.status == "open"
                        and (task.due_at < before if task.due_at is not None else task.due_local < before_date))
 
         async def open_ended(session, *, scope, starts_before):
             assert scope == "app"
+            self.reads.append(("open_ended", session.isolation[-1]))
             return [revision for revision in self.revisions if revision.start_local < starts_before]
 
         async def existing_keys(session, revision_id, keys):
+            self.reads.append(("existing_keys", session.isolation[-1]))
             return {task.key for task in self.tasks if task.revision_id == revision_id and task.key in keys}
 
         monkeypatch.setattr(notification_settings, "update", update)
@@ -417,21 +432,44 @@ def test_internaldate_is_parsed_from_the_answers_items_only(items, expected):
     assert sync_imap._internal_date([(b"1 (BODY[] {3}", literal), items + b")"]) == expected
 
 
-async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=None):
-    """One IMAP poll through the real sync; ``rows`` maps a UID to (Date header, INTERNALDATE)."""
+async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=None, message_ids=None, google=False):
+    """One poll through the real sync; ``rows`` maps a UID to (Date header, INTERNALDATE).
+
+    ``message_ids`` gives a UID its Message-ID. With ``google`` the account is a Gmail account: its
+    UID follows the message between folders, and the row's date is the delivery time.
+    """
     store = world.store
     if cursor is not None:
         store.states[account_id] = MailSyncState(account_id=account_id, cursor=cursor)
 
-    async def upsert(*, account_id, provider_uid, folder, session=None, **fields):
-        row = MailMessage(id=f"m-{provider_uid}", account_id=account_id, provider_uid=provider_uid, folder=folder,
-                          is_read=bool(fields.get("is_read")), internal_date=fields.get("internal_date"))
-        store.messages[row.id] = row
+    async def upsert(*, account_id, provider_uid, folder, session=None, created=None, **fields):
+        """The accessor's rule: one row per (account, folder, UID); only an inserted row is ``created``."""
+        row = store.messages.get(f"m-{provider_uid}")
+        if row is None or row.folder != folder:
+            row = MailMessage(id=f"m-{provider_uid}", account_id=account_id, provider_uid=provider_uid, folder=folder,
+                              rfc_message_id=fields.get("rfc_message_id", ""))
+            store.messages[row.id] = row
+            if created is not None:
+                created.add(row.id)
+        row.is_read, row.internal_date = bool(fields.get("is_read")), fields.get("internal_date")
         return row
 
+    async def reconcile_label_folders(session, account_id, inbox, archived, *, verified, restored, trashed):
+        """As the accessor: a stored row whose UID is in the inbox again moves back there."""
+        for row in store.messages.values():
+            if row.account_id == account_id and row.provider_uid in inbox and row.folder == "ARCHIVE":
+                row.folder = "INBOX"
+        return set(), {}
+
     changes = SyncChanges(
-        upserts=[{"folder": "INBOX", "provider_uid": uid, "internal_date": dated, "is_read": False, "is_flagged": False} for uid, (dated, _) in rows.items()],
+        upserts=[{"folder": "INBOX", "provider_uid": uid, "internal_date": dated, "is_read": False, "is_flagged": False,
+                  "rfc_message_id": (message_ids or {}).get(uid, "")} for uid, (dated, _) in rows.items()],
         cursor="7:9", imap_delivered_at={uid: delivered for uid, (_, delivered) in rows.items() if delivered is not None})
+    if google:
+        store.accounts[account_id].provider, store.accounts[account_id].auth_type = "google", "oauth2"
+        monkeypatch.setattr(sync.sync_gmail, "fetch_changes", AsyncMock(return_value=changes))
+        monkeypatch.setattr(mail_message, "trash_conflicts", AsyncMock(return_value={}))
+        monkeypatch.setattr(mail_message, "reconcile_label_folders", reconcile_label_folders)
     monkeypatch.setattr(sync_imap, "fetch_changes", AsyncMock(return_value=changes))
     monkeypatch.setattr(mail_message, "upsert_message", upsert)
     monkeypatch.setattr(mail_message, "trash_origins", AsyncMock(return_value={}))
@@ -498,6 +536,98 @@ async def test_a_repeated_poll_of_known_mail_marks_nothing_again(world, monkeypa
     assert again.new_message_ids == [] and world.pending() == set()
     assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).reported == 0
     assert world.counts == [1]
+
+
+@pytest.mark.anyio
+async def test_the_first_import_reports_what_arrived_after_the_account_was_added(world, monkeypatch):
+    """Third rework, finding 3: the delivery time tells old mail from new mail, not the first import."""
+    world.turn_on(at=NOW - timedelta(days=20))
+    added = NOW - timedelta(minutes=10)
+    world.account("fresh", added)
+
+    first = await _imap_poll(world, monkeypatch, account_id="fresh", rows={
+        "1": (NOW - timedelta(days=3), NOW - timedelta(days=3)),
+        "2": (added - timedelta(seconds=1), added - timedelta(seconds=1)),
+        # Delivered between adding the account and its first sync.
+        "3": (added, added),
+        "4": (NOW - timedelta(minutes=2), NOW - timedelta(minutes=2)),
+    })
+
+    assert len(first.new_message_ids) == 4
+    assert world.pending() == {"m-3", "m-4"}
+    report = await triggers.notify_important_mail("fresh", now=NOW)
+    assert report.reported == 2 and world.notified() == {"m-3", "m-4"} and world.counts == [2]
+
+
+@pytest.mark.anyio
+async def test_the_first_import_reports_nothing_delivered_before_the_kind_was_turned_on(world, monkeypatch):
+    """The other cut-off of a first import: an account older than the switch."""
+    world.account("fresh", NOW - timedelta(days=2))
+    world.turn_on(at=NOW - timedelta(minutes=10))
+
+    await _imap_poll(world, monkeypatch, account_id="fresh", rows={
+        "1": (NOW - timedelta(hours=1), NOW - timedelta(hours=1)),
+        "2": (NOW - timedelta(minutes=5), NOW - timedelta(minutes=5)),
+    })
+
+    assert world.pending() == {"m-2"}
+
+
+@pytest.mark.anyio
+async def test_mail_a_label_provider_moves_back_into_the_inbox_is_no_new_delivery(world, monkeypatch):
+    """Third rework, finding 2: Gmail keeps the UID, so the stored row returns and nothing is inserted."""
+    world.turn_on()
+    delivered = NOW - timedelta(hours=1)
+    await _imap_poll(world, monkeypatch, google=True, cursor="10", rows={"g1": (delivered, None), "g2": (delivered, None)})
+    world.summarize("m-g2", needs_reply=False)
+    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).reported == 1
+    assert world.notified() == {"m-g1"} and world.pending() == set()
+
+    # Both are archived unread and later moved back. The second one, decided without an entry
+    # before, has an insight by now that asks for a reply.
+    for mail_id in ("m-g1", "m-g2"):
+        world.store.messages[mail_id].folder = "ARCHIVE"
+    again = await _imap_poll(world, monkeypatch, google=True, rows={"g1": (delivered, None), "g2": (delivered, None)})
+    world.summarize("m-g2", needs_reply=True)
+
+    # New to the inbox, so the sync lists them; neither is a delivery.
+    assert sorted(again.new_message_ids) == ["m-g1", "m-g2"] and world.pending() == set()
+    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(hours=1))).reported == 0
+    assert world.counts == [1]
+
+
+@pytest.mark.anyio
+async def test_mail_that_returns_under_a_new_uid_is_no_new_delivery(world, monkeypatch):
+    """Third rework, finding 2: IMAP renumbers on a move and keeps the delivery time."""
+    world.turn_on()
+    delivered = NOW - timedelta(hours=1)
+    ids = {"5": "<five@example.org>", "6": "<six@example.org>"}
+    await _imap_poll(world, monkeypatch, cursor="7:1", rows={"5": (delivered, delivered), "6": (delivered, delivered)}, message_ids=ids)
+    world.summarize("m-6", needs_reply=False)
+    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).reported == 1
+    assert world.notified() == {"m-5"}
+
+    # Archived or deleted in another client: the rows stay, outside the inbox. Then both come back.
+    world.store.messages["m-5"].folder = "ARCHIVE"
+    world.store.messages["m-6"].folder = "TRASH"
+    again = await _imap_poll(world, monkeypatch, message_ids={"8": ids["5"], "9": ids["6"], "10": "<ten@example.org>"}, rows={
+        "8": (delivered, delivered), "9": (delivered, delivered), "10": (NOW, NOW)})
+
+    assert sorted(again.new_message_ids) == ["m-10", "m-8", "m-9"]
+    # Only the mail the account did not hold yet is a delivery.
+    assert world.pending() == {"m-10"}
+    report = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(hours=1))
+    assert report.reported == 1 and world.notified() == {"m-5", "m-10"} and world.counts == [1, 1]
+
+
+@pytest.mark.anyio
+async def test_two_new_mails_with_one_message_id_are_both_deliveries(world, monkeypatch):
+    """Only a row from before the sync makes a mail one the account already holds."""
+    world.turn_on()
+    delivered = NOW - timedelta(hours=1)
+    await _imap_poll(world, monkeypatch, cursor="7:1", rows={"5": (delivered, delivered), "6": (delivered, delivered)},
+                     message_ids={"5": "<same@example.org>", "6": "<same@example.org>"})
+    assert world.pending() == {"m-5", "m-6"}
 
 
 @pytest.mark.anyio
@@ -775,6 +905,56 @@ def test_due_keys_expands_only_what_stored_progress_does_not_cover():
     assert due.due_keys(revision("2026-10-25T00:00:00"), day=day, end=end) == []
     with pytest.raises(ValueError):
         due.due_keys(revision("2026-10-22", rrule="FREQ=HOURLY"), day=day, end=end)
+
+
+def _berlin_revision(start_local, *, rrule=None):
+    return TaskScheduleRevision(id="r", series_id="s", version=1, start_local=start_local, timezone=BERLIN, rrule=rrule)
+
+
+def test_a_cut_off_in_a_repeated_hour_keeps_what_is_due_before_it():
+    """Third rework, finding 8: in the repeated hour a later wall time can be the earlier instant."""
+    # The owner's 24 October ends at 01:00 UTC in Cape Verde. In Berlin that is 02:00 for the
+    # second time: the clocks went back from 03:00 to 02:00 an hour before.
+    day, end = date(2026, 10, 24), due.day_end(date(2026, 10, 24), ZoneInfo("Atlantic/Cape_Verde"))
+    assert end == datetime(2026, 10, 25, 1, 0, tzinfo=UTC)
+    assert end.astimezone(ZoneInfo(BERLIN)).replace(tzinfo=None) == datetime(2026, 10, 25, 2, 0)
+
+    # 02:30 in Berlin happens first at 00:30 UTC, before the cut-off; so does 02:59.
+    assert due.due_keys(_berlin_revision("2026-10-25T02:30:00"), day=day, end=end) == ["2026-10-25T02:30:00"]
+    assert due.due_keys(_berlin_revision("2026-10-25T02:59:00"), day=day, end=end) == ["2026-10-25T02:59:00"]
+    # 03:00 in Berlin is 02:00 UTC, after it; 01:59 is before it without any repeated hour.
+    assert due.due_keys(_berlin_revision("2026-10-25T03:00:00"), day=day, end=end) == []
+    assert due.due_keys(_berlin_revision("2026-10-25T01:59:00"), day=day, end=end) == ["2026-10-25T01:59:00"]
+    # A daily task: every day up to the one in the repeated hour, and not the next.
+    assert due.due_keys(_berlin_revision("2026-10-23T02:30:00", rrule="FREQ=DAILY"), day=day, end=end) == [
+        "2026-10-23T02:30:00", "2026-10-24T02:30:00", "2026-10-25T02:30:00"]
+
+
+@pytest.mark.anyio
+async def test_the_summary_counts_a_task_due_in_a_repeated_hour_before_the_owners_day_ends(world):
+    """Third rework, finding 8, through the summary: the task is never stored and still counted."""
+    world.turn_on(mail=False, tasks=True, at=datetime(2026, 10, 1, tzinfo=UTC), zone="Atlantic/Cape_Verde")
+    world.schedule("2026-10-25T02:30:00")
+    world.schedule("2026-10-25T03:00:00", revision_id="later")
+    # 12:00 UTC on 24 October is 11:00 in Cape Verde.
+    assert await triggers.notify_due_tasks(now=datetime(2026, 10, 24, 12, 0, tzinfo=UTC)) is True
+    [entry] = world.stored.values()
+    assert entry.params_json == {"count": 1, "date": "2026-10-24"}
+
+
+@pytest.mark.anyio
+async def test_stored_and_never_stored_tasks_are_counted_from_one_snapshot(world):
+    """Third rework, finding 9: every read of the count sees the same rows."""
+    # A daily task, materialized through 22 October: the count has to look for what was never stored.
+    world.schedule("2026-10-20", rrule="FREQ=DAILY", covered_until=datetime(2026, 10, 22, 23, 0, tzinfo=UTC))
+    for due_local in ("2026-10-20", "2026-10-21", "2026-10-22"):
+        world.task(due_local)
+
+    assert await due.count_open_due(day=date(2026, 10, 24), zone=ZoneInfo(BERLIN)) == 5
+
+    # One session, switched to a snapshot before its first read.
+    assert _NoSession.isolation == ["REPEATABLE READ"]
+    assert world.reads == [("count_open_due", "REPEATABLE READ"), ("open_ended", "REPEATABLE READ"), ("existing_keys", "REPEATABLE READ")]
 
 
 @pytest.mark.anyio

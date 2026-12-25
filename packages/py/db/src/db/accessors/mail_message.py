@@ -87,9 +87,12 @@ async def upsert_message(
     unverified_connector: bool = False,
     session: AsyncSession | None = None,
     invalidated_insights: list[str] | None = None,
+    created: set[str] | None = None,
 ) -> MailMessage:
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
-    removes its insight in the same transaction (the summarized text changed)."""
+    removes its insight in the same transaction (the summarized text changed). `created` collects
+    the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
+    folder it was before."""
     async with _writer(session) as session:
         result = await session.execute(
             select(MailMessage).where(
@@ -140,6 +143,8 @@ async def upsert_message(
             _connector_labels("[]" if new or reverified else message.labels_json,
                               folder=folder, is_read=is_read, is_flagged=is_flagged))
         session.add(message)
+        if new and created is not None:
+            created.add(message.id)
         if drop_insight and message.id:
             removed = await _drop_insight(session, message.id)
             if (removed or reverified) and not message.is_read and invalidated_insights is not None:
@@ -992,31 +997,50 @@ class ImportantReport:
     waiting: int = 0
 
 
-async def mark_important_candidates(session: AsyncSession, deliveries: Mapping[str, datetime | None]) -> int:
-    """Remember mail a sync just indexed as a new delivery, for the "important mail" notification.
+async def mark_important_candidates(
+    session: AsyncSession, deliveries: Mapping[str, datetime | None], *, not_before: datetime | None = None,
+) -> int:
+    """Remember mail a sync just stored for the first time as a new delivery, for the "important mail" notification.
 
-    ``deliveries`` maps message IDs to the provider's own delivery time. A mail becomes a candidate
-    only while the kind is on, when it was delivered at or after the moment the kind was turned on,
-    and when it arrived unread and verified; mail without a delivery time is never one. Runs in the
-    sync's transaction, so a mail is indexed and marked together or not at all.
+    ``deliveries`` maps the IDs of the rows the sync inserted to the provider's own delivery time.
+    A mail becomes a candidate only while the kind is on, when it was delivered at or after both
+    the moment the kind was turned on and ``not_before``, and when it arrived unread and verified;
+    mail without a delivery time is never one. ``not_before`` is the moment the account was added:
+    the delivery time, not the kind of sync, separates the old mail of a first import from what
+    arrived since.
+
+    A mail the account already holds is no delivery either. A provider that renumbers a message
+    when it moves (IMAP, Graph) hands mail that returns from the archive or the trash to the sync
+    as a new row with its old delivery time; the row it left behind carries the same Message-ID,
+    so such a mail is not marked. Only rows from before this sync count for that: two new rows
+    with one Message-ID are both marked. A mail that was reported once is never marked again.
+
+    Runs in the sync's transaction, so a mail is indexed and marked together or not at all.
     """
     if not deliveries:
         return 0
     since = await session.scalar(select(NotificationSettings.important_mail_since).where(NotificationSettings.owner_scope == OWNER_SCOPE))
     if since is None:
         return 0
+    cutoff = since if not_before is None else max(since, not_before if not_before.tzinfo else not_before.replace(tzinfo=UTC))
     # The session does not flush on its own, and the rows of this sync have to exist for the update.
     await session.flush()
+    earlier = aliased(MailMessage)
+    held = exists(select(earlier.id).where(
+        earlier.account_id == MailMessage.account_id, earlier.rfc_message_id == MailMessage.rfc_message_id,
+        earlier.id.not_in(sorted(deliveries))).correlate(MailMessage))
     marked = 0
     for message_id, delivered_at in deliveries.items():
         if delivered_at is None:
             continue
         if delivered_at.tzinfo is None:
             delivered_at = delivered_at.replace(tzinfo=UTC)
-        if delivered_at < since:
+        if delivered_at < cutoff:
             continue
         result = await session.execute(
-            update(MailMessage).where(MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False))
+            update(MailMessage).where(
+                MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False),
+                MailMessage.important_notified_at.is_(None), or_(MailMessage.rfc_message_id == "", ~held))
             .values(important_candidate_at=delivered_at).execution_options(synchronize_session=False))
         marked += result.rowcount
     return marked
@@ -1072,7 +1096,9 @@ async def settle_important_candidates(
                                       .execution_options(synchronize_session=False))
         stored = False
         if reported:
-            stored = await notification.create_in_session(session, *entry_of(sorted(reported)), now=now) is not None
+            # Never dated before the kind was turned on: delivery tells by the date which activation
+            # an entry belongs to (``notification.unread_of_kind``).
+            stored = await notification.create_in_session(session, *entry_of(sorted(reported)), now=max(now, since)) is not None
         return ImportantReport(reported=len(reported), stored=stored, waiting=waiting)
 
 

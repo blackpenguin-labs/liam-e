@@ -76,7 +76,10 @@ The worker's daily task summary (`api/tasks/due.py`,
 It counts the stored open occurrences and, for a current schedule whose stored progress does not
 cover the day, expands the schedule in memory and counts the due occurrences that have no row yet,
 so a task beyond the last reconcile's horizon is counted on the day it falls due. A timed
-occurrence counts by its instant (`due_at`), a date-only one by its date.
+occurrence counts by its instant (`due_at`), a date-only one by its date; the expansion reaches a
+day past the cut-off's wall time, because a later wall time is the earlier instant where a zone
+repeats an hour. Both reads run in one `REPEATABLE READ` snapshot, so an occurrence stored while
+the count runs is not missed.
 
 Reconcile takes a series ID, optional revision ID and cursor, `limit` (1–100) and `advance`.
 Without a cursor, the call resumes stored progress under lock; a supplied stale cursor yields 409.

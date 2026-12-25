@@ -112,11 +112,19 @@ class FakeStore:
         monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
         monkeypatch.setattr(mail_sync_state, "renew_sign_in", renew_sign_in)
         monkeypatch.setattr(mail_credential, "store_sign_in", store_sign_in)
-        async def unread_notification_of_kind(notification_id):
+        async def unread_notification_of_kind(notification_id, *, switches=None):
+            """The accessor's rule: an entry of a switched kind belongs to the activation that stored it."""
             row = next((row for row in listed() if row.id == notification_id and row.read_at is None), None)
             if row is None:
                 return None
-            return row, sum(1 for other in listed() if other.kind == row.kind and other.read_at is None)
+            unread = [other for other in listed() if other.kind == row.kind and other.read_at is None]
+            column = (switches or {}).get(row.kind)
+            if column is not None:
+                since = getattr(self.notification_settings, column)
+                if since is None or row.created_at < since:
+                    return None
+                unread = [other for other in unread if other.created_at >= since]
+            return row, len(unread)
 
         # Web Push subscriptions by endpoint hash, bounded like the accessor's table.
         self.push_subscriptions = {}
@@ -180,12 +188,20 @@ class FakeStore:
                 return False
             return await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
 
-        async def mark_important_candidates(session, deliveries):
+        async def mark_important_candidates(session, deliveries, *, not_before=None):
             since = self.notification_settings.important_mail_since
+            cutoff = since if since is None or not_before is None else max(since, not_before)
             marked = 0
             for message_id, delivered_at in deliveries.items():
                 row = self.messages.get(message_id)
-                if since is None or row is None or delivered_at is None or delivered_at < since or row.is_read or row.unverified_connector:
+                if since is None or row is None or delivered_at is None or delivered_at < cutoff or row.is_read or row.unverified_connector:
+                    continue
+                # Mail the account already holds under another row is no delivery, and neither is
+                # mail that was reported once.
+                held = row.rfc_message_id and any(
+                    other.account_id == row.account_id and other.rfc_message_id == row.rfc_message_id and other.id not in deliveries
+                    for other in self.messages.values())
+                if held or row.important_notified_at is not None:
                     continue
                 row.important_candidate_at = delivered_at
                 marked += 1

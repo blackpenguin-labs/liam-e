@@ -345,18 +345,17 @@ async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
 
     An entry that was read or removed in the meantime is not announced any more, and neither is an
     entry of a kind the owner turned off since it was stored: the switch is read at every run, so a
-    queued job and a retry both stop there.
+    queued job and a retry both stop there. Turning the kind on again does not bring such an entry
+    back: an entry belongs to the activation that stored it, so a job queued before stays silent and
+    the count covers only the entries stored since the kind was last turned on.
     """
     config = configuration()
     if config is None:
         return None
-    found = await notification.unread_of_kind(job["notification_id"])
+    found = await notification.unread_of_kind(job["notification_id"], switches=triggers.SWITCHES)
     if found is None:
         return None
     row, count = found
-    if not await triggers.kind_on(row.kind):
-        _LOG.info("push=skipped reason=kind_off")
-        return None
     rows = await push_subscription.list_all()
     if job.get("remaining") is not None:
         wanted = set(job["remaining"])

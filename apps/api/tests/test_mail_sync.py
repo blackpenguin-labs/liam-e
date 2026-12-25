@@ -25,7 +25,8 @@ def empty_connector_archive(monkeypatch):
 
 
 def account(provider="imap", auth_type="imap_password"):
-    return SimpleNamespace(id="a", provider=provider, auth_type=auth_type, email_address="a@example.org")
+    return SimpleNamespace(id="a", provider=provider, auth_type=auth_type, email_address="a@example.org",
+                           created_at=datetime(2026, 1, 1, tzinfo=UTC))
 
 
 @pytest.mark.anyio

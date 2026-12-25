@@ -153,14 +153,24 @@ marked. Neither producer calls a model.
 
 - **Important mail** works on new deliveries only, never on a scan of the account.
   - *Marking.* The sync that indexes a mail marks it as a candidate in the same transaction
-    (`mail_message.mark_important_candidates` sets `important_candidate_at`), for the same mail the
-    mail rules run on: not a first import, not the first page of a history, not an IMAP mailbox
-    that was reset. A mail is marked only while the kind is on, when it arrived unread and verified
-    (`unverified_connector` is false), and when the provider delivered it at or after the moment
-    the kind was turned on. The delivery time is the provider's own: IMAP `INTERNALDATE`
+    (`mail_message.mark_important_candidates` sets `important_candidate_at`). Only a row that sync
+    inserted can be one (`upsert_message(created=...)`), and never mail of an IMAP mailbox that was
+    reset. A mail is marked only while the kind is on, when it arrived unread and verified
+    (`unverified_connector` is false), and when the provider delivered it at or after both the
+    moment the kind was turned on and the moment the account was added. The delivery time
+    separates old mail from new mail, not the kind of sync: a first import and an initial history
+    page mark what arrived since the account was added and nothing older (the mail rules still
+    skip those pages). The delivery time is the provider's own: IMAP `INTERNALDATE`
     (`sync_imap._internal_date`), Gmail `internalDate`, Graph `receivedDateTime`, the connector's
     date. The sender's `Date` header never decides, so a late delivery is reported and old or
     future-dated mail is not. Mail without a delivery time is never marked.
+  - *Returned mail is no delivery.* Mail that comes back from the archive or the trash keeps its
+    old delivery time. Where the provider keeps the message's ID (Gmail, a Studio connector, a
+    return the app itself made), the stored row moves back and is refreshed, not inserted, so it
+    is not marked. Where the provider renumbers on a move (IMAP, Graph), the sync inserts a new
+    row; the row the mail left behind carries the same Message-ID, and a mail whose Message-ID the
+    account already holds in a row from before that sync is not marked. A mail that was reported
+    once (`important_notified_at`) is never marked again.
   - *Deciding.* `notify_important_mail` runs at the end of every insight job for its account, also
     when the model is paused. `mail_message.settle_important_candidates` decides each candidate
     once: reported when it is still unread INBOX mail outside every app folder (what the entry's
@@ -192,7 +202,11 @@ marked. Neither producer calls a model.
   itself is in, a date-only task by its date. It also counts what nobody materialized yet: for each
   current open-ended schedule (`task_schedule_revision.open_ended`) whose stored progress does not
   cover the day, it expands the schedule up to that day and counts the keys without a row
-  (`task_occurrence.existing_keys`). It writes no occurrence; materializing stays with the Tasks
+  (`task_occurrence.existing_keys`). A schedule is expanded by wall time, which runs backwards
+  where its zone repeats an hour, so the expansion reaches a day past the wall time of the cut-off
+  and only the instant decides what is due. All reads of one count share one `REPEATABLE READ`
+  snapshot: an occurrence a reconcile stores in between is seen by all of them or by none, never
+  left out as "stored meanwhile". It writes no occurrence; materializing stays with the Tasks
   page. A day without due tasks stores nothing. The first summary is the one of the local day after
   the kind was turned on, also when it was turned on before 8:00, as the switch says. Without a
   stored zone nothing is reported. The entry is stored only while the kind is on
@@ -216,7 +230,11 @@ stored, the routes report the feature as unavailable and the list above works un
   (`notification.unread_of_kind`) and sends `{v, kind, count, target, tag}`: the target is the
   entry's own for a single entry and `/notifications` for several. An entry that was read or removed
   in the meantime sends nothing, and neither does an entry of a kind the owner turned off since
-  (`triggers.kind_on`, read at every run, so a queued job and a retry both stop). A device with
+  (the switch behind the kind, `triggers.SWITCHES`, is read in that snapshot at every run, so a
+  queued job and a retry both stop). An entry belongs to the activation that stored it: once the
+  kind was turned off and on again, an entry stored before that moment sends nothing and is not
+  counted with the entries stored since. A producer never dates an entry before the moment its
+  kind was turned on. A device with
   `push_subscription.details` also gets `subject`, the current name from `subjects_of`, for a
   single entry. No payload holds mail text. The service
   worker turns kind and count into the sentence (`apps/web/src/i18n/push.ts`).
