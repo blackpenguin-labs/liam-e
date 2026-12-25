@@ -47,16 +47,16 @@ small { font-size: var(--font-size-small); }
 @media (hover: hover) { .le-btn--ghost:hover { background: var(--accent-soft); color: var(--accent); } }
 .le-btn--danger { background: var(--danger); color: var(--on-danger); }
 .le-btn--danger:hover { box-shadow: 0 0 0 4px var(--danger-soft); }
-.le-btn--sm { min-height: 32px; padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
+.le-btn--sm { min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
 .le-spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: le-spin .8s linear infinite; }
 
 /* Icon button and send */
-.le-icon-btn { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-pill); border: 0; background: transparent; color: var(--ink-muted); transition: background-color var(--le-dur) ease, color var(--le-dur) ease; }
+.le-icon-btn { display: inline-grid; place-items: center; width: var(--control-height); height: var(--control-height); border-radius: var(--radius-pill); border: 0; background: transparent; color: var(--ink-muted); transition: background-color var(--le-dur) ease, color var(--le-dur) ease; }
 .le-icon-btn:hover { background: var(--accent-soft); color: var(--accent); }
 .le-icon-btn--danger:hover { background: var(--danger-soft); color: var(--danger); }
 .le-icon-btn:disabled, .le-mailrow-actions .le-icon-btn[aria-disabled="true"] { background: transparent; color: var(--line-strong); cursor: not-allowed; }
-.le-icon-btn--lg { width: 44px; height: 44px; }
-.le-send { display: grid; place-items: center; width: 40px; height: 40px; border-radius: var(--radius-pill); border: 0; background: var(--accent); color: var(--on-accent); transition: background-color var(--le-dur) ease, transform var(--le-dur-fast) ease; }
+.le-icon-btn--lg { width: var(--control-height-lg); height: var(--control-height-lg); }
+.le-send { display: grid; place-items: center; width: var(--control-height); height: var(--control-height); border-radius: var(--radius-pill); border: 0; background: var(--accent); color: var(--on-accent); transition: background-color var(--le-dur) ease, transform var(--le-dur-fast) ease; }
 .le-send:hover { background: var(--accent-hover); }
 .le-send:active { transform: scale(.94); }
 .le-send:disabled { background: var(--line-strong); color: var(--ink-muted); cursor: not-allowed; }
@@ -64,13 +64,13 @@ small { font-size: var(--font-size-small); }
 .le-send--stop:hover { background: var(--ink); }
 
 /* Chip, tag, badge, dot */
-.le-chip { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: var(--space-2) var(--space-4); border: 1px solid var(--control-border); border-radius: var(--radius-pill); background: var(--surface); font-weight: 600; font-size: var(--font-size-small); line-height: 1.2; transition: border-color var(--le-dur) ease, background-color var(--le-dur) ease, color var(--le-dur) ease; }
+.le-chip { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); padding: var(--space-2) var(--space-4); border: 1px solid var(--control-border); border-radius: var(--radius-pill); background: var(--surface); font-weight: 600; font-size: var(--font-size-small); line-height: 1.2; transition: border-color var(--le-dur) ease, background-color var(--le-dur) ease, color var(--le-dur) ease; }
 @media (hover: hover) { .le-chip:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); } }
 .le-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.le-chip--quiet { border-color: transparent; background: var(--surface-soft); min-height: 32px; padding: 4px 12px; font-size: var(--font-size-small); }
+.le-chip--quiet { border-color: transparent; background: var(--surface-soft); min-height: var(--control-height-sm); padding: 4px 12px; font-size: var(--font-size-small); }
 /* Segmented control (DESIGN.md §5): one choice among a few views, the chosen one quiet in accent-soft. */
 .le-segmented { display: inline-flex; max-width: 100%; border: 1px solid var(--control-border); border-radius: var(--radius-pill); overflow: hidden; }
-.le-segmented .le-btn { border-radius: 0; min-height: 32px; padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
+.le-segmented .le-btn { border-radius: 0; min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
 .le-segmented .le-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .le-segmented .le-btn + .le-btn { border-left: 1px solid var(--line); }
 @media (pointer: coarse) { .le-segmented .le-btn { min-height: var(--control-height-lg); } }
@@ -104,7 +104,7 @@ small { font-size: var(--font-size-small); }
 .le-brand { display: flex; align-items: center; gap: var(--space-3); padding: 0 var(--space-2) var(--space-4); font-weight: 700; font-size: var(--font-size-heading); letter-spacing: -.01em; }
 .le-mark { width: 32px; height: 32px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
 .le-mark-glyph { width: 19px; height: 19px; flex: none; }
-.le-nav-item { position: relative; display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 42px; padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-pill); background: transparent; text-align: left; font-weight: 500; text-decoration: none; transition: background-color var(--le-dur) ease, color var(--le-dur) ease; }
+.le-nav-item { position: relative; display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: var(--control-height-lg); padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-pill); background: transparent; text-align: left; font-weight: 500; text-decoration: none; transition: background-color var(--le-dur) ease, color var(--le-dur) ease; }
 .le-nav-item:hover { background: var(--surface-soft); }
 .le-nav-item[aria-current="page"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 .le-nav-item .le-badge { margin-left: auto; }
@@ -112,7 +112,7 @@ small { font-size: var(--font-size-small); }
 .le-nav-badge .le-badge { margin: 0; min-width: 20px; padding: 0 var(--space-1); line-height: 18px; box-shadow: 0 0 0 2px var(--surface); }
 .le-nav-item[aria-current="page"] .le-badge { background: var(--accent-hover); color: var(--on-accent); }
 .le-side-label { font-size: var(--font-size-caption); font-weight: 600; color: var(--ink-muted); padding: var(--space-5) var(--space-4) var(--space-2); }
-.le-conv { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: 36px; padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; text-decoration: none; transition: background-color var(--le-dur) ease; }
+.le-conv { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: var(--control-height); padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; text-decoration: none; transition: background-color var(--le-dur) ease; }
 .le-conv:hover { background: var(--surface-soft); }
 .le-conv[aria-current="true"], .le-conv[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
 /* A run of a routine (#305): a small clock before the title marks it. */
@@ -349,5 +349,5 @@ small { font-size: var(--font-size-small); }
 
 .le-rule-labels { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; margin: 0; padding: 0; border: 0; }
 .le-rule-labels legend, .le-rule-labels .le-hint { width: 100%; }
-.le-rule-labels label { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; min-height: 44px; padding: var(--space-1); }
+.le-rule-labels label { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; min-height: var(--control-height-lg); padding: var(--space-1); }
 .le-rule-labels label span { min-width: 0; overflow-wrap: anywhere; }

@@ -100,6 +100,40 @@ test.each([
 })
 
 
+// Dense in-row controls that predate the three heights; they are 24 and 20 px and need a layout decision of their own.
+const dense = new Set(['.le-mailrow-actions .le-icon-btn', '.le-mailrow-actions .le-quick-actions .le-btn', '.le-month-more.le-btn'])
+
+/** Rules of a control that set a literal pixel height or min-height instead of a control-height token. */
+function literal(css: string) {
+  const out: string[] = []
+  const stack: string[] = []
+  let buffer = ''
+  for (const char of css.replace(/\/\*[\s\S]*?\*\//gu, '')) {
+    if (char === '{') { stack.push(buffer.trim()); buffer = '' }
+    else if (char === '}') {
+      const prelude = stack.pop() ?? ''
+      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d+px/u.test(buffer)) out.push(...list(prelude).filter(part => control.test(subject(part)) && !dense.has(part)))
+      buffer = ''
+    } else buffer += char
+  }
+  return out
+}
+
+test('control rules take their heights from the three tokens, never a literal', async () => {
+  const found: string[] = []
+  for (const file of files(root)) found.push(...literal(await Bun.file(file).text()).map(part => `${relative(root, file)}: ${part}`))
+  expect(found).toEqual([])
+  const tokens = await Bun.file(new URL('./tokens.css', import.meta.url)).text()
+  for (const [name, px] of [['control-height-sm', 32], ['control-height', 38], ['control-height-lg', 44]] as const) expect(tokens).toContain(`--${name}: ${px}px;`)
+})
+
+test('the literal-height guard flags controls only', () => {
+  expect(literal('.x .le-chip { min-height: 36px; }')).toEqual(['.x .le-chip'])
+  expect(literal('.le-send { width: 40px; height: 40px; }')).toEqual(['.le-send'])
+  expect(literal('.le-conv { min-height: 36px; }')).toEqual([])
+  expect(literal('.le-chip { min-height: var(--control-height); }')).toEqual([])
+})
+
 test('mobile quick filing and row menu actions keep 44 px targets', async () => {
   const css = await Bun.file(new URL('./ds-app.css', import.meta.url)).text()
   expect(css).toContain('@media (max-width: 639px), (pointer: coarse) { .le-quick-actions .le-btn, .le-menu--mailrow .le-menu-item { min-width: var(--control-height-lg); min-height: var(--control-height-lg); } }')

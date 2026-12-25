@@ -284,13 +284,18 @@ Quoted German labels in this section are UI text.
 - **4-px grid**, steps `space-1` through `space-8` (4 to 64 px). Every inner and outer spacing
   and gap (`padding`, `margin`, `gap`) lies on the grid and comes from these steps or their sum
   (20 px = `space-4` + `space-1`). Component sizes (heights, widths, icons) are exempt; control
-  heights come from `control-height` (38 px) and `control-height-lg` (44 px). Icon and text are
+  heights come from `control-height-sm` (32 px), `control-height` (38 px) and
+  `control-height-lg` (44 px), and only from these three. Icon and text are
   8 px apart, dot and text in tags 4 px. App frame and gap between floating surfaces `space-3`
   (from `tablet`; `mobile` has no frame, §7.3), main surface padding `space-5`, tiles and cards
   `space-4`, the „Konto verbinden“ panel 20 px (`space-4` + `space-1`).
 - **Dimensions:** `sidebar-width` 236 px (desktop sidebar), `list-width` 400 px (mail list next
-  to reading pane), `chat-width` 780 px (maximum history and composer width), `control-height`
-  38 px (controls) and `control-height-lg` 44 px (large icon buttons, touch target, §7.2).
+  to reading pane), `chat-width` 780 px (maximum history and composer width),
+  `control-height-sm` 32 px (compact buttons and segments), `control-height` 38 px (buttons,
+  chips, icon buttons, send button, conversation rows) and `control-height-lg` 44 px (navigation
+  items, large icon buttons, touch target, §7.2). `control-heights.test.ts` fails when a control
+  rule sets another literal height. Not controls and therefore unchanged: brand mark, avatars,
+  switch track, task history rows, voice indicator bars.
 - **Radii** only from tokens: `radius-pill` for buttons, chips, navigation items, tags and icon
   buttons; `radius-sm` (12 px) for rows, fields and tooltips; `radius-md` (18 px) for tiles,
   cards and menus, including pressable tiles (quick actions, options in the „Konto verbinden“
