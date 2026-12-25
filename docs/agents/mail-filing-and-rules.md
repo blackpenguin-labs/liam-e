@@ -140,6 +140,10 @@ provider destinations appear by name only, never as a folder key or label id. Th
 identifies rules by id and version and names the destination it wants to set, change or clear.
 Account-specific rules require that account in the turn. Global rules require every active account
 in the turn and at least one active account. These checks cover both sides of an account change.
+The turn of a routine run never lists a global rule, whether the routine stores accounts or
+follows the whole chat grant, and it proposes no rule at all. It can file mail into an existing
+app folder or label, but it cannot create, rename or delete one
+([routines.md](routines.md#what-a-routine-turn-may-propose)).
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
 the same name resolution as filing and commits the destination, rule and card together.
 A provider destination is supplied by name, never by key: `provider_folder_name` carries the

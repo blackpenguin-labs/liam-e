@@ -386,6 +386,29 @@ def standing_approval_allowed(proposal: Proposal) -> bool:
     return proposal.kind in APPROVABLE_KINDS and not proposal.irreversible and proposal.search is None
 
 
+# The only kinds the turn of a routine run may store as a card (#304). Nobody is present in that
+# turn and the scopes stored on its routine are a ceiling, so a card is allowed only if confirming
+# it changes nothing outside the accounts, calendars and tasks the run reads: mail of its accounts
+# (the mail actions, permanent deletion, sending, unsubscribing, filing), a folder or label at the
+# provider of one of its accounts, a task in its task scope and an appointment in its calendars.
+# Every other kind is refused, because its effect reaches the whole installation: app folders and
+# labels are shared by every account (destination_rename, destination_delete), a rule keeps acting
+# on later mail and may create a shared destination, a preference or a skill changes later turns,
+# and Google Tasks needs the bound owner. A new kind is refused until it is added here.
+ROUTINE_PROPOSAL_KINDS: frozenset[str] = frozenset({
+    "archive", "trash", "mark_read", "mark_unread", "spam", "restore", "move", "label", "flag", "unflag",
+    "delete", "empty_trash", "send", "unsubscribe", "filing", "task", "calendar",
+    "provider_destination", "provider_destination_rename", "provider_destination_delete",
+})
+
+
+def routine_may_propose(proposal: Proposal) -> bool:
+    """Whether the turn of a routine run may store this card: a kind from
+    :data:`ROUTINE_PROPOSAL_KINDS`, and no filing that would create an app folder or label, which
+    every account shares."""
+    return proposal.kind in ROUTINE_PROPOSAL_KINDS and (proposal.filing is None or proposal.filing.new_destination is None)
+
+
 def _claim_options(kind: str, standing: bool) -> dict[str, str]:
     """Extra claim arguments of a confirmation made without a click: the claim rechecks the approval."""
     return {"standing_kind": kind} if standing else {}

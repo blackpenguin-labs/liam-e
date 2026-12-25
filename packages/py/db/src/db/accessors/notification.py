@@ -10,10 +10,11 @@ two can never leave an entry that is stored but never announced.
 
 from collections.abc import Collection
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.accessors import mail_job
 from db.engine import get_session_maker
@@ -25,20 +26,40 @@ from db.models.notification import Notification
 RETENTION = timedelta(days=30)
 
 
-async def create(
-    kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None, job_kind: str | None = None,
-) -> Notification | None:
-    """Store one notification; ``None`` when the dedupe key already exists.
+class Entry(NamedTuple):
+    """A notification another accessor stores in the transaction of the change it reports."""
 
-    With ``job_kind``, a new entry and the ``mail_job`` of that kind that announces it are committed
-    together: either both exist afterwards or neither. An existing key adds no job.
+    kind: str
+    params: dict[str, Any]
+    target: str
+    dedupe_key: str
+    job_kind: str | None = None
+
+
+async def create_in_session(session: AsyncSession, kind: str, params: dict[str, Any], target: str, dedupe_key: str,
+                            job_kind: str | None = None, *, now: datetime | None = None) -> Notification | None:
+    """Store one notification in the caller's transaction, so it commits or fails with the change
+    it reports; ``None`` when the dedupe key already exists.
+
+    With ``job_kind``, a new entry also adds the ``mail_job`` of that kind that announces it in the
+    same transaction: either both exist afterwards or neither. An existing key adds no job.
     """
     row = Notification(kind=kind, params_json=params, target=target, dedupe_key=dedupe_key, created_at=now or utcnow())
     stmt = insert(Notification).values(**row.model_dump()).on_conflict_do_nothing(index_elements=[Notification.dedupe_key]).returning(Notification)
+    result = (await session.execute(stmt)).scalar_one_or_none()
+    if result is not None and job_kind is not None:
+        await mail_job.queue_for_notification(session, job_kind, row.id)
+    return result
+
+
+async def create(
+    kind: str, params: dict[str, Any], target: str, dedupe_key: str, *, now: datetime | None = None, job_kind: str | None = None,
+) -> Notification | None:
+    """Store one notification; ``None`` when the dedupe key already exists. ``job_kind``: see
+    :func:`create_in_session`.
+    """
     async with get_session_maker()() as session:
-        result = (await session.execute(stmt)).scalar_one_or_none()
-        if result is not None and job_kind is not None:
-            await mail_job.queue_for_notification(session, job_kind, row.id)
+        result = await create_in_session(session, kind, params, target, dedupe_key, job_kind, now=now)
         await session.commit()
         return result
 

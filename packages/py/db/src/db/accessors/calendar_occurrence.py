@@ -26,9 +26,16 @@ def _google_scope(google_ref, always: Collection[str]):
     return or_(CalendarSource.provider != "google", CalendarSource.id.in_(list(always)), signed_in)
 
 
-async def get_visible(occurrence_id: str, *, google_ref=_ANY, always: Collection[str] = ()) -> CalendarOccurrence | None:
+async def get_visible(occurrence_id: str, *, google_ref=_ANY, always: Collection[str] = (),
+                      source_ids: Collection[str] | None = None) -> CalendarOccurrence | None:
+    """``source_ids`` limits the lookup to those calendars: an occurrence outside them is not
+    found, exactly like one that does not exist."""
+    if source_ids is not None and not source_ids:
+        return None
     stmt = (select(CalendarOccurrence).join(CalendarSource, CalendarOccurrence.source_id == CalendarSource.id)
             .where(CalendarOccurrence.id == occurrence_id, CalendarSource.is_active.is_(True)))
+    if source_ids is not None:
+        stmt = stmt.where(CalendarOccurrence.source_id.in_(source_ids))
     if google_ref is not _ANY:
         stmt = stmt.where(_google_scope(google_ref, always))
     async with get_session_maker()() as session:

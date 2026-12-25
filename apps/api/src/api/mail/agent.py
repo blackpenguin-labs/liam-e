@@ -21,7 +21,7 @@ from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_c
 from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
 from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
-from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_status, tools_for_context
+from api.mail.agent_tools import TOOL_REGISTRY, ModelAccessRefused, TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
@@ -186,8 +186,35 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     return '\n'.join(lines), available_actions
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
-    """All rounds share one persisted snapshot; revocation is checked at each boundary."""
+# Added to the system prompt of a routine run. German like the scope notes beside it.
+UNATTENDED_NOTE = ('\nDieser Turn ist ein geplanter Lauf einer Routine: Niemand liest live mit und niemand kann rückfragen. '
+                   'Stelle keine Rückfragen, sondern liefere das Ergebnis direkt. Vorschläge bleiben als Karten offen, '
+                   'bis der Nutzer sie später selbst bestätigt; stelle nichts als erledigt dar.')
+
+
+def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
+    """The calendars the routine of this run stores: the ceiling for calendar metadata in its turn.
+
+    The turn context holds only the stored calendars that were readable. Counts of paused,
+    disconnected or unreadable calendars, the write default and the calendar names that are
+    recognized in the prompt are scoped by the stored selection instead, so the turn learns nothing
+    about a calendar the routine does not name. ``None`` means the routine follows every calendar.
+
+    ``routine_row`` is the row the lane read once for this run. The same row gave
+    ``resolve_context`` the selection the turn's calendar scope was resolved from, so the ceiling
+    and the scope never come from two versions of the routine, whatever the owner saves meanwhile.
+    A routine turn that was started without the row of its own routine leaves nothing.
+    """
+    if routine_row is None or routine_row.id != getattr(conversation, 'routine_id', None):
+        return []
+    return routine_row.calendar_source_ids
+
+
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None) -> AsyncIterator[ChatEvent]:
+    """All rounds share one persisted snapshot; revocation is checked at each boundary.
+
+    ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
+    routine as the lane read it for ``resolved_context``."""
     try:
         effective_locale = resolved_locale or await resolve_locale(locale)
     except SQLAlchemyError as error:
@@ -226,6 +253,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='context_revoked')
             return
     model = conversation.model or app_chat_model()
+    # The turn of a routine run (#304): the worker sent the stored prompt and nobody is present.
+    unattended = getattr(snapshot, 'routine_run_id', None) is not None
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -340,7 +369,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                           task_scope=json.loads(getattr(snapshot, 'task_scope_json', '{"source":"none"}')), locale=effective_locale, browser_locale=locale or effective_locale,
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
-                          active_skill_revision_id=active_skill.revision_id if active_skill else None)
+                          active_skill_revision_id=active_skill.revision_id if active_skill else None,
+                          unattended=unattended,
+                          calendar_source_limit=_routine_calendar_limit(conversation, routine_row) if unattended else None)
         history = await message_access.list_messages(conversation.id)
         context_ids = {row.context_id for row in history if row.context_id}
         contexts = await chat_context.get_contexts(context_ids)
@@ -407,14 +438,18 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             logger.warning('Calendar write check for follow-ups failed')
             ctx.calendar_writable = False
         messages[0]['content'] += '\n' + scope_note
-        messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
+        if unattended:
+            messages[0]['content'] += UNATTENDED_NOTE
+        else:
+            messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
                 if all_text: await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
-            if round_index == 0:
+            if round_index == 0 and not unattended:
+                # A routine prompt is stored text, never the owner's own new message.
                 from api.preferences.extraction import schedule
                 schedule(conversation.id, user.id, model)
             calls = []
@@ -577,6 +612,13 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         if name == 'suggest_followups': suggestions = outcome.suggestions
                         if outcome.proposal_message: proposal_id = outcome.proposal_message.id
                     except (asyncio.CancelledError, GeneratorExit): raise
+                    except ModelAccessRefused:
+                        # Only a routine turn raises this: the lane pauses on the access code.
+                        logger.warning('Tool model call failed: access refused tool=%s', name)
+                        if all_text: await save(True)
+                        saved = True
+                        yield ErrorEvent(code='model_access' if provider_name() == 'mistral' else 'model_server_access')
+                        return
                     except Exception as error:
                         logger.warning('%s', type(error).__name__)
                         content = json.dumps({'error':'tool_failed'})

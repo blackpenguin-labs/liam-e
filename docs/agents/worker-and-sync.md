@@ -31,6 +31,10 @@ never paused keeps one batch per run. Any answer from the model clears the pause
 is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 
+Routine runs (#304) do not go through `mail_job`. They have their own queue (`routine_run`) and
+their own loop beside this worker, so a model call that takes minutes never holds up a sync
+([routines.md](routines.md#the-lane)).
+
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider
 (without marking them read) and overwrites text and snippet in the same row; its summary is
@@ -72,6 +76,13 @@ class alone and answers `False`, so a producer's job or request never fails beca
 never changed or released. Stored parameters hold IDs and counts, not mail text;
 `/api/v1/notifications` renders the current subject (an account's name) from live data and answers
 `null` once it is gone.
+
+The routine lane stores one entry per settled run (`routine_run_done`, `routine_run_failed`); its
+subject is the routine's name ([routines.md](routines.md#the-lane)). It does not call `notify`: a
+run must never be settled without its entry, so the lane builds the entry with
+`api.notifications.entry` (the same target check, raising on an invalid entry) and
+`routine_run.finish` and `routine_run.fail_stale` store it in the transaction that settles the run
+(`notification.create_in_session`).
 
 The first producer reports an account whose sign-in expired. One idempotent function owns it,
 `api/mail/expiry.py` `reconcile`: it reads the accounts whose sign-in expired in their current

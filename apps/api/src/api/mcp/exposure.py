@@ -110,6 +110,8 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "agent_access_get",  # Owner switch state is browser-only.
         "notifications_list",  # The owner's notifications name accounts; browser-only.
         "notification_settings_get",  # Which notifications the owner turned on; browser-only.
+        "routines_list",  # The owner's routines hold prompts and scopes; browser-only (#304).
+        "routine_runs_list",
         "push_get",  # Web Push setup of the owner's own browsers; browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.
