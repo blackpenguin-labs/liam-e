@@ -347,6 +347,9 @@ test('a voice conversation that ends beneath the question does not take the focu
 test('the question’s level is above every other level of the app', async () => {
   const root = new URL('..', import.meta.url).pathname
   const levels: { file: string; selector: string; level: number }[] = []
+  // Levels are literals or `--le-z-*` variables defined once in ds.css; resolve both to numbers.
+  const variables = new Map([...readFileSync(`${root}styles/ds.css`, 'utf8').matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)].map(([, name = '', number = ''] ) => [name, Number(number)]))
+  expect([...variables.keys()].length).toBeGreaterThan(0)
   for await (const file of new Bun.Glob('**/*.{css,ts,tsx}').scan({ cwd: root })) {
     if (file.includes('.test.')) continue
     const source = readFileSync(`${root}${file}`, 'utf8')
@@ -357,7 +360,8 @@ test('the question’s level is above every other level of the app', async () =>
     }
     for (const [, selector = '', body = ''] of source.replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/([^{}]+)\{([^{}]*)\}/gu)) {
       const value = /(?:^|;)\s*z-index\s*:\s*([^;]+)/u.exec(body)?.[1]?.trim()
-      if (value !== undefined) levels.push({ file, selector: selector.trim(), level: Number(value) })
+      const name = value === undefined ? undefined : /^var\((--le-z-[\w-]+)\)$/u.exec(value)?.[1]
+      if (value !== undefined) levels.push({ file, selector: selector.trim(), level: name ? (variables.get(name) ?? Number.NaN) : Number(value) })
     }
   }
   const level = (selector: string) => levels.filter(item => item.selector === selector).map(item => item.level)
