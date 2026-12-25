@@ -306,7 +306,23 @@ test('over the running voice dialog the question lies on top, and staying keeps 
   // higher one is seen and takes the pointer. The voice dialog used to lie over the question.
   const layers = [voice.parentElement!, question.parentElement!]
   for (const layer of layers) expect(layer.parentElement).toBe(document.body)
-  const [voiceLevel, questionLevel] = layers.map(layer => Number(getComputedStyle(layer).zIndex))
+  // jsdom does not resolve `var()`, so the level is read as the style sheets state it and the
+  // `--le-z-*` variable is looked up in ds.css.
+  const variables = new Map([...readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8').matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)].map(([, name = '', number = '']) => [name, Number(number)]))
+  const rules = [...readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8').matchAll(/([^{}]+)\{([^{}]*)\}/gu)]
+  const levelOf = (layer: HTMLElement) => {
+    // The computed value if jsdom keeps it, otherwise the last matching rule of the style sheet.
+    let raw = getComputedStyle(layer).zIndex.trim()
+    if (raw === '') {
+      for (const [, selector = '', body = ''] of rules) {
+        const value = /(?:^|;)\s*z-index\s*:\s*([^;]+)/u.exec(body)?.[1]?.trim()
+        if (value !== undefined && selector.split(',').some(part => layer.matches(part.trim()))) raw = value
+      }
+    }
+    const name = /^var\((--le-z-[\w-]+)\)$/u.exec(raw)?.[1]
+    return name ? (variables.get(name) ?? Number.NaN) : Number(raw)
+  }
+  const [voiceLevel, questionLevel] = layers.map(levelOf)
   expect(voiceLevel).toBeGreaterThan(0)
   expect(questionLevel).toBeGreaterThan(voiceLevel!)
   // Pointer and keyboard agree: the focus is in the question too.
