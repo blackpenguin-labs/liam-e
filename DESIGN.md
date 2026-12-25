@@ -26,6 +26,35 @@ In a conflict, the higher item wins.
 
 ---
 
+## Binding rules
+
+Approved by the owner on 2026-12-25. Every UI change meets these ten rules; the sections below
+give the details. A change that needs to break one asks the owner first. Code that predates the
+approval and still deviates is listed in issues #492 to #494; do not copy it.
+
+1. **Values come from tokens** (`apps/web/src/styles/tokens.css`): colors, type, spacing, radii,
+   shadows and motion. No hex colors and no literal sizes outside the token files (§3 to §5).
+2. **Building blocks come from `apps/web/src/ds/`.** A view defines no own button, input or
+   select (§6). A missing building block is added to `ds/`.
+3. **One primary action per surface** (§1).
+4. **Color has a meaning:** `accent` for actions and success, `warm` for urgency, `danger` for
+   deleting and errors, `acc-1` to `acc-4` for accounts. Never color alone (§3, §8).
+5. **Nothing changes or is sent without the confirmation card.** The only exception is a standing
+   approval the owner gave for that kind of action; sending, unsubscribing and permanent deletion
+   never have one (§9.2).
+6. **Every element explains itself:** icon buttons carry a name and a tooltip (§6).
+7. **Loading, empty and error states exist** in every view that loads data.
+8. **The phone is designed, not left over:** the breakpoints of §7.1, 44 px touch targets with a
+   coarse pointer, nothing reachable only by hover (§7).
+9. **Readable and calm:** contrast 4.5:1 for text and 3:1 for borders and focus, in light and
+   dark, and reduced motion is respected (§8).
+10. **Texts sound spoken:** address the user as „du“, label buttons with verb and object, and add
+    every text to both the German and the English catalogue (§2).
+
+Control heights are 32, 38 and 44 px; no other height is added.
+
+---
+
 ## 1. Essence and attitude
 
 liam-e brings mail from all accounts into one place and takes care of what needs doing with you.
