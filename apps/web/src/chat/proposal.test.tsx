@@ -1636,6 +1636,31 @@ test('a label is told apart by its detail, then by its id, and only where anothe
   expect(new Set(Object.keys(rows).map(name)).size).toBe(6)
 })
 
+test('a label never equals the text another entry can have, whether through a suffix or a comma', () => {
+  // "Work (one@example.test)" is the name of one account and the suffixed form of another.
+  const rows: Record<string, { label: string; detail: string }> = {
+    one: { label: 'Work', detail: 'one@example.test' }, two: { label: 'Work (one@example.test)', detail: 'two@example.test' },
+    three: { label: 'Work', detail: 'three@example.test' },
+  }
+  const name = distinctLabels(Object.keys(rows), id => rows[id]?.label, id => rows[id]?.detail)
+  const suffixed = Object.keys(rows).map(name)
+  expect(new Set(suffixed).size).toBe(3)
+  // "A, B" is one entry in a comma list; it never reads as the two entries "A" and "B".
+  const entries: Record<string, { label: string; detail: string }> = { x: { label: 'Work, Home', detail: 'x' }, y: { label: 'Work', detail: 'y' }, z: { label: 'Home', detail: 'z' } }
+  const entry = distinctLabels(Object.keys(entries), id => entries[id]?.label, id => entries[id]?.detail)
+  expect(entry('x')).toBe('“Work, Home”')
+  expect([entry('y'), entry('z')].join(', ')).not.toBe(entry('x'))
+})
+
+test('a routine card says a name with a comma as one entry, so two scopes never read the same', async () => {
+  scopeChange({ account_ids: ['a', 'b'], calendar_source_ids: ['k1', 'k2'] }, { account_ids: ['c'], calendar_source_ids: ['k3'] },
+    [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }, { id: 'b', email_address: 'b@example.test', display_name: 'Home' }, { id: 'c', email_address: 'c@example.test', display_name: 'Work, Home' }],
+    [{ id: 'k1', name: 'Familie', provider: 'google' }, { id: 'k2', name: 'Team', provider: 'ics' }, { id: 'k3', name: 'Familie, Team', provider: 'ics' }])
+  const { before, proposed } = await sides()
+  expect(before).toEqual(expect.arrayContaining(['Konten: Work, Home', 'Kalender: Familie, Team']))
+  expect(proposed).toEqual(expect.arrayContaining(['Konten: “Work, Home”', 'Kalender: “Familie, Team”']))
+})
+
 test('a routine card whose task account no longer exists says so and cannot be confirmed', async () => {
   scopeChange({ account_ids: null, task_source: 'all' }, { account_ids: null, task_source: 'account', task_source_account_id: 'gone' })
   expect(await screen.findByText('Ein Konto gibt es nicht mehr.')).toBeTruthy()

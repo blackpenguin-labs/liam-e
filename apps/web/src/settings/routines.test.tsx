@@ -44,10 +44,13 @@ function setup(path: string, rows = [routine], respond?: (request: Request) => R
     if (path === '/routines/preview') return Response.json({ times: ['2027-03-02T06:00:00Z', '2027-03-03T06:00:00Z'] })
     if (path === '/routines' && req.method === 'POST') return Response.json({ ...routine, ...body, id: 'new', version: 1, last_run: null }, { status: 201 })
     if (path === '/routines') return Response.json(current)
-    if (path === '/routines/r1/pause') return Response.json({ ...routine, is_active: false, next_run_at: null, version: 2 })
-    if (path === '/routines/r1/resume') return Response.json({ ...routine, is_active: true, version: 3 })
+    // A change answers the routine as the server holds it now: what an earlier save wrote stays.
+    const held = () => current[0] ?? routine
+    const changed = (next: typeof routine) => { current = [next]; return Response.json(next) }
+    if (path === '/routines/r1/pause') return changed({ ...held(), is_active: false, next_run_at: null as never, version: held().version + 1 })
+    if (path === '/routines/r1/resume') return changed({ ...held(), is_active: true, version: held().version + 1 })
     if (path === '/routines/r1/run') return Response.json({ id: 'run2' }, { status: 202 })
-    if (path === '/routines/r1' && req.method === 'PATCH') return Response.json({ ...routine, ...body, version: routine.version + 1 })
+    if (path === '/routines/r1' && req.method === 'PATCH') return changed({ ...held(), ...body, version: held().version + 1 })
     if (path === '/routines/r1' && req.method === 'DELETE') return new Response(null, { status: 204 })
     if (path === '/mail/accounts') return Response.json([{ id: 'a1', display_name: 'Privat', email_address: 'me@example.test' }, { id: 'a2', display_name: 'Arbeit', email_address: 'work@example.test' }])
     if (path === '/settings/chat') return Response.json({ account_ids: ['a1', 'a2'], version: 1 })
@@ -315,7 +318,15 @@ test('the schedule in words covers every rule a routine can store, with its star
   expect(summary('FREQ=WEEKLY;INTERVAL=2;BYDAY=MO', '2027-03-01T07:00', en, 'en')).toBe('Every 2 weeks on Mon at 07:00 AM')
   expect(summary('FREQ=MONTHLY;BYMONTHDAY=31,-1', '2027-03-01T07:00', en, 'en')).toBe('Every month on day 31, the last day at 07:00 AM')
   // Anything else is shown as it is stored, never as a bare label.
-  for (const rule of ['FREQ=YEARLY', 'FREQ=WEEKLY;BYMONTHDAY=1', 'FREQ=DAILY;BYSETPOS=1', 'FREQ=DAILY;INTERVAL=x', 'nonsense']) expect(summary(rule)).toBe(`Eigener Zeitplan (${rule})`)
+  // A weekly rule limited to days of the month names no weekday of its own.
+  expect(summary('FREQ=WEEKLY;BYMONTHDAY=1')).toBe('Jede Woche nur am 1. um 07:00')
+  expect(summary('FREQ=WEEKLY;BYMONTHDAY=1,-1;BYDAY=MO')).toBe('Jede Woche nur am 1., letzten Tag, nur am Mo. um 07:00')
+  // The API reads leading zeros as numbers, so these are valid too.
+  expect(summary('FREQ=MONTHLY;BYMONTHDAY=05;BYMONTH=03')).toBe('Jeden Monat am 5. um 07:00, nur im März')
+  expect(summary('FREQ=DAILY;INTERVAL=007')).toBe('Alle 7 Tage um 07:00')
+  expect(summary('FREQ=DAILY;INTERVAL=366')).toBe('Alle 366 Tage um 07:00')
+  expect(summary('FREQ=HOURLY;INTERVAL=8784')).toBe('Alle 8784 Stunden ab 07:00')
+  for (const rule of ['FREQ=YEARLY', 'FREQ=DAILY;BYSETPOS=1', 'FREQ=DAILY;INTERVAL=x', 'FREQ=DAILY;INTERVAL=367', 'FREQ=HOURLY;INTERVAL=8785', 'FREQ=MONTHLY;BYMONTHDAY=32', 'nonsense']) expect(summary(rule)).toBe(`Eigener Zeitplan (${rule})`)
   expect(summary('FREQ=DAILY', 'soon')).toBe('Eigener Zeitplan (FREQ=DAILY)')
   expect(parseRule('FREQ=MONTHLY;BYMONTHDAY=-1,15,1;BYMONTH=7,1')).toEqual({ frequency: 'MONTHLY', interval: 1, days: [], monthDays: [1, 15, -1], months: [1, 7] })
   expect(startText('2027-03-01T07:00', 'de', new Date('2027-01-05T12:00:00Z'))).toBe('Mo., 1.3., 07:00')
@@ -409,6 +420,59 @@ test('editing sends only what changed with the version, and a conflict offers th
   expect(screen.getByRole('button', { name: de.routines.reload })).toBeTruthy()
   expect((screen.getByRole('button', { name: de.routines.save }) as HTMLButtonElement).disabled).toBe(true)
 })
+
+test('a pause that meets a routine changed elsewhere raises a conflict, and the outdated draft is never saved over it', async () => {
+  const elsewhere = { ...routine, name: 'Anderswo geändert', version: 2 }
+  setup('/settings/routines/r1', [routine], request => {
+    if (!request.url.endsWith('/routines/r1/pause')) return undefined
+    // The other tab renamed the routine; the pause lands on top of that and answers its result.
+    current = [{ ...elsewhere, is_active: false, version: 3 }]
+    return Response.json({ ...elsewhere, is_active: false, next_run_at: null, version: 3 })
+  })
+  fireEvent.change(await screen.findByLabelText(de.routines.name), { target: { value: 'Abendlage' } })
+  fireEvent.click(screen.getByRole('button', { name: de.routines.pause }))
+  expect(await screen.findByText(de.routines.errors.routine_version_conflict)).toBeTruthy()
+  // The editor does not adopt version 3 with the draft it made from version 1.
+  expect((screen.getByRole('button', { name: de.routines.save }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.submit(screen.getByRole('button', { name: de.routines.save }).closest('form')!)
+  expect(requests.some(request => request.method === 'PATCH')).toBe(false)
+  // Loading the current version drops the draft and shows what the other tab saved.
+  fireEvent.click(screen.getByRole('button', { name: de.routines.reload }))
+  await waitFor(() => expect((screen.getByLabelText(de.routines.name) as HTMLInputElement).value).toBe('Anderswo geändert'))
+  expect(screen.queryByText(de.routines.errors.routine_version_conflict)).toBeNull()
+})
+
+test('a pause that changed only the state is adopted, and the draft is saved with the new version', async () => {
+  setup('/settings/routines/r1')
+  fireEvent.change(await screen.findByLabelText(de.routines.name), { target: { value: 'Abendlage' } })
+  fireEvent.click(screen.getByRole('button', { name: de.routines.pause }))
+  expect(await screen.findByText(de.routines.pausedDone)).toBeTruthy()
+  expect(screen.queryByText(de.routines.errors.routine_version_conflict)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.save }))
+  await waitFor(() => expect(requests.find(request => request.method === 'PATCH')?.body).toEqual({ expected_version: 2, name: 'Abendlage' }))
+})
+
+test('the list keeps polling for a queued run although the read after „Jetzt ausführen“ fails', async () => {
+  const queued = { ...routine.last_run, id: 'run2', origin: 'manual', status: 'queued', conversation_id: null as never, finished_at: null as never }
+  let reads = 0
+  setup('/settings/routines', [routine], request => {
+    const path = new URL(request.url).pathname
+    if (path.endsWith('/routines/r1/run')) return Response.json(queued, { status: 202 })
+    if (request.method === 'GET' && path.endsWith('/routines')) {
+      reads += 1
+      // The first read shows the page; the one right after the action fails; later ones work.
+      if (reads === 2) return Response.json({ detail: { code: 'unavailable', message: 'x' } }, { status: 503 })
+      if (reads > 2) return Response.json([{ ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', conversation_id: 'c2' } }])
+    }
+    return undefined
+  })
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.queued)).toBeTruthy()
+  await waitFor(() => expect(reads).toBe(2))
+  // The failed read left the queued run on the page, so the list is read again until it has ended.
+  expect(await screen.findByText(/Letzter Lauf: wartet/)).toBeTruthy()
+  await waitFor(() => expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c2'), { timeout: RUN_POLL_MS + 2500 })
+}, RUN_POLL_MS + 6000)
 
 test('deleting asks first and names the consequence', async () => {
   const router = setup('/settings/routines/r1')

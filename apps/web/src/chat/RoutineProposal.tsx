@@ -20,17 +20,27 @@ type Props = {
 
 type Values = RoutineCommand | RoutineSnapshot
 
+/** A text with a comma is quoted, so a name never reads as two entries of the comma list it stands in. */
+const listed = (text: string) => text.includes(',') ? `“${text}”` : text
+
 /**
  * One text per id that no other id on the card shares. Two accounts or calendars of the same name
  * get what tells them apart (`detail`), and the id where that is the same too, so a change from
  * one to the other never reads the same on both sides of the card.
+ *
+ * A text counts as taken when it equals any form of another id, not only the form of the same
+ * level: a name such as "Work (a@example.test)" must not read like the account "Work" with its
+ * address. A text with a comma is quoted, which no text without one can equal.
  */
 export function distinctLabels(ids: readonly string[], label: (id: string) => string | undefined, detail: (id: string) => string | undefined) {
   const all = [...new Set(ids)]
-  const forms = (id: string): [string, string, string] => { const own = label(id) ?? id; return [own, `${own} (${detail(id) ?? id})`, `${own} (${id})`] }
+  const forms = (id: string): string[] => {
+    const own = label(id) ?? id
+    return [own, `${own} (${detail(id) ?? id})`, `${own} (${id})`, `${own} [${id}]`].map(listed)
+  }
   return (id: string): string => {
     const own = forms(id)
-    return own.find((text, level) => !all.some(other => other !== id && forms(other)[level] === text)) ?? own[2]
+    return own.find(text => !all.some(other => other !== id && forms(other).includes(text))) ?? own[3]!
   }
 }
 

@@ -79,6 +79,9 @@ function useRoutineActions(rows: readonly RoutineOut[] | undefined, { onChanged,
     runNow: (row: RoutineOut) => run(async () => {
       const queued = await unwrap(routineRunNow({ path: { routine_id: row.id }, throwOnError: true }))
       started.current.add(queued.id)
+      // The answer is the routine's open run. Showing it at once keeps the list polling until the
+      // run ends even when the read that follows fails, as that read would be the first to show it.
+      if (isOpenRun(queued)) client.setQueryData<RoutineOut[]>(['routines'], current => current?.map(item => item.id === row.id ? { ...item, last_run: queued } : item))
       return undefined
     }, t.queued),
   }
@@ -142,6 +145,11 @@ const draftOf = (row?: RoutineOut): Draft => row
 
 const same = (a: string[] | null, b: string[] | null) => a === b || (a !== null && b !== null && a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n'))
 
+/** Whether two versions of a routine hold the same fields the editor shows; state and run data do not count. */
+const sameContent = (a: RoutineOut, b: RoutineOut) => a.name === b.name && a.prompt === b.prompt && a.skill_id === b.skill_id
+  && same(a.account_ids, b.account_ids) && same(a.calendar_source_ids, b.calendar_source_ids) && a.task_source === b.task_source
+  && a.task_source_account_id === b.task_source_account_id && a.start_local === b.start_local && a.rrule === b.rrule && a.timezone === b.timezone
+
 export function RoutineEditor({ id }: { id?: string }) {
   const { texts } = useI18n()
   const t = texts.routines
@@ -174,8 +182,17 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
   // version. Without it every further try would send the same stale version. Any other failed
   // action keeps the hook's own notice.
   const rows = useQuery({ ...routinesQuery(), enabled: !!initial }).data
+  const held = useRef(base)
+  held.current = base
   const actions = useRoutineActions(rows, {
-    onChanged: row => { if (row) setBase(row) },
+    // The answer carries the routine as it is now. The draft was made from the version the editor
+    // held, so a routine that also changed elsewhere is not adopted: its version would let the
+    // next save overwrite that change. It is a conflict like any save that meets a newer version.
+    onChanged: row => {
+      if (!row) return
+      if (held.current && !sameContent(held.current, row)) { setConflict(true); setError(routineError(texts, 'routine_version_conflict', t.saveError)); return }
+      setBase(row)
+    },
     onError: cause => { if (!outdated(cause)) return false; fail(cause); return true },
   })
   const set = (change: Partial<Draft>) => { setDraft(current => ({ ...current, ...change })); setSaved(false); setTemplated(false); setTemplateMissing(undefined) }
@@ -202,7 +219,8 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
   const finish =() => { void client.invalidateQueries({ queryKey: ['routines'] }) }
 
   const save = async () => {
-    if (lock.current || !valid) return
+    // A conflict stays until the current version is loaded: the draft belongs to an older one.
+    if (lock.current || !valid || conflict) return
     lock.current = true; setBusy(true); setError(undefined); setSaved(false)
     const fields = {
       name: draft.name.trim(), prompt: draft.prompt.trim(), skill_id: draft.skillId, account_ids: draft.accounts, calendar_source_ids: draft.calendars,
