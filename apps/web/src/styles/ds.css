@@ -5,6 +5,22 @@
   --le-dur-fast: 160ms;
   --le-dur: 220ms;
   --le-dur-enter: 420ms;
+  --le-dur-spin: .8s;
+  --le-dur-loop: 1s;
+  --le-dur-bounce: 1.2s;
+  --le-dur-stagger: .15s;
+  /* Stacking layers, lowest to highest. */
+  --le-z-raised: 1;
+  --le-z-overlap: 2;
+  --le-z-row-menu: 3;
+  --le-z-bar: 5;
+  --le-z-toast: 10;
+  --le-z-banner: 20;
+  --le-z-scrim: 50;
+  --le-z-menu: 55;
+  --le-z-tooltip: 60;
+  --le-z-voice: 70;
+  --le-z-top: 80;
 }
 
 body { margin: 0; font-family: var(--font-sans); font-size: var(--font-size-body); line-height: 1.55; color: var(--ink); background: var(--surface); -webkit-font-smoothing: antialiased; }
@@ -34,7 +50,7 @@ small { font-size: var(--font-size-small); }
 .le-rise { animation: le-rise var(--le-dur-enter) var(--le-ease) both; }
 
 /* Button */
-.le-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-height: var(--control-height); padding: 8px 16px; border-radius: var(--radius-pill); border: 1px solid transparent; font-weight: 600; font-size: var(--font-size-body); line-height: 1.2; white-space: nowrap; transition: background-color var(--le-dur) ease, border-color var(--le-dur) ease, color var(--le-dur) ease, box-shadow var(--le-dur) ease, transform var(--le-dur-fast) ease; }
+.le-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-height: var(--control-height); padding: var(--space-2) var(--space-4); border-radius: var(--radius-pill); border: 1px solid transparent; font-weight: 600; font-size: var(--font-size-body); line-height: 1.2; white-space: nowrap; transition: background-color var(--le-dur) ease, border-color var(--le-dur) ease, color var(--le-dur) ease, box-shadow var(--le-dur) ease, transform var(--le-dur-fast) ease; }
 .le-btn:active { transform: scale(.98); }
 .le-btn:disabled { cursor: not-allowed; transform: none; }
 .le-btn--primary { background: var(--accent); color: var(--on-accent); }
@@ -48,7 +64,7 @@ small { font-size: var(--font-size-small); }
 .le-btn--danger { background: var(--danger); color: var(--on-danger); }
 .le-btn--danger:hover { box-shadow: 0 0 0 4px var(--danger-soft); }
 .le-btn--sm { min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
-.le-spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: le-spin .8s linear infinite; }
+.le-spinner { width: 15px; height: 15px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: le-spin var(--le-dur-spin) linear infinite; }
 
 /* Icon button and send */
 .le-icon-btn { display: inline-grid; place-items: center; width: var(--control-height); height: var(--control-height); border-radius: var(--radius-pill); border: 0; background: transparent; color: var(--ink-muted); transition: background-color var(--le-dur) ease, color var(--le-dur) ease; }
@@ -67,7 +83,7 @@ small { font-size: var(--font-size-small); }
 .le-chip { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); padding: var(--space-2) var(--space-4); border: 1px solid var(--control-border); border-radius: var(--radius-pill); background: var(--surface); font-weight: 600; font-size: var(--font-size-small); line-height: 1.2; transition: border-color var(--le-dur) ease, background-color var(--le-dur) ease, color var(--le-dur) ease; }
 @media (hover: hover) { .le-chip:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); } }
 .le-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.le-chip--quiet { border-color: transparent; background: var(--surface-soft); min-height: var(--control-height-sm); padding: 4px 12px; font-size: var(--font-size-small); }
+.le-chip--quiet { border-color: transparent; background: var(--surface-soft); min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
 /* Segmented control (DESIGN.md §5): one choice among a few views, the chosen one quiet in accent-soft. */
 .le-segmented { display: inline-flex; max-width: 100%; border: 1px solid var(--control-border); border-radius: var(--radius-pill); overflow: hidden; }
 .le-segmented .le-btn { border-radius: 0; min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
@@ -86,7 +102,7 @@ small { font-size: var(--font-size-small); }
 .le-avatar--a1 { background: var(--acc-1); } .le-avatar--a2 { background: var(--acc-2); } .le-avatar--a3 { background: var(--acc-3); } .le-avatar--a4 { background: var(--acc-4); }
 .le-avatar--lg { width: 44px; height: 44px; font-size: var(--font-size-body); }
 .le-avatar--assistant { background: var(--accent); color: var(--on-accent); }
-.le-mailrow-avatar { position: relative; z-index: 2; border: 0; padding: 0; background: transparent; cursor: pointer; border-radius: 50%; }
+.le-mailrow-avatar { position: relative; z-index: var(--le-z-overlap); border: 0; padding: 0; background: transparent; cursor: pointer; border-radius: 50%; }
 .le-mailrow-avatar-check { position: absolute; inset: 0; display: none; place-items: center; border-radius: 50%; background: var(--accent); color: var(--on-accent); }
 .le-mailrow-avatar.is-selecting:not(.is-checked) .le-avatar { visibility: hidden; }
 .le-mailrow-avatar.is-selecting:not(.is-checked)::after { content: ''; position: absolute; width: 22px; height: 22px; left: 50%; top: 50%; transform: translate(-50%, -50%); border: 2px solid var(--control-border); border-radius: var(--radius-sm); }
@@ -112,7 +128,7 @@ small { font-size: var(--font-size-small); }
 .le-nav-badge .le-badge { margin: 0; min-width: 20px; padding: 0 var(--space-1); line-height: 18px; box-shadow: 0 0 0 2px var(--surface); }
 .le-nav-item[aria-current="page"] .le-badge { background: var(--accent-hover); color: var(--on-accent); }
 .le-side-label { font-size: var(--font-size-caption); font-weight: 600; color: var(--ink-muted); padding: var(--space-5) var(--space-4) var(--space-2); }
-.le-conv { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: var(--control-height); padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; text-decoration: none; transition: background-color var(--le-dur) ease; }
+.le-conv { display: flex; align-items: baseline; gap: var(--space-2); width: 100%; min-height: var(--control-height); padding: var(--space-2) var(--space-4); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; text-decoration: none; transition: background-color var(--le-dur) ease; }
 .le-conv:hover { background: var(--surface-soft); }
 .le-conv[aria-current="true"], .le-conv[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
 /* A run of a routine (#305): a small clock before the title marks it. */
@@ -120,12 +136,12 @@ small { font-size: var(--font-size-small); }
 .le-conv--routine .le-ico { flex: none; color: var(--ink-muted); }
 .le-conv-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .le-conv-when { font-size: var(--font-size-caption); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
-.le-topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 16px 24px; }
-.le-crumb { display: flex; gap: 8px; align-items: center; min-width: 0; font-weight: 600; }
+.le-topbar { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; padding: var(--space-4) var(--space-5); }
+.le-crumb { display: flex; gap: var(--space-2); align-items: center; min-width: 0; font-weight: 600; }
 .le-crumb-sep { color: var(--line-strong); }
 
 /* Menu */
-.le-menu { width: 290px; box-sizing: border-box; padding: 8px; background: var(--surface-overlay); border-radius: var(--radius-md); box-shadow: var(--shadow-overlay); }
+.le-menu { width: 290px; box-sizing: border-box; padding: var(--space-2); background: var(--surface-overlay); border-radius: var(--radius-md); box-shadow: var(--shadow-overlay); }
 .le-menu-item { display: grid; grid-template-columns: 1fr auto; align-items: center; width: 100%; padding: var(--space-2) var(--space-3); border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; transition: background-color var(--le-dur-fast) ease; }
 .le-menu-item:hover { background: var(--surface-soft); }
 .le-menu-title { font-weight: 600; }
@@ -150,7 +166,7 @@ small { font-size: var(--font-size-small); }
 .le-composer:has(textarea:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .le-composer textarea { display: block; width: 100%; box-sizing: border-box; resize: none; border: 0; outline: 0; background: transparent; padding: var(--space-4) calc(var(--space-4) + var(--space-1)) var(--space-1); font: inherit; font-size: var(--font-size-body); color: var(--ink); }
 .le-composer textarea::placeholder { color: var(--ink-muted); }
-.le-composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); }
+.le-composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); }
 /* When the chips wrap, the send button stays at the end of its own line instead of starting the next one. */
 .le-composer-bar > :last-child { margin-inline-start: auto; }
 .le-composer .le-chip--quiet { background: var(--surface); }
@@ -161,16 +177,16 @@ small { font-size: var(--font-size-small); }
 .le-thread { display: flex; flex-direction: column; gap: var(--space-4); }
 .le-msg-user { align-self: flex-end; max-width: 80%; padding: var(--space-3) var(--space-4); border-radius: var(--radius-md) var(--radius-md) calc(var(--radius-sm) / 2) var(--radius-md); background: var(--accent); color: var(--on-accent); }
 .le-msg-user p { margin: 0; }
-.le-msg-ai { display: flex; flex-direction: column; gap: 12px; }
-.le-ai-meta { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.le-msg-ai { display: flex; flex-direction: column; gap: var(--space-3); }
+.le-ai-meta { display: flex; align-items: center; gap: var(--space-2); font-weight: 700; }
 .le-ai-meta small { font-size: var(--font-size-small); font-weight: 500; color: var(--ink-muted); }
 .le-ai-mark { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
 .le-working { display: flex; align-items: center; gap: var(--space-2); color: var(--ink-muted); }
-.le-typing { display: inline-flex; gap: 4px; }
-.le-typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: block; animation: le-bounce 1.2s ease-in-out infinite; }
-.le-typing i:nth-child(2) { animation-delay: .15s; }
-.le-typing i:nth-child(3) { animation-delay: .3s; }
-.le-caret::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: 4px; border-radius: 50%; background: var(--accent); vertical-align: .05em; animation: le-blink 1s ease-in-out infinite; }
+.le-typing { display: inline-flex; gap: var(--space-1); }
+.le-typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: block; animation: le-bounce var(--le-dur-bounce) ease-in-out infinite; }
+.le-typing i:nth-child(2) { animation-delay: var(--le-dur-stagger); }
+.le-typing i:nth-child(3) { animation-delay: calc(2 * var(--le-dur-stagger)); }
+.le-caret::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: var(--space-1); border-radius: 50%; background: var(--accent); vertical-align: .05em; animation: le-blink var(--le-dur-loop) ease-in-out infinite; }
 /* Assistant answer (SafeMarkdown): GFM blocks keep list markers and get consistent spacing. */
 .le-answer { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .le-answer-h { margin: 0; font-size: var(--font-size-heading); line-height: 1.35; font-weight: 700; }
@@ -202,13 +218,13 @@ small { font-size: var(--font-size-small); }
 .le-answer th { background: var(--surface-soft); font-weight: 700; }
 /* remark-gfm hides the footnote label heading with `sr-only`; mirror the app's own .le-sr. */
 .le-answer .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.le-suggestions { display: flex; flex-wrap: wrap; gap: 8px; }
+.le-suggestions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 
 /* Mail reference (inside an answer) */
-.le-mailref { display: flex; gap: 12px; align-items: flex-start; padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); transition: background-color var(--le-dur) ease; }
+.le-mailref { display: flex; gap: var(--space-3); align-items: flex-start; padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); transition: background-color var(--le-dur) ease; }
 .le-mailref:hover { background: var(--accent-soft); }
 .le-mailref-body { flex: 1 1 auto; min-width: 0; }
-.le-mailref-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.le-mailref-head { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .le-mailref-body p { margin: var(--space-1) 0 0; }
 .le-mailref-snippet { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .le-mailref-actions { display: flex; gap: var(--space-1); flex: none; }
@@ -221,7 +237,7 @@ small { font-size: var(--font-size-small); }
 .le-mailrow-preview { position: absolute; inset: 0; display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-4); background: var(--accent-soft); color: var(--accent); }
 .le-mailrow-preview.is-danger { background: var(--danger-soft); color: var(--danger); }
 .le-mailrow-preview.is-left { justify-content: flex-end; }
-.le-mailrow-preview-label { position: absolute; z-index: 2; left: var(--space-2); top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: var(--space-2); max-width: calc(100% - 2 * var(--space-2)); padding: var(--space-2); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); pointer-events: none; }
+.le-mailrow-preview-label { position: absolute; z-index: var(--le-z-overlap); left: var(--space-2); top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: var(--space-2); max-width: calc(100% - 2 * var(--space-2)); padding: var(--space-2); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); pointer-events: none; }
 .le-mailrow-preview-label.is-danger { background: var(--danger-soft); color: var(--danger); }
 .le-mailrow-preview-label.is-left { left: auto; right: var(--space-2); }
 @media (any-pointer: coarse) { .le-mailrow-link::after { pointer-events: none; } }
@@ -236,7 +252,7 @@ small { font-size: var(--font-size-small); }
 .le-mailrow-link:focus-visible { outline: none; }
 .le-mailrow:has(.le-mailrow-link:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .le-mailrow-main { min-width: 0; display: flex; flex-direction: column; gap: 0; }
-.le-mailrow-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.le-mailrow-top { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .le-mailrow-from { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* A button lays its text out in an inner box, so the ellipsis sits on a block span inside it. */
 .le-mailrow-subject { display: block; width: 100%; min-width: 0; text-align: start; }
@@ -245,7 +261,7 @@ small { font-size: var(--font-size-small); }
 .le-mailrow-snippet-slot { position: relative; min-width: 0; height: 24px; display: flex; align-items: center; }
 .le-mailrow-snippet { min-width: 0; font-size: var(--font-size-small); color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 639px) {
-  .le-mailrow-main { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 8px; align-items: center; }
+  .le-mailrow-main { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: var(--space-2); align-items: center; }
   .le-mailrow-top { display: contents; }
   .le-mailrow-from, .le-mailrow-subject, .le-mailrow-snippet-slot { grid-column: 1 / -1; }
   .le-mailrow-from { grid-row: 1; }
@@ -260,7 +276,7 @@ small { font-size: var(--font-size-small); }
 .le-mailrow-time { font-size: var(--font-size-caption); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .le-mailrow.is-unread .le-mailrow-time { color: var(--accent); font-weight: 600; }
 /* The toolbar overlays only the snippet slot; its height is reserved in every row. */
-.le-mailrow-actions { position: absolute; z-index: 2; inset: 0; display: none; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: var(--space-1); background: linear-gradient(to right, transparent, var(--le-row-bg) 12px); }
+.le-mailrow-actions { position: absolute; z-index: var(--le-z-overlap); inset: 0; display: none; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: var(--space-1); background: linear-gradient(to right, transparent, var(--le-row-bg) 12px); }
 .le-mailrow-actions > .le-tooltip-anchor { flex: none; }
 .le-mailrow-actions .le-icon-btn { width: 24px; height: 24px; }
 .le-mailrow-actions .le-quick-actions { flex: 0 1 auto; min-width: 0; }
@@ -273,13 +289,13 @@ small { font-size: var(--font-size-small); }
 
 /* Confirm card */
 .le-confirm { border-radius: var(--radius-lg); background: var(--surface-soft); padding: var(--space-2); }
-.le-confirm-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: var(--space-3) var(--space-4) var(--space-2); }
+.le-confirm-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); padding: var(--space-3) var(--space-4) var(--space-2); }
 .le-confirm-title { margin: 0; font-size: var(--font-size-heading); font-weight: 700; }
 .le-confirm-list { list-style: none; margin: 0; padding: var(--space-2); border-radius: var(--radius-md); background: var(--surface); }
-.le-confirm-item { display: flex; align-items: center; gap: 12px; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); transition: background-color var(--le-dur-fast) ease; }
+.le-confirm-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); transition: background-color var(--le-dur-fast) ease; }
 .le-confirm-item:hover { background: var(--surface-soft); }
 .le-confirm-item label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-1) var(--space-3); flex: 1 1 auto; min-height: 28px; align-items: center; cursor: pointer; }
-.le-confirm-item-name { display: inline-flex; align-items: center; gap: 12px; min-width: 0; }
+.le-confirm-item-name { display: inline-flex; align-items: center; gap: var(--space-3); min-width: 0; }
 .le-check { width: 19px; height: 19px; margin: 0; flex: none; accent-color: var(--accent); cursor: pointer; }
 /* Switch: label left, track right. Position and colour both show the state; the hit area grows to 44 px on touch. */
 .le-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; }
@@ -298,10 +314,10 @@ small { font-size: var(--font-size-small); }
 .le-approval-option p { margin: 0; }
 .le-approval-note { margin: var(--space-2) 0 0; }
 @media (pointer: coarse) { .le-approval-option label { min-height: var(--control-height-lg); } }
-.le-confirm-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: var(--space-2) var(--space-2) var(--space-1) var(--space-4); }
+.le-confirm-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-1) var(--space-4); }
 
 /* Notice */
-.le-notice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: var(--space-2); padding: 12px 16px; border-radius: var(--radius-md); font-weight: 600; }
+.le-notice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); font-weight: 600; }
 .le-notice--trailing { grid-template-columns: auto minmax(0, 1fr) auto; }
 .le-notice > .le-ico { margin-block-start: max(0px, calc((1lh - 16px) / 2)); }
 .le-notice-body { display: flex; flex-wrap: wrap; align-items: start; gap: var(--space-2); overflow-wrap: anywhere; }
@@ -326,8 +342,8 @@ small { font-size: var(--font-size-small); }
 /* Account card */
 .le-account { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-1) var(--space-3); padding: var(--space-4); border-radius: var(--radius-md); background: var(--surface-soft); }
 .le-account-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.le-account-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: var(--font-size-small); color: var(--ink-muted); }
-.le-account-actions { display: flex; align-items: center; gap: 4px; }
+.le-account-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); font-size: var(--font-size-small); color: var(--ink-muted); }
+.le-account-actions { display: flex; align-items: center; gap: var(--space-1); }
 .le-status { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--font-size-small); font-weight: 600; }
 .le-status--ok { color: var(--accent); }
 .le-status--syncing { color: var(--ink-muted); }

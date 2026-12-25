@@ -13,7 +13,7 @@
 .le-swipe-placeholder { height: var(--control-height-lg); background: var(--surface-soft); border-radius: var(--radius-sm); }
 
 .le-chat-account-list { border: 0; margin: 0; padding: 0; }
-.le-chat-account-list label { display: flex; align-items: center; gap: .75rem; min-height: var(--control-height-lg); overflow-wrap: anywhere; }
+.le-chat-account-list label { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-height-lg); overflow-wrap: anywhere; }
 .le-chat-account-list small { display: block; color: var(--ink-muted); font-size: var(--font-size-small); }
 /* Settings layout (#215): grouped list with drill-down below 1024 px, column and pane from 1024 px. */
 .le-settings--split { max-width: calc(15rem + 45rem + var(--space-6) + 2 * var(--space-5)); margin: 0; display: grid; grid-template-columns: 15rem minmax(0, 45rem); column-gap: var(--space-6); align-items: start; }
@@ -37,19 +37,19 @@
 .le-settings-row:hover { background: var(--accent-soft); }
 .le-settings-row > .le-ico:first-child { color: var(--accent); }
 .le-settings-row > .le-ico:last-child { flex: none; color: var(--ink-muted); }
-.le-settings-row-text { display: grid; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.le-settings-row-text { display: grid; gap: var(--space-1); flex: 1 1 auto; min-width: 0; }
 .le-settings-row-name { font-weight: 600; }
 .le-settings-row-description { overflow: hidden; font-size: var(--font-size-small); color: var(--ink-muted); text-overflow: ellipsis; white-space: nowrap; }
 
 /* The save bar appears only while a collect-then-save view has changes. On phones it is fixed above
    the safe area and the page keeps room for it; elsewhere it sticks to the bottom of the pane. */
-.le-settings-bar { position: sticky; bottom: var(--space-3); z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-5); padding: var(--space-3) var(--space-4); border: 1px solid var(--control-border); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
+.le-settings-bar { position: sticky; bottom: var(--space-3); z-index: var(--le-z-bar); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: var(--space-5); padding: var(--space-3) var(--space-4); border: 1px solid var(--control-border); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-settings-bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-left: auto; }
 @media (max-width: 639px) {
   .le-settings-bar { position: fixed; left: var(--space-3); right: var(--space-3); bottom: max(var(--space-3), env(safe-area-inset-bottom)); margin: 0; }
   .le-settings-bar-actions { width: 100%; margin-left: 0; }
   .le-settings-bar-actions .le-btn { flex: 1 1 0; }
-  .le-settings:has(.le-settings-bar) { padding-bottom: 9rem; }
+  .le-settings:has(.le-settings-bar) { padding-bottom: calc(2 * var(--space-8) + var(--space-4)); /* 9rem = 144 px: room for the sticky save bar */ }
 }
 
 /* Skills (#156): names, commands and descriptions wrap instead of truncating; the actions move below

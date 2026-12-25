@@ -32,6 +32,7 @@ export function ActionToast({ inline }: { inline?: boolean }) {
   return <div ref={root} className={inline ? 'le-inbox-toast le-inbox-toast--inline' : 'le-inbox-toast'}>
     {latest && <Notice tone={latest.partial ? 'danger' : 'success'}>
       <span className={`le-inbox-toast-text${latest.wrap ? ' le-inbox-toast-text--wrap' : ''}`}>{latest.text}</span>
+      {/* ds/ has no inline link-button component; these use the ds `le-link` style inside the notice. */}
       {single && <button type="button" className="le-link" disabled={single.pending} onClick={() => { void undo(single.actionId) }}>{texts.proposal.undo}</button>}
       {entries.length > 1 && <Menu placement="up-end"
         trigger={props => <button type="button" className="le-link" {...props}>{texts.inbox.recentActions(entries.length)}</button>}

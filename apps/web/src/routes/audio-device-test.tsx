@@ -34,8 +34,8 @@ function Check({ config }: { config: DeviceTestOut }) {
 
   return <>
     <p>{copy.intro}</p>
-    <section className="grid gap-3" aria-labelledby="device-capture">
-      <h2 className="text-lg font-semibold" id="device-capture">{copy.capture}</h2>
+    <section className="le-device-section" aria-labelledby="device-capture">
+      <h2 id="device-capture">{copy.capture}</h2>
       {format
         ? <AudioRecorder format={format} limits={config.app_limits} disabled={checking} onLock={lock}
             onTranscript={text => setDraft(previous => previous.trim() ? previous + '\n\n' + text : text)}
@@ -44,8 +44,8 @@ function Check({ config }: { config: DeviceTestOut }) {
       <TextField multiline label={copy.draft} rows={3} value={draft}
         onChange={event => setDraft(event.currentTarget.value)} />
     </section>
-    <section className="grid gap-3" aria-labelledby="device-playback">
-      <h2 className="text-lg font-semibold" id="device-playback">{copy.playback}</h2>
+    <section className="le-device-section" aria-labelledby="device-playback">
+      <h2 id="device-playback">{copy.playback}</h2>
       <p lang="de">{config.sample_text}</p>
       <SpeechControls messageId="sample" player={speech} disabled={recording} copy={copy} />
     </section>
@@ -64,8 +64,8 @@ function DeviceTest() {
   })
   const copy = texts.audio.deviceTest
   // Open whenever the owner calls it (#228); the switches and stored results live in the settings.
-  return <main className="mx-auto grid max-w-xl gap-6 px-5 py-8">
-    <h1 className="text-2xl font-semibold">{copy.title}</h1>
+  return <main className="le-device-page">
+    <h1>{copy.title}</h1>
     {config && !isError ? <Check config={config} /> : <p role="status">{isPending ? copy.loading : copy.unavailable}</p>}
     <Link className="le-btn le-btn--secondary justify-self-start" to="/settings/audio">{copy.settings}</Link>
   </main>

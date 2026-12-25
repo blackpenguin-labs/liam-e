@@ -110,6 +110,7 @@ function ChatAccountSettingsForm() {
         {choices.length ? <fieldset className="le-chat-account-list" disabled={status === 'saving' || status === 'conflict'}>
           <legend className="le-sr">{texts.chatAccounts.title}</legend>
           {choices.map(account => <label key={account.id}>
+            {/* ds/ has no checkbox component; a native checkbox with the ds `le-check` style keeps its label and keyboard behaviour. */}
             <input className="le-check" type="checkbox" disabled={!eligible.has(account.id) && !shown.account_ids.includes(account.id)} checked={shown.account_ids.includes(account.id)} onChange={event => toggle(account.id, event.target.checked)} />
             <span>{account.display_name || account.email_address}{account.display_name && account.display_name !== account.email_address && <small>{account.email_address}</small>}{!eligible.has(account.id) && <small>{account.chat_eligibility === 'inbox_only' ? texts.chatAccounts.inboxOnly : texts.chatAccounts.awaitingVerification}</small>}</span>
           </label>)}

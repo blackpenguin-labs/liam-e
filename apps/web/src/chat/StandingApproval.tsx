@@ -82,6 +82,7 @@ export function useStandingApproval(message: ChatMessageOut, offered: boolean): 
   const ticked = shown !== undefined && saved.always === shown
 
   const option = available && kind ? <div className="le-approval-option">
+    {/* ds/ has no checkbox component; a native checkbox with the ds `le-check` style keeps its label and keyboard behaviour. */}
     <label><input className="le-check" type="checkbox" checked={ticked} aria-describedby={ticked ? hintId : undefined}
       onChange={event => { saved.always = event.target.checked ? shown : undefined; changed() }} /> <span>{t.cardOption}</span></label>
     {ticked && <p id={hintId} className="le-hint">{t.cardOptionHint(t.kinds[kind])}</p>}
