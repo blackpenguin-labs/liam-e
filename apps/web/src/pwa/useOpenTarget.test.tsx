@@ -94,9 +94,16 @@ const click = (target: string) => workerSays({ type: OPEN_TARGET_MESSAGE, target
  */
 function visibleLayers(css: string) {
   const layers = new Map<string, number>()
-  for (const [, selector = '', body = ''] of css.replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/([^{}]+)\{([^{}]*)\}/gu)) {
-    if (selector.trim() !== ':root') continue
-    for (const [, name = '', number = ''] of body.matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)) layers.set(name, Number(number))
+  // Only top-level rules count: a `:root` block inside `@media` and other at-rules applies conditionally.
+  const stack: string[] = []
+  let buffer = ''
+  for (const char of css.replace(/\/\*[\s\S]*?\*\//gu, '')) {
+    if (char === '{') { stack.push(buffer.trim()); buffer = '' }
+    else if (char === '}') {
+      const selector = stack.pop()
+      if (selector === ':root' && stack.length === 0) for (const [, name = '', number = ''] of buffer.matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)) layers.set(name, Number(number))
+      buffer = ''
+    } else buffer += char
   }
   return layers
 }
@@ -105,6 +112,8 @@ test('a layer token counts only where it is declared on :root', () => {
   expect([...visibleLayers(':root { --le-z-top: 80; --le-z-bar: 5; }')]).toEqual([['--le-z-top', 80], ['--le-z-bar', 5]])
   expect([...visibleLayers('.le-panel { --le-z-top: 80; }')]).toEqual([])
   expect([...visibleLayers('/* :root { --le-z-top: 80; } */ .x { --le-z-top: 80; }')]).toEqual([])
+  expect([...visibleLayers('@media (min-width: 640px) { :root { --le-z-top: 80; } }')]).toEqual([])
+  expect([...visibleLayers('@media print { :root { --le-z-top: 80; } } :root { --le-z-bar: 5; }')]).toEqual([['--le-z-bar', 5]])
 })
 
 afterEach(() => {
