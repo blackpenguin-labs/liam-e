@@ -26,6 +26,7 @@ from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from db.engine import get_session_maker
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
@@ -212,9 +213,15 @@ class ProposalSearch(BaseModel):
     provider_folder: str | None = None
     accounts: dict[str, str] = Field(min_length=1)
     match_count: int = Field(ge=0)
+    # How the preview matched the query (mail_access.SEARCH_MATCHER then); confirmation matches the
+    # same way, so the card never acts on mail that only a later matcher finds. A card stored
+    # before the field existed was previewed with matcher 1. Stored on the card and of no use to
+    # a client, so it stays out of the API schema.
+    matcher: SkipJsonSchema[int] = Field(default=1, ge=1, le=mail_access.SEARCH_MATCHER)
 
     def filters(self, kind: str) -> mail_access.ProposalSearchFilters:
         return mail_access.ProposalSearchFilters(
+            matcher=self.matcher,
             account_ids=[account_id for account_id in self.accounts if not is_seed_account(account_id)],
             folder=self.folder,
             query=self.query,

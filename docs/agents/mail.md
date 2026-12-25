@@ -285,6 +285,43 @@ endpoint or SMTP. The agent cannot save: `create_draft` only creates the card.
   `FOLDER_LOOKUP_SECONDS`) finds a drafts folder; a refused, failed or slow lookup counts as none.
   Seed accounts never reach a provider.
 
+## Text search
+
+One matcher serves the mail list, the chat tool `search_messages`, bulk search cards and
+`liam_mail_search`: `_text_matches` in `db/accessors/mail_message.py`. Results stay ordered by
+date; there is no relevance ranking.
+
+- **Fields.** Subject, sender, sender address, recipients, Cc, attachment names and `body_text`.
+  Reply-To, labels and stored HTML are not searched.
+- **Whole words.** A query always finds mail that matches it as whole German words
+  (`websearch_to_tsquery`: quoted phrases, `-term`, `or`). This is the former behaviour.
+- **Wider matching.** In addition, each wanted term matches as the beginning of a word, as a part
+  of a word from three characters (`pg_trgm`), or as an address or code given by its parts
+  (`max.mueller`, `firma.example`, `AB-12345`: the parts in this order, the last one as a
+  beginning). A quoted phrase matches its words in order, without stemming. Every term of an
+  alternative must match; a mail with an excluded term is never added by the wider matching.
+- **Stop words.** A term the German dictionary drops (`der`, `und`) is ignored beside other terms
+  and alone matches by its letters.
+- **Input is text, never syntax.** Only letter and digit runs, each quoted, reach `to_tsquery`;
+  everything else goes through `websearch_to_tsquery`, `phraseto_tsquery` or a `LIKE` parameter
+  built on the server. `%` and `_` cannot reach the pattern. A query the server refuses as beyond
+  its limits finds nothing instead of failing. A query with more than `MAX_SEARCH_ITEMS` terms
+  matches by whole words only.
+- **Bulk search cards keep their matcher.** A card stores the number of the matcher it was
+  previewed with (`ProposalSearch.matcher`, `SEARCH_MATCHER`) and is confirmed with that same
+  matcher; a card stored before the field existed is matcher 1 (whole words in subject, sender and
+  body). A change that lets a query find more mail needs a new number, and the former one must keep
+  its meaning, so a confirmed card never acts on mail its preview did not count.
+- **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
+  most mail, which includes most terms of one or two characters, is checked row by row within the
+  account and folder scope; on 60,000 synthetic mails that took about a second.
+- **One read before the search.** `_indexed_texts` asks the server what the German configuration
+  keeps of the query and of each term. It is a plain `SELECT` in a short session of its own, never a
+  savepoint: read-only callers such as the agent read facade send nothing but `SELECT`.
+- **Changing the indexed text.** The three search columns are stored generated columns
+  ([data-model.md](data-model.md)). Autogenerate does not compare the expression of an existing
+  generated column, so a changed expression needs a new column name.
+
 ## Stored mail HTML
 
 `mail_message_html_get` is browser-only and returns bounded, untrusted stored HTML; it is never

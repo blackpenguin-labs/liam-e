@@ -314,6 +314,11 @@ project is `liam-e-selfhost`, separate from the development stack in `compose.ya
 for one never touch the other's containers or volumes. Images are pinned by
 digest in the compose file; updating them is a change to that file.
 
+The update that adds the mail search columns rewrites the mail index once, so `migrate` runs
+longer than usual (about two minutes per 60,000 mails in a test) and the index takes about twice
+the space. It creates the `pg_trgm` extension, which the `db` image includes
+([details](providers-and-operations.md)).
+
 Google calendars connected through the own sign-in before PR #301 used a different connection
 identity: after that update they show "Verbindung prüfen". Remove them under "Settings → Calendar"
 and connect them again with "Connect Google Calendar". The calendar view no longer shows their

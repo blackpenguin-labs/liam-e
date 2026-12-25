@@ -180,6 +180,53 @@ async def test_search_proposal_applies_confirmation_matches_in_batches(store, fa
                  "unverified-mail", "wrong-sender", "wrong-folder"} & set(applied))
 
 
+@pytest.mark.parametrize("stored_before", [False, True])
+async def test_search_card_is_confirmed_with_the_matcher_of_its_preview(store, fake_store, search_index, monkeypatch, stored_before):
+    """A card stored before the wider matching names no matcher: it is confirmed with the former
+    one and so never acts on mail its preview could not show."""
+    await fake_store.save_state(account_id=store.id, connector_verified=True,
+                                connector_cursor=encode(("named", "anchor", "proof"), ""))
+    for index in range(3):
+        fake_store.messages[f"mail-{index}"] = MailMessage(id=f"mail-{index}", provider_uid=str(index), account_id=store.id,
+                                                           subject="Monthly statement")
+    previewed, confirmed = [], []
+    preview = proposals.mail_access.proposal_search_preview
+
+    async def capture_preview(filters, *, limit):
+        previewed.append(filters.matcher)
+        return await preview(filters, limit=limit)
+
+    async def capture_ids(filters, *, ids=None, session=None):
+        confirmed.append(filters.matcher)
+        return await search_index(filters, ids=ids)
+
+    async def archive(id, kind):
+        return SimpleNamespace(id=f"undo-{id}")
+
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_preview", capture_preview)
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", capture_ids)
+    monkeypatch.setattr(proposals.actions, "apply_action", archive)
+    turn = TurnContext("chat", None, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_action", {"kind": "archive", "search": {"query": "statement", "folder": "INBOX"}}, turn)
+    row = outcome.proposal_message
+    assert row is not None and row.proposal_status == "pending", outcome.content
+    current = proposals.mail_access.SEARCH_MATCHER
+    stored = json.loads(row.proposal_json)
+    assert previewed == [current] and stored["search"]["matcher"] == current == 2
+    if stored_before:
+        del stored["search"]["matcher"]
+        row.proposal_json = json.dumps(stored)
+
+    done = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+
+    assert done.proposal_status == "done" and proposals.proposal_view(done).result.done == 3
+    assert confirmed == [1 if stored_before else current] * 2
+    # The number is a stored detail of the card, not part of the API schema; an unknown one is refused.
+    assert "matcher" not in proposals.ProposalSearch.model_json_schema()["properties"]
+    with pytest.raises(ValueError):
+        proposals.ProposalSearch.model_validate({**stored["search"], "matcher": current + 1})
+
+
 @pytest.mark.parametrize(("tool", "arguments"), [
     ("propose_action", {"kind": "delete"}),
     ("propose_action", {"kind": "empty_trash"}),

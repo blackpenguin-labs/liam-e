@@ -8,6 +8,14 @@ are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
 an IMAP poll observes its flag cleared or the delivery expunged.
 ``IMAP_RETIRED`` is a local archive reference without a known physical provider folder.
+
+Search reads three generated columns over subject, sender, sender address, recipients, Cc,
+attachment names and body: ``search_words`` (German configuration, the stems a query is matched
+against), ``search_parts`` (``simple`` configuration with ASCII punctuation replaced by spaces, so
+an address or a hyphenated code is indexed part by part) and ``search_terms`` (the distinct words
+of ``search_parts`` as text, for the ``pg_trgm`` index that finds a term inside a longer word).
+Their expressions need PostgreSQL 16 (``IS JSON``) and must stay immutable. Autogenerate does not
+compare the expression of an existing generated column, so a changed expression needs a new column.
 """
 
 from datetime import datetime
@@ -48,12 +56,55 @@ MAX_PROVIDER_DESTINATION_NAME_CHARS = 2048
 def stored_provider_destination_name(name: str) -> str:
     """The display name a rule stores for a provider destination: shortened to the shared bound."""
     return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS]
+
+
+def _json_text(column: str, path: str = "") -> str:
+    """SQL for the text of a JSON column, or of the values a JSON path selects in it. jsonb prints
+    non-ASCII letters as they are, where the stored JSON escapes them. A value that is not JSON
+    contributes nothing instead of failing the write of its row."""
+    value = f"{column}::jsonb"
+    if path:
+        value = f"jsonb_path_query_array({value}, '{path}')"
+    return f"CASE WHEN {column} IS JSON THEN ({value})::text ELSE '' END"
+
+
+_SEARCH_FIELDS = {
+    "subject": "coalesce(subject,'')",
+    "sender": "coalesce(sender,'')",
+    "sender_address": "coalesce(sender_address,'')",
+    "recipients": _json_text("recipients_json"),
+    "cc": _json_text("cc_json"),
+    "attachments": _json_text("attachments_json", "lax $[*].name"),
+    "body": "coalesce(body_text,'')",
+}
+
+
+def _search_text(*fields: str) -> str:
+    return " || ' ' || ".join(_SEARCH_FIELDS[field] for field in fields)
+
+
+# Subject, sender and body come first and keep the word positions they had in the former
+# ``search_tsv``, so a quoted phrase matches the same mail as before even in a very long body.
+_SEARCH_WORDS = f"to_tsvector('german', {_search_text('subject', 'sender', 'body', 'sender_address', 'recipients', 'cc', 'attachments')})"
+# Every ASCII punctuation character, written as ranges so the pattern needs no quote and no
+# backslash. db.accessors.mail_message splits a search term at the same characters.
+_SEARCH_PUNCTUATION = "[!-/:-@[-`{-~]+"
+# The short fields come first: word positions end at 16383, and an address must keep its parts next
+# to each other however long the body is.
+_SEARCH_PARTS = ("to_tsvector('simple', regexp_replace("
+                 f"{_search_text('subject', 'sender', 'sender_address', 'recipients', 'cc', 'attachments', 'body')}, "
+                 f"'{_SEARCH_PUNCTUATION}', ' ', 'g'))")
 _body_html_column = Column("body_html", String(200_000), nullable=True)
+_search_words_column = Column("search_words", TSVECTOR, Computed(_SEARCH_WORDS, persisted=True))
+_search_parts_column = Column("search_parts", TSVECTOR, Computed(_SEARCH_PARTS, persisted=True))
+_search_terms_column = Column("search_terms", String, Computed(f"strip({_SEARCH_PARTS})::text", persisted=True))
 
 
 class MailMessage(SQLModel, table=True):
     __tablename__ = "mail_message"
-    __mapper_args__ = {"properties": {"body_html": deferred(_body_html_column)}}
+    # The search columns are only ever matched in SQL; no read loads them.
+    __mapper_args__ = {"properties": {"body_html": deferred(_body_html_column), "search_words": deferred(_search_words_column),
+                                      "search_parts": deferred(_search_parts_column), "search_terms": deferred(_search_terms_column)}}
     __table_args__ = (
         UniqueConstraint(
             "account_id",
@@ -63,7 +114,10 @@ class MailMessage(SQLModel, table=True):
         ),
         Index("ix_mail_message_account_date", "account_id", "internal_date"),
         Index("ix_mail_message_folder_date", "folder", "internal_date", "id"),
-        Index("ix_mail_message_search_tsv", "search_tsv", postgresql_using="gin"),
+        Index("ix_mail_message_search_words", "search_words", postgresql_using="gin"),
+        Index("ix_mail_message_search_parts", "search_parts", postgresql_using="gin"),
+        Index("ix_mail_message_search_terms", "search_terms", postgresql_using="gin",
+              postgresql_ops={"search_terms": "gin_trgm_ops"}),
         Index("ix_mail_message_connector_alias_ids", "connector_alias_ids", postgresql_using="gin",
               postgresql_where=text("cardinality(connector_alias_ids) > 0")),
         Index("ix_mail_message_important_candidate", "account_id",
@@ -89,7 +143,9 @@ class MailMessage(SQLModel, table=True):
     reply_to_json: str = Field(default="[]", sa_column_kwargs={"server_default": "[]"})
     attachments_json: str = "[]"
     is_flagged: bool = False
-    search_tsv: str | None = Field(default=None, sa_column=Column(TSVECTOR, Computed("to_tsvector('german', coalesce(subject,'') || ' ' || coalesce(sender,'') || ' ' || coalesce(body_text,''))", persisted=True)))
+    search_words: str | None = Field(default=None, sa_column=_search_words_column)
+    search_parts: str | None = Field(default=None, sa_column=_search_parts_column)
+    search_terms: str | None = Field(default=None, sa_column=_search_terms_column)
     recipients_json: str = "[]"
     snippet: str = ""
     body_text: str = ""

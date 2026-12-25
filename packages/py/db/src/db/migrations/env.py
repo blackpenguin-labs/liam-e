@@ -211,7 +211,14 @@ def archive_google_export_attempts(context, revision, operation):
 
 @mail_downgrade.rewrites(ops.CreateIndexOp)
 def restore_google_export_attempts(context, revision, operation):
-    """Restore archived write IDs before recreating the attempt constraint."""
+    """Restore archived write IDs before recreating the attempt constraint.
+
+    A trigram index gets its extension first: autogenerate cannot see extensions. ``pg_trgm`` is a
+    trusted contrib module, so the database owner may create it. Where it is missing or refused,
+    the statement fails and the whole revision rolls back. A downgrade leaves the extension in place.
+    """
+    if "gin_trgm_ops" in (operation.kw.get("postgresql_ops") or {}).values():
+        return [ops.ExecuteSQLOp("CREATE EXTENSION IF NOT EXISTS pg_trgm"), operation]
     if operation.index_name != "uq_google_task_export_attempt":
         return operation
     return [
@@ -244,6 +251,29 @@ def restore_google_export_attempts(context, revision, operation):
     ]
 
 
+def drop_generated_columns_first(context, revision, directives):
+    """Drop a stored generated column before another one is added to the same table.
+
+    Postgres keeps the values of a dropped column in every row until the table is next rewritten,
+    and adding a stored generated column rewrites it. In this order that rewrite frees the space;
+    the other way round it stays taken. A generated column holds nothing a later step could need.
+    """
+    def generated(column):
+        return column.computed is not None
+
+    for script in directives:
+        for container in (*script.upgrade_ops_list, *script.downgrade_ops_list):
+            for table in container.ops:
+                if not isinstance(table, ops.ModifyTableOps) or not any(
+                        isinstance(op, ops.AddColumnOp) and generated(op.column) for op in table.ops):
+                    continue
+                dropped = {op.column_name for op in table.ops if isinstance(op, ops.DropColumnOp) and generated(op.to_column())}
+                first = [op for op in table.ops if isinstance(op, ops.DropIndexOp) and op._reverse is not None
+                         and {getattr(column, "name", column) for column in op._reverse.columns} <= dropped]
+                first += [op for op in table.ops if isinstance(op, ops.DropColumnOp) and op.column_name in dropped]
+                table.ops[:] = first + [op for op in table.ops if not any(op is moved for moved in first)]
+
+
 def run_migrations_offline() -> None:
     context.configure(
         url=env.async_database_url,
@@ -263,7 +293,7 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         include_object=include_object,
-        process_revision_directives=mail_downgrade,
+        process_revision_directives=mail_downgrade.chain(drop_generated_columns_first),
     )
     with context.begin_transaction():
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
