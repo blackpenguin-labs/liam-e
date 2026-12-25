@@ -713,6 +713,9 @@ async function run() {
       await rowAction("Archivieren");
       const recent = page.getByRole("button", { name: "Letzte Aktionen (2)" });
       await recent.waitFor();
+      // The toast rises in with a scale (`le-rise`), which makes its box a little smaller while it
+      // runs: measure only after every animation on it has ended.
+      await page.evaluate(() => Promise.all(document.querySelector(".le-inbox-toast").getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => undefined))));
       const recentHit = await recent.boundingBox();
       assert.ok(recentHit && recentHit.width >= 44 - 0.01 && recentHit.height >= 44 - 0.01, `recent-actions hit area ${recentHit ? `${recentHit.width} x ${recentHit.height}` : "missing"} (${theme})`);
       assert.equal(await takesTaps('.le-inbox-toast .le-link[aria-haspopup="menu"]'), true, `recent-actions takes taps over its full height (${theme})`);

@@ -7,7 +7,9 @@ import { join, relative } from 'node:path'
 // A stylesheet that sets it without `pointer: coarse` makes one view taller than the rest.
 const root = new URL('..', import.meta.url).pathname
 const control = /\.le-(btn|chip|icon-btn|send|link)(?![\w-])/u
-const large = /(?<![\w-])(?:min-)?height\s*:\s*var\(--control-height-lg\)/u
+// Navigation items and conversation rows are controls too: they may not set a literal height either.
+const row = /\.le-(nav-item|conv)(?![\w-])/u
+const large =/(?<![\w-])(?:min-)?height\s*:\s*var\(--control-height-lg\)/u
 // The reader bottom bar is mobile-only. Quick filing has an explicit narrow-screen exception.
 const allowed = new Set(['.le-mail-bottom .le-btn'])
 const mobileAllowed = new Set(['.le-quick-actions .le-btn', '.le-menu--mailrow .le-menu-item'])
@@ -112,7 +114,7 @@ function literal(css: string) {
     if (char === '{') { stack.push(buffer.trim()); buffer = '' }
     else if (char === '}') {
       const prelude = stack.pop() ?? ''
-      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d+px/u.test(buffer)) out.push(...list(prelude).filter(part => control.test(subject(part)) && !dense.has(part)))
+      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d+px/u.test(buffer)) out.push(...list(prelude).filter(part => (control.test(subject(part)) || row.test(subject(part))) && !dense.has(part)))
       buffer = ''
     } else buffer += char
   }
@@ -130,7 +132,10 @@ test('control rules take their heights from the three tokens, never a literal', 
 test('the literal-height guard flags controls only', () => {
   expect(literal('.x .le-chip { min-height: 36px; }')).toEqual(['.x .le-chip'])
   expect(literal('.le-send { width: 40px; height: 40px; }')).toEqual(['.le-send'])
-  expect(literal('.le-conv { min-height: 36px; }')).toEqual([])
+  expect(literal('.le-conv { min-height: 36px; }')).toEqual(['.le-conv'])
+  expect(literal('.le-side .le-nav-item { height: 40px; }')).toEqual(['.le-side .le-nav-item'])
+  expect(literal('.le-conv-title { min-height: 36px; }')).toEqual([])
+  expect(literal('.le-conv { min-height: var(--control-height); }')).toEqual([])
   expect(literal('.le-chip { min-height: var(--control-height); }')).toEqual([])
 })
 
