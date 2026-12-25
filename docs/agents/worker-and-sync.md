@@ -231,9 +231,9 @@ marked. Neither producer calls a model.
   left out as "stored meanwhile". It writes no occurrence; materializing stays with the Tasks
   page. A day without due tasks stores nothing. The first summary is the one of the local day after
   the kind was turned on, also when it was turned on before 8:00, as the switch says. Without a
-  stored zone nothing is reported. The entry is stored only while the kind is on
-  (`notification_settings.store_due_summary` reads the switch in the entry's transaction), and a
-  failed write is made up by the next check.
+  stored zone nothing is reported. The entry is stored only while the same activation is still on
+  (`notification_settings.store_due_summary` rechecks the activation moment in the entry's
+  transaction), and a failed write is made up by the next check.
 - A push for a single entry also carries `items` (the entry's count), see Web Push below.
 
 ### Web Push

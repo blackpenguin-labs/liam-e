@@ -53,17 +53,21 @@ async def update(
         return row
 
 
-async def store_due_summary(entry: notification.Entry, *, now: datetime | None = None) -> bool:
-    """Store the daily task summary while that kind is still on; ``True`` when a new entry was written.
+async def store_due_summary(
+    entry: notification.Entry, *, expected_since: datetime, now: datetime | None = None,
+) -> bool:
+    """Store the daily task summary while the same activation is still on; ``True`` when a new entry was written.
 
-    The switch is read under a shared lock in the entry's own transaction, so a summary is never
-    stored after the owner turned the kind off, however close the two are. The entry is never dated
-    before the moment the kind was turned on: delivery tells by the date which activation an entry
-    belongs to (``notification.unread_of_kind``).
+    The switch is read under a shared lock in the entry's own transaction and compared to
+    ``expected_since``, the activation moment read before the tasks were counted. A summary is
+    therefore never stored after the owner turned the kind off, nor under a newer activation after
+    turning it off and on again while the count ran, however close the two are. The entry is never
+    dated before the moment the kind was turned on: delivery tells by the date which activation an
+    entry belongs to (``notification.unread_of_kind``).
     """
     switch = select(NotificationSettings.due_tasks_since).where(NotificationSettings.owner_scope == OWNER_SCOPE).with_for_update(read=True)
     async with get_session_maker().begin() as session:
         since = await session.scalar(switch)
-        if since is None:
+        if since is None or since != expected_since:
             return False
         return await notification.create_in_session(session, *entry, now=max(now or utcnow(), since)) is not None

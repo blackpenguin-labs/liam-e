@@ -191,10 +191,13 @@ class FakeStore:
         async def get_notification_settings():
             return self.notification_settings
 
-        async def store_due_summary(entry, *, now=None):
-            if self.notification_settings.due_tasks_since is None:
+        async def store_due_summary(entry, *, expected_since, now=None):
+            since = self.notification_settings.due_tasks_since
+            if since is None or since != expected_since:
                 return False
-            return await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+            return await create_notification(
+                entry.kind, entry.params, entry.target, entry.dedupe_key,
+                now=max(now or datetime.now(UTC), since), job_kind=entry.job_kind) is not None
 
         async def mark_important_candidates(session, deliveries, *, not_before=None):
             since = self.notification_settings.important_mail_since
