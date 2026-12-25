@@ -21,9 +21,14 @@ from db.accessors.notification import Entry, create_in_session
 from db.accessors.routine import OPEN_STATUSES
 from db.engine import get_session_maker
 from db.models._common import utcnow
+from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
 
 FINISHED_STATUSES = ("done", "failed", "skipped")
+
+
+class PlanDue(Exception):
+    """The routine has a planned time at or before the settlement time; plan it first, then settle."""
 
 
 def _claimed(run_id: str, attempt: int):
@@ -58,20 +63,35 @@ async def set_conversation(run_id: str, attempt: int, conversation_id: str) -> b
 
 
 async def finish(run_id: str, attempt: int, *, status: str, error_code: str = "", now: datetime | None = None,
-                 notification: Entry | None = None) -> bool:
+                 notification: Entry | None = None, settle_clock: Callable[[], datetime] | None = None) -> bool:
     """Settle the claimed run as ``done``, ``failed`` or ``skipped``; ``False`` when the claim was lost.
 
     ``notification`` is stored in the same transaction, and only when the claim still held: the
     run is never settled without the entry that reports it. If storing it fails, the run stays
     ``running`` and :func:`fail_stale` reports it later.
+
+    With ``settle_clock`` the settlement time is read inside the transaction, after the routine's
+    row is locked, and the settlement is refused with :class:`PlanDue` while the routine has a
+    planned time at or before it. A planner that wants to queue behind this run waits for that lock,
+    so no planned time that was already due when the lock was taken can slip in between the check
+    and the commit: whatever is queued behind the run is later than its ``finished_at``.
     """
     if status not in FINISHED_STATUSES:
         raise ValueError("A run ends as done, failed or skipped")
-    stamp = now or utcnow()
-    statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
-                 .values(status=status, error_code=error_code, locked_at=None, finished_at=stamp)
-                 .returning(RoutineRun.id))
     async with get_session_maker().begin() as session:
+        stamp = now or utcnow()
+        if settle_clock is not None:
+            routine_id = (await session.execute(
+                select(RoutineRun.routine_id).where(*_claimed(run_id, attempt)))).scalar_one_or_none()
+            if routine_id is None:
+                return False
+            row = (await session.scalars(select(Routine).where(Routine.id == routine_id).with_for_update())).one_or_none()
+            stamp = settle_clock()
+            if row is not None and row.is_active and row.next_run_at is not None and row.next_run_at <= stamp:
+                raise PlanDue
+        statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
+                     .values(status=status, error_code=error_code, locked_at=None, finished_at=stamp)
+                     .returning(RoutineRun.id))
         settled = (await session.execute(statement)).scalar_one_or_none() is not None
         if settled and notification is not None:
             await create_in_session(session, *notification, now=stamp)

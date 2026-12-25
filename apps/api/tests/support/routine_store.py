@@ -78,6 +78,10 @@ class RoutineStore:
         if expected_version is not None and row.version != expected_version:
             raise routine.VersionConflict
         row.is_active, row.next_run_at, row.version = False, None, row.version + 1
+        # Queued scheduled runs are settled with the pause; manual ones are the owner's own request.
+        for run in self.runs.values():
+            if run.routine_id == routine_id and run.status == "queued" and run.origin == "schedule":
+                run.status, run.error_code, run.finished_at = "skipped", "routine_paused", datetime.now(UTC)
         return row
 
     async def resume(self, routine_id, expected_version, *, next_run_at):
@@ -140,8 +144,14 @@ class RoutineStore:
             run.conversation_id = conversation_id
         return run is not None
 
-    async def finish(self, run_id, attempt, *, status, error_code="", now=None, notification=None):
+    async def finish(self, run_id, attempt, *, status, error_code="", now=None, notification=None, settle_clock=None):
         run = self._claimed(run_id, attempt)
+        if run is not None and settle_clock is not None:
+            # The time is read at settlement, with the routine locked: a planned time due by then is planned first.
+            now = settle_clock()
+            row = self.routines.get(run.routine_id)
+            if row is not None and row.is_active and row.next_run_at is not None and row.next_run_at <= now:
+                raise routine_run.PlanDue
         if run is not None:
             if notification is not None:
                 # One transaction: a notification that cannot be stored leaves the run as it was.

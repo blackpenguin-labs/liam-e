@@ -39,8 +39,9 @@ marked with the run (`chat_context.routine_run_id`), and the conversation with t
     `calendar_default_missing`). `propose_calendar_change` resolves the default within the stored
     selection before it compares anything with it (`calendar/chat.py`, `scoped_default`): a
     `source_id` the model names on its own gets `calendar_default_missing` or
-    `calendar_default_unavailable` exactly like a call without one, and `calendar_name_required`
-    only where a usable default exists and is another calendar. The other reads of the default on
+    `calendar_default_unavailable` exactly like a call without one, `calendar_not_writable` where the
+    default is readable but no longer writable, and `calendar_name_required` only where a usable
+    default exists and is another calendar. The other reads of the default on
     the create path look it up among the turn's own calendars
     (`chat_target.appointment_destination`, `choice_for_clarification`), and update and delete read
     no default. The names that are recognized as calendars in the prompt are the
@@ -184,12 +185,13 @@ model never holds up a mail job. `routine_run` rows are the queue. Each tick:
    routine is still open is recorded as `skipped` (`previous_run_active`). The lane plans nothing
    while it runs a turn, so `execute` plans once more right before it settles a run: a planned
    time that arrived during the run, scheduled or manual, meets the run still open and is skipped
-   instead of queued behind it. Planning takes time too, so the time of the settlement is read
-   after it (`_plan_before_settling`): if the routine has a planned time at or before that read,
-   the lane plans again first, at most `SETTLE_PLANS` (3) times. A planned time that is queued
-   behind a run is therefore later than the run's `finished_at`; only the commit of the settlement
-   itself lies after that read. A run that is given back (access pause, shutdown) stays open, so
-   the next tick skips the same way.
+   instead of queued behind it. Planning takes time too, and so does the commit, so the settlement
+   reads its own time inside its transaction, under the routine's row lock
+   (`routine_run.finish(settle_clock=)`, `_settle_after_planning`): if the routine has a planned
+   time at or before that read, the settlement is refused (`routine_run.PlanDue`) and the lane
+   plans again first, at most `SETTLE_PLANS` (3) times. A planned time that is queued behind a run
+   is therefore later than the run's `finished_at`. A run that is given back (access pause,
+   shutdown) stays open, so the next tick skips the same way.
 2. **Sweep** (every minute). A run that is `running` for longer than `STALE_AFTER` lost its
    worker; it fails as `interrupted` and is not run again.
 3. **Run** at most one queued run (`routine_run.claim_next`, `FOR UPDATE SKIP LOCKED`). The claim
@@ -201,8 +203,10 @@ unique index), `RUN_TIME_LIMIT` (10 minutes) per run (`time_limit`).
 A run ends `done` or `failed` with a fixed `error_code`, never text: the code of the refusal a chat
 request would get (`chat_account_not_granted`, `skill_disabled`, …), the turn's error code
 (`context_revoked`, `model_unavailable`, `model_unknown`, `internal`), `time_limit`, `interrupted`
-or `routine_missing`. A scheduled run of a routine that was paused after planning ends `skipped`
-(`routine_paused`).
+or `routine_missing`. Pausing a routine settles its queued scheduled runs as `skipped`
+(`routine_paused`) in the pause's own transaction (`routine.pause_in_session`), so resuming before
+a claim executes nothing planned before the pause. A queued manual run stays queued and runs, and a
+scheduled run claimed just before the pause still ends `skipped` (`routine_paused`) in the lane.
 
 **Model access errors.** HTTP 401, 402 or 403 from the model (`model_access`,
 `model_server_access`) pause the lane like insight jobs: five minutes, doubling per consecutive

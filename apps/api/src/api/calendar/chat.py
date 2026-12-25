@@ -85,8 +85,12 @@ async def _create_source(arguments, ctx):
         if chosen not in ctx.calendar_source_ids:
             raise writes.WriteError("calendar_default_unavailable", 409)
         # The state of the default answers before a source the model names on its own is compared
-        # with it, so that source cannot turn a missing default into a question for a name.
+        # with it, so that source cannot turn a missing default into a question for a name. That
+        # includes a default that is readable but no longer writable.
         if source_id and source_id != chosen:
+            entry = await calendar_source.catalog(ids=[chosen])
+            if not entry or calendar_source.chat_access(*entry[0]) != "writable":
+                raise writes.WriteError("calendar_not_writable", 403)
             raise writes.WriteError("calendar_name_required", 422)
     else:
         if pending.source_id not in ctx.calendar_source_ids or (source_id and source_id != pending.source_id):
