@@ -54,33 +54,42 @@ ACTIONS = ("create", "update", "pause", "resume", "delete")
 _ROUTINE_WORD = re.compile(r"routine[ns]?\b", re.IGNORECASE)
 _DAY_DE = r"montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag"
 _DAY_EN = r"monday|tuesday|wednesday|thursday|friday|saturday|sunday"
-# A recurrence word: a frequency ("täglich", "weekly"), "jeden", "every" or "each", "immer" or
-# "always", a weekday, the working week or the weekend, a time of day said as a habit ("morgens",
-# "evenings"), and the German interval "alle … Stunden", "Tage", "Wochen" or "Monate".
+# A recurrence word: a frequency ("täglich", "weekly", "zweiwöchentlich", "biweekly"), "jeden",
+# "every" or "each", "immer" or "always", a weekday, the working week or the weekend, a time of day
+# said as a habit ("morgens", "evenings", "montagmorgens"), a count per period ("einmal pro
+# Woche", "once a week", "twice per month"), and the German interval "alle … Stunden", "Tage",
+# "Wochen" or "Monate".
 _RECURRENCE_WORD = re.compile(
     r"\b(?:"
     r"jede[mnrs]?|immer|stets"
-    r"|(?:t(?:ä|ae)glich|w(?:ö|oe)chentlich|monatlich|st(?:ü|ue)ndlich|regelm(?:ä|ae)(?:ß|ss)ig|wiederkehrend)(?:e[mnrs]?)?"
+    r"|(?:(?:\d+-?|zwei|drei|vier|vierzehn|halb|viertel)?(?:t(?:ä|ae)glich|w(?:ö|oe)chentlich|monatlich|j(?:ä|ae)hrlich)"
+    r"|st(?:ü|ue)ndlich|regelm(?:ä|ae)(?:ß|ss)ig|wiederkehrend)(?:e[mnrs]?)?"
     r"|wiederhol(?:e|en|t|ung|ungen)"
     rf"|(?:{_DAY_DE})s?"
     r"|(?:werk|wochen|arbeits)tag(?:s|e|en)?|werkt(?:ä|ae)glich|wochenenden?"
     r"|morgens|vormittags|mittags|nachmittags|abends|nachts"
+    rf"|(?:{_DAY_DE}|werktag|wochenende?)(?:morgen|vormittag|mittag|nachmittag|abend|nacht)s"
+    r"|(?:ein|zwei|drei|vier|\d+)\s?mal\s+(?:pro|je|die|im|am|in\s+der|jede[mnrs]?)\s+(?:tag|woche|monat|stunde)"
     r"|alle\s+(?:\w+\s+)?(?:stunden|tage|wochen|monate)"
     r"|every|each|always"
-    r"|daily|weekly|monthly|hourly|nightly|regularly|recurring|repeat(?:s|ed|ing|edly)?"
+    r"|(?:bi|semi)?(?:daily|weekly|monthly|hourly)|fortnightly|quarterly|yearly|annually|nightly|regularly|recurring|repeat(?:s|ed|ing|edly)?"
     rf"|(?:{_DAY_EN})s?"
     r"|weekdays?|workdays?|business\s+days?|weekends?"
     r"|mornings|afternoons|evenings|nights"
+    r"|(?:once|twice|\d+\s+times|(?:two|three|four)\s+times)\s+(?:a|an|per|each|every)\s+(?:day|week|month|hour)"
     r")\b",
     re.IGNORECASE)
 # An action word, for a message that names a saved routine without calling it one ("Pause AI",
 # "Benenne die Morgenlage um"). German verbs come with the prefixes they take ("anhalten" and
-# "halte … an", "fortsetzen", "umbenennen"); any ending counts.
+# "halte … an", "fortsetzen", "umbenennen"); any ending counts. Ending and continuing a routine
+# are covered too ("beende", "höre … auf", "mach weiter", "führe … fort", "ending", "continue").
 _ACTION_WORD = re.compile(
     r"\b(?:"
     r"(?:an|ab|aus|ein|um|fort|weiter|de|re)?"
     r"(?:paus|stopp|halt|schalt|setz|stell|start|aktivier|(?:ä|ae)nder|l(?:ö|oe)sch|entfern|benenn|bearbeit|aktualisier|verschieb|verleg)"
+    r"|(?:weiter|fort)(?:mach|f(?:ü|ue)hr)|aufh(?:ö|oe)r|beend|(?:wieder)?aufnehm|fort\b|h(?:ö|oe)re?\b(?=[^.!?]*\bauf\b)"
     r"|stop|resum|continu|activat|deactivat|reactivat|enabl|disabl|turn|switch|chang|updat|edit|renam|mov|reschedul|delet|remov|cancel|set"
+    r"|end(?:s|ed|ing)?\b|finish|quit|kill"
     r")\w*",
     re.IGNORECASE)
 

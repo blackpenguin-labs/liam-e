@@ -20,6 +20,7 @@ export const MAX_MONTH_DAY = 28
 export const MAX_HOURS = 24
 export const defaultSchedule: ScheduleForm = { frequency: 'weekdays', time: '07:00', days: [...WEEKDAYS], monthDay: 1, hours: 4 }
 
+const MAX_INTERVAL = 366, MAX_HOURLY_INTERVAL = 24 * 366
 const isDay = (value: string): value is Day => (DAYS as readonly string[]).includes(value)
 const parts = (rule: string) => Object.fromEntries(rule.split(';').map(part => part.split('=') as [string, string]))
 
@@ -34,7 +35,8 @@ export type RuleParts = {
 const numberList = (value: string | undefined, min: number, max: number): number[] | null => {
   if (value === undefined) return []
   const items = value.split(',')
-  if (!items.every(item => /^-?\d{1,2}$/u.test(item))) return null
+  // The API reads "05" and "031" as numbers, so leading zeros are valid and only the range limits.
+  if (!items.every(item => /^-?\d+$/u.test(item))) return null
   const numbers = [...new Set(items.map(Number))]
   return numbers.every(item => item !== 0 && item >= min && item <= max) ? numbers : null
 }
@@ -56,12 +58,11 @@ export function parseRule(rule: string): RuleParts | null {
   const allowed = frequency === 'HOURLY' ? ['FREQ', 'INTERVAL'] : ['FREQ', 'INTERVAL', 'BYDAY', 'BYMONTHDAY', 'BYMONTH']
   if ([...found.keys()].some(key => !allowed.includes(key))) return null
   const step = found.get('INTERVAL')
-  const interval = step === undefined ? 1 : /^\d{1,4}$/u.test(step) ? Number(step) : 0
+  // The API takes any number of digits up to its limit: 366 for a calendar rule, 24 × 366 hours.
+  const interval = step === undefined ? 1 : /^\d+$/u.test(step) ? Number(step) : 0
   const days = found.get('BYDAY')?.split(',') ?? []
   const monthDays = numberList(found.get('BYMONTHDAY'), -31, 31), months = numberList(found.get('BYMONTH'), 1, 12)
-  if (interval < 1 || !days.every(isDay) || !monthDays || !months) return null
-  // A weekly rule limited to days of the month has no plain wording.
-  if (frequency === 'WEEKLY' && monthDays.length) return null
+  if (interval < 1 || interval > (frequency === 'HOURLY' ? MAX_HOURLY_INTERVAL : MAX_INTERVAL) || !days.every(isDay) || !monthDays || !months) return null
   // Within a month: the 1st to the 31st, then the days counted from its end, the last one last.
   const position = (day: number) => day > 0 ? day : 100 + day
   return {

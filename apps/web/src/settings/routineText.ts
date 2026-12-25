@@ -29,15 +29,16 @@ export function scheduleSummary(texts: Catalogue, locale: Locale, startLocal: st
     }
   }
   if (rule.frequency === 'HOURLY') return t.hourly(rule.interval, time)
-  // A rule that names no day repeats the day it starts on.
+  // A rule that names no day repeats the day it starts on, unless it names days of the month.
   const first = new Date(Date.UTC(Number(start[1]), Number(start[2]) - 1, Number(start[3])))
-  const weekdays: Day[] = rule.days.length ? rule.days : rule.frequency === 'WEEKLY' ? [DAYS[(first.getUTCDay() + 6) % 7]!] : []
+  const weekdays: Day[] = rule.days.length ? rule.days : rule.frequency === 'WEEKLY' && !rule.monthDays.length ? [DAYS[(first.getUTCDay() + 6) % 7]!] : []
   const monthDays = rule.monthDays.length ? rule.monthDays : rule.frequency === 'MONTHLY' && !rule.days.length ? [first.getUTCDate()] : []
   const days: string[] = []
   if (monthDays.length) days.push((rule.frequency === 'MONTHLY' ? t.on : t.onlyOn)(monthDays.map(day => t.monthDay(day)).join(', ')))
   if (weekdays.length) {
     // Weekdays are the days of a weekly rule, every such day of a monthly one, and a limit otherwise.
-    const wording = rule.frequency === 'WEEKLY' ? t.on : rule.frequency === 'MONTHLY' && !monthDays.length ? t.onEvery : t.onlyOn
+    // A weekly rule that also names days of the month limits itself to those days.
+    const wording = rule.frequency === 'WEEKLY' && !monthDays.length ? t.on : rule.frequency === 'MONTHLY' && !monthDays.length ? t.onEvery : t.onlyOn
     days.push(wording(weekdays.map(day => texts.routines.weekdayShort[day]).join(', ')))
   }
   const month = new Intl.DateTimeFormat(intlLocale[locale], { month: 'long', timeZone: 'UTC' })

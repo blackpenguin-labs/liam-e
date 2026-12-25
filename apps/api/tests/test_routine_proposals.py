@@ -247,20 +247,27 @@ RECURRENCE_WORDS = [
     "Werktag", "werktags", "Werktagen", "werktäglich", "Wochentag", "wochentags", "Arbeitstage", "Wochenende", "Wochenenden",
     "morgens", "vormittags", "mittags", "nachmittags", "abends", "nachts",
     "alle 2 Stunden", "alle paar Tage", "alle Wochen", "alle drei Monate",
+    # A weekday with a time of day, a frequency with a count, and a count per period
+    "montagmorgens", "Sonntagabends", "werktagmorgens", "Wochenendabends", "zweiwöchentlich", "vierzehntäglich", "14-täglich", "jährlich",
+    "einmal pro Woche", "einmal die Woche", "zweimal im Monat", "dreimal am Tag", "2 mal pro Tag",
     # English
     "every", "each", "always", "daily", "weekly", "monthly", "hourly", "nightly", "regularly", "recurring", "repeat", "repeating",
     "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Mondays", "fridays",
     "weekday", "weekdays", "workday", "workdays", "business day", "business days", "weekend", "weekends",
     "mornings", "afternoons", "evenings", "nights",
+    "once a week", "twice a day", "once per month", "3 times a week", "two times a day", "biweekly", "fortnightly", "quarterly", "yearly", "annually",
 ]
 ACTION_WORDS = [
     # German, with the prefixes the verbs take
     "pausiere", "pausieren", "Pause", "stoppe", "anhalten", "halte", "abschalten", "schalte", "ausschalten", "einschalten", "fortsetzen", "setze",
     "starte", "aktiviere", "deaktivieren", "reaktiviere", "ändere", "aendere", "ändern", "lösche", "loesche", "löschen", "entferne",
     "umbenennen", "benenne", "bearbeite", "aktualisiere", "verschiebe", "verlege", "stelle", "umstellen",
+    # Ending and continuing
+    "beende", "beenden", "aufhören", "aufhoeren", "weitermachen", "fortführen", "weiterführen", "aufnehmen", "wiederaufnehmen", "fort",
     # English
-    "pause", "pausing", "stop", "halt", "resume", "continue", "start", "restart", "activate", "deactivate", "reactivate", "enable", "disable",
+    "pause", "pausing", "stop", "halt", "resume", "continue", "continuing", "start", "restart", "activate", "deactivate", "reactivate", "enable", "disable",
     "turn", "switch", "change", "update", "edit", "rename", "move", "reschedule", "delete", "remove", "cancel", "set",
+    "end", "ending", "ended", "finish", "quit", "kill",
 ]
 # Messages that hold no routine word, no recurrence word and no action word, also where a word
 # only looks like one ("jedenfalls", "immerhin", "everyone", "Montagabend", "alle Mails").
@@ -276,6 +283,9 @@ NO_GATE_WORD = [
     "What happened today?",
     "Leg eine Regel für Newsletter an",
     "Ja, mach das",
+    "Bis zum Ende des Monats, ich sende das",
+    "Send me the offer once I know",
+    "Ich höre dir zu",
     "",
 ]
 
@@ -329,6 +339,17 @@ async def test_the_name_of_the_saved_routine_with_an_action_word_gets_the_card_o
         row = routines.add(name=name, account_ids=["granted"], is_active=action != "resume")
         answer, _ = await propose(change_of(row, action), text)
         assert answer["status"] == "pending" and stored[-1][0].routine.previous.id == row.id
+
+
+@pytest.mark.parametrize("action,text", [
+    ("delete", "Beende die Morgenlage"), ("pause", "Höre mit der Morgenlage auf"), ("pause", "Morgenlage aufhören"),
+    ("resume", "Führe die Morgenlage fort"), ("resume", "Morgenlage weitermachen"), ("resume", "Morgenlage wiederaufnehmen"),
+    ("delete", "End the Morgenlage"), ("resume", "Continue the Morgenlage"), ("pause", "Ending the Morgenlage for now"),
+])
+async def test_ending_and_continuing_a_routine_by_its_name_gets_the_card(routines, stored, action, text):
+    row = routines.add(name="Morgenlage", account_ids=["granted"], is_active=action != "resume")
+    answer, _ = await propose(change_of(row, action), text)
+    assert answer["status"] == "pending" and stored[-1][0].routine.previous.id == row.id
 
 
 async def test_a_name_passes_the_gate_only_whole_with_an_action_word_and_for_the_routine_it_is_about(routines, stored):
