@@ -635,7 +635,7 @@ export const de = {
     description: 'Beides ist aus, bis du es einschaltest. Es legt einen Eintrag in der Liste der Benachrichtigungen an und meldet sich auf Geräten, auf denen du Benachrichtigungen eingeschaltet hast. Gemeldet wird nur, was nach dem Einschalten passiert.',
     loading: 'Einstellungen werden geladen …',
     loadError: 'Die Einstellungen sind gerade nicht abrufbar.',
-    importantMail: { label: 'Wichtige Mails', description: 'Einmal pro Konto und Abruf: ungelesene Mails im Posteingang mit Frist oder Bitte um Antwort. liam-e liest nur die Zusammenfassungen, die schon vorliegen.' },
+    importantMail: { label: 'Wichtige Mails', description: 'Einmal pro Konto und Abruf: neue ungelesene Mails im Posteingang, die als wichtig markiert sind oder eine Frist oder Bitte um Antwort enthalten. liam-e liest nur die Zusammenfassungen, die schon vorliegen.' },
     dueTasks: { label: 'Fällige Aufgaben', description: 'Jeden Tag um 8:00 Uhr in deiner Zeitzone eine Zusammenfassung: offene Aufgaben, die an dem Tag fällig oder überfällig sind. Sie beginnt am nächsten Tag.' },
     importantMailOn: 'Bei wichtigen Mails bekommst du Bescheid.',
     importantMailOff: 'Wichtige Mails melden sich nicht mehr.',

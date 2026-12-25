@@ -1,23 +1,29 @@
 """The two notifications that report what the app already knows: important mail and due tasks.
 
-Both read stored data only: ``mail_insight`` rows and task occurrences. Neither calls a model. Each
-kind is off until the owner turns it on (``notification_settings``), and a kind that is off stores
-nothing and marks nothing.
+Both read stored data only: ``mail_insight`` rows and task schedules. Neither calls a model. Each
+kind is off until the owner turns it on (``notification_settings``). A kind that is off stores
+nothing, and :func:`kind_on` lets push delivery drop what was queued before it was turned off.
 
-**Important mail** (:func:`notify_important_mail`) runs after an insight job for one account. It
-counts unread inbox mail whose stored insight names a deadline or asks for a reply, and stores one
-notification for the account and the run, not one per mail. It never counts mail from a seed
-account, mail a connector has not verified, mail delivered before the owner turned the kind on, or
-mail delivered before the account was connected, so a first sync or a new account reports nothing
-old. The counted mail is marked (``mail_message.important_notified_at``) and the dedupe key names
-exactly that set, so a repeated sync or a retried job stores no second entry.
+**Important mail.** A sync marks the mail it indexes as a new delivery
+(``mail_message.important_candidate_at``, the provider's delivery time) in its own transaction,
+while the kind is on and only for mail delivered after that moment, so old mail, a first import and
+a newly connected account mark nothing. :func:`notify_important_mail` decides those candidates for
+one account: what is still unread inbox mail outside app folders and important as the Important
+filter defines it (flagged by the provider, or a stored insight with a deadline or a reply request)
+is counted in one entry per account and run. Deciding a mail empties its marker in the transaction
+that stores the entry, so every new delivery is reported at most once, whatever is retried, and
+mail that was read and marked unread again is never looked at twice. A candidate without an insight
+waits. The function raises when the store failed: the insight job that called it fails and is
+tried again, and :func:`reconcile_important_mail`, which the worker repeats every minute, decides
+what no open insight job is going to decide.
 
 **Due tasks** (:func:`notify_due_tasks`) is an idempotent check the worker repeats every minute.
 From ``SUMMARY_HOUR`` o'clock on the owner's local clock it stores one summary of the open tasks due
-that local day or earlier. The dedupe key is the local date, so the day is reported once whatever
-the clock does around a daylight saving change, and a failed write is retried by the next check. A
-day without open tasks due stores nothing; a task that falls due later that day is reported by the
-next check. A kind turned on after the hour of a day starts with the next day.
+by the end of that local day (:mod:`api.tasks.due`). The dedupe key is the local date, so the day is
+reported once whatever the clock does around a daylight saving change, and a failed write is
+retried by the next check. A day without open tasks due stores nothing; a task that falls due later
+that day is reported by the next check. The first summary is the one of the local day after the
+kind was turned on, as the switch says.
 """
 
 import hashlib
@@ -25,19 +31,23 @@ import logging
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from db.accessors import mail_account, mail_message, notification, notification_settings, task_occurrence
+from db.accessors import mail_account, mail_job, mail_message, notification, notification_settings
+from db.accessors.mail_message import ImportantReport
 from db.models._common import utcnow
+from env.mail import env as mail_env
 
 from api.mail.seed_ids import is_seed_account
-from api.notifications import notify
+from api.notifications import entry
+from api.tasks import due
 
 _LOG = logging.getLogger(__name__)
 
 IMPORTANT_MAIL = "important_mail"
 DUE_TASKS = "due_tasks"
+# The switch behind each kind the owner can turn off; every other kind is always delivered.
+_SWITCHES = {IMPORTANT_MAIL: "important_mail_since", DUE_TASKS: "due_tasks_since"}
 # The local time of day from which the task summary of that day is stored.
 SUMMARY_HOUR = 8
-_TASK_SCOPE = "app"
 
 
 def mail_target(account_id: str) -> str:
@@ -55,34 +65,60 @@ def zone_of(name: str | None) -> ZoneInfo | None:
         return None
 
 
-async def notify_important_mail(account_id: str, *, now: datetime | None = None) -> bool:
-    """Store the notification for this account's new important mail; ``True`` when one was stored.
+async def kind_on(kind: str) -> bool:
+    """Whether entries of this kind may still be announced: its switch is on, or it has none."""
+    field = _SWITCHES.get(kind)
+    return field is None or getattr(await notification_settings.get(), field) is not None
 
-    Never raises: it runs after a job whose own work succeeded.
+
+def _mail_entry(account_id: str, message_ids: list[str]) -> notification.Entry:
+    # Each mail is decided once, so two entries never count the same set: the set is the key.
+    digest = hashlib.sha256("\n".join(message_ids).encode()).hexdigest()[:20]
+    return entry(IMPORTANT_MAIL, {"account_id": account_id, "count": len(message_ids)}, mail_target(account_id),
+                 f"{IMPORTANT_MAIL}:{account_id}:{digest}")
+
+
+async def notify_important_mail(account_id: str, *, now: datetime | None = None) -> ImportantReport:
+    """Decide this account's new deliveries and store one entry for the important ones.
+
+    Raises when reading or storing failed. Nothing is lost then: the candidates keep their marker,
+    and the caller tries again.
     """
     stamp = now or utcnow()
-    stored = False
+    if is_seed_account(account_id):
+        return ImportantReport()
+    account = await mail_account.get_account(account_id)
+    if account is None or not account.is_active:
+        return ImportantReport()
+    return await mail_message.settle_important_candidates(
+        account_id, not_before=account.created_at, summarized_from=stamp - timedelta(days=mail_env.mail_insight_days),
+        entry_of=lambda message_ids: _mail_entry(account_id, message_ids), now=stamp)
+
+
+async def reconcile_important_mail(*, now: datetime | None = None) -> int:
+    """Decide the candidates no insight job is going to decide; the number of entries stored.
+
+    The worker repeats it every minute, so a notification step that failed for good, or a job that
+    died before it, is made up for. An account with an open insight job is left to that job, which
+    reports once per run. Never raises.
+    """
+    stored = 0
     try:
-        since = (await notification_settings.get()).important_mail_since
-        if since is None or is_seed_account(account_id):
-            return False
-        account = await mail_account.get_account(account_id)
-        if account is None or not account.is_active:
-            return False
-        ids = await mail_message.important_unnotified(account_id, since=max(since, account.created_at))
-        if not ids:
-            return False
-        digest = hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()[:20]
-        key = f"{IMPORTANT_MAIL}:{account_id}:{digest}"
-        stored = await notify(IMPORTANT_MAIL, {"account_id": account_id, "count": len(ids)}, mail_target(account_id), key)
-        # A key that exists already reported exactly this set (a retried job): only the marker is missing.
-        if stored or await notification.has_key(key):
-            await mail_message.mark_important_notified(ids, stamp)
-        return stored
-    except Exception as error:  # noqa: BLE001 — a notification must never fail the job that triggered it
-        # A stored entry stays stored when only the marker failed: the next run, with the same key, writes it.
+        # While the kind is off nothing is decided: what waits is dropped once it is turned on again.
+        if not await kind_on(IMPORTANT_MAIL):
+            return 0
+        accounts = await mail_message.important_candidate_accounts()
+    except Exception as error:  # noqa: BLE001 — the next check tries again
         _LOG.warning("notification=failed kind=%s cause=%s", IMPORTANT_MAIL, type(error).__name__)
-        return stored
+        return 0
+    for account_id in accounts:
+        try:
+            if await mail_job.has_open(f"insights:{account_id}"):
+                continue
+            stored += (await notify_important_mail(account_id, now=now)).stored
+        except Exception as error:  # noqa: BLE001 — one account must not hold up the others
+            _LOG.warning("notification=failed kind=%s cause=%s", IMPORTANT_MAIL, type(error).__name__)
+    return stored
 
 
 def local_day(now: datetime, zone: ZoneInfo) -> date | None:
@@ -101,18 +137,20 @@ async def notify_due_tasks(*, now: datetime | None = None) -> bool:
     try:
         settings = await notification_settings.get()
         zone = zone_of(settings.timezone)
-        if settings.due_tasks_since is None or zone is None:
+        since = settings.due_tasks_since
+        if since is None or zone is None:
             return False
         day = local_day(stamp, zone)
-        if day is None:
+        # The switch promises the first summary for the next day, also when it is turned on before the hour.
+        if day is None or day <= since.astimezone(zone).date():
             return False
-        slot = datetime.combine(day, time(SUMMARY_HOUR), zone)
-        if settings.due_tasks_since > slot:
+        key = f"{DUE_TASKS}:{day.isoformat()}"
+        if await notification.has_key(key):
             return False
-        count = await task_occurrence.count_open_due(scope=_TASK_SCOPE, before_local=(day + timedelta(days=1)).isoformat())
+        count = await due.count_open_due(day=day, zone=zone)
         if count == 0:
             return False
-        return await notify(DUE_TASKS, {"count": count, "date": day.isoformat()}, "/tasks", f"{DUE_TASKS}:{day.isoformat()}")
+        return await notification_settings.store_due_summary(entry(DUE_TASKS, {"count": count, "date": day.isoformat()}, "/tasks", key), now=stamp)
     except Exception as error:  # noqa: BLE001 — the next check tries again
         _LOG.warning("notification=failed kind=%s cause=%s", DUE_TASKS, type(error).__name__)
         return False

@@ -151,25 +151,53 @@ is off until the owner turns it on under „Einstellungen → Benachrichtigungen
 kind on stores that moment in `notification_settings`; with the kind off nothing is stored, sent or
 marked. Neither producer calls a model.
 
-- **Important mail** (`notify_important_mail`) runs at the end of every insight job for its account,
-  after the insights were stored. It counts the account's unread INBOX mail whose stored
-  `mail_insight` names a deadline or asks for a reply (the stored signals of "important"; there is
-  no separate priority field) and stores one `important_mail` entry for the account and the run:
-  `{account_id, count}`, target the unread important mail of that account. Never counted: mail of a
-  seed account, mail a connector has not verified (`unverified_connector`), mail without a delivery
-  date, mail delivered before the kind was turned on, and mail delivered before the account was
-  created, so connecting an account never reports its old mail. Counted mail gets
-  `mail_message.important_notified_at`; the dedupe key is
-  `important_mail:<account>:<hash of the counted message IDs>`. A repeated sync finds nothing
-  unmarked. A retried job that died between storing and marking finds the same set, the same key
-  and only writes the missing marker (`notification.has_key`). The function never raises.
+- **Important mail** works on new deliveries only, never on a scan of the account.
+  - *Marking.* The sync that indexes a mail marks it as a candidate in the same transaction
+    (`mail_message.mark_important_candidates` sets `important_candidate_at`), for the same mail the
+    mail rules run on: not a first import, not the first page of a history, not an IMAP mailbox
+    that was reset. A mail is marked only while the kind is on, when it arrived unread and verified
+    (`unverified_connector` is false), and when the provider delivered it at or after the moment
+    the kind was turned on. The delivery time is the provider's own: IMAP `INTERNALDATE`
+    (`sync_imap._internal_date`), Gmail `internalDate`, Graph `receivedDateTime`, the connector's
+    date. The sender's `Date` header never decides, so a late delivery is reported and old or
+    future-dated mail is not. Mail without a delivery time is never marked.
+  - *Deciding.* `notify_important_mail` runs at the end of every insight job for its account, also
+    when the model is paused. `mail_message.settle_important_candidates` decides each candidate
+    once: reported when it is still unread INBOX mail outside every app folder (what the entry's
+    target lists) and important as the Important filter defines it (`mail_message._important`:
+    flagged by the provider, or a stored `mail_insight` with a deadline or a reply request);
+    dropped when it was read, moved or filed, was delivered before the kind was turned on again or
+    before the account was created, or has an insight that does not make it important. A candidate
+    without an insight waits, for at most `MAIL_INSIGHT_DAYS` after its delivery. Never reported:
+    mail of a seed account or of an inactive account.
+  - *One transaction.* The step empties the markers, sets `important_notified_at` on the reported
+    mail and stores one `important_mail` entry `{account_id, count}` for the account and the run
+    (key `important_mail:<account>:<hash of the reported message IDs>`, with its push job) in one
+    transaction, under row locks and a shared lock on the switch. A failure leaves every candidate
+    as it was, so a retry reports each mail exactly once, and mail marked unread again is never
+    looked at twice. With the kind off the step changes nothing.
+  - *Retries.* The step raises when it failed; the insight job then fails with
+    `notification_failed` and is tried again. The worker also runs
+    `triggers.reconcile_important_mail` every minute: while the kind is on, it decides the
+    candidates of every account that has no open `insights:<account>` job (`mail_job.has_open`),
+    which covers a job that failed for good. An insight job that filled its batch while candidates
+    still wait defers itself (`INSIGHT_FOLLOW_UP`) until none is left, so mail beyond one batch is
+    reported too.
 - **Due tasks** (`notify_due_tasks`) is an idempotent check in the worker loop, every minute. From
   `SUMMARY_HOUR` (8:00) on the owner's local wall clock (`notification_settings.timezone`, sent with
-  the switch) it stores `due_tasks` `{count, date}` for the open tasks of live series due that local
-  day or earlier (`task_occurrence.count_open_due`), target `/tasks`, key `due_tasks:<local date>`.
+  the switch) it stores `due_tasks` `{count, date}`, target `/tasks`, key `due_tasks:<local date>`.
   The local date is the only thing that counts, so a daylight saving change neither skips nor repeats
-  a day. A day without due tasks stores nothing; a kind turned on after that day's hour starts the
-  next day; without a stored zone nothing is reported. A failed write is made up by the next check.
+  a day. The count (`api/tasks/due.py`) is every open task of a live series due before the end of
+  that local day: a timed task by its instant (`task_occurrence.due_at`), whatever zone the task
+  itself is in, a date-only task by its date. It also counts what nobody materialized yet: for each
+  current open-ended schedule (`task_schedule_revision.open_ended`) whose stored progress does not
+  cover the day, it expands the schedule up to that day and counts the keys without a row
+  (`task_occurrence.existing_keys`). It writes no occurrence; materializing stays with the Tasks
+  page. A day without due tasks stores nothing. The first summary is the one of the local day after
+  the kind was turned on, also when it was turned on before 8:00, as the switch says. Without a
+  stored zone nothing is reported. The entry is stored only while the kind is on
+  (`notification_settings.store_due_summary` reads the switch in the entry's transaction), and a
+  failed write is made up by the next check.
 - A push for a single entry also carries `items` (the entry's count), see Web Push below.
 
 ### Web Push
@@ -187,8 +215,10 @@ stored, the routes report the feature as unavailable and the list above works un
 - **Payload.** The job reads the entry and the unread count of its kind in one snapshot
   (`notification.unread_of_kind`) and sends `{v, kind, count, target, tag}`: the target is the
   entry's own for a single entry and `/notifications` for several. An entry that was read or removed
-  in the meantime sends nothing. A device with `push_subscription.details` also gets `subject`, the
-  current name from `subjects_of`, for a single entry. No payload holds mail text. The service
+  in the meantime sends nothing, and neither does an entry of a kind the owner turned off since
+  (`triggers.kind_on`, read at every run, so a queued job and a retry both stop). A device with
+  `push_subscription.details` also gets `subject`, the current name from `subjects_of`, for a
+  single entry. No payload holds mail text. The service
   worker turns kind and count into the sentence (`apps/web/src/i18n/push.ts`).
 - **Endpoint.** The browser supplies it, so it is untrusted. `check_endpoint` applies
   `netguard.require_public_https` before a subscription is stored, and every send goes through

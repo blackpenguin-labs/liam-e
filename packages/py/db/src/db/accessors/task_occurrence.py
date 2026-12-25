@@ -1,6 +1,7 @@
 """Transactional access to materialized task occurrences."""
 
 from datetime import datetime
+from itertools import batched
 
 from sqlalchemy import and_, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
@@ -88,15 +89,24 @@ async def transition(session: AsyncSession, occurrence_id: str, *, version: int,
     return result.scalar_one_or_none() is not None
 
 
-async def count_open_due(*, scope: str, before_local: str) -> int:
-    """Open occurrences of live series whose local due value sorts before ``before_local``.
+async def count_open_due(session: AsyncSession, *, scope: str, before: datetime, before_date: str) -> int:
+    """Open occurrences of live series that are due before the instant ``before``; overdue ones count too.
 
-    ``before_local`` is the first local day after the wanted window (an ISO date), so a date and a
-    date-time on that window's last day both count, and everything overdue counts too.
+    A timed occurrence is compared by its instant (``due_at``), whatever its own wall date and zone
+    are. A date-only occurrence has no instant: it counts when its date sorts before ``before_date``,
+    the first date after the wanted window (an ISO date).
     """
-    from db.engine import get_session_maker
-
+    due = or_(and_(TaskOccurrence.due_at.is_not(None), TaskOccurrence.due_at < before),
+              and_(TaskOccurrence.due_at.is_(None), TaskOccurrence.due_local < before_date))
     query = select(func.count()).select_from(TaskOccurrence).join(TaskSeries, TaskOccurrence.series_id == TaskSeries.id).where(
-        TaskSeries.scope == scope, TaskSeries.archived.is_(False), TaskOccurrence.status == 'open', TaskOccurrence.due_local < before_local)
-    async with get_session_maker()() as session:
-        return (await session.execute(query)).scalar_one()
+        TaskSeries.scope == scope, TaskSeries.archived.is_(False), TaskOccurrence.status == 'open', due)
+    return (await session.execute(query)).scalar_one()
+
+
+async def existing_keys(session: AsyncSession, revision_id: str, keys: list[str]) -> set[str]:
+    """Which of these occurrence keys the revision has materialized, in any state."""
+    found: set[str] = set()
+    for batch in batched(keys, 1_000):
+        query = select(TaskOccurrence.occurrence_key).where(TaskOccurrence.revision_id == revision_id, TaskOccurrence.occurrence_key.in_(batch))
+        found.update((await session.execute(query)).scalars().all())
+    return found

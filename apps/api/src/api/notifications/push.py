@@ -74,7 +74,7 @@ from py_vapid import Vapid
 from pywebpush import WebPusher
 
 from api.mail import crypto, netguard
-from api.notifications import count_of, subjects_of
+from api.notifications import count_of, subjects_of, triggers
 
 _LOG = logging.getLogger(__name__)
 
@@ -343,7 +343,9 @@ def job_kind() -> str | None:
 async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
     """Run one push job; the payload for its next run when some subscriptions should be tried again.
 
-    An entry that was read or removed in the meantime is not announced any more.
+    An entry that was read or removed in the meantime is not announced any more, and neither is an
+    entry of a kind the owner turned off since it was stored: the switch is read at every run, so a
+    queued job and a retry both stop there.
     """
     config = configuration()
     if config is None:
@@ -352,6 +354,9 @@ async def deliver(job: dict[str, Any]) -> dict[str, Any] | None:
     if found is None:
         return None
     row, count = found
+    if not await triggers.kind_on(row.kind):
+        _LOG.info("push=skipped reason=kind_off")
+        return None
     rows = await push_subscription.list_all()
     if job.get("remaining") is not None:
         wanted = set(job["remaining"])

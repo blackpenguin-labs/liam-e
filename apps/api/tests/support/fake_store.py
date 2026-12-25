@@ -5,8 +5,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from sqlalchemy.exc import IntegrityError
 from db.accessors import mail_account, mail_action, mail_credential, mail_draft_attachment, mail_filing, mail_insight, mail_sync_state, mail_job, mail_message, mail_oauth_intent, mail_reference_snapshot, mail_rule_run
-from db.accessors import mail_unsubscribe_attempt, notification, push_subscription
+from db.accessors import mail_unsubscribe_attempt, notification, notification_settings, push_subscription
 from db.models.notification import Notification
+from db.models.notification_settings import NotificationSettings
 from db.models.push_subscription import PushSubscription
 from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
 from db.models.mail_action import MailAction
@@ -164,6 +165,74 @@ class FakeStore:
             return dedupe_key in self.notifications
 
         monkeypatch.setattr(notification, "has_key", notification_has_key)
+
+        # The owner's notification switches, and the "important mail" rules of the accessors: which
+        # new deliveries become candidates and how a notification step decides them. ``filed``
+        # holds the IDs of mail in an app folder.
+        self.notification_settings = NotificationSettings()
+        self.filed = set()
+
+        async def get_notification_settings():
+            return self.notification_settings
+
+        async def store_due_summary(entry, *, now=None):
+            if self.notification_settings.due_tasks_since is None:
+                return False
+            return await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+
+        async def mark_important_candidates(session, deliveries):
+            since = self.notification_settings.important_mail_since
+            marked = 0
+            for message_id, delivered_at in deliveries.items():
+                row = self.messages.get(message_id)
+                if since is None or row is None or delivered_at is None or delivered_at < since or row.is_read or row.unverified_connector:
+                    continue
+                row.important_candidate_at = delivered_at
+                marked += 1
+            return marked
+
+        async def settle_important_candidates(account_id, *, not_before, summarized_from, entry_of, now):
+            since = self.notification_settings.important_mail_since
+            if since is None:
+                return mail_message.ImportantReport()
+            cutoff = max(since, not_before)
+            reported, decided, waiting = [], [], 0
+            for row in sorted(self.messages.values(), key=lambda row: row.id):
+                if row.account_id != account_id or row.important_candidate_at is None:
+                    continue
+                insight = self.insights.get(row.id)
+                listed = row.folder == "INBOX" and not row.is_read and not row.unverified_connector and row.id not in self.filed
+                if not listed or row.important_candidate_at < cutoff:
+                    decided.append(row)
+                elif row.is_flagged or (insight is not None and (insight.deadline is not None or insight.needs_reply)):
+                    reported.append(row)
+                elif insight is not None or row.important_candidate_at < summarized_from:
+                    decided.append(row)
+                elif row.internal_date is not None and row.internal_date >= summarized_from:
+                    waiting += 1
+            stored = False
+            if reported:
+                # One transaction, as in the accessor: a store that fails changes no marker.
+                entry = entry_of(sorted(row.id for row in reported))
+                stored = await create_notification(entry.kind, entry.params, entry.target, entry.dedupe_key, now=now, job_kind=entry.job_kind) is not None
+            for row in reported:
+                row.important_candidate_at, row.important_notified_at = None, now
+            for row in decided:
+                row.important_candidate_at = None
+            return mail_message.ImportantReport(reported=len(reported), stored=stored, waiting=waiting)
+
+        async def important_candidate_accounts():
+            return sorted({row.account_id for row in self.messages.values() if row.important_candidate_at is not None})
+
+        async def job_has_open(dedupe_key):
+            return any(job.dedupe_key == dedupe_key and job.status in ("queued", "running") for job in self.jobs.values())
+
+        monkeypatch.setattr(notification_settings, "get", get_notification_settings)
+        monkeypatch.setattr(notification_settings, "store_due_summary", store_due_summary)
+        monkeypatch.setattr(mail_message, "mark_important_candidates", mark_important_candidates)
+        monkeypatch.setattr(mail_message, "settle_important_candidates", settle_important_candidates)
+        monkeypatch.setattr(mail_message, "important_candidate_accounts", important_candidate_accounts)
+        monkeypatch.setattr(mail_job, "has_open", job_has_open)
         monkeypatch.setattr(notification, "unread_of_kind", unread_notification_of_kind)
         monkeypatch.setattr(notification, "cleanup", cleanup_notifications)
         monkeypatch.setattr(notification, "create", create_notification)

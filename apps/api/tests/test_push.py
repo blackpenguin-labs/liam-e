@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import http_ece
@@ -23,6 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from db.accessors import agent_access, mail_job, notification, push_subscription
 from db.models.mail_account import MailAccount
+from db.models.notification_settings import NotificationSettings
 from env.mail import env as mail_env
 from env.push_vapid_private_key import env as private_key_env
 from env.push_vapid_public_key import env as public_key_env
@@ -528,6 +530,75 @@ async def test_an_entry_read_before_its_job_runs_is_not_pushed(client, fake_stor
     assert await jobs.run_once() is True
 
     assert service.requests == [] and push_jobs(fake_store)[0].status == "done"
+
+
+SWITCHED_KINDS = [
+    ("important_mail", {"account_id": "acct-1", "count": 2}, "/mail"),
+    ("due_tasks", {"count": 2, "date": "2026-11-20"}, "/tasks"),
+]
+
+
+def switch(store, kind: str, on: bool) -> None:
+    """Store the owner's switch of one kind the way the settings route leaves it."""
+    since = datetime(2026, 11, 19, 9, tzinfo=timezone.utc) if on else None
+    store.notification_settings = NotificationSettings(**{f"{kind}_since": since}, timezone="Europe/Berlin", version=2)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_a_push_queued_before_its_kind_was_turned_off_is_not_sent(client, fake_store, service, vapid, kind, params, target):
+    subscribe(client, Browser(ENDPOINT))
+    switch(fake_store, kind, on=True)
+    assert await notifications.notify(kind, params, target, f"{kind}:one") is True
+    switch(fake_store, kind, on=False)
+
+    assert await jobs.run_once() is True
+
+    assert service.requests == [] and push_jobs(fake_store)[0].status == "done"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_a_push_of_a_kind_that_is_still_on_is_sent(client, fake_store, service, vapid, kind, params, target):
+    browser = Browser(ENDPOINT)
+    subscribe(client, browser)
+    switch(fake_store, kind, on=True)
+    assert await notifications.notify(kind, params, target, f"{kind}:one") is True
+
+    assert await jobs.run_once() is True
+
+    [request] = service.requests
+    assert browser.read(request.content)["kind"] == kind
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "params", "target"), SWITCHED_KINDS)
+async def test_a_push_that_is_tried_again_stops_once_its_kind_is_turned_off(client, fake_store, service, vapid, monkeypatch, kind, params, target):
+    monkeypatch.setattr(push, "RETRY_AFTER", push.RETRY_AFTER * 0)
+    subscribe(client, Browser(ENDPOINT))
+    service.answer(ENDPOINT, 503)
+    switch(fake_store, kind, on=True)
+    assert await notifications.notify(kind, params, target, f"{kind}:one") is True
+    [job] = push_jobs(fake_store)
+    assert await jobs.run_once() is True
+    assert job.status == "queued" and len(service.requests) == 1
+
+    switch(fake_store, kind, on=False)
+    assert await jobs.run_once() is True
+
+    assert job.status == "done" and len(service.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_a_kind_without_a_switch_is_sent_whatever_the_switches_say(client, fake_store, service, vapid):
+    subscribe(client, Browser(ENDPOINT))
+    assert fake_store.notification_settings.important_mail_since is None
+    assert fake_store.notification_settings.due_tasks_since is None
+
+    await store_expiry(fake_store)
+    assert await jobs.run_once() is True
+
+    assert len(service.requests) == 1
 
 
 @pytest.mark.anyio

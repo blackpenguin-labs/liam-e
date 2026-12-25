@@ -86,19 +86,34 @@ async def _insights(payload: dict[str, Any]) -> None:
     verified_ids = payload.get("message_ids")
     limit = len(verified_ids) if verified_ids is not None else mail_env.mail_insight_batch_limit
     days, account_id = mail_env.mail_insight_days, payload.get("account_id")
+    paused = None
     try:
         filled = await insights.fill_missing(limit=limit, days=days, locale=locale, account_id=account_id,
                                              verified_ids=verified_ids)
-    except insights.InsightsPaused as paused:
+    except insights.InsightsPaused as error:
+        paused = error
+    report = None
+    if isinstance(account_id, str):
+        try:
+            # Reads stored insights only, so it also runs while the model is paused: flagged mail and
+            # mail summarized before the pause need no model. Each new delivery is decided once.
+            report = await triggers.notify_important_mail(account_id)
+        except Exception as error:  # noqa: BLE001 — only the cause class is logged, never mail data
+            _logger.warning("notification=failed kind=%s cause=%s", triggers.IMPORTANT_MAIL, type(error).__name__)
+            if paused is None:
+                # The mail keeps its marker. This job runs again, and after its last attempt the
+                # worker's check (`triggers.reconcile_important_mail`) goes on trying.
+                raise JobFailed("notification_failed", retry=True) from None
+    if paused is not None:
         # A pause lasts at least five minutes, longer than every retry; the skipped work must survive it.
         # Syncs meanwhile join a waiting plain job, so after the pause it drains what piled up.
         raise JobDeferred(paused.until, None if verified_ids is not None else {**payload, "drain": True}) from None
-    if isinstance(account_id, str):
-        # Reads stored insights only and never raises; a repeated or retried run stores nothing new.
-        await triggers.notify_important_mail(account_id)
-    if payload.get("drain") and verified_ids is None and filled.read >= limit and filled.stored:
-        # A full batch may leave older mail behind. A run that stored nothing ends the drain, so mail
-        # that keeps failing cannot hold the job in a loop; an access error defers it above instead.
+    waiting = report is not None and report.waiting > 0
+    if (payload.get("drain") or waiting) and verified_ids is None and filled.read >= limit and filled.stored:
+        # A full batch may leave mail behind: older mail after a pause, or new deliveries beyond the
+        # batch that the notification still has to decide. A run that stored nothing ends the
+        # follow-up, so mail that keeps failing cannot hold the job in a loop; an access error defers
+        # it above instead.
         raise JobDeferred(datetime.now(timezone.utc) + INSIGHT_FOLLOW_UP)
 
 
@@ -257,6 +272,9 @@ async def worker_loop(
             # Stores the day's summary once and never raises; every minute, so a write that failed
             # and a worker that was down at the summary hour are both made up for by a later tick.
             await triggers.notify_due_tasks(now=now)
+            # Decides new deliveries no open insight job will decide (its notification step failed
+            # for good, or the job died); never raises.
+            await triggers.reconcile_important_mail(now=now)
         if poll_due(now, last_calendar_poll, 1):
             last_calendar_poll = now
             try:

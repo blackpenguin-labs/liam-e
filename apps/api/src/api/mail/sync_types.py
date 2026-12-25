@@ -5,6 +5,7 @@ import json
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 from email.utils import getaddresses
 from collections.abc import Awaitable, Callable
@@ -39,6 +40,9 @@ class SyncChanges:
     imap_hidden: dict[str, str] = field(default_factory=dict)
     imap_new_hidden: list[dict[str, Any]] = field(default_factory=list)
     imap_retired: dict[str, str] = field(default_factory=dict)
+    # IMAP only, by UID: when the server took the mail in (INTERNALDATE). A row's ``internal_date``
+    # is the sender's ``Date`` header there, which says nothing about delivery.
+    imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)

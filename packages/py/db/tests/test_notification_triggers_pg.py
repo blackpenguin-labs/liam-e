@@ -1,6 +1,8 @@
 """Live contracts behind the important-mail and due-task notifications: the switches with their
-moment and version, the query for unread important mail that no notification counted yet, its
-marker, the count of open tasks due, and the lookup of a dedupe key."""
+moment and version, the marker a sync sets on a new delivery, the step that decides those candidates
+and stores their entry in one transaction, the open-job lookup, the count of open tasks due by an
+instant, the schedules that can hold tasks nobody materialized yet, the summary that is stored only
+while its kind is on, and the lookup of a dedupe key."""
 
 import asyncio
 import os
@@ -11,6 +13,8 @@ import pytest
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 
 T0 = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+LATER = T0 + timedelta(hours=2)
+SUMMARIZED_FROM = T0 - timedelta(days=30)
 
 
 def test_switches_start_off_keep_their_moment_and_guard_the_version(pg_db):
@@ -38,13 +42,22 @@ def test_switches_start_off_keep_their_moment_and_guard_the_version(pg_db):
     asyncio.run(run())
 
 
-async def _mail(uid, *, account='a', delivered=T0, is_read=False, folder='INBOX', unverified=False, deadline=None, needs_reply=False, insight=True):
+async def _turn_on(*, important_mail=None, due_tasks=None, now=T0):
+    from db.accessors import notification_settings
+
+    row = await notification_settings.get()
+    return await notification_settings.update(row.version, important_mail=important_mail, due_tasks=due_tasks, timezone='Europe/Berlin', now=now)
+
+
+async def _mail(uid, *, account='a', dated=T0, is_read=False, folder='INBOX', unverified=False, flagged=False,
+                deadline=None, needs_reply=False, insight=True):
     from db.accessors import mail_message
     from db.engine import get_session_maker
     from db.models.mail_insight import MailInsight
 
     row = await mail_message.upsert_message(
-        account_id=account, folder=folder, provider_uid=uid, internal_date=delivered, is_read=is_read, unverified_connector=unverified)
+        account_id=account, folder=folder, provider_uid=uid, internal_date=dated, is_read=is_read, is_flagged=flagged,
+        unverified_connector=unverified)
     if insight:
         async with get_session_maker()() as session:
             session.add(MailInsight(message_id=row.id, deadline=deadline, needs_reply=needs_reply, model='test-only'))
@@ -52,40 +65,269 @@ async def _mail(uid, *, account='a', delivered=T0, is_read=False, folder='INBOX'
     return row.id
 
 
-def test_only_unread_verified_inbox_mail_with_a_deadline_or_reply_request_is_listed_once(pg_db):
+async def _mark(deliveries):
+    from db.accessors import mail_message
+    from db.engine import get_session_maker
+
+    async with get_session_maker().begin() as session:
+        return await mail_message.mark_important_candidates(session, deliveries)
+
+
+async def _markers(*message_ids):
+    from db.accessors import mail_message
+
+    rows = [await mail_message.get_message(message_id) for message_id in message_ids]
+    return [(row.important_candidate_at, row.important_notified_at) for row in rows]
+
+
+def _entry_of(account='a'):
+    from db.accessors import notification
+
+    def entry_of(message_ids):
+        return notification.Entry('important_mail', {'account_id': account, 'count': len(message_ids)}, '/mail', f'important_mail:{account}:{",".join(message_ids)}')
+
+    return entry_of
+
+
+async def _settle(account='a', *, not_before=T0 - timedelta(days=90), entry_of=None, now=LATER):
+    from db.accessors import mail_message
+
+    return await mail_message.settle_important_candidates(
+        account, not_before=not_before, summarized_from=SUMMARIZED_FROM, entry_of=entry_of or _entry_of(account), now=now)
+
+
+async def _entries():
+    from db.accessors import notification
+
+    rows, _, _ = await notification.listing(None, 50, now=LATER)
+    return [(row.kind, row.params_json) for row in rows]
+
+
+def test_a_sync_marks_only_unread_verified_mail_delivered_after_the_kind_was_turned_on(pg_db):
     async def run():
-        from db.accessors import mail_message
+        fresh, old, read, unverified, undated = [await _mail(uid, is_read=uid == 'read', unverified=uid == 'unverified')
+                                                 for uid in ('fresh', 'old', 'read', 'unverified', 'undated')]
+        deliveries = {fresh: T0, old: T0 - timedelta(seconds=1), read: T0, unverified: T0, undated: None, 'no-such-mail': T0}
 
-        deadline = await _mail('1', deadline=date(2026, 12, 24))
-        reply = await _mail('2', needs_reply=True)
-        await _mail('3')  # an insight without a deadline or a reply request
-        await _mail('4', insight=False)  # no insight yet
-        await _mail('5', is_read=True, needs_reply=True)
-        await _mail('6', folder='ARCHIVE', needs_reply=True)
-        await _mail('7', unverified=True, needs_reply=True)
-        await _mail('8', delivered=T0 - timedelta(seconds=1), needs_reply=True)  # delivered before the cut-off
-        await _mail('9', delivered=None, needs_reply=True)
-        await _mail('10', account='b', needs_reply=True)
+        # While the kind is off a sync marks nothing.
+        assert await _mark(deliveries) == 0
+        assert await _markers(fresh) == [(None, None)]
 
-        assert await mail_message.important_unnotified('a', since=T0) == sorted([deadline, reply])
-
-        marked = await mail_message.mark_important_notified([deadline, reply], T0 + timedelta(minutes=1))
-        assert marked == 2
-        assert await mail_message.important_unnotified('a', since=T0) == []
-        # A mark that exists keeps its time; marking nothing changes nothing.
-        assert await mail_message.mark_important_notified([deadline], T0 + timedelta(hours=1)) == 0
-        assert await mail_message.mark_important_notified([], T0) == 0
-
-        # A refreshed row keeps its marker, so a later sync never reports the same mail again.
-        await mail_message.upsert_message(account_id='a', folder='INBOX', provider_uid='1', internal_date=T0, is_read=False)
-        assert await mail_message.important_unnotified('a', since=T0) == []
+        await _turn_on(important_mail=True)
+        assert await _mark({}) == 0
+        assert await _mark(deliveries) == 1
+        assert await _markers(fresh, old, read, unverified, undated) == [(T0, None), (None, None), (None, None), (None, None), (None, None)]
 
     asyncio.run(run())
 
 
-def test_open_tasks_due_up_to_a_local_day_are_counted_and_archived_or_finished_ones_are_not(pg_db):
+def test_a_mail_indexed_in_the_same_transaction_is_marked_with_its_delivery_time(pg_db):
     async def run():
-        from db.accessors import task_occurrence
+        from db.accessors import mail_message
+        from db.engine import get_session_maker
+
+        await _turn_on(important_mail=True)
+        delivered = T0 + timedelta(minutes=5)
+        # The sender's own date is older than the switch; the provider's delivery time decides.
+        async with get_session_maker().begin() as session:
+            row = await mail_message.upsert_message(account_id='a', folder='INBOX', provider_uid='1', internal_date=T0 - timedelta(days=3),
+                                                    is_read=False, session=session)
+            assert await mail_message.mark_important_candidates(session, {row.id: delivered}) == 1
+
+        assert await _markers(row.id) == [(delivered, None)]
+        assert await mail_message.important_candidate_accounts() == ['a']
+
+    asyncio.run(run())
+
+
+def test_candidates_are_decided_once_and_the_important_ones_are_one_entry(pg_db):
+    async def run():
+        from db.accessors import mail_message
+        from db.engine import get_session_maker
+        from db.models.mail_filing import MailFiling
+        from db.models.mail_insight import MailInsight
+
+        await _turn_on(important_mail=True)
+        deadline =await _mail('deadline', deadline=date(2026, 12, 24))
+        reply = await _mail('reply', needs_reply=True)
+        # Flagged by the provider: important like in the Important filter, with or without an insight.
+        flagged = await _mail('flagged', flagged=True)
+        flagged_bare = await _mail('flagged-bare', flagged=True, insight=False)
+        plain = await _mail('plain')
+        waiting = await _mail('waiting', insight=False)
+        unreached = await _mail('unreached', insight=False, dated=SUMMARIZED_FROM - timedelta(days=1))
+        read = await _mail('read', needs_reply=True)
+        archived = await _mail('archived', folder='ARCHIVE', needs_reply=True)
+        filed = await _mail('filed', needs_reply=True)
+        unfiled = await _mail('unfiled', needs_reply=True)
+        early = await _mail('early', needs_reply=True)
+        other = await _mail('other', account='b', needs_reply=True)
+        everything = [deadline, reply, flagged, flagged_bare, plain, waiting, unreached, read, archived, filed, unfiled, early, other]
+        assert await _mark({message_id: T0 for message_id in everything}) == len(everything)
+        async with get_session_maker().begin() as session:
+            # A filing row without a folder is mail taken out of its app folder again.
+            session.add_all([MailFiling(message_id=filed, folder_id='folder-1'), MailFiling(message_id=unfiled, folder_id=None)])
+        await mail_message.upsert_message(account_id='a', folder='INBOX', provider_uid='read', internal_date=T0, is_read=True)
+        async with get_session_maker().begin() as session:
+            row = await mail_message.get_message(early, session)
+            row.important_candidate_at = T0 - timedelta(days=100)
+            session.add(row)
+
+        assert await mail_message.important_candidate_accounts() == ['a', 'b']
+        report = await _settle()
+
+        assert (report.reported, report.stored, report.waiting) == (5, True, 1)
+        assert await _entries() == [('important_mail', {'account_id': 'a', 'count': 5})]
+        for message_id in (deadline, reply, flagged, flagged_bare, unfiled):
+            assert await _markers(message_id) == [(None, LATER)]
+        # Decided without an entry: not important, read, archived, filed, or delivered before the cut-off.
+        for message_id in (plain, read, archived, filed, early):
+            assert await _markers(message_id) == [(None, None)]
+        # No insight yet: the mail waits; only the one an insight job still reaches is counted as waiting.
+        assert await _markers(waiting, unreached) == [(T0, None), (T0, None)]
+        assert await _markers(other) == [(T0, None)]
+
+        # A second step, a refreshed row and a mail marked unread again report nothing more.
+        await mail_message.upsert_message(account_id='a', folder='INBOX', provider_uid='reply', internal_date=T0, is_read=False)
+        await mail_message.upsert_message(account_id='a', folder='INBOX', provider_uid='read', internal_date=T0, is_read=False)
+        again = await _settle()
+        assert (again.reported, again.stored, again.waiting) == (0, False, 1)
+        assert len(await _entries()) == 1
+        assert await _markers(reply) == [(None, LATER)]
+
+        # The insight arrives: the waiting mail is reported by the next step, in its own entry.
+        async with get_session_maker().begin() as session:
+            session.add(MailInsight(message_id=waiting, needs_reply=True, model='test-only'))
+        third = await _settle(now=LATER + timedelta(minutes=1))
+        assert (third.reported, third.stored, third.waiting) == (1, True, 0)
+        assert sorted(params['count'] for _, params in await _entries()) == [1, 5]
+
+        # A candidate waits no longer than an insight job could reach it.
+        late = await mail_message.settle_important_candidates(
+            'a', not_before=T0 - timedelta(days=90), summarized_from=T0 + timedelta(seconds=1), entry_of=_entry_of(), now=LATER)
+        assert (late.reported, late.waiting) == (0, 0)
+        assert await _markers(unreached) == [(None, None)]
+        assert await mail_message.important_candidate_accounts() == ['b']
+
+    asyncio.run(run())
+
+
+def test_the_account_cut_off_and_a_switch_turned_on_again_drop_older_candidates(pg_db):
+    async def run():
+        await _turn_on(important_mail=True)
+        before_account = await _mail('1', needs_reply=True)
+        after_account = await _mail('2', needs_reply=True)
+        assert await _mark({before_account: T0, after_account: T0 + timedelta(minutes=10)}) == 2
+
+        report = await _settle(not_before=T0 + timedelta(minutes=5))
+        assert (report.reported, report.stored) == (1, True)
+        assert await _markers(before_account, after_account) == [(None, None), (None, LATER)]
+
+        # Marked while the kind was on, decided after it was turned off and on again: nothing is reported.
+        from_before = await _mail('3', needs_reply=True)
+        assert await _mark({from_before: T0 + timedelta(minutes=20)}) == 1
+        await _turn_on(important_mail=False, now=T0 + timedelta(hours=1))
+        off = await _settle()
+        assert (off.reported, off.stored, off.waiting) == (0, False, 0)
+        assert await _markers(from_before) == [(T0 + timedelta(minutes=20), None)]
+        await _turn_on(important_mail=True, now=T0 + timedelta(hours=1, minutes=30))
+        assert (await _settle()).reported == 0
+        assert await _markers(from_before) == [(None, None)]
+        assert len(await _entries()) == 1
+
+    asyncio.run(run())
+
+
+def test_an_entry_that_cannot_be_stored_leaves_every_candidate_for_the_next_step(pg_db):
+    async def run():
+        from db.accessors import mail_message
+
+        await _turn_on(important_mail=True)
+        important = await _mail('1', needs_reply=True)
+        plain = await _mail('2')
+        assert await _mark({important: T0, plain: T0}) == 2
+
+        def broken(message_ids):
+            raise RuntimeError('boom')
+
+        with pytest.raises(RuntimeError):
+            await _settle(entry_of=broken)
+
+        # Neither the reported nor the silently decided mail lost its marker, and no entry exists.
+        assert await _markers(important, plain) == [(T0, None), (T0, None)]
+        assert await _entries() == []
+        assert await mail_message.important_candidate_accounts() == ['a']
+
+        report = await _settle()
+        assert (report.reported, report.stored) == (1, True)
+        assert await _markers(important, plain) == [(None, LATER), (None, None)]
+        assert await _entries() == [('important_mail', {'account_id': 'a', 'count': 1})]
+
+    asyncio.run(run())
+
+
+def test_two_steps_at_the_same_time_report_each_mail_once(pg_db):
+    async def run():
+        await _turn_on(important_mail=True)
+        mails = [await _mail(str(index), needs_reply=True) for index in range(5)]
+        assert await _mark({message_id: T0 for message_id in mails}) == 5
+
+        # The insight job and the worker's check, or two insight jobs: the row locks make one wait.
+        reports = await asyncio.gather(_settle(), _settle(), _settle())
+
+        assert sorted(report.reported for report in reports) == [0, 0, 5]
+        assert sorted(report.stored for report in reports) == [False, False, True]
+        assert await _entries() == [('important_mail', {'account_id': 'a', 'count': 5})]
+        assert await _markers(*mails) == [(None, LATER)] * 5
+
+    asyncio.run(run())
+
+
+def test_the_entry_brings_its_push_job_in_the_same_transaction(pg_db):
+    async def run():
+        from db.accessors import mail_job, notification
+
+        await _turn_on(important_mail=True)
+        important = await _mail('1', needs_reply=True)
+        assert await _mark({important: T0}) == 1
+
+        def with_job(message_ids):
+            return notification.Entry('important_mail', {'account_id': 'a', 'count': 1}, '/mail', 'important_mail:a:1', 'push')
+
+        assert (await _settle(entry_of=with_job)).stored is True
+        rows, _, _ = await notification.listing(None, 50, now=LATER)
+        assert await mail_job.has_open(f'push:{rows[0].id}') is True
+
+    asyncio.run(run())
+
+
+def test_an_open_job_is_found_by_its_key_until_it_is_finished(pg_db):
+    async def run():
+        from db.accessors import mail_job
+
+        assert await mail_job.has_open('insights:a') is False
+        await mail_job.enqueue('insights', {'account_id': 'a'}, dedupe_key='insights:a', run_after=T0)
+        assert await mail_job.has_open('insights:a') is True
+        assert await mail_job.has_open('insights:b') is False
+
+        job = await mail_job.claim_next(LATER, stale_after=timedelta(minutes=5))
+        assert await mail_job.has_open('insights:a') is True
+        assert await mail_job.finish(job.id, job.attempts) is True
+        assert await mail_job.has_open('insights:a') is False
+
+    asyncio.run(run())
+
+
+async def _count(before, before_date, scope='app'):
+    from db.accessors import task_occurrence
+    from db.engine import get_session_maker
+
+    async with get_session_maker()() as session:
+        return await task_occurrence.count_open_due(session, scope=scope, before=before, before_date=before_date)
+
+
+def test_open_tasks_due_before_an_instant_are_counted_and_archived_or_finished_ones_are_not(pg_db):
+    async def run():
         from db.engine import get_session_maker
         from db.models.task_occurrence import TaskOccurrence
         from db.models.task_series import TaskSeries
@@ -96,16 +338,171 @@ def test_open_tasks_due_up_to_a_local_day_are_counted_and_archived_or_finished_o
             other = TaskSeries(scope='other', creation_key='live', creation_hash='h3', title='Example')
             session.add_all([live, archived, other])
             for series, due, status in (
-                (live, '2026-12-23', 'open'), (live, '2026-12-24', 'open'), (live, '2026-12-24T18:30:00', 'open'),
-                (live, '2026-12-25', 'open'), (live, '2026-12-24', 'completed'), (live, '2026-12-22', 'cancelled'),
+                (live, '2026-12-23', 'open'), (live, '2026-12-24', 'open'), (live, '2026-12-25', 'open'),
+                (live, '2026-12-24', 'completed'), (live, '2026-12-22', 'cancelled'),
                 (archived, '2026-12-24', 'open'), (other, '2026-12-24', 'open'),
             ):
                 session.add(TaskOccurrence(series_id=series.id, revision_id=series.id, occurrence_key=f'{status}:{due}', due_local=due, status=status))
+            # Timed tasks: the instant decides, whatever wall date the task's own zone gives it. The
+            # first is 24 Dec 23:30 in Berlin although its wall date is the 25th; the second is
+            # 25 Dec 00:30 in Berlin although its wall date is the 24th.
+            for key, due_local, due_at in (
+                ('timed-inside', '2026-12-25T07:30:00', datetime(2026, 12, 24, 22, 30, tzinfo=UTC)),
+                ('timed-outside', '2026-12-24T18:30:00', datetime(2026, 12, 24, 23, 30, tzinfo=UTC)),
+            ):
+                session.add(TaskOccurrence(series_id=live.id, revision_id=live.id, occurrence_key=key, due_local=due_local, due_at=due_at))
             await session.commit()
 
-        assert await task_occurrence.count_open_due(scope='app', before_local='2026-12-25') == 3
-        assert await task_occurrence.count_open_due(scope='app', before_local='2026-12-24') == 1
-        assert await task_occurrence.count_open_due(scope='app', before_local='2026-12-01') == 0
+        # The end of 24 Dec in Berlin is 23:00 UTC.
+        end_of_day = datetime(2026, 12, 24, 23, 0, tzinfo=UTC)
+        assert await _count(end_of_day, '2026-12-25') == 3
+        assert await _count(end_of_day + timedelta(hours=1), '2026-12-25') == 4
+        assert await _count(end_of_day - timedelta(days=1), '2026-12-24') == 1
+        assert await _count(datetime(2026, 12, 1, tzinfo=UTC), '2026-12-01') == 0
+        assert await _count(end_of_day, '2026-12-25', scope='other') == 1
+
+    asyncio.run(run())
+
+
+def test_only_the_current_open_ended_schedule_of_a_live_series_is_listed_with_its_stored_keys(pg_db):
+    async def run():
+        from db.accessors import task_occurrence, task_schedule_revision
+        from db.engine import get_session_maker
+        from db.models.task_occurrence import TaskOccurrence
+        from db.models.task_schedule_revision import TaskScheduleRevision
+        from db.models.task_series import TaskSeries
+
+        async with get_session_maker()() as session:
+            series = {name: TaskSeries(scope=scope, creation_key=name, creation_hash=name, title='Example', archived=name == 'archived')
+                      for name, scope in (('daily', 'app'), ('replaced', 'app'), ('ended', 'app'), ('future', 'app'), ('archived', 'app'), ('foreign', 'other'))}
+            session.add_all(series.values())
+            daily = TaskScheduleRevision(series_id=series['daily'].id, version=1, start_local='2026-01-01', rrule='FREQ=DAILY')
+            outdated = TaskScheduleRevision(series_id=series['replaced'].id, version=1, start_local='2026-01-01', rrule='FREQ=DAILY')
+            current = TaskScheduleRevision(series_id=series['replaced'].id, version=2, start_local='2026-06-01', rrule='FREQ=WEEKLY')
+            session.add_all([
+                daily, outdated, current,
+                TaskScheduleRevision(series_id=series['ended'].id, version=1, start_local='2026-01-01', rrule='FREQ=DAILY', end_key='2026-02-01'),
+                TaskScheduleRevision(series_id=series['future'].id, version=1, start_local='2027-01-01', rrule='FREQ=DAILY'),
+                TaskScheduleRevision(series_id=series['archived'].id, version=1, start_local='2026-01-01', rrule='FREQ=DAILY'),
+                TaskScheduleRevision(series_id=series['foreign'].id, version=1, start_local='2026-01-01', rrule='FREQ=DAILY'),
+            ])
+            for key, status in (('2026-12-23', 'completed'), ('2026-12-24', 'open')):
+                session.add(TaskOccurrence(series_id=series['daily'].id, revision_id=daily.id, occurrence_key=key, due_local=key, status=status))
+            session.add(TaskOccurrence(series_id=series['replaced'].id, revision_id=outdated.id, occurrence_key='2026-12-25', due_local='2026-12-25'))
+            await session.commit()
+            wanted = sorted([daily.id, current.id])
+            daily_id, current_id = daily.id, current.id
+
+        async with get_session_maker()() as session:
+            listed = await task_schedule_revision.open_ended(session, scope='app', starts_before='2026-12-25')
+            assert [revision.id for revision in listed] == wanted
+            assert await task_schedule_revision.open_ended(session, scope='app', starts_before='2026-01-01') == []
+
+            # A key counts as stored in any state, and only for the revision that holds it.
+            keys = ['2026-12-23', '2026-12-24', '2026-12-25']
+            assert await task_occurrence.existing_keys(session, daily_id, keys) == {'2026-12-23', '2026-12-24'}
+            assert await task_occurrence.existing_keys(session, current_id, keys) == set()
+            assert await task_occurrence.existing_keys(session, daily_id, []) == set()
+
+    asyncio.run(run())
+
+
+def test_the_summary_counts_tasks_beyond_the_materialized_horizon_exactly_like_after_a_reconcile(pg_db):
+    async def run():
+        from zoneinfo import ZoneInfo
+
+        from api.tasks import due
+        from api.tasks.create import create
+        from api.tasks.reconcile import reconcile_current
+        from db.accessors import task_occurrence, task_schedule_revision
+        from db.engine import get_session_maker
+
+        berlin = ZoneInfo('Europe/Berlin')
+        created = datetime(2026, 1, 1, tzinfo=UTC)
+        day = date(2026, 3, 10)
+
+        async def reconcile_page(series_id, *, now, advance):
+            """One page of three, as the Tasks page asks for one; whether the run is complete."""
+            async with get_session_maker().begin() as session:
+                cursor = (await task_schedule_revision.current(session, series_id)).reconcile_cursor if advance else None
+                _, _, done = await reconcile_current(session, series_id=series_id, cursor=cursor, advance=advance, now=now, limit=3)
+                return done
+
+        async def reconcile(series_id, *, now, advance):
+            while not await reconcile_page(series_id, now=now, advance=advance):
+                advance = False
+
+        tasks = {}
+        async with get_session_maker().begin() as session:
+            for key, start, zone, rule in (
+                ('once', day, 'Europe/Berlin', None),
+                ('weekly', date(2026, 1, 5), 'Europe/Berlin', 'FREQ=WEEKLY'),
+                # 17:00 in New York is 22:00 in Berlin on the same day; 23:30 is 04:30 on the next one.
+                ('evening', datetime(2026, 3, 10, 17, 0), 'America/New_York', None),
+                ('night', datetime(2026, 3, 10, 23, 30), 'America/New_York', None),
+                ('later', date(2026, 3, 11), 'Europe/Berlin', None),
+            ):
+                tasks[key], _ = await create(session, creation_key=key, title='Example', start=start, zone=zone, rule=rule)
+        # What creating a task materializes: the 30 days after that moment.
+        for series in tasks.values():
+            await reconcile(series.id, now=created, advance=False)
+        async with get_session_maker()() as session:
+            stored = await task_occurrence.list_page(session, scope='app', status=None, due_from=None, due_to=None, after=None, limit=100)
+        assert sorted(row.occurrence_key for row in stored) == ['2026-01-05', '2026-01-12', '2026-01-19', '2026-01-26']
+
+        # Nobody opened the Tasks page since: the one-off tasks and six more weeks have no row.
+        assert await due.count_open_due(day=day, zone=berlin) == 4 + 6 + 2
+        assert await due.count_open_due(day=date(2026, 3, 11), zone=berlin) == 4 + 6 + 2 + 2
+        assert await due.count_open_due(day=date(2026, 1, 20), zone=berlin) == 3
+        # Counting stores nothing.
+        async with get_session_maker()() as session:
+            assert len(await task_occurrence.list_page(session, scope='app', status=None, due_from=None, due_to=None, after=None, limit=100)) == 4
+
+        # A finished occurrence is not open.
+        async with get_session_maker().begin() as session:
+            first = await task_occurrence.get(session, stored[0].id)
+            first.status = 'completed'
+            session.add(first)
+        assert await due.count_open_due(day=day, zone=berlin) == 11
+
+        # A reconcile that stopped after its first page: what it stored is not counted a second time.
+        opened = datetime(2026, 3, 10, 9, tzinfo=UTC)
+        assert await reconcile_page(tasks['weekly'].id, now=opened, advance=True) is False
+        assert await due.count_open_due(day=day, zone=berlin) == 11
+
+        # After the reconcile the Tasks page runs, the same tasks are counted from their rows.
+        await reconcile(tasks['weekly'].id, now=opened, advance=False)
+        for key in ('once', 'evening', 'night', 'later'):
+            await reconcile(tasks[key].id, now=opened, advance=True)
+        async with get_session_maker()() as session:
+            assert len(await task_occurrence.list_page(session, scope='app', status=None, due_from=None, due_to=None, after=None, limit=100)) == 4 + 10 + 4
+        assert await due.count_open_due(day=day, zone=berlin) == 11
+        assert await due.count_open_due(day=date(2026, 3, 11), zone=berlin) == 13
+
+    asyncio.run(run())
+
+
+def test_the_task_summary_is_stored_once_and_only_while_its_kind_is_on(pg_db):
+    async def run():
+        from db.accessors import notification, notification_settings
+
+        summary = notification.Entry('due_tasks', {'count': 2, 'date': '2026-12-02'}, '/tasks', 'due_tasks:2026-12-02')
+
+        # Off, also before the settings row exists: nothing is stored.
+        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        await _turn_on(important_mail=True)
+        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        assert await _entries() == []
+
+        await _turn_on(due_tasks=True)
+        assert await notification_settings.store_due_summary(summary, now=LATER) is True
+        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        assert await _entries() == [('due_tasks', {'count': 2, 'date': '2026-12-02'})]
+
+        await _turn_on(due_tasks=False)
+        next_day = notification.Entry('due_tasks', {'count': 1, 'date': '2026-12-03'}, '/tasks', 'due_tasks:2026-12-03')
+        assert await notification_settings.store_due_summary(next_day, now=LATER) is False
+        assert len(await _entries()) == 1
 
     asyncio.run(run())
 

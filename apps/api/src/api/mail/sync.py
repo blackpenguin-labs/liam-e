@@ -352,6 +352,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in changes.upserts], session=session)
     new_ids = []
     rule_ids = []
+    # New deliveries by local id, with the provider's own delivery time: IMAP's INTERNALDATE, never
+    # the sender's Date header; elsewhere the row's date (Gmail internalDate, Graph
+    # receivedDateTime, the connector's date).
+    imap = account.provider == providers.IMAP and not connector
+    deliveries = {}
     for parsed in changes.upserts:
         uid = parsed["provider_uid"]
         if uid not in known and (local_id := changes.imap_undeleted.get(uid)):
@@ -369,6 +374,7 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
             new_ids.append(row.id)
             if not suppress_import_page and uid not in changes.initial_history_uids:
                 rule_ids.append(row.id)
+                deliveries[row.id] = changes.imap_delivered_at.get(uid) if imap else parsed.get("internal_date")
         if changes.full_rebuild or label_folders:
             known[parsed["provider_uid"]] = row.id
     known.update(restored_ids)
@@ -396,6 +402,10 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         await mail_rule_run.record_import_notice(session, account_id,
             f'first-import:{account_id}:{initial_import_id}', 'skipped_initial_import')
     await mail_job.queue_mail_rules(session, account_id, rule_ids)
+    # The same mail that starts rules: never a first import or an initial history page. The
+    # accessor keeps what the "important mail" notification may report later (kind on, delivered
+    # after that moment, unread, verified).
+    await message_access.mark_important_candidates(session, deliveries)
     return new_ids, invalidated
 
 

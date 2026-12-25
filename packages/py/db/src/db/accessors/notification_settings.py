@@ -6,15 +6,17 @@ producer reports only what happened after it. Nothing here reads mail or tasks.
 
 from datetime import datetime
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from db.accessors import notification
 from db.accessors.prompt_template import StaleVersion
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
 
-__all__ = ["StaleVersion", "get", "update"]
+__all__ = ["StaleVersion", "get", "store_due_summary", "update"]
 
 
 async def get() -> NotificationSettings:
@@ -49,3 +51,16 @@ async def update(
         if changed:
             row.version += 1
         return row
+
+
+async def store_due_summary(entry: notification.Entry, *, now: datetime | None = None) -> bool:
+    """Store the daily task summary while that kind is still on; ``True`` when a new entry was written.
+
+    The switch is read under a shared lock in the entry's own transaction, so a summary is never
+    stored after the owner turned the kind off, however close the two are.
+    """
+    switch = select(NotificationSettings.due_tasks_since).where(NotificationSettings.owner_scope == OWNER_SCOPE).with_for_update(read=True)
+    async with get_session_maker().begin() as session:
+        if await session.scalar(switch) is None:
+            return False
+        return await notification.create_in_session(session, *entry, now=now) is not None

@@ -5,7 +5,7 @@ import email
 import imaplib
 import json
 import re
-from datetime import UTC
+from datetime import UTC, datetime, timedelta, timezone
 from email import policy
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -61,6 +61,33 @@ def _inbox_flags(connection, uid_set: str) -> dict[str, list[bytes]]:
     return result
 
 
+# RFC 3501 date-time: "17-Jul-2026 02:44:25 -0700", a one-digit day padded with a space.
+_INTERNALDATE = re.compile(rb'\bINTERNALDATE\s+"\s?(\d{1,2})-([A-Za-z]{3})-(\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})"', re.I)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def _internal_date(data) -> datetime | None:
+    """When the server took the mail in (INTERNALDATE), from the fetch answer's own items.
+
+    The sender writes the ``Date`` header; this time is the server's. Only the items around the
+    message literal are read, never the message, which could quote such an item. The month names
+    are parsed here, so the process locale does not matter.
+    """
+    for entry in data or []:
+        items = entry[0] if isinstance(entry, tuple) else entry
+        match = _INTERNALDATE.search(items) if isinstance(items, bytes) else None
+        if match is None:
+            continue
+        day, month, year, hour, minute, second, sign, offset_hours, offset_minutes = (group.decode("ascii") for group in match.groups())
+        try:
+            offset = timedelta(hours=int(offset_hours), minutes=int(offset_minutes)) * (-1 if sign == "-" else 1)
+            local = datetime(int(year), _MONTHS.index(month.lower()) + 1, int(day), int(hour), int(minute), int(second), tzinfo=timezone(offset))
+        except ValueError:
+            return None
+        return local.astimezone(UTC)
+    return None
+
+
 def _fetch(host: str, port: int, email_address: str, password: str, cursor: str, known: dict[str, str], hidden: dict[str, str], limit: int, max_body_chars: int) -> SyncChanges:
     connection = transport.open_imap(host, port)
     try:
@@ -113,12 +140,14 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
             recheck = sorted(int(uid) for uid in pending.keys() & flags_by_uid.keys()
                              if uid in present or not pending[uid])[:limit]
         for uid in dict.fromkeys([*selected, *recheck]):
-            status, data = connection.uid("fetch", str(uid), "(UID FLAGS RFC822.SIZE BODY.PEEK[])")
+            status, data = connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
             if status != "OK":
                 raise RuntimeError("IMAP message fetch failed")
             part = next((entry for entry in data or [] if isinstance(entry, tuple) and entry[1]), None)
             if part is None:
                 raise RuntimeError("IMAP message missing from fetch")
+            if delivered_at := _internal_date(data):
+                changes.imap_delivered_at[str(uid)] = delivered_at
             flags_match = re.search(rb"\bFLAGS\s*\(([^)]*)\)", part[0], re.I)
             flags = flags_match.group(1).lower().split() if flags_match else []
             parsed = parse_rfc822(part[1], max_body_chars=max_body_chars)

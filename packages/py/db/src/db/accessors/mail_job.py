@@ -35,6 +35,13 @@ async def enqueue(kind: str, payload: dict, *, dedupe_key: str, run_after: datet
         return result
 
 
+async def has_open(dedupe_key: str) -> bool:
+    """Whether a job with this key is queued or running (the rows of ``uq_mail_job_open_dedupe``)."""
+    stmt = select(MailJob.id).where(MailJob.dedupe_key == dedupe_key, MailJob.status.in_(("queued", "running"))).limit(1)
+    async with get_session_maker()() as session:
+        return (await session.execute(stmt)).first() is not None
+
+
 async def queue_for_notification(session, kind: str, notification_id: str) -> None:
     """Add the job that announces a new notification to the transaction that stores the entry."""
     row = MailJob(kind=kind, payload_json=json.dumps({"notification_id": notification_id}), dedupe_key=f"{kind}:{notification_id}")

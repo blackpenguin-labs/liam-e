@@ -644,7 +644,7 @@ export const en = {
     description: 'Both are off until you turn them on. They add an entry to the list of notifications, and a message on devices where you turned notifications on. Only what happens after you turn one on is reported.',
     loading: 'Loading the settings …',
     loadError: 'The settings can’t be loaded right now.',
-    importantMail: { label: 'Important mail', description: 'Once per account and fetch: unread inbox mail with a deadline or a request to reply. liam-e reads only the summaries it already has.' },
+    importantMail: { label: 'Important mail', description: 'Once per account and fetch: new unread inbox mail that is marked as important or has a deadline or a request to reply. liam-e reads only the summaries it already has.' },
     dueTasks: { label: 'Tasks due today', description: 'One summary every day at 8:00 in your time zone: open tasks due that day or overdue. It starts the next day.' },
     importantMailOn: 'You’ll be notified about important mail.',
     importantMailOff: 'Important mail no longer notifies you.',
