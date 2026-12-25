@@ -84,7 +84,7 @@
 .le-calendar-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .le-calendar-period { margin: 0; min-width: 0; }
 .le-calendar-switch { display: flex; margin-left: auto; border: 1px solid var(--control-border); border-radius: var(--radius-pill); overflow: hidden; flex-shrink: 0; }
-.le-calendar-switch .le-btn { border-radius: 0; min-height: 32px; padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
+.le-calendar-switch .le-btn { border-radius: 0; min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
 .le-calendar-switch .le-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .le-calendar-switch .le-btn + .le-btn { border-left: 1px solid var(--line); }
 .le-calendar-sources-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -116,7 +116,7 @@
 .le-month-grid { overflow-y: auto; min-height: 0; flex: 1; }
 .le-month-weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); color: var(--ink-muted); font-size: var(--font-size-caption); text-align: center; }
 .le-month-week { min-height: 112px; grid-template-rows: 32px repeat(3, 20px) 20px; }
-.le-month-date.le-btn { justify-self: start; min-width: 32px; min-height: 32px; padding: 0; font-size: var(--font-size-small); }
+.le-month-date.le-btn { justify-self: start; min-width: var(--control-height-sm); min-height: var(--control-height-sm); padding: 0; font-size: var(--font-size-small); }
 .le-month-event { display: flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-1); color: var(--ink); background: transparent; font-size: var(--font-size-caption); text-decoration: none; }
 .le-month-event-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-month-more.le-btn { justify-self: start; min-height: 20px; padding: 0 var(--space-1); font-size: var(--font-size-caption); }

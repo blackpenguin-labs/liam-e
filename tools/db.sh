@@ -93,7 +93,7 @@ do_test_pg_contract() {
     [ -f "$test" ] && suites+=("$test")
   done
   [ "${#suites[@]}" -gt 0 ] || { skipped test-pg-contract "no live-Postgres suite is installed"; return 0; }
-  bash tools/uv.sh run --no-sync pytest "${suites[@]}" -v
+  bash tools/uv.sh run --no-sync pytest "${suites[@]}" -v --durations=20
 }
 
 case "${1:-}" in

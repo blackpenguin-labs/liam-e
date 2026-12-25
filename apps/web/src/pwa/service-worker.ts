@@ -2,14 +2,14 @@
 import { browserLocale, isLocale, LOCALE_COOKIE, type Locale } from '../i18n/locales'
 import { offline } from '../i18n/offline'
 import { push } from '../i18n/push'
-import { OPEN_TARGET_ACK, OPEN_TARGET_MESSAGE, safeTarget } from './target'
+import { OPEN_TARGET_MESSAGE, safeTarget } from './target'
 
 export interface WindowClientLike {
   url: string
   focused?: boolean
   visibilityState?: DocumentVisibilityState
   focus(): Promise<unknown>
-  postMessage(message: unknown, transfer: Transferable[]): void
+  postMessage(message: unknown): void
 }
 
 export interface WorkerScopeLike {
@@ -82,55 +82,54 @@ function sameOrigin(url: string, origin: string): boolean {
   }
 }
 
-/**
- * How long an open window has to answer. A page that listens answers within a few milliseconds.
- * The wait stays well under a second, because browsers let a worker open a window only briefly
- * after the click (Firefox: one second).
- */
-export const OPEN_TARGET_ACK_MS = 500
-
-/**
- * Names the target to an open window. True once the page in it answered that it took the target
- * over; false when no answer came in time, for example from a page that has not started yet or
- * shows the offline document.
- */
-function handOver(client: WindowClientLike, target: string): Promise<boolean> {
-  return new Promise(resolve => {
-    const channel = new MessageChannel()
-    const settle = (taken: boolean) => {
-      clearTimeout(timer)
-      channel.port1.close()
-      resolve(taken)
-    }
-    const timer = setTimeout(() => settle(false), OPEN_TARGET_ACK_MS)
-    channel.port1.onmessage = event => {
-      const data: unknown = event.data
-      if (data && typeof data === 'object' && (data as { type?: unknown }).type === OPEN_TARGET_ACK) settle(true)
-    }
-    try {
-      client.postMessage({ type: OPEN_TARGET_MESSAGE, target }, [channel.port2])
-    } catch {
-      settle(false)
-    }
-  })
+function windowPriority(client: WindowClientLike): number {
+  if (client.focused) return 0
+  if (client.visibilityState === 'visible') return 1
+  return 2
 }
 
 /**
- * Bring the app to the target. An open window comes to the front and is told the target; unless it
- * shows the target already, it asks the owner before it goes there (`useOpenTarget.ts`). Navigating
- * it from here would reload the document and drop what the owner entered in it, such as an unsent
- * chat message. A new window opens without an open one, and when the open one does not answer:
- * coming to the front alone does not show that its page takes the target over.
+ * Bring the app to the target. When an app window is already open, bring one to the front and tell
+ * it the target; unless it shows the target already, it asks the owner before it goes there
+ * (`useOpenTarget.ts`). Navigating an open window or falling back to `clients.openWindow` could
+ * replace that window and drop what the owner entered in it — for example while a page is slow to
+ * wake up or `focus()` fails. Only when no app window exists does the worker open the target
+ * directly.
  */
 async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
-  const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter(client => sameOrigin(client.url, scope.location.origin))
-  // The window the owner is looking at, else one that is visible, else any.
-  const open = windows.find(client => client.focused) ?? windows.find(client => client.visibilityState === 'visible') ?? windows[0]
-  if (open) {
-    const shown = await open.focus().then(() => true, () => false)
-    if (shown && await handOver(open, target)) return
+  const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+    .filter(client => sameOrigin(client.url, scope.location.origin))
+  if (windows.length === 0) {
+    await scope.clients.openWindow(new URL(target, scope.location.origin).href)
+    return
   }
-  await scope.clients.openWindow(new URL(target, scope.location.origin).href)
+  // Prefer the window the owner is looking at, else one that is visible, else any.
+  const ordered = [...windows].sort((a, b) => windowPriority(a) - windowPriority(b))
+  const message = { type: OPEN_TARGET_MESSAGE, target }
+  const unshown: WindowClientLike[] = []
+  for (const client of ordered) {
+    const shown = await client.focus().then(() => true, () => false)
+    if (!shown) {
+      unshown.push(client)
+      continue
+    }
+    try {
+      client.postMessage(message)
+      return
+    } catch {
+      // The window may have closed; try another open window.
+    }
+  }
+  // Even when no window could be focused, hand the target to an open window instead of calling
+  // `clients.openWindow`, which a browser may satisfy by reusing and replacing that window.
+  for (const client of unshown) {
+    try {
+      client.postMessage(message)
+      return
+    } catch {
+      // Try the next open window.
+    }
+  }
 }
 
 export async function buildOfflineResponse(scope: WorkerScopeLike): Promise<Response> {

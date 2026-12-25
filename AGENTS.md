@@ -189,7 +189,7 @@ Vibe also read `AGENTS.md` directly (agy and Vibe: verify per release).
 
 ## Working practices for agents
 - Documentation, issues, pull requests and commit messages are English. UI wording follows the German and English catalogues (see #65). Add a matching key in both catalogues for new UI text.
-- Before any work on the UI (`apps/web`, text, including assistant response text), read `DESIGN.md`; it governs tokens, components, responsive behavior and how text sounds.
+- Before any work on the UI (`apps/web`, text, including assistant response text), read `DESIGN.md`; it governs tokens, components, responsive behavior and how text sounds. Its ten [binding rules](DESIGN.md#binding-rules) are mandatory for every UI change; breaking one needs the owner's approval first.
 - Minimal diffs; copy existing patterns (see module docstrings — they document the conventions locally).
 - After API changes always run `gen-types` and commit `apps/api/openapi.json` + `apps/web/src/api/generated`.
 - Table changes always require a migration (`db:revision` + `db:migrate`), never hand-edited `versions/` files.
