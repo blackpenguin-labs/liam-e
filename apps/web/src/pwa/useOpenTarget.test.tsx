@@ -309,14 +309,14 @@ test('over the running voice dialog the question lies on top, and staying keeps 
   // jsdom does not resolve `var()`, so the level is read as the style sheets state it and the
   // `--le-z-*` variable is looked up in ds.css.
   const variables = new Map([...readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8').matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)].map(([, name = '', number = '']) => [name, Number(number)]))
-  const rules = [...readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8').matchAll(/([^{}]+)\{([^{}]*)\}/gu)]
+  const rules = [...readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/([^{}]+)\{([^{}]*)\}/gu)]
   const levelOf = (layer: HTMLElement) => {
     // The computed value if jsdom keeps it, otherwise the last matching rule of the style sheet.
     let raw = getComputedStyle(layer).zIndex.trim()
-    if (raw === '') {
+    if (!/^-?\d+$/u.test(raw) && !raw.startsWith('var(')) {
       for (const [, selector = '', body = ''] of rules) {
         const value = /(?:^|;)\s*z-index\s*:\s*([^;]+)/u.exec(body)?.[1]?.trim()
-        if (value !== undefined && selector.split(',').some(part => layer.matches(part.trim()))) raw = value
+        if (value !== undefined && selector.split(',').some(part => /^\s*\.[\w-]+\s*$/u.test(part) && layer.matches(part.trim()))) raw = value
       }
     }
     const name = /^var\((--le-z-[\w-]+)\)$/u.exec(raw)?.[1]
