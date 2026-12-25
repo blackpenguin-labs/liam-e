@@ -28,4 +28,7 @@ class ChatContext(SQLModel, table=True):
     skill_id: str | None = Field(default=None, index=True)
     skill_revision_id: str | None = Field(default=None, index=True)
     skill_hash: str | None = None
+    # The routine run this turn belongs to. Such a turn runs without the owner: no standing
+    # approval confirms its cards, and its prompt is no source for preferences.
+    routine_run_id: str | None = None
     revoked: bool = False

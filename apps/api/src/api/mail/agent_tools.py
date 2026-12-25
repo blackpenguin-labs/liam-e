@@ -42,6 +42,11 @@ class TurnContext:
     allowed_tools: tuple[str, ...] | None = None
     active_skill_id: str | None = None
     active_skill_revision_id: str | None = None
+    # The turn of a routine run: nobody is present, so nothing runs without a click (#304).
+    unattended: bool = False
+    # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
+    # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
+    calendar_source_limit: list[str] | None = None
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
@@ -235,9 +240,58 @@ def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str]
     return bound
 
 
+# The card kinds each proposing tool can store. A routine run gets a tool only if one of its kinds
+# is in proposals.ROUTINE_PROPOSAL_KINDS, the one list of what such a run may propose (#304).
+PROPOSAL_TOOL_KINDS: dict[str, frozenset[str]] = {
+    'propose_action': proposals.PROPOSE_ACTION_KINDS | {'unsubscribe'},
+    'propose_empty_trash': frozenset({'empty_trash'}),
+    'create_draft': frozenset({'send'}),
+    'propose_filing': frozenset({'filing'}),
+    'propose_task': frozenset({'task'}),
+    'propose_calendar_change': frozenset({'calendar'}),
+    'propose_provider_destination': frozenset({'provider_destination'}),
+    'propose_provider_destination_rename': frozenset({'provider_destination_rename'}),
+    'propose_provider_destination_delete': frozenset({'provider_destination_delete'}),
+    'propose_destination_rename': frozenset({'destination_rename'}),
+    'propose_destination_delete': frozenset({'destination_delete'}),
+    'propose_rule': frozenset({'rule'}),
+    'propose_preference': frozenset({'preference'}),
+    'propose_skill': frozenset({'skill'}),
+    'propose_google_task': frozenset({'google_task'}),
+}
+# Tools a routine run never gets: every proposing tool whose cards are all outside that list (app
+# folders and labels, rules, preferences, skills, Google Tasks), and the Google Tasks read, which
+# needs the bound owner's session. Not offered, and refused before anything is read if the model
+# names one anyway.
+UNATTENDED_EXCLUDED_TOOLS = frozenset({'search_google_tasks'}) | {
+    name for name, kinds in PROPOSAL_TOOL_KINDS.items() if not kinds & proposals.ROUTINE_PROPOSAL_KINDS}
+
+
+class ModelAccessRefused(Exception):
+    """A model call inside a tool of a routine turn met HTTP 401, 402 or 403 (an insight that had
+    to be computed). The turn ends with the access error code, so the routine lane pauses and runs
+    it again once access is back, like a refused chat call (#304)."""
+
+
+def _unattended_schema(schema: dict) -> dict:
+    """The schema a routine run is offered: filing without the option to create an app folder or label."""
+    if schema['function']['name'] != 'propose_filing':
+        return schema
+    schema = deepcopy(schema)
+    schema['function']['parameters']['properties'].pop('new_destination', None)
+    return schema
+
+
+def _routine_refusal() -> ToolOutcome:
+    return result({'error': 'proposal_unavailable_in_routine',
+                   'note': 'A routine run cannot propose this change. The owner can ask for it in their own chat.'})
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
+    if ctx.unattended:
+        schemas = [_unattended_schema(schema) for schema in schemas if schema['function']['name'] not in UNATTENDED_EXCLUDED_TOOLS]
     if available_actions is None:
         return _bind_steps(ctx, schemas)
     tools = []
@@ -337,6 +391,9 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
 async def _proposal(ctx, proposal):
     from db.accessors import calendar_proposal_queue
 
+    if ctx.unattended and not proposals.routine_may_propose(proposal):
+        # Every card of a turn passes here, so no tool can store one a routine run may not propose.
+        return _routine_refusal()
     create = proposal.kind == 'calendar' and proposal.calendar.action == 'create'
     parts = appointment_parts(ctx.user_text, ctx.calendar_choice) if create else []
     continuing = ctx.calendar_choice and any(pending_for_request(ctx.calendar_choice, part, first=index == 0)
@@ -356,8 +413,10 @@ async def _proposal(ctx, proposal):
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
-    # card, and one whose claim was refused, stays pending for the owner's click.
-    row = await proposals.confirm_by_standing_approval(row)
+    # card, and one whose claim was refused, stays pending for the owner's click. A routine run
+    # never takes that path: its cards always wait for the click (the claim refuses it as well).
+    if not ctx.unattended:
+        row = await proposals.confirm_by_standing_approval(row)
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
@@ -600,6 +659,9 @@ async def _propose_mail_action(arguments, ctx, messages):
 
 
 async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    if ctx.unattended and name in UNATTENDED_EXCLUDED_TOOLS:
+        # First of all, so the answer is the same whatever skill the routine names.
+        return result({'error': 'tool_unavailable_in_routine'})
     denied = check_tool_allowed(name, ctx.allowed_tools)
     if denied is not None:
         return result({'error': denied})
@@ -664,7 +726,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='task', reason=str(arguments.get('reason', ''))[:500], items=[], task=command))
     if name in ('search_calendar', 'get_calendar_occurrence'):
         from api.mail.calendar_tools import read_calendar
-        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone)
+        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone, ctx.calendar_source_limit)
         return result(value, calendars=refs)
     if name in ('list_rules', 'propose_rule'):
         from api.mail import rule_tools
@@ -680,7 +742,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
         if name == 'list_rules':
-            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids)})
+            # A routine run never reads a rule for every account: whether it could would say
+            # whether an active account exists outside its accounts. That holds for a routine
+            # that follows the whole chat grant too, because the grant need not hold every active
+            # account (#304). It proposes no rule at all (UNATTENDED_EXCLUDED_TOOLS).
+            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids, every_account=not ctx.unattended)})
         try:
             rule = await rule_tools.prepare(arguments, ctx.account_ids)
         except rule_tools.RuleRefused as error:
@@ -878,6 +944,17 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # cannot mistake a destructive card for a creation.
         return await _proposal(ctx, proposals.Proposal(
             kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+    if ctx.unattended and not scope and name in ('list_folders', 'propose_filing'):
+        # App folders and labels belong to no account, so nothing above scopes them. A routine
+        # that may read no mail account learns no mail folder or label name either (#304), and
+        # no id: filing is refused here, before a destination is read, with the code it would
+        # end with anyway because there is no mail to file.
+        if name == 'propose_filing':
+            return result({'error': 'no_valid_items'})
+        return result({'untrusted_folders': [], 'mail_scope_empty': True})
+    if ctx.unattended and name == 'propose_filing' and arguments.get('new_destination') is not None:
+        # A new app folder or label would be shared by every account, also those outside the run's.
+        return _routine_refusal()
     if name in ('propose_destination_rename', 'propose_destination_delete'):
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
@@ -990,6 +1067,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:
                 items.append({'message_id':id, 'error':'not_found'})
+            except insights.InsightModelAccess:
+                if ctx.unattended:
+                    # No further call can succeed, and as a tool result the refusal would let the
+                    # run end as done: the turn ends with the access code instead.
+                    raise ModelAccessRefused from None
+                items.append({'message_id':id, 'error':'unavailable'})
             except insights.InsightError:
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})

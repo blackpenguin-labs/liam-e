@@ -254,6 +254,50 @@ async def test_global_rule_requires_all_active_accounts_and_a_live_turn(stored_u
     assert json.loads((await execute_tool("list_rules", {}, ctx)).content) == {"error": "context_revoked"}
 
 
+@pytest.mark.parametrize("others", [(), ("other",)])
+async def test_a_routine_run_reads_no_rule_for_every_account_and_proposes_no_rule(
+    stored_user_message, monkeypatch, others,
+):
+    """Whether its accounts are every active account depends on the accounts outside them, so the
+    answers must be the same with and without such an account. The turn context carries nothing
+    about the accounts a routine stores: a routine that follows the whole chat grant is the same
+    turn, and the grant need not hold every active account (#304)."""
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from db.models.mail_rule import MailRule
+
+    shared = MailRule(id="shared", name="Work", sender_domain="example.test", folder_id=FOLDER_ID)
+    own = MailRule(id="own", account_id=ACCOUNT_ID, name="Own", sender_domain="example.org", folder_id=FOLDER_ID)
+    accounts = AsyncMock(return_value=[SimpleNamespace(id=account_id, is_active=True) for account_id in (ACCOUNT_ID, *others)])
+    monkeypatch.setattr("db.accessors.mail_account.list_accounts", accounts)
+    monkeypatch.setattr("db.accessors.mail_rule.list_rules", AsyncMock(return_value=[shared, own]))
+    lookup = AsyncMock(side_effect=lambda rule_id: {"shared": shared, "own": own}.get(rule_id))
+    monkeypatch.setattr("db.accessors.mail_rule.get", lookup)
+    stored_user_message.content = "Create a rule"
+    ctx = TurnContext(conversation_id=CONVERSATION_ID, account_id=None, today=date(2026, 12, 22), account_ids=[ACCOUNT_ID],
+                      context_id=CONTEXT_ID, source_message_id=MESSAGE_ID, unattended=True)
+
+    async def listed(turn):
+        return [rule["id"] for rule in json.loads((await execute_tool("list_rules", {}, turn)).content)["untrusted_rules"]]
+
+    assert await listed(ctx) == ["own"]
+    for_every_account = {"name": "All", "sender_domain": "example.org", "folder_id": FOLDER_ID, "reason": "Test"}
+    # It proposes no rule at all, not for its own account either: a rule keeps acting on later
+    # mail and is outside what a routine run may propose. One answer, before any rule is read.
+    answers = [json.loads((await execute_tool("propose_rule", args, ctx)).content) for args in (
+        for_every_account, {"action": "pause", "rule_id": "shared", "expected_version": 1},
+        {"action": "pause", "rule_id": "unknown", "expected_version": 1},
+        {"action": "pause", "rule_id": "own", "expected_version": 1})]
+    assert answers == [{"error": "tool_unavailable_in_routine"}] * 4
+    accounts.assert_not_awaited()
+    lookup.assert_not_awaited()
+    # Negative case: the owner's own turn is unchanged and still depends on the other accounts.
+    owner = replace(ctx, unattended=False)
+    assert await listed(owner) == (["own"] if others else ["shared", "own"])
+    paused = await execute_tool("propose_rule", {"action": "pause", "rule_id": "shared", "expected_version": 1}, owner)
+    assert (paused.proposal_message is None) == bool(others)
+
+
 @pytest.mark.parametrize("provider,fields,error", [
     ("imap", {"trash": True}, None),
     ("imap", {"provider_folder_name": "Work"}, None),

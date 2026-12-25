@@ -1,4 +1,4 @@
-"""Stop the mail worker before disposing of the database."""
+"""Stop the mail worker and the routine lane before disposing of the database."""
 
 import asyncio
 
@@ -6,12 +6,11 @@ from fastapi import FastAPI
 
 
 async def shutdown(app: FastAPI) -> None:
-    worker = getattr(app.state, "mail_worker", None)
-    if worker is None:
-        return
-    stop, task = worker
-    stop.set()
-    try:
-        await asyncio.wait_for(task, timeout=10)
-    except TimeoutError:
-        pass
+    workers = [worker for name in ("mail_worker", "routine_worker") if (worker := getattr(app.state, name, None)) is not None]
+    for stop, _ in workers:
+        stop.set()
+    for _, task in workers:
+        try:
+            await asyncio.wait_for(task, timeout=10)
+        except TimeoutError:
+            pass

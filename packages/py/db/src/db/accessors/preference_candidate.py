@@ -39,7 +39,9 @@ async def source(session, conversation_id, source_message_id, *, scope="*"):
             or conversation is None):
         raise CandidateGone
     context = await session.get(ChatContext, message.context_id) if message.context_id else None
+    # The prompt of a routine run is stored text the worker sent, never the owner's own new message.
     if (context is None or context.revoked or context.conversation_id != conversation_id
+            or context.routine_run_id is not None
             or not await chat_settings.permits_context(session, context)
             or (scope != "*" and scope not in json.loads(context.account_scope_json)["account_ids"])):
         raise CandidateGone

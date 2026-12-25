@@ -19,19 +19,27 @@ class RuleRefused(Exception):
 _ABSENT = object()
 
 
-async def _scope(account_ids: list[str]) -> set[str | None]:
-    """A rule with no account affects every active account, including those outside chat."""
+async def _scope(account_ids: list[str], every_account: bool = True) -> set[str | None]:
+    """A rule with no account affects every active account, including those outside chat.
+
+    ``every_account=False`` is the turn of a routine run, whether the routine stores accounts or
+    follows the whole chat grant. Whether its accounts are every active one depends on the accounts
+    outside them, which do not exist for that turn, so the accounts are not read: it never lists a
+    rule for every account (#304). It proposes no rule at all, so only the listing takes the flag.
+    """
     permitted: set[str | None] = set(account_ids)
+    if not every_account:
+        return permitted
     active = {a.id for a in await mail_account.list_accounts() if a.is_active}
     if active and active <= permitted:
         permitted.add(None)
     return permitted
 
 
-async def list_rules(account_ids: list[str]) -> list[dict]:
+async def list_rules(account_ids: list[str], *, every_account: bool = True) -> list[dict]:
     if not account_ids:
         return []
-    scope = await _scope(account_ids)
+    scope = await _scope(account_ids, every_account)
     listed = []
     for row in await mail_rule.list_rules():
         if row.account_id not in scope:

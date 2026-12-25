@@ -1,0 +1,276 @@
+# Routines: scheduled read-only chat runs (#304)
+
+Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its index, and its rules apply here too.
+
+A routine is a stored prompt that the worker runs as an ordinary chat turn on a schedule, for
+example a briefing every morning. Each run starts its own new conversation and ends with one
+notification that opens it. The web pages for routines are a separate issue; today the feature is
+the tables, the worker lane and the browser-only API.
+
+## What a routine turn may do
+
+A routine turn goes through the same path as a turn the owner types: `resolve_context`, then
+`run_turn_events`. Nothing in that path needs a request or a caller identity. The turn context is
+marked with the run (`chat_context.routine_run_id`), and the conversation with the routine
+(`chat_conversation.routine_id`). That marker is what limits the turn:
+
+- **It never executes anything.** A proposal is stored as a pending card and stays one. The turn
+  does not call `proposals.confirm_by_standing_approval` (`agent_tools._proposal`), and the claim
+  refuses a standing claim for a card of a routine turn in its own transaction
+  (`chat_message.claim_proposal_in_session`), whatever is approved. The owner's later click
+  confirms the card through the normal confirm path.
+- **No more than the chat may read now, and no more than the routine stores.** The scopes stored
+  on the routine are a ceiling, checked when the routine is saved (`api/routines/service.py`) and
+  again by every run (`chat_context.resolve` with `routine=`):
+  - `account_ids`: the run reads the stored accounts that the chat grant holds at that moment
+    (`null` means the whole grant). The stored list is recorded as `limit` in the turn's account
+    scope, and `chat_settings.permits_context` compares the granted accounts within it. If none of
+    the stored accounts is granted any more, the run fails with `chat_account_not_granted`. It
+    never falls back to other accounts.
+  - `calendar_source_ids`: stored calendars that are no longer readable are left out (`null` means
+    every readable calendar). The stored selection also bounds what the turn learns about calendars
+    it cannot read (`TurnContext.calendar_source_limit`). The lane reads the routine once per run
+    and hands that row to both `resolve_context` and `run_turn_events(routine_row=)`, so the
+    calendars the turn reads and this ceiling come from one version of the routine, whatever the
+    owner saves meanwhile; a routine turn started without the row of its own routine gets an empty
+    ceiling. `search_calendar`, `get_calendar_occurrence` and `collect_daily_briefing` count a
+    paused, disconnected or unreadable calendar only if the routine stores it, and a write default
+    outside the selection reads as not set (`write_default_status: missing`,
+    `calendar_default_missing`). `propose_calendar_change` resolves the default within the stored
+    selection before it compares anything with it (`calendar/chat.py`, `scoped_default`): a
+    `source_id` the model names on its own gets `calendar_default_missing` or
+    `calendar_default_unavailable` exactly like a call without one, and `calendar_name_required`
+    only where a usable default exists and is another calendar. The other reads of the default on
+    the create path look it up among the turn's own calendars
+    (`chat_target.appointment_destination`, `choice_for_clarification`), and update and delete read
+    no default. The names that are recognized as calendars in the prompt are the
+    names of the stored calendars and no other (`chat_target.name_limit`,
+    `calendar_source.configured_names(ids)`), so the prompt is read the same whether or not a
+    calendar outside the selection exists. An appointment that `propose_calendar_change` is to
+    update or delete is looked up within the turn's calendars
+    (`calendar_occurrence.get_visible(source_ids=)`): outside them it answers `calendar_event_gone`
+    like one that does not exist, whatever source the model names. With zero stored calendars the
+    turn learns nothing about the installation's calendars. A routine that follows every calendar
+    gets what the owner's own turn gets.
+  - `task_source` and `task_source_account_id`: the local task scope of a turn (`none`, `all`,
+    `unlinked`, `account`); a task account outside the run's accounts fails the run.
+  - App folders and labels belong to no account, so the account scope does not cover them: a
+    routine turn without a mail account gets no name from `list_folders`, and `propose_filing`
+    answers `no_valid_items` before a destination id is read.
+  - A rule without an account applies to every active account, so `list_rules` shows it only
+    while the turn's accounts are all the active ones (`rule_tools._scope`). For a routine run that
+    would depend on the accounts outside its own: outside the stored `account_ids`, and outside
+    the chat grant for a routine that follows the whole grant (`null`), because the grant need not
+    hold every active account. No routine turn (`TurnContext.unattended`) therefore lists a rule
+    for every account, and none reads the accounts to decide it. Only the owner's own turn
+    reaches such a rule.
+  - Nothing else in a run depends on whether a stored scope list is `null`, beyond what the list
+    itself selects. `account_ids`: `null` selects the granted accounts, a list the granted ones
+    within it, and every lookup reads through the resulting accounts; the `limit` in the account
+    scope only tells `permits_context` which granted accounts the turn must still hold, and a
+    stored list with no granted account left fails the run where `null` with an empty grant runs
+    without mail. Both read the grant and nothing outside it. `calendar_source_ids`: there is no
+    grant for calendars, so `null` stores every calendar of the installation and no calendar is
+    outside it; the counts, names and write default a `null` routine learns are those of
+    calendars it follows.
+  - Every other lookup a routine turn can reach already answers for excluded data as for missing
+    data, because it reads through the turn's accounts, calendars and task scope and has one code
+    for both: mail and senders (`message_not_found`, `sender_not_found`), an account id the model
+    names (`account_out_of_scope`), tasks (`task_not_found`, `task_invalid_or_out_of_scope`),
+    a calendar id (`calendar_out_of_scope`) and an occurrence (`occurrence_not_found`). Account
+    states, newsletter senders, the briefing and the scope note of the system prompt count only
+    what is in scope.
+  - A change of the grant, a calendar or the skill while the run is under way revokes its context
+    like any other turn's, and the run fails with `context_revoked`.
+- **Only changes inside its scopes.** It stores a card only for a change that stays inside the
+  accounts, calendars and tasks it reads; the kinds are listed under
+  [What a routine turn may propose](#what-a-routine-turn-may-propose).
+- **No tools that need the owner.** Google Tasks needs the bound owner's session, so a routine
+  turn never has a Google Tasks scope, and `search_google_tasks` and `propose_google_task` are
+  neither offered nor executed (`UNATTENDED_EXCLUDED_TOOLS`).
+- **No preference from a routine prompt.** The prompt is stored text, not the owner's new
+  message: the turn schedules no extraction, and `preference_candidate.source` refuses a message
+  of a routine turn as the source of a candidate.
+- **A skill is resolved per run.** `skill_id` names a skill definition; the run uses its active
+  revision and fails with the skill's code (`skill_not_found`, `skill_disabled`, …) when it is
+  gone. The skill creator cannot be stored on a routine.
+
+The system prompt of a routine turn says that nobody is present, so the model asks no questions
+back and presents nothing as done.
+
+## What a routine turn may propose
+
+A card of a routine run waits for the owner's click, but the click must not reach further than the
+run could read. `proposals.ROUTINE_PROPOSAL_KINDS` is the one list of the card kinds such a turn
+may store; every other kind is refused, and a new kind is refused until someone adds it there.
+
+| Kinds | Routine run | Why |
+| --- | --- | --- |
+| `archive`, `trash`, `mark_read`, `mark_unread`, `spam`, `restore`, `move`, `label`, `flag`, `unflag`, `delete`, `empty_trash` | allowed | Mail of the run's accounts; the claim checks the accounts again. |
+| `send`, `unsubscribe` | allowed | Sent from, or unsubscribed in, one of the run's accounts. |
+| `filing` | allowed for existing destinations | Changes the filing of mail in the run's accounts. With `new_destination` it would create an app folder or label, which every account shares, so that is refused. |
+| `provider_destination`, `provider_destination_rename`, `provider_destination_delete` | allowed | A folder or label at the provider of one of the run's accounts. |
+| `task` | allowed | A task inside the run's task scope. |
+| `calendar` | allowed | An appointment in one of the run's calendars. |
+| `destination_rename`, `destination_delete` | refused | App folders and labels are shared: deleting one unassigns mail of every account and disables rules of every account. |
+| `rule` | refused | A rule keeps acting on later mail without a click and may create a shared destination; without an account it applies to every account. |
+| `preference`, `skill` | refused | Both change every later turn. |
+| `google_task` | refused | Needs the bound owner's session. |
+
+It is enforced in two places in `api/mail/agent_tools.py`:
+
+- **By tool.** `PROPOSAL_TOOL_KINDS` maps every proposing tool to the kinds it stores. A tool
+  none of whose kinds is in the list is in `UNATTENDED_EXCLUDED_TOOLS`: `propose_destination_rename`,
+  `propose_destination_delete`, `propose_rule`, `propose_preference`, `propose_skill` and
+  `propose_google_task`. Such a tool is not offered, and `execute_tool` answers
+  `tool_unavailable_in_routine` before it reads anything and before it looks at the skill, so the
+  answer says nothing about folders, rules or accounts.
+- **By card.** `_proposal`, which stores every card of a turn, refuses a card that
+  `proposals.routine_may_propose` rejects (`proposal_unavailable_in_routine`). That also covers
+  the one kind that is allowed only in part: `propose_filing` is offered without
+  `new_destination` and refuses the argument.
+
+`propose_skill` stores its card itself; the tool check above is what keeps it out.
+
+A conversation of a routine whose account scope carries a `limit`, or whose stored calendars are
+fewer than the chat can read, cannot be continued by a typed turn
+(`conversation_scope_change_requires_new`): the owner reads it, decides its cards and starts a
+new conversation for anything else. The web app does not offer what the server would refuse
+(`Conversation.tsx`, `routineScoped`): in such a conversation the cited mails and calendar entries
+still open and a pending card can still be confirmed or cancelled, while the composer, the
+follow-up chips and the reply draft button of a cited mail are gone. In place of the composer a
+notice offers a new conversation. It reads the two conditions from the history: `limit` in the
+turn's `account_scope_json`, and a calendar scope smaller than the readable calendars. The second
+needs the list of readable calendars. While that list is loading or could not be loaded
+(`routineScopeUnknown`), the same three are withheld, and the place of the composer shows the
+loading state or the error with a retry; a conversation without a routine turn is not affected.
+
+The history marks the turn of a routine run (`ContextOut.routine_run_id`). The web app needs that
+to read the turn's calendar scope: a typed turn reads every readable calendar, so any other set
+means the calendars changed and the conversation is shown as outdated. A routine turn reads the
+stored selection, so fewer calendars are no change of the grant; it is outdated only once one of
+its own calendars is no longer readable (`Conversation.tsx`).
+
+## Schedule
+
+`start_local` (naive wall time `YYYY-MM-DDTHH:MM`), `timezone` (IANA) and `rrule`, the shape tasks
+use (`api/routines/schedule.py`):
+
+- `FREQ=DAILY`, `WEEKLY` or `MONTHLY` with the fields `api/tasks/recurrence.py` accepts, without
+  `COUNT` and `UNTIL`. These repeat by wall time: 07:00 stays 07:00 across a clock change. A wall
+  time the change skips runs once at the same distance after the gap; one that occurs twice runs
+  at its first occurrence.
+- `FREQ=HOURLY` with an optional `INTERVAL`, counted in elapsed hours from the start.
+- Anything more frequent is refused (`schedule_too_frequent`): one hour is the shortest interval.
+
+`routine.next_run_at` holds the next planned time in UTC and is all the planner reads. Saving a
+new schedule and resuming set it to the first planned time after now; a change that leaves the
+schedule alone keeps it.
+
+## The lane
+
+`api/routines/worker.py` `routine_loop` is its own task beside the mail worker
+(`lifespan/startup/mail_worker.py`, both under `MAIL_WORKER_ENABLED`), so a run that waits for the
+model never holds up a mail job. `routine_run` rows are the queue. Each tick:
+
+1. **Plan.** Every due routine gets one run for its latest planned time that has passed, and
+   `next_run_at` moves to the first one in the future (`routine.plan_run`, a compare-and-swap on
+   `next_run_at` and `version`, so two replicas queue one run, and times computed from a schedule
+   the owner changed meanwhile are dropped even when the new schedule has the same next
+   occurrence; the next tick plans from the stored schedule). After downtime that is one catch-up
+   run, however many times were missed. A planned time that arrives while an earlier run of the
+   routine is still open is recorded as `skipped` (`previous_run_active`). The lane plans nothing
+   while it runs a turn, so `execute` plans once more right before it settles a run: a planned
+   time that arrived during the run, scheduled or manual, meets the run still open and is skipped
+   instead of queued behind it. Planning takes time too, so the time of the settlement is read
+   after it (`_plan_before_settling`): if the routine has a planned time at or before that read,
+   the lane plans again first, at most `SETTLE_PLANS` (3) times. A planned time that is queued
+   behind a run is therefore later than the run's `finished_at`; only the commit of the settlement
+   itself lies after that read. A run that is given back (access pause, shutdown) stays open, so
+   the next tick skips the same way.
+2. **Sweep** (every minute). A run that is `running` for longer than `STALE_AFTER` lost its
+   worker; it fails as `interrupted` and is not run again.
+3. **Run** at most one queued run (`routine_run.claim_next`, `FOR UPDATE SKIP LOCKED`). The claim
+   counts `attempts`; settling names the attempt, so a swept claim can change nothing.
+
+Limits: at most `routine.MAX_ACTIVE` (20) active routines, one open run per routine (a partial
+unique index), `RUN_TIME_LIMIT` (10 minutes) per run (`time_limit`).
+
+A run ends `done` or `failed` with a fixed `error_code`, never text: the code of the refusal a chat
+request would get (`chat_account_not_granted`, `skill_disabled`, …), the turn's error code
+(`context_revoked`, `model_unavailable`, `model_unknown`, `internal`), `time_limit`, `interrupted`
+or `routine_missing`. A scheduled run of a routine that was paused after planning ends `skipped`
+(`routine_paused`).
+
+**Model access errors.** HTTP 401, 402 or 403 from the model (`model_access`,
+`model_server_access`) pause the lane like insight jobs: five minutes, doubling per consecutive
+access error, at most an hour, remembered in the process. The run drops the conversation of that
+attempt and goes back into the queue without being settled; it runs once access is back. A
+finished run clears the pause. A run the shutdown interrupts is given back the same way.
+
+The same holds for a model call inside a tool. `get_insights` computes a missing summary with the
+insight model; in the owner's own turn a refused call is a tool result (`unavailable`) the answer
+can mention. In a routine turn nobody reads along, and the chat model could repeat the refused
+calls and the run would end `done`. There the first refusal raises
+`agent_tools.ModelAccessRefused`, the turn ends with the access code, and the lane pauses as
+above. Other insight failures stay tool results.
+
+**Notification.** A settled run stores one entry (`routine_run_done` or `routine_run_failed`,
+key `routine_run:<run>`) whose target is the run's conversation, or the chat or skill settings
+when the run failed before it had one. Its subject is the routine's current name. The entry is
+written in the transaction that settles the run (`routine_run.finish`, and `routine_run.fail_stale`
+for the sweep), so no run is settled without it. If that transaction fails, the run stays
+`running`; the sweep later fails it as `interrupted` with its entry and tries again every minute
+until that commits. The web catalogue has no sentence for these kinds yet, so the list shows its
+generic text until the web issue adds one.
+
+**Retention.** Hourly, the lane removes routine conversations 30 days after their last change,
+with their messages, contexts, open uploads and candidates, and settled runs after the same time
+(`chat_conversation.delete_routine_conversations`). Only conversations with a `routine_id` are
+ever removed, and never one the owner continued: once a conversation holds a turn context that
+names no routine run (a turn the owner typed), it stays like any other conversation, and a run
+that gives up its attempt does not remove it either. A notification that is still unread then
+opens a conversation that is gone.
+
+## API
+
+`/api/v1/routines` is browser-only. `routines_list` and `routine_runs_list` are in
+`BROWSER_ONLY_GET_OPERATIONS`; `routine_create`, `routine_update`, `routine_delete`,
+`routine_pause`, `routine_resume` and `routine_run_now` are in `MUTATING_OPERATIONS`. Agent
+callers get 403 on all of them, and `/api/mcp` serves none.
+
+A routine conversation is browser-only too, although the two chat reads stay open to agent
+callers while outside access is on. Its first message is the routine's stored prompt, its title
+the routine's name, and its turn context the routine's scopes. For an agent caller
+`chat_conversations_list` leaves out every conversation with a `routine_id`, and `chat_history`
+answers 403 `agent_operation_refused` for one before it reads a message. That holds after the
+owner continued the conversation: the marker stays.
+
+Updating, resuming and deleting name the version the caller read (409
+`routine_version_conflict`). Pausing takes none and always advances the version. `routine_run_now`
+queues one run for the lane (202) and answers 409 `routine_run_active` while the routine has an
+open run; it also works for a paused routine. An update checks only the scopes it changes against
+the current grant, so a routine can be renamed after one of its accounts lost its grant.
+
+## Tests
+
+`apps/api/tests/test_routine_schedule.py`, `test_routines_worker.py` (fake chat provider,
+controlled clock, in-memory accessors in `support/routine_store.py`) and `test_routines_api.py`
+(the routes, and both chat reads for an agent caller with outside access on);
+the live contracts for planning (with the version check), claiming, settling together with the
+notification, the scope ceiling, the refused standing claim and retention are in
+`packages/py/db/tests/test_routine_pg.py`. The calendar ceiling of a routine turn is covered in
+`test_calendar_chat_tools.py` (counts, write default, briefing), `test_calendar_proposals.py` (the
+default of a proposed appointment, with and without a `source_id` from the model, the calendar
+names recognized in the prompt, and the lookup of an appointment to update or delete) and
+`test_routines_worker.py` (through the lane with one read of the routine, and the app folders and filing of a turn without a mail account). The rules for
+every account are covered in `test_mail_rule_request_gate.py` (with and without an active account
+outside the turn's accounts) and through the lane (for a routine with stored accounts and for one
+that follows the whole grant), the two scoped accessors live in `test_routine_pg.py`. The list of
+card kinds a routine run may store is pinned in `test_routines_worker.py`: every kind is either
+allowed or named as installation-wide, every proposing tool is mapped to its kinds, the refused
+tools answer before any read, `_proposal` refuses a card outside the list, and a run through the
+lane stores no card for a shared folder. The same file covers a planned time that arrives while
+the lane runs the routine, and one that arrives while it plans before the settlement. The narrowed
+calendar scope, the account limit and the calendar list that is still loading or failed in the web
+app are covered in `apps/web/src/chat/conversation.test.tsx`.

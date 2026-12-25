@@ -43,6 +43,9 @@ class ContextOut(BaseModel):
     skill_id: str | None = None
     skill_revision_id: str | None = None
     skill_hash: str | None = None
+    # Set on the turn of a routine run (#304). Its calendar scope is the routine's stored selection,
+    # which may be fewer calendars than the chat can read.
+    routine_run_id: str | None = None
     revoked: bool
 
 

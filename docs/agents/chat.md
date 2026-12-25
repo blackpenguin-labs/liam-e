@@ -329,6 +329,14 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
   `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either
   direction.
+- **Never in a routine turn.** The turn of a routine run (#304) is started by the worker, not by
+  the owner, so no approval applies to it: `_proposal` does not call
+  `confirm_by_standing_approval` for a context that carries `routine_run_id`, and
+  `claim_proposal_in_session` refuses a `standing_kind` claim for a card of such a context. The
+  card stays pending until the owner clicks ([routines.md](routines.md#what-a-routine-turn-may-do)).
+  Such a turn also stores only the card kinds in `proposals.ROUTINE_PROPOSAL_KINDS`: no rule,
+  preference, skill or Google Tasks card, and none that changes an app folder or label
+  ([routines.md](routines.md#what-a-routine-turn-may-propose)).
 
 ## Follow-up suggestions
 

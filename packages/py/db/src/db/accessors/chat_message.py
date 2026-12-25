@@ -113,6 +113,8 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
     kind still has a standing approval, read under a shared row lock in this transaction, so a
     turn-off committed before the claim leaves the card pending. The same UPDATE records
     ``standing_approval`` in the card, so a card recovered after an interrupted run keeps it.
+    A card from the turn of a routine run is never claimed that way: the owner was not there, so
+    it waits for a click whatever is approved.
     """
     # A second owner click can consume a waiting unsubscribe link on a settled card.
     # Compare the exact result so parallel clicks cannot overwrite one another's progress.
@@ -133,6 +135,8 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
         return None
     marker: dict[str, str] = {}
     if standing_kind is not None:
+        if context.routine_run_id is not None:
+            return None
         if not await chat_approval.permits_in_session(session, standing_kind):
             return None
         stored = (await session.execute(select(ChatMessage.proposal_json).where(

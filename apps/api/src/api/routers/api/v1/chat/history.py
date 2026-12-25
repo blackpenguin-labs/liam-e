@@ -34,9 +34,13 @@ async def history(
     conversation = await conversation_access.get_conversation(conversation_id)
     if conversation is None:
         raise refuse(404, "conversation_not_found", "Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.")
+    external = request is not None and agent_caller(request)
+    # A routine conversation holds the routine's stored prompt, its name and its scopes, and
+    # routines are browser-only (#304). It stays so after the owner continued it.
+    if external and getattr(conversation, "routine_id", None) is not None:
+        raise agent_operation_refused()
     rows = await message_access.list_messages(conversation_id)
     # Assistant replies can quote the private inventory even when tool rows are hidden.
-    external = request is not None and agent_caller(request)
     if external and any(row.tool_name in {"list_rules", "propose_rule"} for row in rows):
         raise agent_operation_refused()
     messages = visible_messages(rows)

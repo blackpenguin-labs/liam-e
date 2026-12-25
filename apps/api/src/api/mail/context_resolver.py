@@ -13,7 +13,10 @@ from api.skills import TOOL_REGISTRY, ensure_builtin_skills
 async def resolve_context(*, conversation_id=None, text, model=None, prompt_revision_id=None,
                           skill_id=None, skill_revision_id=None,
                           account_id=None, context_message_id=None, context_occurrence_id=None, expected_mail_scope_version=None, calendar_source_ids=None, calendar_timezone='UTC',
-                          task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False, **_):
+                          task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False,
+                          routine=None, title=None, **_):
+    """``routine`` marks the turn of a routine run (see ``chat_context.resolve``); ``title`` then names
+    its conversation instead of the first words of the prompt."""
     try:
         ZoneInfo(calendar_timezone)
     except (ZoneInfoNotFoundError, ValueError):
@@ -27,7 +30,7 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
             # Pass server-implemented tool names across the db/api package boundary so missing
             # tools fail closed before persistence; the turn still executes only revision.allowed_tools.
             registered_tool_names = {tool.name for tool in TOOL_REGISTRY.list_tools()}
-        return await chat_context.resolve(conversation_id=conversation_id, title=' '.join(text.split())[:60],
+        return await chat_context.resolve(conversation_id=conversation_id, title=' '.join((title or text).split())[:60],
                                           model=model, revision_id=prompt_revision_id, account_id=account_id,
                                           app_prompt_version=APP_PROMPT_VERSION, calendar_source_ids=calendar_source_ids,
                                           context_message_id=context_message_id, context_occurrence_id=context_occurrence_id, expected_mail_scope_version=expected_mail_scope_version,
@@ -35,6 +38,8 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
                                           google_tasks_enabled=google_tasks_enabled, without_preferences=without_preferences,
                                           skill_id=skill_id, skill_revision_id=skill_revision_id,
                                           registered_tool_names=registered_tool_names,
+                                          # Only the routine lane names a routine; a typed turn sends none.
+                                          **({'routine': routine} if routine is not None else {}),
                                           # Preferences count only if turned on for this model recipient.
                                           preference_recipient=model_recipient())
     except chat_context.SkillNotFound:

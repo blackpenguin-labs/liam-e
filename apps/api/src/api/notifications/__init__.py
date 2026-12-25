@@ -3,7 +3,9 @@
 Every producer calls :func:`notify`. It never raises: a failure while storing an entry must not
 fail the job or request that produced it, so it is logged by cause class only and reported as
 ``False``. A producer that must not lose an entry to such a failure calls again later with the
-same key, as ``api.mail.expiry`` does. Stored parameters hold IDs and counts, never mail text;
+same key, as ``api.mail.expiry`` does, or builds it with :func:`entry` and stores it in the
+transaction of its own change, as the routine lane does. Stored parameters hold IDs and counts,
+never mail text;
 :func:`subjects_of` reads the current data when the list is built, so an entry about a removed
 mail or account stays neutral (``None``) instead of keeping a copy of the text. The web app
 renders the sentence from the entry kind and the subject in the German or English catalogue.
@@ -16,11 +18,15 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from db.accessors import mail_account, notification
+from db.accessors import mail_account, notification, routine
 
 _LOG = logging.getLogger(__name__)
 
 ACCOUNT_AUTH_EXPIRED = "account_auth_expired"
+# A routine run ended (#304); the entry opens the run's conversation and is about the routine.
+ROUTINE_RUN_DONE = "routine_run_done"
+ROUTINE_RUN_FAILED = "routine_run_failed"
+_ROUTINE_KINDS = frozenset({ROUTINE_RUN_DONE, ROUTINE_RUN_FAILED})
 # A target is an in-app path the entry opens; anything else would leave the app.
 _MAX_TARGET = 200
 
@@ -45,6 +51,19 @@ async def notify(kind: str, params: dict[str, Any], target: str, dedupe_key: str
     return row is not None
 
 
+def entry(kind: str, params: dict[str, Any], target: str, dedupe_key: str) -> notification.Entry:
+    """The entry for a producer whose accessor stores it in the transaction of the change it reports.
+
+    Unlike :func:`notify`, nothing is written here: the producer's change and its entry commit or
+    fail together, so the producer retries both. An invalid entry is a programming error.
+    """
+    if not kind or not dedupe_key or not _valid_target(target):
+        raise ValueError("Invalid notification")
+    from api.notifications import push
+
+    return notification.Entry(kind, params, target, dedupe_key, push.job_kind())
+
+
 async def cleanup(now: datetime | None = None) -> int:
     """Remove entries past retention, except the rows that guard an event that is still going on.
 
@@ -65,4 +84,8 @@ async def subjects_of(rows: Sequence[Any]) -> dict[str, str | None]:
         account = accounts.get(account_id) if isinstance(account_id, str) else None
         if account is not None:
             subjects[row_id] = account.display_name or account.email_address or None
+    about = {row.id: (row.params_json or {}).get("routine_id") for row in rows if row.kind in _ROUTINE_KINDS}
+    names = {item.id: item.name for item in await routine.list_routines()} if about else {}
+    for row_id, routine_id in about.items():
+        subjects[row_id] = (names.get(routine_id) if isinstance(routine_id, str) else None) or None
     return subjects
