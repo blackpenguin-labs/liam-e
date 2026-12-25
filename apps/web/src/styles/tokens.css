@@ -143,6 +143,7 @@
   --sidebar-width: 236px;
   --chat-width: 780px;
   --list-width: 400px;
+  --control-height-sm: 32px;
   --control-height: 38px;
   --control-height-lg: 44px;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;

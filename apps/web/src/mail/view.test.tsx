@@ -332,7 +332,7 @@ test('mail body is literal text and attachment is non-interactive', async () => 
   await settle()
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
   const rule = css.match(/\.le-mail-attachment \{([^}]+)\}/u)?.[1]
-  for (const property of ['min-height: 36px', 'border: 1px solid var(--control-border)', 'border-radius: var(--radius-pill)']) expect(rule).toContain(property)
+  for (const property of ['min-height: var(--control-height)', 'border: 1px solid var(--control-border)', 'border-radius: var(--radius-pill)']) expect(rule).toContain(property)
   expect(css).toMatch(/\.le-mail-attachment-name \{[^}]*font-weight: 600;/u)
   expect(css).toMatch(/\.le-mail-attachment-size \{[^}]*color: var\(--ink-muted\);/u)
 })
