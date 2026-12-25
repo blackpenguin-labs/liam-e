@@ -13,7 +13,7 @@
 .le-swipe-placeholder { height: var(--control-height-lg); background: var(--surface-soft); border-radius: var(--radius-sm); }
 
 .le-chat-account-list { border: 0; margin: 0; padding: 0; }
-.le-chat-account-list label { display: flex; align-items: center; gap: .75rem; min-height: 44px; overflow-wrap: anywhere; }
+.le-chat-account-list label { display: flex; align-items: center; gap: .75rem; min-height: var(--control-height-lg); overflow-wrap: anywhere; }
 .le-chat-account-list small { display: block; color: var(--ink-muted); font-size: var(--font-size-small); }
 /* Settings layout (#215): grouped list with drill-down below 1024 px, column and pane from 1024 px. */
 .le-settings--split { max-width: calc(15rem + 45rem + var(--space-6) + 2 * var(--space-5)); margin: 0; display: grid; grid-template-columns: 15rem minmax(0, 45rem); column-gap: var(--space-6); align-items: start; }

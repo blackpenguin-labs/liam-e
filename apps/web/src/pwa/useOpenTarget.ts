@@ -1,7 +1,7 @@
 // i18n-exempt: browser API names.
 import { useRouter } from '@tanstack/react-router'
 import { useCallback, useEffect, useState } from 'react'
-import { OPEN_TARGET_ACK, openTargetOf } from './target'
+import { openTargetOf } from './target'
 
 export interface OpenTarget {
   /** A target the owner has to decide about, because this window shows another page. */
@@ -12,8 +12,8 @@ export interface OpenTarget {
 
 /**
  * Follows a notification click in the window that is already open. The service worker only brings
- * this window to the front and names the target (`service-worker.ts`); the page answers that it
- * took the target over.
+ * this window to the front and names the target (`service-worker.ts`); it never falls back to
+ * `clients.openWindow` while an app window exists.
  *
  * The rule is one line: a window that shows another page never leaves it on its own. Going to the
  * target through the router keeps the document but replaces the page, and with it whatever lives
@@ -33,11 +33,11 @@ export function useOpenTarget(): OpenTarget {
       // The worker checked the target; the page checks it again, because it is what acts on it.
       const target = openTargetOf(event.data, window.location.origin)
       if (target === undefined) return
-      // From here the target is this window's: the worker opens no second one.
-      event.ports?.[0]?.postMessage({ type: OPEN_TARGET_ACK })
       setWaiting(target === router.state.location.href ? undefined : target)
     }
     container.addEventListener('message', onMessage)
+    // Flush any push click queued while the page was still starting up.
+    container.startMessages?.()
     return () => container.removeEventListener('message', onMessage)
   }, [router])
   const stay = useCallback(() => setWaiting(undefined), [])

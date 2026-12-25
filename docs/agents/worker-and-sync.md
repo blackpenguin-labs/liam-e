@@ -122,7 +122,9 @@ proves the sign-in works again:
   default one a sync would pin. A sync pinned to an expired credential keeps failing whatever the
   default credential can read, so without the second read the episode stays open. A registration
   that could not read the mailbox falls back to the placeholder address, proves no sign-in and
-  changes nothing.
+  changes nothing. Under the row lock, `renew_sign_in` rechecks the sync state that proof was
+  based on and leaves the episode open when it changed meanwhile, so a newer expiry recorded in
+  between is not ended before `reconcile` reports it.
 
 The last two (`mail_sync_state.end_sign_in_episode`) also clear a stored `auth_expired`, which
 described the replaced sign-in, and fence a poll still running on it like a folder change, so its
@@ -229,9 +231,9 @@ marked. Neither producer calls a model.
   left out as "stored meanwhile". It writes no occurrence; materializing stays with the Tasks
   page. A day without due tasks stores nothing. The first summary is the one of the local day after
   the kind was turned on, also when it was turned on before 8:00, as the switch says. Without a
-  stored zone nothing is reported. The entry is stored only while the kind is on
-  (`notification_settings.store_due_summary` reads the switch in the entry's transaction), and a
-  failed write is made up by the next check.
+  stored zone nothing is reported. The entry is stored only while the same activation is still on
+  (`notification_settings.store_due_summary` rechecks the activation moment in the entry's
+  transaction), and a failed write is made up by the next check.
 - A push for a single entry also carries `items` (the entry's count), see Web Push below.
 
 ### Web Push

@@ -29,7 +29,7 @@
 .le-drawer { display: flex; flex-direction: column; height: 100%; width: min(308px, 100vw - 48px); padding: var(--space-3); box-sizing: border-box; background: var(--surface); border-radius: 0 var(--radius-lg) var(--radius-lg) 0; box-shadow: var(--shadow-overlay); overflow: auto; animation: le-drawer-in var(--le-dur) ease; }
 .le-crumb--center { justify-content: center; text-align: center; }
 /* As wide as the icon button it stands in for, so the title stays centred. */
-.le-mobile-header-spacer { flex: none; width: 36px; }
+.le-mobile-header-spacer { flex: none; width: var(--control-height); }
 .le-drawer-brand { padding: 0 0 var(--space-4) var(--space-2); }
 .le-drawer .le-shell-sidebar { flex: 1 0 auto; }
 @keyframes le-drawer-in { from { opacity: 0; transform: translateX(-100%); } to { opacity: 1; transform: translateX(0); } }
@@ -108,7 +108,7 @@
 .le-accounts-list ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-3); }
 /* Notifications: one row per entry, the whole row leads to its target. */
 .le-notifications { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-2); max-width: 720px; }
-.le-notification { display: flex; align-items: center; gap: var(--space-3); min-height: 44px; padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); color: inherit; text-decoration: none; transition: background-color var(--le-dur) ease; }
+.le-notification { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-height-lg); padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); color: inherit; text-decoration: none; transition: background-color var(--le-dur) ease; }
 .le-notification:hover { background: var(--accent-soft); }
 .le-notification-mark { display: inline-block; width: 8px; height: 8px; flex: none; }
 .le-notification-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
@@ -306,7 +306,7 @@
 .le-mail-text { display: flex; flex-direction: column; gap: var(--space-3); overflow-wrap: anywhere; max-width: 64ch; }
 .le-mail-text p { margin: 0; white-space: pre-wrap; }
 .le-mail-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.le-mail-attachment { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; max-width: 100%; padding: var(--space-1) var(--space-3); border: 1px solid var(--control-border); border-radius: var(--radius-pill); }
+.le-mail-attachment { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); max-width: 100%; padding: var(--space-1) var(--space-3); border: 1px solid var(--control-border); border-radius: var(--radius-pill); }
 .le-mail-attachment-name { font-weight: 600; overflow-wrap: anywhere; }
 .le-mail-attachment-size { color: var(--ink-muted); white-space: nowrap; }
 .le-mail-bottom { display: flex; gap: var(--space-2); border-top: 1px solid var(--line); padding: var(--space-2) var(--space-3) var(--space-3); }
