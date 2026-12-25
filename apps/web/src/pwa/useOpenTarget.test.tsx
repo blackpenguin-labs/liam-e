@@ -389,6 +389,24 @@ test('a window that already shows the target stays as it is and asks nothing', a
   expect(router.state.location.pathname).toBe('/form')
 })
 
+test('a push about important mail opens the inbox with its account, unread and important filters', async () => {
+  // The target as `mail_target` in `api/notifications/triggers.py` stores it.
+  const target = '/mail?account=%5B%22acc-1%22%5D&unread=true&important=true'
+  const { router } = setup('/', { '/mail': () => <p>Inbox</p> })
+  await screen.findByText('Chat')
+
+  expect(await click(target)).toEqual(taken)
+  fireEvent.click(await screen.findByRole('button', { name: t.openLeave }))
+
+  await screen.findByText('Inbox')
+  expect(router.state.location.pathname).toBe('/mail')
+  expect(router.state.location.search).toEqual({ account: ['acc-1'], unread: true, important: true })
+  // The window shows that filtered inbox now, so the same click again has nothing to ask.
+  await waitFor(() => expect(router.state.status).toBe('idle'))
+  expect(await click(target)).toEqual(taken)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
 test('a target that would leave the app leads to the notification list instead', async () => {
   const { router } = setup('/')
   await screen.findByText('Chat')

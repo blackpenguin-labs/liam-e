@@ -194,7 +194,8 @@ describe('PWA service worker', () => {
   })
 
   test('a target stays inside the app', () => {
-    for (const target of ['/accounts', '/notifications', '/settings/notifications', '/mail/abc?x=1', '/settings/audio#le-voices-title', '/apiary']) expect(safeTarget(target, ORIGIN)).toBe(target)
+    // The last one is the target of an important-mail notification, search parameters included.
+    for (const target of ['/accounts', '/notifications', '/settings/notifications', '/mail/abc?x=1', '/settings/audio#le-voices-title', '/apiary', '/mail?account=%5B%22acc-1%22%5D&unread=true&important=true']) expect(safeTarget(target, ORIGIN)).toBe(target)
     for (const target of ['https://other.example.test/', '//other.example.test/', '/\\other.example.test', 'accounts', '', '/api', '/api/v1/mail/summary', 7, null, undefined, `/${'a'.repeat(300)}`]) {
       expect(safeTarget(target, ORIGIN)).toBe('/notifications')
     }
