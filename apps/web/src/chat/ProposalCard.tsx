@@ -12,6 +12,7 @@ import type { Catalogue } from '../i18n/catalogue'
 import { useI18n } from '../i18n/I18n'
 import { useRestartConversation } from './session'
 import { GoogleTaskProposal } from './GoogleTaskProposal'
+import { RoutineProposal } from './RoutineProposal'
 import { RuleProposal } from './RuleProposal'
 import { TaskProposal } from './TaskProposal'
 import { PreferenceProposal } from './PreferenceProposal'
@@ -54,7 +55,7 @@ function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
 }
 
 // A card kind from a newer server shows a notice instead of breaking the conversation.
-const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'skill', 'flag', 'unflag', 'provider_destination', 'provider_destination_rename', 'provider_destination_delete', 'destination_rename', 'destination_delete', 'delete', 'empty_trash'] satisfies Proposal['kind'][])
+const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'trash', 'mark_read', 'spam', 'mark_unread', 'restore', 'move', 'label', 'send', 'task', 'google_task', 'preference', 'calendar', 'filing', 'rule', 'routine', 'skill', 'flag', 'unflag', 'provider_destination', 'provider_destination_rename', 'provider_destination_delete', 'destination_rename', 'destination_delete', 'delete', 'empty_trash'] satisfies Proposal['kind'][])
 // One kind per provider destination action: an older client that only knows the create kind must
 // not render a rename or delete card as a creation, so those kinds stay unknown to it.
 type ProviderDestinationKind = 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete'
@@ -78,6 +79,9 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'rule_version_conflict': return texts.mailFiling.ruleConflict
     case 'rule_not_found': return texts.mailFiling.ruleNotFound
     case 'rule_invalid': return texts.mailFiling.ruleInvalid
+    case 'routine_version_conflict': case 'routine_not_found': case 'routine_limit': case 'routine_invalid': case 'schedule_invalid': case 'schedule_too_frequent':
+    case 'chat_account_not_granted': case 'routine_calendar_unavailable': case 'skill_not_found': case 'skill_disabled': case 'routine_skill_unsupported':
+      return texts.routines.errors[code]
     case 'task_version_conflict': return texts.tasks.conflict
     case 'task_revision_conflict': return texts.taskChat.revisionConflict
     case 'task_source_gone': return texts.tasks.unavailableMail
@@ -198,6 +202,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (proposal.kind === 'google_task') return null // Handled for all states by GoogleTaskProposal.
   if (proposal.kind === 'calendar') return <CalendarProposal message={message} />
   if (proposal.kind === 'skill') return <SkillSaved conversationId={message.conversation_id} skillId={result?.skill_id} name={proposal.skill?.name ?? ''} composer={composer} />
+  if (proposal.kind === 'routine') return <Notice tone="success"><span>{texts.routines.card.done[proposal.routine?.action ?? 'create']}</span>{proposal.routine?.action !== 'delete' && <> <Link className="le-link" to="/settings/routines">{texts.routines.card.open}</Link></>}</Notice>
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
   if ((proposal.kind === 'filing' && !proposal.search) || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
@@ -391,6 +396,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       if (confirm) {
         if (result.proposal?.result?.failed?.some(item => item.code === 'provider_permission_missing')) void client.invalidateQueries({ queryKey: ['accounts'] })
         if (proposal?.kind === 'task') void client.invalidateQueries({ queryKey: ['tasks'] })
+        if (proposal?.kind === 'routine') void client.invalidateQueries({ queryKey: ['routines'] })
         if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
         void client.invalidateQueries({ queryKey: ['messages'] })
         void client.invalidateQueries({ queryKey: ['message'] })
@@ -501,6 +507,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   /> : null
   if (proposal.kind === 'rule') return proposal.rule ? <RuleProposal rule={proposal.rule} reason={proposal.reason} busy={busy}
     error={error && failureText(error, proposal.kind, texts)} stale={error === 'rule_version_conflict' || error === 'rule_not_found'}
+    confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}
+    cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}
+  /> : null
+  // Never offered „Ab jetzt immer erlauben“: a routine card always needs its own click.
+  if (proposal.kind === 'routine') return proposal.routine ? <RoutineProposal routine={proposal.routine} reason={proposal.reason} busy={busy}
+    error={error && failureText(error, proposal.kind, texts)} stale={error === 'routine_version_conflict' || error === 'routine_not_found'}
     confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [] }, throwOnError: true })), true) }}
     cancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }}
   /> : null

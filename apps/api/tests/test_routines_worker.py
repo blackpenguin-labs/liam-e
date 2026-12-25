@@ -330,7 +330,7 @@ async def test_a_routine_turn_gets_no_preference_or_google_tasks_tool_and_no_ext
 ROUTINE_KINDS = {"archive", "trash", "mark_read", "mark_unread", "spam", "restore", "move", "label", "flag", "unflag",
                  "delete", "empty_trash", "send", "unsubscribe", "filing", "task", "calendar",
                  "provider_destination", "provider_destination_rename", "provider_destination_delete"}
-INSTALLATION_WIDE_KINDS = {"destination_rename", "destination_delete", "rule", "preference", "skill", "google_task"}
+INSTALLATION_WIDE_KINDS = {"destination_rename", "destination_delete", "rule", "routine", "preference", "skill", "google_task"}
 
 
 def test_the_kinds_a_routine_run_may_propose_are_one_list_that_names_every_kind():
@@ -349,10 +349,11 @@ def test_the_kinds_a_routine_run_may_propose_are_one_list_that_names_every_kind(
     # Every proposing tool is mapped to the kinds it stores, and the map leaves no kind out.
     assert set(PROPOSAL_TOOL_KINDS) == {tool.name for tool in TOOL_REGISTRY.list_tools() if tool.kind == "propose"}
     assert set().union(*PROPOSAL_TOOL_KINDS.values()) == every
-    # The tools whose cards are all outside the list, and the one read that needs the owner.
+    # The tools whose cards are all outside the list, the read that needs the owner, and the read of
+    # the owner's routines: a routine run cannot see or set up another routine (#305).
     assert UNATTENDED_EXCLUDED_TOOLS == {
-        "propose_destination_rename", "propose_destination_delete", "propose_rule", "propose_preference", "propose_skill",
-        "propose_google_task", "search_google_tasks"}
+        "propose_destination_rename", "propose_destination_delete", "propose_rule", "propose_routine", "propose_preference",
+        "propose_skill", "propose_google_task", "search_google_tasks", "list_routines"}
 
 
 async def test_a_routine_turn_is_refused_an_installation_wide_tool_before_anything_is_read(lane, monkeypatch):
@@ -370,6 +371,9 @@ async def test_a_routine_turn_is_refused_an_installation_wide_tool_before_anythi
         "propose_destination_delete": {"destination_id": "f1", "reason": "Aufräumen"},
         "propose_destination_rename": {"destination_id": "f1", "name": "Neu", "reason": "Aufräumen"},
         "propose_rule": {"action": "delete", "rule_id": "r1", "expected_version": 1, "reason": "Aufräumen"},
+        "propose_routine": {"name": "Briefing", "prompt": "Fasse zusammen", "start_local": "2027-03-29T07:00",
+                            "timezone": "Europe/Berlin", "rrule": "FREQ=DAILY", "reason": "Täglich"},
+        "list_routines": {},
         "propose_skill": {"slug": "neu", "name": "Neu", "description": "Test", "instructions": "Test", "allowed_tools": []},
         "propose_preference": {"reason": "Test"},
         "propose_google_task": {"reason": "Test"},

@@ -73,73 +73,108 @@ async def get(routine_id: str) -> Routine | None:
         return await session.get(Routine, routine_id)
 
 
+async def create_in_session(session: AsyncSession, *, next_run_at: datetime | None, **values) -> Routine:
+    """Store an active routine in the caller's transaction; raises :class:`ActiveLimit` at the maximum."""
+    row = Routine(**values, next_run_at=next_run_at)
+    await _check_limit(session)
+    session.add(row)
+    await session.flush()
+    return row
+
+
 async def create(*, next_run_at: datetime | None, **values) -> Routine:
     """Store an active routine; raises :class:`ActiveLimit` at the maximum."""
-    row = Routine(**values, next_run_at=next_run_at)
     async with get_session_maker().begin() as session:
-        await _check_limit(session)
-        session.add(row)
+        return await create_in_session(session, next_run_at=next_run_at, **values)
+
+
+async def update_in_session(session: AsyncSession, routine_id: str, expected_version: int, *,
+                            next_run_at: datetime | None = None, reschedule: bool = True, **values) -> Routine:
+    """Change the given fields in the caller's transaction. With ``reschedule``, ``next_run_at`` is
+    the next planned time under the new schedule and is stored only while the routine is active (a
+    paused routine keeps none); without it the planned time stays as it is, so a change of the name
+    alone drops no due run."""
+    if not set(values) <= _FIELDS:
+        raise ValueError("Unknown routine field")
+    row = await _locked(session, routine_id)
+    if row.version != expected_version:
+        raise VersionConflict
+    for key, value in values.items():
+        setattr(row, key, value)
+    if reschedule:
+        row.next_run_at = next_run_at if row.is_active else None
+    row.version += 1
+    row.updated_at = utcnow()
+    await session.flush()
     return row
 
 
 async def update(routine_id: str, expected_version: int, *, next_run_at: datetime | None = None,
                  reschedule: bool = True, **values) -> Routine:
-    """Change the given fields. With ``reschedule``, ``next_run_at`` is the next planned time under
-    the new schedule and is stored only while the routine is active (a paused routine keeps none);
-    without it the planned time stays as it is, so a change of the name alone drops no due run."""
-    if not set(values) <= _FIELDS:
-        raise ValueError("Unknown routine field")
+    """Change the given fields; see :func:`update_in_session`."""
     async with get_session_maker().begin() as session:
-        row = await _locked(session, routine_id)
-        if row.version != expected_version:
-            raise VersionConflict
-        for key, value in values.items():
-            setattr(row, key, value)
-        if reschedule:
-            row.next_run_at = next_run_at if row.is_active else None
-        row.version += 1
-        row.updated_at = utcnow()
-        await session.flush()
+        row = await update_in_session(session, routine_id, expected_version, next_run_at=next_run_at,
+                                      reschedule=reschedule, **values)
         session.expunge(row)
         return row
+
+
+async def pause_in_session(session: AsyncSession, routine_id: str, *, expected_version: int | None = None) -> Routine:
+    """Stop planning runs in the caller's transaction. The owner's own pause names no version and
+    always advances it; a confirmed chat card names the version it showed."""
+    row = await _locked(session, routine_id)
+    if expected_version is not None and row.version != expected_version:
+        raise VersionConflict
+    row.is_active = False
+    row.next_run_at = None
+    row.version += 1
+    row.updated_at = utcnow()
+    await session.flush()
+    return row
 
 
 async def pause(routine_id: str) -> Routine:
     """Stop planning runs. No version check; the version always advances."""
     async with get_session_maker().begin() as session:
-        row = await _locked(session, routine_id)
-        row.is_active = False
-        row.next_run_at = None
-        row.version += 1
-        row.updated_at = utcnow()
-        await session.flush()
+        row = await pause_in_session(session, routine_id)
         session.expunge(row)
         return row
+
+
+async def resume_in_session(session: AsyncSession, routine_id: str, expected_version: int, *,
+                            next_run_at: datetime | None) -> Routine:
+    await _check_limit(session, exclude=routine_id)
+    row = await _locked(session, routine_id)
+    if row.version != expected_version:
+        raise VersionConflict
+    row.is_active = True
+    row.next_run_at = next_run_at
+    row.version += 1
+    row.updated_at = utcnow()
+    await session.flush()
+    return row
 
 
 async def resume(routine_id: str, expected_version: int, *, next_run_at: datetime | None) -> Routine:
     async with get_session_maker().begin() as session:
-        await _check_limit(session, exclude=routine_id)
-        row = await _locked(session, routine_id)
-        if row.version != expected_version:
-            raise VersionConflict
-        row.is_active = True
-        row.next_run_at = next_run_at
-        row.version += 1
-        row.updated_at = utcnow()
-        await session.flush()
+        row = await resume_in_session(session, routine_id, expected_version, next_run_at=next_run_at)
         session.expunge(row)
         return row
+
+
+async def delete_in_session(session: AsyncSession, routine_id: str, expected_version: int) -> None:
+    row = await _locked(session, routine_id)
+    if row.version != expected_version:
+        raise VersionConflict
+    await session.execute(delete(RoutineRun).where(RoutineRun.routine_id == routine_id))
+    await session.delete(row)
+    await session.flush()
 
 
 async def delete_routine(routine_id: str, expected_version: int) -> None:
     """Remove the routine and its runs. Conversations its runs produced stay until retention."""
     async with get_session_maker().begin() as session:
-        row = await _locked(session, routine_id)
-        if row.version != expected_version:
-            raise VersionConflict
-        await session.execute(delete(RoutineRun).where(RoutineRun.routine_id == routine_id))
-        await session.delete(row)
+        await delete_in_session(session, routine_id, expected_version)
 
 
 async def due(now: datetime, *, limit: int = 50) -> list[Routine]:

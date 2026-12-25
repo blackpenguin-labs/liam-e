@@ -52,7 +52,8 @@ async def routine_update(routine_id: RoutineId, body: RoutineUpdateIn) -> Routin
             if value is not None or name in _NULLABLE}
     merged = {name: sent.get(name, getattr(current, name)) for name in service.FIELDS}
     now = datetime.now(UTC)
-    values, next_run_at = await service.checked(merged, now=now, verify=service.SCOPE_FIELDS & set(sent))
+    # Accounts and calendars the routine already stores are kept as they are; only added ones are checked.
+    values, next_run_at = await service.checked(merged, now=now, verify=service.SCOPE_FIELDS & set(sent), stored=current)
     try:
         row = await routine.update(routine_id, body.expected_version, next_run_at=next_run_at,
                                    reschedule=bool(_SCHEDULE_FIELDS & set(sent)), **values)

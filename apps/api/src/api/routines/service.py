@@ -32,12 +32,18 @@ def checked_schedule(start_local: str, timezone: str, rrule: str) -> Schedule:
         raise refuse(422, "schedule_invalid", "Der Zeitplan ist ungültig. Prüfe Startzeit, Zeitzone und Wiederholung.") from None
 
 
-async def checked(values: dict, *, now: datetime, verify: frozenset[str] = SCOPE_FIELDS) -> tuple[dict, datetime | None]:
+async def checked(values: dict, *, now: datetime, verify: frozenset[str] = SCOPE_FIELDS, stored=None) -> tuple[dict, datetime | None]:
     """Normalize and check a complete set of routine fields; returns them with the next planned time.
 
     ``verify`` names the scope fields to check against the current grant, calendars and skills: all
     of them for a new routine, the changed ones for an update, so renaming a routine does not fail
     on an account that lost its grant since (its runs leave that account out anyway).
+
+    ``stored`` is the routine an update starts from. An account or calendar it already names is
+    not checked again when the selection changes: taking one calendar off must not fail on, or
+    drop, another one that is paused at the moment. Keeping it widens nothing, because a run reads
+    a stored account or calendar only while it is granted or readable; anything the update adds is
+    checked as before.
     """
     name = " ".join(values["name"].split())
     prompt = values["prompt"].strip()
@@ -51,7 +57,8 @@ async def checked(values: dict, *, now: datetime, verify: frozenset[str] = SCOPE
     account_ids = sorted(set(account_ids)) if account_ids is not None else None
     if task_account and account_ids is not None and task_account not in account_ids:
         raise refuse(422, "routine_invalid", "Die Aufgabenauswahl ist ungültig.")
-    named = (set(account_ids or ()) if "account_ids" in verify else set()) | (
+    kept_accounts = set(getattr(stored, "account_ids", None) or ())
+    named = (set(account_ids or ()) - kept_accounts if "account_ids" in verify else set()) | (
         {task_account} if task_account and "task_source_account_id" in verify else set())
     if named:
         if not named <= set(await chat_settings.granted_ids()):
@@ -59,7 +66,8 @@ async def checked(values: dict, *, now: datetime, verify: frozenset[str] = SCOPE
     calendar_ids = values["calendar_source_ids"]
     calendar_ids = sorted(set(calendar_ids)) if calendar_ids is not None else None
     if calendar_ids is not None and "calendar_source_ids" in verify:
-        if calendar_ids != sorted(await calendar_source.readable_ids(None, calendar_ids)):
+        added = sorted(set(calendar_ids) - set(getattr(stored, "calendar_source_ids", None) or ()))
+        if added != sorted(await calendar_source.readable_ids(None, added)):
             raise refuse(422, "routine_calendar_unavailable", "Ein gewählter Kalender ist für den Chat nicht lesbar. Prüfe die Auswahl.")
     skill_id = values["skill_id"]
     if skill_id is not None and "skill_id" in verify:

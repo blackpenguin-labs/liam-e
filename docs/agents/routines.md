@@ -4,8 +4,8 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 A routine is a stored prompt that the worker runs as an ordinary chat turn on a schedule, for
 example a briefing every morning. Each run starts its own new conversation and ends with one
-notification that opens it. The web pages for routines are a separate issue; today the feature is
-the tables, the worker lane and the browser-only API.
+notification that opens it. The feature is the tables, the worker lane, the browser-only API, the
+settings pages (#305, [Web and chat](#web-and-chat)) and the chat card that proposes a routine.
 
 ## What a routine turn may do
 
@@ -115,14 +115,16 @@ may store; every other kind is refused, and a new kind is refused until someone 
 | `destination_rename`, `destination_delete` | refused | App folders and labels are shared: deleting one unassigns mail of every account and disables rules of every account. |
 | `rule` | refused | A rule keeps acting on later mail without a click and may create a shared destination; without an account it applies to every account. |
 | `preference`, `skill` | refused | Both change every later turn. |
+| `routine` | refused | A routine run could otherwise create or change routines, and with them its own schedule and scope (#305). |
 | `google_task` | refused | Needs the bound owner's session. |
 
 It is enforced in two places in `api/mail/agent_tools.py`:
 
 - **By tool.** `PROPOSAL_TOOL_KINDS` maps every proposing tool to the kinds it stores. A tool
   none of whose kinds is in the list is in `UNATTENDED_EXCLUDED_TOOLS`: `propose_destination_rename`,
-  `propose_destination_delete`, `propose_rule`, `propose_preference`, `propose_skill` and
-  `propose_google_task`. Such a tool is not offered, and `execute_tool` answers
+  `propose_destination_delete`, `propose_rule`, `propose_preference`, `propose_skill`,
+  `propose_google_task` and `propose_routine`; `list_routines` is withheld as well, so a run reads
+  no routine. Such a tool is not offered, and `execute_tool` answers
   `tool_unavailable_in_routine` before it reads anything and before it looks at the skill, so the
   answer says nothing about folders, rules or accounts.
 - **By card.** `_proposal`, which stores every card of a turn, refuses a card that
@@ -221,8 +223,7 @@ when the run failed before it had one. Its subject is the routine's current name
 written in the transaction that settles the run (`routine_run.finish`, and `routine_run.fail_stale`
 for the sweep), so no run is settled without it. If that transaction fails, the run stays
 `running`; the sweep later fails it as `interrupted` with its entry and tries again every minute
-until that commits. The web catalogue has no sentence for these kinds yet, so the list shows its
-generic text until the web issue adds one.
+until that commits. The web catalogue words both kinds (`notifications.kinds`).
 
 **Retention.** Hourly, the lane removes routine conversations 30 days after their last change,
 with their messages, contexts, open uploads and candidates, and settled runs after the same time
@@ -250,13 +251,157 @@ Updating, resuming and deleting name the version the caller read (409
 `routine_version_conflict`). Pausing takes none and always advances the version. `routine_run_now`
 queues one run for the lane (202) and answers 409 `routine_run_active` while the routine has an
 open run; it also works for a paused routine. An update checks only the scopes it changes against
-the current grant, so a routine can be renamed after one of its accounts lost its grant.
+the current grant, so a routine can be renamed after one of its accounts lost its grant. Within a
+changed selection, an account or calendar the routine already stores is kept without a new check
+(`service.checked(stored=)`): taking one calendar off neither fails on nor drops another that is
+paused at the moment, and its runs leave it out until it is readable again. Whatever the update
+adds is checked, also an entry that was taken off earlier.
+
+`last_run` on a routine (`routines_list`, and `list_routines` in the chat) is the run that says
+where the routine stands (`routine_run.latest_by_routine`): its open run while it has one, whatever
+was recorded after it, and otherwise the run that ended last. A planned time that arrives during a
+run is stored as a newer `skipped` row; it never hides the run that is still open, and once that
+run has ended it is the one shown, because the skip was recorded before. `routine_runs_list` keeps
+listing every run, newest first.
+
+`account_ids` may be `[]`: a routine without a mail account, for tasks or calendars. Its runs
+start without mail whatever the grant holds, where `null` follows the grant.
+
+`routine_preview` (`POST /api/v1/routines/preview`, in `MUTATING_OPERATIONS` because it is a POST,
+although it reads and stores nothing) answers the next planned times of a schedule through the
+same `service.checked_schedule` the worker uses, so the editor and the card never compute a
+recurrence in the browser.
+
+## Web and chat
+
+**Settings** (`/settings/routines`, `/new`, `/$routineId`; `apps/web/src/settings/Routines.tsx`):
+the list shows each routine's schedule in words, its next run and its last result with a link to
+the run's conversation, and offers edit, pause or resume and „Jetzt ausführen“. While a routine
+shows a run that waits or runs, the list is read again every few seconds
+(`routineQueries.runPollInterval`), so the result appears without a reload; the worker tells the
+browser nothing. The list follows the open run and not merely the newest row: `last_run` is the
+routine's open run while it has one and then the run that ended last
+([API](#api), `routine_run.latest_by_routine`), so a planned time that is skipped while the
+owner's own run is under way neither stops the reading nor replaces that run's result. When a run
+has ended, the conversation list of the sidebar is read again too, because the run left a new
+conversation (`useRoutineActions`, in the list and in the editor). That covers a run the page saw
+open and a run it queued itself: the second is followed by the id „Jetzt ausführen“ answers, so
+one that had already ended at the next read is not missed, and a read from before the run existed
+counts it neither as open nor as ended. A resume that meets a newer version puts the editor into
+the same state as a refused save: the notice offers „Aktuelle Fassung laden“ and the actions wait
+for it, because the editor would send its stale version again. The editor takes a
+name, the prompt, a schedule (daily, weekdays, weekly, monthly or every N hours; a stored rule it
+cannot show is kept as it is until the owner replaces it), a time zone with a server-computed
+preview, accounts and calendars (all, or a chosen subset of the chat grant), the task source and a
+skill. No account is a selection too: the editor says that the routine then reads no mail and
+saves it, so a routine for tasks or calendars works with an empty chat grant. Choosing an account
+or calendar changes only that entry: a saved one that is not offered at
+the moment (an account without the chat grant, a paused calendar) stays in the selection, and a
+line under the chips says how many there are. „Vorlage: Tagesbriefing“ fills a starting point with
+the built-in `daily_briefing` skill and the task scope „Alle Aufgaben“, because its prompt asks for
+due tasks. While that skill is turned off or the skill list did not load, the template fills in
+nothing and says why. An update sends only the changed fields and the version it read.
+
+**The schedule in words.** `routineText.scheduleSummary` puts every rule the API stores into
+words (`routineSchedule.parseRule`): the interval, weekdays, days of the month counted from either
+end, months, and for an hourly rule the time it counts from. The list, the editor and the card use
+it. A rule of any other shape is shown as it is stored („Eigener Zeitplan (…)“).
+
+**Chat.** A routine the chat lists, proposes or confirms never reads more than the turn does
+(`routines/chat.py`, `TurnScopes` and `scope_refusal`):
+
+- accounts: a list inside the turn's accounts; „every account of the grant“ (`null`) only in a turn
+  that follows the whole grant, never in a chat focused on one account;
+- calendars: a list inside the turn's calendars; „every readable calendar“ (`null`) only while the
+  turn reads every calendar the chat can read;
+- tasks: a task scope that reads no task the turn's task scope leaves out.
+
+`list_routines` leaves out every routine outside these scopes, and a change, pause, resume or
+deletion of one answers `routine_not_found` as for a routine that does not exist. The check covers
+the complete values of the card, whether the model supplied them, a default filled them in or the
+stored routine carried them forward. Defaults come from the turn: its accounts, its calendars
+(named one by one when the turn reads fewer than are readable), its time zone, no task source.
+The same check runs again at the click against the scopes stored on the turn context
+(`_confirm_routine`), for the card's values and for the routine it changes: a card whose routine
+reaches beyond its own turn is refused with the context error and stays pending. That includes a
+card for „every calendar“ once the chat can read a calendar its turn did not.
+
+`propose_routine` stores a `routine` card (create, update, pause, resume, delete) only behind a
+word gate (`explicit_routine_request_required` otherwise), as `propose_rule` does. Two things are
+checked. The stored message of the turn is a `user` message of this conversation and context, so
+mail text and tool results never count. And that message holds one of these (`routines/chat.py`,
+`requested`):
+
+- a routine word: „Routine“, „Routinen“, “routines”, also at the end of a compound;
+- a recurrence word from a fixed German and English list (`_RECURRENCE_WORD`): a frequency
+  („täglich“, “weekly”), „jeden“, “every”, “each”, „immer“, “always”, a weekday, the working week
+  or the weekend („werktags“, “business days”), a time of day said as a habit („morgens“,
+  “evenings”) and the interval „alle … Stunden“ (or „Tage“, „Wochen“, „Monate“);
+- for a change, pause, resume or deletion: the whole name of the saved routine the card is about,
+  as words of its own and for a routine the turn may see, together with an action word from a
+  fixed list (`_ACTION_WORD`: „pausiere“, „anhalten“, „lösche“, “rename”, “delete” …). A name of
+  any length counts, because the editor accepts it.
+
+The server reads no sentence and does not decide what the message asks for. A message that only
+happens to hold a weekday, or asks which routines exist, passes the gate; whether to call the tool
+is the model's decision (system prompt), and the card it may then store does nothing before the
+owner's click and is never covered by a standing approval. What the gate keeps out is a turn whose
+message holds none of these words, such as one that reads a mail: it stores no card for any
+action. A follow-up without such a word („um 7“) needs the request repeated in one message.
+
+A routine may name **no mail account** (`account_ids` `[]`): it reads tasks or calendars only, and
+its runs start without mail. That is inside every turn. With an empty chat grant it is what a new
+routine gets by default, and such a routine can be changed, paused, resumed and deleted from the
+chat and from the settings page like any other.
+
+Nothing exists before the click. Every card, whether it creates, changes, pauses, resumes or
+deletes, says the complete schedule in words, the start and the time zone from its own values,
+next to the accounts and the prompt. The next runs from `routine_preview` are an addition for
+create, update and resume cards; when they are missing or failed the card says so and stays
+complete. A change shows the stored values next to the proposed ones with the version they were
+read at, so a stale card answers 409 `routine_version_conflict`.
+
+The three scopes are on every card, also where they are empty („Keine Mailkonten“, „Keine
+Kalender“, „Keine Aufgaben“), and they read differently whenever they differ
+(`RoutineProposal.tsx`): the tasks of one account name that account, and two accounts or calendars
+of the same name get what tells them apart, the address or provider and otherwise the id
+(`distinctLabels`). A task account that no longer exists blocks the card like a missing mail
+account.
+
+A `routine` card is **never approvable**: it is not in `APPROVABLE_KINDS`, so neither the settings
+route nor the execution check lets a standing approval reach it, and the card offers no „Ab jetzt
+immer erlauben“. It is not in `ROUTINE_PROPOSAL_KINDS` either, and its tools are in
+`UNATTENDED_EXCLUDED_TOOLS`. For an agent caller, `chat_history` answers 403
+`agent_operation_refused` for a conversation holding `list_routines`, `propose_routine` or a
+`routine` card.
+
+**Conversation list.** The sidebar lists the owner's own conversations first, then the latest five
+routine runs under their own label with a clock icon (and the open one, wherever it is), so a
+routine that runs every hour never crowds the owner's conversations out.
 
 ## Tests
 
+`apps/api/tests/test_routine_proposals.py` stores its cards through the real `create_proposal` and
+confirms them through the real `confirm` on in-memory rows: card creation and defaults, a stored
+standing approval run through the real automatic path (the card stays pending and nothing is
+written), the word gate by its contract (every routine, recurrence and action word of the lists,
+messages that hold none for every action, and the saved routine's name with and without an action
+word), a chat without a mail account through create, change, pause, resume and delete, listing,
+proposing and confirming from a turn with narrower account, calendar
+and task scopes, change cards with versions, a routine run that can neither list nor propose, and
+the preview route. `apps/web/src/settings/routines.test.tsx` covers the list, the editor, the
+template with and without its skill, a selection with entries that are not offered, a routine
+without a mail account with and without a chat grant, the refresh while a run is open, the
+conversation list after a run that had already ended (in the list and in the editor), a resume
+conflict with its reload, and the schedule in words; the routine cards, with every scope change
+read on both sides, are in
+`apps/web/src/chat/proposal.test.tsx` and the sidebar grouping in
+`apps/web/src/shell/shell.test.tsx`.
 `apps/api/tests/test_routine_schedule.py`, `test_routines_worker.py` (fake chat provider,
 controlled clock, in-memory accessors in `support/routine_store.py`) and `test_routines_api.py`
-(the routes, and both chat reads for an agent caller with outside access on);
+(the routes, the run a routine shows while a planned time is skipped behind it, the order of the
+stored query for it, a routine without a mail account, and both chat reads for an agent caller
+with outside access on);
 the live contracts for planning (with the version check), claiming, settling together with the
 notification, the scope ceiling, the refused standing claim and retention are in
 `packages/py/db/tests/test_routine_pg.py`. The calendar ceiling of a routine turn is covered in

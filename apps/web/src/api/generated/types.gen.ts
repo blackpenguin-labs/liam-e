@@ -4095,7 +4095,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete' | 'delete' | 'empty_trash';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'routine' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete' | 'delete' | 'empty_trash';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -4115,6 +4115,7 @@ export type Proposal = {
      */
     reason: string;
     result?: ProposalResult | null;
+    routine?: RoutineCommand | null;
     rule?: RuleCommand | null;
     search?: ProposalSearch | null;
     skill?: SkillDraft | null;
@@ -4271,6 +4272,10 @@ export type ProposalResult = {
      * Preferences Enabled
      */
     preferences_enabled?: boolean | null;
+    /**
+     * Routine Id
+     */
+    routine_id?: string | null;
     /**
      * Rule Id
      */
@@ -4667,6 +4672,65 @@ export type Revision = {
 };
 
 /**
+ * RoutineCommand
+ */
+export type RoutineCommand = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Action
+     */
+    action?: 'create' | 'update' | 'pause' | 'resume' | 'delete';
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    previous?: RoutineSnapshot | null;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Skill Name
+     */
+    skill_name?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
  * RoutineCreateIn
  */
 export type RoutineCreateIn = {
@@ -4784,6 +4848,38 @@ export type RoutineOut = {
 };
 
 /**
+ * RoutinePreviewIn
+ */
+export type RoutinePreviewIn = {
+    /**
+     * Count
+     */
+    count?: number;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * RoutinePreviewOut
+ */
+export type RoutinePreviewOut = {
+    /**
+     * Times
+     */
+    times: Array<string>;
+};
+
+/**
  * RoutineRunOut
  */
 export type RoutineRunOut = {
@@ -4827,6 +4923,66 @@ export type RoutineRunOut = {
      * Status
      */
     status: 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+};
+
+/**
+ * RoutineSnapshot
+ *
+ * The routine as it was when the card was prepared.
+ */
+export type RoutineSnapshot = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+    /**
+     * Version
+     */
+    version: number;
 };
 
 /**
@@ -11073,6 +11229,29 @@ export type RoutineCreateResponses = {
 };
 
 export type RoutineCreateResponse = RoutineCreateResponses[keyof RoutineCreateResponses];
+
+export type RoutinePreviewData = {
+    body: RoutinePreviewIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines/preview';
+};
+
+export type RoutinePreviewErrors = {
+    /**
+     * Invalid schedule; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinePreviewResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutinePreviewOut;
+};
+
+export type RoutinePreviewResponse = RoutinePreviewResponses[keyof RoutinePreviewResponses];
 
 export type RoutineDeleteData = {
     body: RoutineVersionIn;
