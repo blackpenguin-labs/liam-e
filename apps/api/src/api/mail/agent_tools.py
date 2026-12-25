@@ -743,8 +743,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'context_revoked'})
         if name == 'list_routines':
             return result({'untrusted_routines': await routine_chat.list_routines(ctx)})
-        # Who wrote the message is not enough: it must ask for a routine. A turn about anything
-        # else stores no card, whatever mail text or a tool result told the model.
+        # Who wrote the message is not enough: it must hold a routine or recurrence word, or name
+        # the saved routine with an action word, as a rule card needs "Regel" or "rule". A turn
+        # whose message holds none stores no card, whatever mail text or a tool result told the
+        # model. What the message asks for is the model's decision; the card needs the click.
         if not await routine_chat.requested(source.content, arguments, ctx):
             return result({'error': 'explicit_routine_request_required'})
         try:

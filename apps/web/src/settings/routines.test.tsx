@@ -204,6 +204,82 @@ test('after „Jetzt ausführen“ the list is read again until the run is finis
   await waitFor(() => expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(true))
 }, RUN_POLL_MS + 6000)
 
+// The run „Jetzt ausführen“ queued, as the list shows it once the worker has ended it.
+const ended = { ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', conversation_id: 'c2' } }
+const listReads = () => requests.filter(request => request.method === 'GET' && request.path === '/routines').length
+
+test('a run that had already ended when the list was read again still refreshes the conversation list', async () => {
+  // The list never shows the run as open: only the answer of „Jetzt ausführen“ names it.
+  setup('/settings/routines', [routine], request => {
+    if (request.url.endsWith('/routines/r1/run')) current = [ended]
+    return undefined
+  })
+  queries.setQueryData(['conversations'], [])
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.queued)).toBeTruthy()
+  await waitFor(() => expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c2'))
+  await waitFor(() => expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(true))
+})
+
+test('a list that does not show the queued run yet counts it neither as open nor as ended', async () => {
+  // The list keeps answering the earlier run, as a read from before „Jetzt ausführen“ would.
+  setup('/settings/routines')
+  queries.setQueryData(['conversations'], [])
+  await screen.findByText(/Letzter Lauf: erledigt/)
+  const before = listReads()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.queued)).toBeTruthy()
+  await waitFor(() => expect(listReads()).toBeGreaterThan(before))
+  await waitFor(() => expect(queries.isFetching({ queryKey: ['routines'] })).toBe(0))
+  expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(false)
+  // Once the list names the run with its result, the conversation list is read again.
+  current = [ended]
+  await queries.invalidateQueries({ queryKey: ['routines'] })
+  await waitFor(() => expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(true))
+})
+
+test('„Jetzt ausführen“ in the editor refreshes the conversation list once the run has ended', async () => {
+  setup('/settings/routines/r1', [routine], request => {
+    if (request.url.endsWith('/routines/r1/run')) current = [ended]
+    return undefined
+  })
+  queries.setQueryData(['conversations'], [])
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.queued)).toBeTruthy()
+  await waitFor(() => expect(queries.getQueryState(['conversations'])?.isInvalidated).toBe(true))
+})
+
+test('a resume that meets a newer version offers the current version, and works after loading it', async () => {
+  const paused = { ...routine, is_active: false, next_run_at: null as never, version: 3 }
+  setup('/settings/routines/r1', [paused], request => {
+    if (!request.url.endsWith('/routines/r1/resume')) return undefined
+    // The routine was changed elsewhere: the editor's version 3 is stale, the list answers 4.
+    current = [{ ...paused, version: 4 }]
+    return requests.at(-1)!.body.expected_version === 4 ? Response.json({ ...paused, is_active: true, version: 5 })
+      : Response.json({ detail: { code: 'routine_version_conflict', message: 'x' } }, { status: 409 })
+  })
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.resume }))
+  expect(await screen.findByText(de.routines.errors.routine_version_conflict)).toBeTruthy()
+  // Another try with the version the editor holds would fail the same way, so none is offered.
+  expect((screen.getByRole('button', { name: de.routines.resume }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: de.routines.reload }))
+  await waitFor(() => expect(screen.queryByText(de.routines.errors.routine_version_conflict)).toBeNull())
+  await waitFor(() => expect((screen.getByRole('button', { name: de.routines.resume }) as HTMLButtonElement).disabled).toBe(false))
+  fireEvent.click(screen.getByRole('button', { name: de.routines.resume }))
+  expect(await screen.findByText(de.routines.resumedDone)).toBeTruthy()
+  expect(requests.filter(request => request.path === '/routines/r1/resume').map(request => request.body.expected_version)).toEqual([3, 4])
+  expect(screen.getByRole('button', { name: de.routines.pause })).toBeTruthy()
+})
+
+test('another failed action in the editor keeps its own notice and needs no reload', async () => {
+  setup('/settings/routines/r1', [routine], request => request.url.endsWith('/routines/r1/run')
+    ? Response.json({ detail: { code: 'routine_run_active', message: 'x' } }, { status: 409 }) : undefined)
+  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.errors.routine_run_active)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.routines.reload })).toBeNull()
+  expect((screen.getByRole('button', { name: de.routines.runNow }) as HTMLButtonElement).disabled).toBe(false)
+})
+
 test('the list is read again only while a run waits or runs', () => {
   const row = (status?: string) => ({ last_run: status ? { ...routine.last_run, status } : null }) as never
   expect(runPollInterval(undefined)).toBe(false)
@@ -252,7 +328,7 @@ test('a stored schedule of another shape is said in words in the list and in the
   expect(screen.queryByText(/Eigener Zeitplan/)).toBeNull()
 })
 
-test('saving needs a name, a prompt and at least one account when accounts are chosen', async () => {
+test('saving needs a name and a prompt, and chosen accounts are saved as chosen', async () => {
   setup('/settings/routines/new')
   const save = await screen.findByRole('button', { name: de.routines.save }) as HTMLButtonElement
   expect(save.disabled).toBe(true)
@@ -260,18 +336,66 @@ test('saving needs a name, a prompt and at least one account when accounts are c
   fireEvent.change(screen.getByLabelText(de.routines.prompt), { target: { value: 'Was war heute?' } })
   expect(save.disabled).toBe(false)
   fireEvent.click(screen.getByRole('switch', { name: de.routines.allAccounts }))
-  // Choosing specific accounts starts from all of them; both are taken off again.
-  await screen.findByRole('button', { name: 'Privat' })
-  for (const name of ['Privat', 'Arbeit']) {
-    const chip = screen.getByRole('button', { name })
-    if (chip.getAttribute('aria-pressed') === 'true') fireEvent.click(chip)
-  }
-  expect(screen.getByText(de.routines.accountsNone)).toBeTruthy()
-  expect(save.disabled).toBe(true)
-  fireEvent.click(screen.getByRole('button', { name: 'Arbeit' }))
-  expect(save.disabled).toBe(false)
+  // Choosing specific accounts starts from all of them; one is taken off again.
+  fireEvent.click(await screen.findByRole('button', { name: 'Privat' }))
+  expect(screen.queryByText(de.routines.accountsNone)).toBeNull()
   fireEvent.click(save)
   await waitFor(() => expect(requests.find(request => request.method === 'POST' && request.path === '/routines')?.body.account_ids).toEqual(['a2']))
+})
+
+test('a routine without a mail account can be saved, and the editor says what that means', async () => {
+  setup('/settings/routines/new')
+  const save = await screen.findByRole('button', { name: de.routines.save }) as HTMLButtonElement
+  fireEvent.change(screen.getByLabelText(de.routines.name), { target: { value: 'Aufgaben' } })
+  fireEvent.change(screen.getByLabelText(de.routines.prompt), { target: { value: 'Was ist fällig?' } })
+  fireEvent.click(screen.getByRole('switch', { name: de.routines.allAccounts }))
+  await screen.findByRole('button', { name: 'Privat' })
+  for (const name of ['Privat', 'Arbeit']) fireEvent.click(screen.getByRole('button', { name }))
+  // No account is a selection: the routine reads tasks and calendars only.
+  expect(screen.getByText(de.routines.accountsNone)).toBeTruthy()
+  expect(save.disabled).toBe(false)
+  fireEvent.click(save)
+  await waitFor(() => expect(requests.find(request => request.method === 'POST' && request.path === '/routines')?.body.account_ids).toEqual([]))
+})
+
+const isChatSettings = (request: Request) => new URL(request.url).pathname === '/api/v1/settings/chat'
+
+test('with an empty chat grant a routine without a mail account is created, changed, paused, resumed, run and deleted', async () => {
+  // Nothing is granted to the chat: no account can be chosen, and a routine for tasks needs none.
+  const noGrant = (request: Request) => isChatSettings(request) ? Response.json({ account_ids: [], version: 1 }) : undefined
+  const router = setup('/settings/routines/new', [], noGrant)
+  const save = await screen.findByRole('button', { name: de.routines.save }) as HTMLButtonElement
+  fireEvent.change(screen.getByLabelText(de.routines.name), { target: { value: 'Aufgaben' } })
+  fireEvent.change(screen.getByLabelText(de.routines.prompt), { target: { value: 'Was ist fällig?' } })
+  fireEvent.click(screen.getByRole('switch', { name: de.routines.allAccounts }))
+  expect(await screen.findByText(de.routines.accountsNone)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Privat' })).toBeNull()
+  expect(save.disabled).toBe(false)
+  fireEvent.click(save)
+  await waitFor(() => expect(requests.find(request => request.method === 'POST' && request.path === '/routines')?.body).toMatchObject({ account_ids: [], task_source: 'none' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/routines'))
+  cleanup()
+
+  // The stored routine without an account stays editable in every way.
+  const stored = { ...routine, account_ids: [] as string[] | null, task_source: 'all' }
+  setup('/settings/routines/r1', [stored as never], noGrant)
+  const name = await screen.findByLabelText(de.routines.name)
+  expect(screen.getByText(de.routines.accountsNone)).toBeTruthy()
+  fireEvent.change(name, { target: { value: 'Aufgabenlage' } })
+  const saveEdit = screen.getByRole('button', { name: de.routines.save }) as HTMLButtonElement
+  expect(saveEdit.disabled).toBe(false)
+  fireEvent.click(saveEdit)
+  await waitFor(() => expect(requests.find(request => request.method === 'PATCH')?.body).toEqual({ expected_version: 1, name: 'Aufgabenlage' }))
+  expect(await screen.findByText(de.routines.saved)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.pause }))
+  expect(await screen.findByText(de.routines.pausedDone)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.resume }))
+  expect(await screen.findByText(de.routines.resumedDone)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.runNow }))
+  expect(await screen.findByText(de.routines.queued)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.routines.remove }))
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: de.routines.remove }))
+  await waitFor(() => expect(requests.some(request => request.method === 'DELETE')).toBe(true))
 })
 
 test('editing sends only what changed with the version, and a conflict offers the current version', async () => {

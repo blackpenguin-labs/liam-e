@@ -170,7 +170,13 @@ class RoutineStore:
         return sorted(rows, key=lambda run: (run.created_at, run.id), reverse=True)[:limit]
 
     async def latest_by_routine(self, routine_ids):
-        return {routine_id: rows[0] for routine_id in routine_ids if (rows := await self.list_for_routine(routine_id, limit=1))}
+        """The open run of each routine, else the one that ended last (``routine_run.latest_by_routine``)."""
+        latest = {}
+        for routine_id in routine_ids:
+            rows = [run for run in self.runs.values() if run.routine_id == routine_id]
+            if rows:
+                latest[routine_id] = max(rows, key=lambda run: (run.status in OPEN, run.finished_at or run.created_at, run.created_at, run.id))
+        return latest
 
     async def cleanup(self, before):
         self.retention_calls.append(before)

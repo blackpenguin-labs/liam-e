@@ -115,7 +115,7 @@ export const en = {
       custom: rule => `Custom schedule (${rule})`,
     },
     preview: 'Next runs', previewLoading: 'Loading preview …', previewError: 'The preview isn’t available. Check the time and time zone.', previewEmpty: 'There’s no further run.',
-    accounts: 'Accounts', allAccounts: 'All accounts the chat may read', accountsNone: 'Choose at least one account.',
+    accounts: 'Accounts', allAccounts: 'All accounts the chat may read', accountsNone: 'Without an account the routine reads no email, only the tasks and calendars chosen below.',
     accountsKept: count => count === 1 ? 'One more account of this routine isn’t allowed in the chat right now. It stays saved.'
       : `${count} more accounts of this routine aren’t allowed in the chat right now. They stay saved.`,
     calendars: 'Calendars', allCalendars: 'All calendars the chat may read',
@@ -169,6 +169,7 @@ export const en = {
       nextRunsUnavailable: 'The next runs can’t be worked out right now. The schedule, start and time zone are shown above.',
       accounts: 'Accounts', calendars: 'Calendars', tasks: 'Tasks', skill: 'Skill',
       allAccounts: 'All accounts the chat may read', allCalendars: 'All readable calendars', noSkill: 'None', accountGone: 'An account no longer exists.',
+      noAccounts: 'No email accounts', noCalendars: 'No calendars', tasksOfAccount: account => `Tasks of the account ${account}`,
       deleteWarning: 'The routine and its runs are deleted. This can’t be undone.',
       stale: 'The routine was changed meanwhile. Ask liam-e for a new suggestion.',
       readOnly: 'Each run only reads and starts a new conversation. Suggestions from it need your click.',

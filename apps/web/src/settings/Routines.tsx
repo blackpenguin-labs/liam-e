@@ -11,7 +11,7 @@ import { Button, Chip, Menu, Notice, Switch, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from './Preferences'
 import { defaultSchedule, DAYS, MAX_HOURS, MAX_MONTH_DAY, formOf, ruleOf, startOf, validForm, type Day, type Frequency, type ScheduleForm } from './routineSchedule'
-import { routinePreviewQuery, routinesQuery } from './routineQueries'
+import { isOpenRun, routinePreviewQuery, routinesQuery } from './routineQueries'
 import { plannedTime, routineError, scheduleSummary } from './routineText'
 import './routines.css'
 
@@ -21,14 +21,40 @@ const browserZone = () => { try { return Intl.DateTimeFormat().resolvedOptions()
 
 type Outcome = { tone: 'success' | 'danger'; text: string }
 
-/** Pause, resume and „Jetzt ausführen“ for a routine, shared by the list and the editor. */
-function useRoutineActions(onChanged?: (row: RoutineOut | undefined) => void) {
+type ActionHooks = {
+  /** The routine as the server answered it, or `undefined` for an action that changes none. */
+  onChanged?: (row: RoutineOut | undefined) => void
+  /** A page with a recovery of its own takes a failed action over by answering `true`; the hook's notice is then left out. */
+  onError?: (cause: unknown) => boolean
+}
+
+/**
+ * Pause, resume and „Jetzt ausführen“ for a routine, shared by the list and the editor.
+ *
+ * `rows` is the routine list the page reads. A run that ends has left a new conversation, so the
+ * sidebar's list is read again then. Two kinds of run are followed: one the list showed as open,
+ * and one this page queued itself. The second is followed by its id from the answer of „Jetzt
+ * ausführen“, so a run that had already ended when the list was read next is not missed.
+ */
+function useRoutineActions(rows: readonly RoutineOut[] | undefined, { onChanged, onError }: ActionHooks = {}) {
   const { texts } = useI18n()
   const t = texts.routines
   const client = useQueryClient()
   const lock = useRef(false)
   const [busy, setBusy] = useState(false)
   const [outcome, setOutcome] = useState<Outcome>()
+  const seenOpen = useRef(new Set<string>()), started = useRef(new Set<string>())
+  useEffect(() => {
+    if (!rows) return
+    const open = new Set<string>(), ended = new Set<string>()
+    for (const row of rows) if (row.last_run) (isOpenRun(row.last_run) ? open : ended).add(row.last_run.id)
+    // A run this page queued counts as ended only once the list says so by its id: a list that
+    // was read before the run existed does not show it at all.
+    const finished = [...seenOpen.current].some(id => !open.has(id)) || [...started.current].some(id => ended.has(id))
+    for (const id of [...started.current]) if (open.has(id) || ended.has(id)) started.current.delete(id)
+    seenOpen.current = open
+    if (finished) void client.invalidateQueries({ queryKey: ['conversations'] })
+  }, [client, rows])
   const refresh = () => client.invalidateQueries({ queryKey: ['routines'] })
   const run = async (action: () => Promise<RoutineOut | undefined>, success: string) => {
     if (lock.current) return
@@ -39,7 +65,7 @@ function useRoutineActions(onChanged?: (row: RoutineOut | undefined) => void) {
       onChanged?.(changed)
       setOutcome({ tone: 'success', text: success })
     } catch (cause) {
-      setOutcome({ tone: 'danger', text: routineError(texts, codeOf(cause), t.actionError) })
+      if (!onError?.(cause)) setOutcome({ tone: 'danger', text: routineError(texts, codeOf(cause), t.actionError) })
     } finally {
       lock.current = false; setBusy(false); void refresh()
     }
@@ -50,7 +76,11 @@ function useRoutineActions(onChanged?: (row: RoutineOut | undefined) => void) {
       ? unwrap(routinePause({ path: { routine_id: row.id }, throwOnError: true }))
       : unwrap(routineResume({ path: { routine_id: row.id }, body: { expected_version: row.version }, throwOnError: true })),
     row.is_active ? t.pausedDone : t.resumedDone),
-    runNow: (row: RoutineOut) => run(async () => { await unwrap(routineRunNow({ path: { routine_id: row.id }, throwOnError: true })); return undefined }, t.queued),
+    runNow: (row: RoutineOut) => run(async () => {
+      const queued = await unwrap(routineRunNow({ path: { routine_id: row.id }, throwOnError: true }))
+      started.current.add(queued.id)
+      return undefined
+    }, t.queued),
   }
 }
 
@@ -69,17 +99,8 @@ export function Routines() {
   const { texts, locale } = useI18n()
   const t = texts.routines
   const query = useQuery(routinesQuery())
-  const actions = useRoutineActions()
-  const client = useQueryClient()
-  // A run that was open and no longer is has left a new conversation: the sidebar reads its list
-  // again, like this list did (`routinesQuery` polls while a run is open).
-  const openRuns = useRef(new Set<string>())
-  useEffect(() => {
-    if (!query.data) return
-    const open = new Set(query.data.flatMap(row => row.last_run && (row.last_run.status === 'queued' || row.last_run.status === 'running') ? [row.last_run.id] : []))
-    if ([...openRuns.current].some(id => !open.has(id))) void client.invalidateQueries({ queryKey: ['conversations'] })
-    openRuns.current = open
-  }, [client, query.data])
+  // The list polls while a run is open (`routinesQuery`); the actions follow the runs it shows.
+  const actions = useRoutineActions(query.data)
   return <section className="le-prompts le-routines">
     <div className="le-prompt-actions"><h2 className="heading">{t.title}</h2><Link className="le-btn le-btn--primary" to="/settings/routines/new">{t.add}</Link></div>
     <p className="le-hint">{t.description}</p>
@@ -143,7 +164,20 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
   const [saved, setSaved] = useState(false), [deleting, setDeleting] = useState(false), [templated, setTemplated] = useState(false)
   const [templateMissing, setTemplateMissing] = useState<'off' | 'error'>()
   const lock = useRef(false)
-  const actions = useRoutineActions(row => { if (row) { setBase(row) } })
+  const outdated = (cause: unknown) => { const code = codeOf(cause); return code === 'routine_version_conflict' || code === 'routine_not_found' }
+  const fail = (cause: unknown) => {
+    setConflict(outdated(cause))
+    setError(routineError(texts, codeOf(cause), t.saveError))
+  }
+  // The editor holds the routine it read, with its version. A resume that meets a newer version
+  // fails like a save does, so it gets the same way out: the notice that loads the current
+  // version. Without it every further try would send the same stale version. Any other failed
+  // action keeps the hook's own notice.
+  const rows = useQuery({ ...routinesQuery(), enabled: !!initial }).data
+  const actions = useRoutineActions(rows, {
+    onChanged: row => { if (row) setBase(row) },
+    onError: cause => { if (!outdated(cause)) return false; fail(cause); return true },
+  })
   const set = (change: Partial<Draft>) => { setDraft(current => ({ ...current, ...change })); setSaved(false); setTemplated(false); setTemplateMissing(undefined) }
 
   const granted = new Set(chatSettings.data?.account_ids ?? [])
@@ -157,18 +191,15 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
   const scheduleOk = draft.schedule ? validForm(draft.schedule) : base !== undefined
   const zoneOk = draft.timezone.trim().length > 0 && draft.timezone.length <= 64
   const preview = useQuery({ ...routinePreviewQuery({ start_local: startLocal, timezone: draft.timezone.trim(), rrule }), enabled: scheduleOk && zoneOk })
-  const accountsOk = draft.accounts === null || draft.accounts.length > 0
-  const valid = draft.name.trim().length > 0 && draft.prompt.trim().length > 0 && scheduleOk && zoneOk && accountsOk
+  // No account is a selection too: a routine for tasks or calendars reads no mail, and with an
+  // empty chat grant it is the only kind there is. The editor says what it means and saves it.
+  const noAccounts = draft.accounts !== null && draft.accounts.length === 0
+  const valid = draft.name.trim().length > 0 && draft.prompt.trim().length > 0 && scheduleOk && zoneOk
   const dirty = !base || draft.name !== base.name || draft.prompt !== base.prompt || draft.skillId !== base.skill_id || !same(draft.accounts, base.account_ids)
     || !same(draft.calendars, base.calendar_source_ids) || draft.taskSource !== base.task_source || draft.taskAccount !== base.task_source_account_id
     || startLocal !== base.start_local || rrule !== base.rrule || draft.timezone.trim() !== base.timezone
 
-  const fail = (cause: unknown) => {
-    const code = codeOf(cause)
-    setConflict(code === 'routine_version_conflict' || code === 'routine_not_found')
-    setError(routineError(texts, code, t.saveError))
-  }
-  const finish = () => { void client.invalidateQueries({ queryKey: ['routines'] }) }
+  const finish =() => { void client.invalidateQueries({ queryKey: ['routines'] }) }
 
   const save = async () => {
     if (lock.current || !valid) return
@@ -284,7 +315,7 @@ function RoutineForm({ initial, reload }: { initial?: RoutineOut; reload: () => 
           onClick={() => set({ accounts: toggleId(draft.accounts, account.id) })}>{account.display_name || account.email_address}</Chip>)}
       </div>}
       {keptAccounts > 0 && <span className="le-hint">{t.accountsKept(keptAccounts)}</span>}
-      {!accountsOk && <span className="le-error">{t.accountsNone}</span>}
+      {noAccounts && <span className="le-hint">{t.accountsNone}</span>}
     </div>
     <div className="le-field"><span className="le-label" id="routine-calendars">{t.calendars}</span>
       <Switch checked={draft.calendars === null} label={t.allCalendars} disabled={busy} onChange={all => set({ calendars: all ? null : calendarOptions.map(source => source.id) })} />

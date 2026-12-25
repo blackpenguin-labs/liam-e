@@ -8,6 +8,7 @@ import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/genera
 import { I18nProvider } from '../i18n/I18n'
 import { startText } from '../settings/routineText'
 import { ProposalCard } from './ProposalCard'
+import { distinctLabels } from './RoutineProposal'
 import { ChatSessionProvider, useChatSession } from './session'
 
 const cardRoot = createRootRoute()
@@ -1542,4 +1543,110 @@ test('a routine card that changes the schedule says the stored one and the new o
 test('a routine card shows a rule it has no words for as it is stored', async () => {
   setup(routineCard('create', { rrule: 'FREQ=YEARLY;BYMONTH=3' }))
   expect(await screen.findByText('Zeitplan: Eigener Zeitplan (FREQ=YEARLY;BYMONTH=3)')).toBeTruthy()
+})
+
+type RoutineScope = { account_ids?: string[] | null; calendar_source_ids?: string[] | null; task_source?: 'none' | 'all' | 'unlinked' | 'account'; task_source_account_id?: string | null }
+/** A change card between two scopes, with the accounts and calendars the app knows. */
+const scopeChange = (before: RoutineScope, after: RoutineScope, accounts = [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }, { id: 'b', email_address: 'b@example.test', display_name: 'Home' }],
+  calendars = [{ id: 'k1', name: 'Familie', provider: 'google' }, { id: 'k2', name: 'Team', provider: 'ics' }]) => {
+  const initial = routineCard('update', after as never, before as never)
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: accounts } as never)
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: calendars } as never)
+  setup(initial)
+}
+/** The lines of the stored routine and of the proposed one, by their heading. */
+const sides = async () => {
+  const [before, proposed] = await Promise.all(['Bisher', 'Neu'].map(async heading => (await screen.findByRole('heading', { name: heading })).parentElement!))
+  const lines = (side: HTMLElement) => Array.from(side.querySelectorAll('p'), line => line.textContent ?? '')
+  return { before: lines(before!), proposed: lines(proposed!) }
+}
+
+test('a routine card that moves the tasks from one account to another names both accounts', async () => {
+  scopeChange({ account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'b' })
+  const { before, proposed } = await sides()
+  expect(before).toContain('Aufgaben: Aufgaben des Kontos Work')
+  expect(proposed).toContain('Aufgaben: Aufgaben des Kontos Home')
+})
+
+test('a routine card says a switch to no tasks, to no calendar and to no mail account', async () => {
+  scopeChange({ account_ids: ['a'], calendar_source_ids: ['k1'], task_source: 'all' }, { account_ids: [], calendar_source_ids: [], task_source: 'none' })
+  const { before, proposed } = await sides()
+  expect(before).toEqual(expect.arrayContaining(['Konten: Work', 'Kalender: Familie', 'Aufgaben: Alle Aufgaben']))
+  expect(proposed).toEqual(expect.arrayContaining(['Konten: Keine Mailkonten', 'Kalender: Keine Kalender', 'Aufgaben: Keine Aufgaben']))
+  // A routine without a mail account needs no account to be looked up, and can be confirmed.
+  await waitFor(() => expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(false))
+})
+
+test('every routine card says its three scopes, also the empty ones', async () => {
+  for (const action of ['create', 'pause', 'resume', 'delete'] as const) {
+    const initial = routineCard(action, { account_ids: [], calendar_source_ids: [] } as never)
+    setup(initial)
+    expect(await screen.findByText('Konten: Keine Mailkonten')).toBeTruthy()
+    expect(screen.getByText('Kalender: Keine Kalender')).toBeTruthy()
+    expect(screen.getByText('Aufgaben: Keine Aufgaben')).toBeTruthy()
+    cleanup()
+  }
+})
+
+const scopeLines = ['Konten', 'Kalender', 'Aufgaben']
+const scopeCases: [string, RoutineScope, RoutineScope][] = [
+  ['every account to one', { account_ids: null }, { account_ids: ['a'] }],
+  ['one account to another', { account_ids: ['a'] }, { account_ids: ['b'] }],
+  ['one account to none', { account_ids: ['a'] }, { account_ids: [] }],
+  ['every account to none', { account_ids: null }, { account_ids: [] }],
+  ['every calendar to one', { calendar_source_ids: null }, { calendar_source_ids: ['k1'] }],
+  ['one calendar to another', { calendar_source_ids: ['k1'] }, { calendar_source_ids: ['k2'] }],
+  ['every calendar to none', { calendar_source_ids: null }, { calendar_source_ids: [] }],
+  ['a calendar the app no longer lists', { calendar_source_ids: ['k1'] }, { calendar_source_ids: ['gone'] }],
+  ['all tasks to none', { task_source: 'all' }, { task_source: 'none' }],
+  ['all tasks to those without an email', { task_source: 'all' }, { task_source: 'unlinked' }],
+  ['the tasks of one account to all', { account_ids: ['a'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a'], task_source: 'all' }],
+  ['the tasks of one account to those of another', { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'b' }],
+]
+for (const [name, from, to] of scopeCases) {
+  test(`a routine card reads differently on both sides for a change from ${name}`, async () => {
+    scopeChange(from, to)
+    const { before, proposed } = await sides()
+    const scopes = (lines: string[]) => lines.filter(line => scopeLines.some(label => line.startsWith(`${label}: `)))
+    // All three scopes are on both sides, and the two sides are not the same text.
+    expect(scopes(before)).toHaveLength(3)
+    expect(scopes(proposed)).toHaveLength(3)
+    expect(scopes(proposed)).not.toEqual(scopes(before))
+    expect(scopes(proposed).every(line => line.split(': ')[1]!.trim().length > 0)).toBe(true)
+  })
+}
+
+test('a routine card tells two accounts or calendars of the same name apart', async () => {
+  scopeChange({ account_ids: ['a'], calendar_source_ids: ['k1'], task_source: 'account', task_source_account_id: 'a' },
+    { account_ids: ['b'], calendar_source_ids: ['k2'], task_source: 'account', task_source_account_id: 'b' },
+    [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }, { id: 'b', email_address: 'b@example.test', display_name: 'Work' }],
+    [{ id: 'k1', name: 'Familie', provider: 'google' }, { id: 'k2', name: 'Familie', provider: 'google' }])
+  const { before, proposed } = await sides()
+  expect(before).toEqual(expect.arrayContaining(['Konten: Work (a@example.test)', 'Kalender: Familie (k1)', 'Aufgaben: Aufgaben des Kontos Work (a@example.test)']))
+  expect(proposed).toEqual(expect.arrayContaining(['Konten: Work (b@example.test)', 'Kalender: Familie (k2)', 'Aufgaben: Aufgaben des Kontos Work (b@example.test)']))
+})
+
+test('a label is told apart by its detail, then by its id, and only where another entry shares it', () => {
+  const rows: Record<string, { label?: string; detail?: string }> = {
+    one: { label: 'Work', detail: 'one@example.test' }, two: { label: 'Work', detail: 'two@example.test' },
+    three: { label: 'Home', detail: 'three@example.test' }, four: { label: 'Team', detail: 'google' }, five: { label: 'Team', detail: 'google' }, six: {},
+  }
+  const name = distinctLabels([...Object.keys(rows), 'one'], id => rows[id]?.label, id => rows[id]?.detail)
+  expect(Object.keys(rows).map(name)).toEqual(['Work (one@example.test)', 'Work (two@example.test)', 'Home', 'Team (four)', 'Team (five)', 'six'])
+  expect(new Set(Object.keys(rows).map(name)).size).toBe(6)
+})
+
+test('a routine card whose task account no longer exists says so and cannot be confirmed', async () => {
+  scopeChange({ account_ids: null, task_source: 'all' }, { account_ids: null, task_source: 'account', task_source_account_id: 'gone' })
+  expect(await screen.findByText('Ein Konto gibt es nicht mehr.')).toBeTruthy()
+  expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('an unchanged skill reads the same on both sides of a routine change', async () => {
+  const initial = routineCard('update', { name: 'Abendlage', skill_id: 's1' } as never, { skill_id: 's1' } as never)
+  initial.proposal!.routine!.skill_name = 'Tagesbriefing'
+  setup(initial)
+  const { before, proposed } = await sides()
+  expect(before).toContain('Skill: Tagesbriefing')
+  expect(proposed).toContain('Skill: Tagesbriefing')
 })

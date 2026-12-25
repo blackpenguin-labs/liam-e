@@ -87,6 +87,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "timezone (IANA name; defaults to the calendar time zone) and rrule: FREQ=DAILY, WEEKLY or MONTHLY with the usual BYDAY, BYMONTHDAY and INTERVAL fields but no COUNT or UNTIL, "
             "or FREQ=HOURLY with an optional INTERVAL; nothing more frequent than hourly. Example: every weekday at 7 is FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR with start_local at 07:00 on the next such day. "
             "account_ids defaults to the accounts of this chat; calendar_source_ids to the calendars of this chat; task_source to none. "
+            "An empty account_ids list is a routine without mail, for tasks or calendars only; it is also what a chat without a mail account gets. "
             "A routine never reads more than this chat does: accounts, calendars and tasks outside it are refused, and routines that read more are not listed. "
             "skill may name a skill slug such as daily_briefing. "
             "For update, pause, resume or delete pass routine_id and expected_version from list_routines; update passes only changed fields; pause, resume and delete take no edits. "

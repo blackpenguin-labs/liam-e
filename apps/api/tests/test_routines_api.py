@@ -3,13 +3,14 @@
 The two chat reads an agent caller may use are covered here too: they hide routine conversations.
 """
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 import pytest
 from conftest import build_app
-from db.accessors import agent_access, calendar_source, chat_context, chat_conversation, chat_message, chat_settings, routine, skill_definition
+from db.accessors import agent_access, calendar_source, chat_context, chat_conversation, chat_message, chat_settings, routine, routine_run, skill_definition
 from db.models.chat_conversation import ChatConversation
 from db.models.chat_message import ChatMessage
 from fastapi.testclient import TestClient
@@ -20,6 +21,8 @@ from api.routines import service
 from api.skills.types import SKILL_CREATOR_SLUG
 
 BASE = "/api/v1/routines"
+# The stored query itself; the fixtures below replace it with the in-memory store's.
+LATEST_BY_ROUTINE = routine_run.latest_by_routine
 BODY = {"name": "Morgenlage", "prompt": "Was steht heute an?", "start_local": "2027-03-01T07:00",
         "timezone": "Europe/Berlin", "rrule": "FREQ=DAILY"}
 
@@ -46,6 +49,11 @@ def client(routines):
 
 def code(response):
     return response.json()["detail"]["code"]
+
+
+def run(work):
+    """Finish one call of the in-memory store, the way the worker would between two requests."""
+    return asyncio.run(work)
 
 
 def test_create_stores_an_active_routine_planned_for_its_next_local_time(client, routines):
@@ -165,6 +173,80 @@ def test_run_now_queues_one_run_and_refuses_a_second_while_it_is_open(client, ro
     runs = client.get(f"{BASE}/{row.id}/runs").json()
     assert [run["id"] for run in runs] == [queued.json()["id"]]
     assert client.get(BASE).json()[0]["last_run"]["id"] == queued.json()["id"]
+
+
+def test_the_list_keeps_showing_an_open_run_behind_a_planned_time_it_made_skip_and_then_its_result(client, routines):
+    """A planned time that arrives during "run now" is stored as a newer skipped row. The list must
+    keep the run the owner started: while it is open, and once it has ended with its conversation."""
+    row = routines.add(next_run_at=datetime(2027, 3, 1, 6, tzinfo=UTC))
+    manual = client.post(f"{BASE}/{row.id}/run").json()
+
+    def last_run():
+        shown = client.get(BASE).json()[0]["last_run"]
+        return shown["id"], shown["status"], shown["conversation_id"]
+
+    claimed = run(routines.claim_next(datetime.now(UTC)))
+    skipped = run(routines.plan_run(row.id, expected_next_run_at=row.next_run_at, expected_version=row.version,
+                                    planned_at=row.next_run_at, next_run_at=datetime(2027, 3, 2, 6, tzinfo=UTC)))
+    assert skipped.status == "skipped" and skipped.created_at > routines.runs[manual["id"]].created_at
+    assert last_run() == (manual["id"], "running", None)
+    run(routines.set_conversation(claimed.id, claimed.attempts, "conversation"))
+    run(routines.finish(claimed.id, claimed.attempts, status="done"))
+    assert last_run() == (manual["id"], "done", "conversation")
+    # The next run that is queued is the open one, and it is what the list shows from then on.
+    following = client.post(f"{BASE}/{row.id}/run").json()
+    assert last_run() == (following["id"], "queued", None)
+    # The model reads the same through list_routines' source of the last run.
+    assert run(routines.latest_by_routine([row.id, "unknown"])) == {row.id: routines.runs[following["id"]]}
+
+
+def test_the_stored_query_reads_the_open_run_first_and_then_the_run_that_ended_last(monkeypatch):
+    """The in-memory store stands in for this query in the test above; this pins the order of the
+    real one. Its live contract is in ``packages/py/db/tests/test_routine_pg.py``."""
+    from sqlalchemy.dialects import postgresql
+
+    statements = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *error):
+            return None
+
+        async def scalars(self, statement):
+            statements.append(statement)
+            return NS(all=lambda: [])
+
+    monkeypatch.setattr(routine_run, "get_session_maker", lambda: Session)
+    assert asyncio.run(LATEST_BY_ROUTINE(["b", "a"])) == {}
+    sql = str(statements[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "SELECT DISTINCT ON (routine_run.routine_id)" in sql
+    assert " ".join(sql.split("ORDER BY ")[1].split()) == (
+        "routine_run.routine_id, routine_run.status IN ('queued', 'running') DESC, "
+        "coalesce(routine_run.finished_at, routine_run.created_at) DESC, routine_run.created_at DESC, routine_run.id DESC")
+
+
+def test_a_routine_without_a_mail_account_is_stored_changed_paused_resumed_and_deleted_with_an_empty_grant(client, routines, monkeypatch):
+    """Tasks and calendars need no mail account: an empty account list is a selection, not a mistake."""
+    monkeypatch.setattr(chat_settings, "granted_ids", AsyncMock(return_value=[]))
+    created = client.post(BASE, json={**BODY, "account_ids": [], "task_source": "all", "calendar_source_ids": ["cal"]})
+    assert created.status_code == 201 and created.json()["account_ids"] == []
+    row, = routines.routines.values()
+    base = f"{BASE}/{row.id}"
+    renamed = client.patch(base, json={"expected_version": 1, "name": "Aufgabenlage", "task_source": "unlinked"})
+    assert renamed.status_code == 200 and (row.name, row.account_ids, row.task_source) == ("Aufgabenlage", [], "unlinked")
+    # Sending the empty selection again is no change that needs a grant.
+    assert client.patch(base, json={"expected_version": 2, "account_ids": [], "calendar_source_ids": []}).status_code == 200
+    assert (row.account_ids, row.calendar_source_ids) == ([], [])
+    assert client.post(f"{base}/pause").status_code == 200 and not row.is_active
+    assert client.post(f"{base}/resume", json={"expected_version": row.version}).status_code == 200 and row.is_active
+    assert client.post(f"{base}/run").status_code == 202
+    # An account is refused as before while the grant holds none.
+    refused = client.patch(base, json={"expected_version": row.version, "account_ids": ["granted"]})
+    assert (refused.status_code, code(refused)) == (403, "chat_account_not_granted")
+    assert client.request("DELETE", base, json={"expected_version": row.version}).status_code == 204
+    assert not routines.routines
 
 
 def test_delete_needs_the_current_version_and_removes_the_runs(client, routines):

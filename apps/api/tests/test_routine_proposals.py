@@ -208,7 +208,6 @@ async def test_a_stored_standing_approval_never_changes_a_routine(routines, stor
 
 @pytest.mark.parametrize("change,expected", [
     ({"account_ids": ["granted", "stranger"]}, "account_out_of_scope"),
-    ({"account_ids": []}, "routine_invalid"),
     ({"account_ids": "granted"}, "routine_invalid"),
     ({"calendar_source_ids": ["cal"]}, "calendar_out_of_scope"),
     ({"task_source": "all"}, "task_scope_unavailable"),
@@ -236,31 +235,43 @@ async def test_the_card_needs_the_owners_own_message_of_this_turn(routines, stor
         assert json.loads(outcome.content) == {"error": "explicit_routine_request_required"} and not stored
 
 
-ASKS = [
-    REQUEST,
-    "summarise my new mail every weekday at 7",
-    "Lege eine Routine an, die mir die Termine des Tages nennt",
-    "Erstelle eine Morgenroutine",
-    "Please set up a routine for my inbox",
-    "Send me a daily summary of new mail",
-    "Schick mir täglich um 8 eine Übersicht",
-    "Schick mir morgens um 7 die Termine",
-    "Give me a briefing each morning at 8",
-    "Alle 2 Stunden nach neuen Rechnungen sehen",
-    "Every other Monday, list my open tasks",
-    "Montags um 9 eine Wochenübersicht, bitte",
-    "Check for invoices hourly",
-    "Jeden zweiten Tag um 18 Uhr die offenen Aufgaben",
-    "Fasse immer um 7 meine neuen Mails zusammen",
+# The gate's contract (``routine_chat.requested``): the stored user message holds a word from a
+# fixed list. It is a word gate like the one for mail rules, so these tests name words, never
+# sentences whose meaning the model has to judge.
+ROUTINE_WORDS = ["Routine", "Routinen", "routine", "routines", "ROUTINE", "Morgenroutine"]
+RECURRENCE_WORDS = [
+    # German
+    "jede", "jeden", "jedem", "jeder", "jedes", "immer", "stets", "täglich", "taeglich", "tägliche", "wöchentlich", "woechentlich", "monatlich",
+    "stündlich", "stuendlich", "regelmäßig", "regelmässig", "regelmaessig", "wiederkehrend", "wiederkehrende", "wiederhole", "Wiederholung",
+    "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonnabend", "Sonntag", "montags", "freitags",
+    "Werktag", "werktags", "Werktagen", "werktäglich", "Wochentag", "wochentags", "Arbeitstage", "Wochenende", "Wochenenden",
+    "morgens", "vormittags", "mittags", "nachmittags", "abends", "nachts",
+    "alle 2 Stunden", "alle paar Tage", "alle Wochen", "alle drei Monate",
+    # English
+    "every", "each", "always", "daily", "weekly", "monthly", "hourly", "nightly", "regularly", "recurring", "repeat", "repeating",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Mondays", "fridays",
+    "weekday", "weekdays", "workday", "workdays", "business day", "business days", "weekend", "weekends",
+    "mornings", "afternoons", "evenings", "nights",
 ]
-ASKS_NOTHING = [
+ACTION_WORDS = [
+    # German, with the prefixes the verbs take
+    "pausiere", "pausieren", "Pause", "stoppe", "anhalten", "halte", "abschalten", "schalte", "ausschalten", "einschalten", "fortsetzen", "setze",
+    "starte", "aktiviere", "deaktivieren", "reaktiviere", "ändere", "aendere", "ändern", "lösche", "loesche", "löschen", "entferne",
+    "umbenennen", "benenne", "bearbeite", "aktualisiere", "verschiebe", "verlege", "stelle", "umstellen",
+    # English
+    "pause", "pausing", "stop", "halt", "resume", "continue", "start", "restart", "activate", "deactivate", "reactivate", "enable", "disable",
+    "turn", "switch", "change", "update", "edit", "rename", "move", "reschedule", "delete", "remove", "cancel", "set",
+]
+# Messages that hold no routine word, no recurrence word and no action word, also where a word
+# only looks like one ("jedenfalls", "immerhin", "everyone", "Montagabend", "alle Mails").
+NO_GATE_WORD = [
     "Was ist neu im Posteingang?",
     "Fasse meine neuen Mails zusammen",
     "Summarise my new mail",
     "Zeig mir alle Termine morgen",
-    "Archiviere jede Mail von gestern",
-    "Show me every email from this week",
-    "Lösche die Mail von heute Morgen",
+    "Jedenfalls danke, immerhin etwas",
+    "Tell everyone everything about it",
+    "Was steht am Montagabend an?",
     "Antworte auf alle Mails der letzten Tage",
     "What happened today?",
     "Leg eine Regel für Newsletter an",
@@ -269,48 +280,81 @@ ASKS_NOTHING = [
 ]
 
 
-@pytest.mark.parametrize("text", ASKS)
-async def test_a_message_that_asks_for_a_routine_or_a_repetition_gets_its_card(routines, stored, text):
-    assert routine_chat.mentions_routine(text)
-    answer, _ = await propose(CREATE, text)
-    assert answer["status"] == "pending" and len(stored) == 1
+def change_of(row, action):
+    return {"action": action, "routine_id": row.id, "expected_version": row.version, "reason": "x", **({"name": "Neu"} if action == "update" else {})}
 
 
-@pytest.mark.parametrize("text", ASKS_NOTHING)
+@pytest.mark.parametrize("word", ROUTINE_WORDS + RECURRENCE_WORDS)
+def test_a_routine_word_or_a_recurrence_word_passes_the_gate(word):
+    for text in (word, word.upper(), f"Bitte {word} um 7", f"({word})", f"at seven on {word}."):
+        assert routine_chat.mentions_routine(text), text
+    # The word itself counts, never a longer word that only starts or ends with it.
+    assert not routine_chat.mentions_routine(f"x{word}x")
+
+
+@pytest.mark.parametrize("word", ACTION_WORDS)
+def test_an_action_word_is_recognised_as_one_and_is_no_routine_or_recurrence_word(word):
+    for text in (word, word.capitalize(), f"Bitte {word}.", f"{word} it"):
+        assert routine_chat.mentions_action(text) and not routine_chat.mentions_routine(text), text
+
+
+@pytest.mark.parametrize("text", NO_GATE_WORD)
+def test_a_message_without_any_of_the_words_passes_no_part_of_the_gate(text):
+    assert not routine_chat.mentions_routine(text) and not routine_chat.mentions_action(text)
+
+
+@pytest.mark.parametrize("text", ["Routine", "Morgenroutine", "jeden", "Montag", "werktags", "alle 2 Stunden", "every", "daily", "business days"])
 @pytest.mark.parametrize("action", routine_chat.ACTIONS)
-async def test_a_turn_whose_message_asks_for_no_routine_stores_no_card(routines, stored, text, action):
+async def test_a_message_with_a_routine_or_recurrence_word_gets_the_card_of_every_action(routines, stored, text, action):
+    row = routines.add(name="Wochenbericht", account_ids=["granted"], is_active=action != "resume")
+    answer, _ = await propose(CREATE if action == "create" else change_of(row, action), text)
+    assert answer["status"] == "pending" and stored[-1][0].routine.action == action
+
+
+@pytest.mark.parametrize("text", NO_GATE_WORD + ["Bitte anhalten", "Delete it"])
+@pytest.mark.parametrize("action", routine_chat.ACTIONS)
+async def test_a_turn_whose_message_holds_none_of_the_words_stores_no_card(routines, stored, text, action):
+    """An action word alone is not enough either: it needs the name of the saved routine beside it."""
     row = routines.add(name="Wochenbericht", account_ids=["granted"], is_active=action != "resume")
     before = row.model_dump()
-    change = {"action": action, "routine_id": row.id, "expected_version": row.version, "reason": "x", **({"name": "Neu"} if action == "update" else {})}
-    answer, outcome = await propose(CREATE if action == "create" else change, text)
+    answer, outcome = await propose(CREATE if action == "create" else change_of(row, action), text)
     assert answer == {"error": "explicit_routine_request_required"} and outcome.proposal_message is None and not stored
     assert routines.routines[row.id].model_dump() == before and len(routines.routines) == 1
 
 
-async def test_a_change_may_name_its_routine_instead_and_nothing_else_may(routines, stored):
-    row = routines.add(name="Morgenlage  am Montag", account_ids=["granted"])
-    foreign = routines.add(name="Abendlage", account_ids=["stranger"])
-    short = routines.add(name="Ab", account_ids=["granted"])
+@pytest.mark.parametrize("action", ["update", "pause", "resume", "delete"])
+async def test_the_name_of_the_saved_routine_with_an_action_word_gets_the_card_of_every_change(routines, stored, action):
+    # A name of two letters is one the editor accepts, so it counts.
+    for name, text in (("Lage  im Büro", "Bitte die lage im   BÜRO anhalten."), ("AI", "Pause AI")):
+        row = routines.add(name=name, account_ids=["granted"], is_active=action != "resume")
+        answer, _ = await propose(change_of(row, action), text)
+        assert answer["status"] == "pending" and stored[-1][0].routine.previous.id == row.id
+
+
+async def test_a_name_passes_the_gate_only_whole_with_an_action_word_and_for_the_routine_it_is_about(routines, stored):
+    row = routines.add(name="Lage im Büro", account_ids=["granted"])
+    other = routines.add(name="Abendlage", account_ids=["granted"])
+    foreign = routines.add(name="Nachtlage", account_ids=["stranger"])
 
     def pause(target):
         return {"action": "pause", "routine_id": target.id, "expected_version": target.version, "reason": "x"}
 
-    # The whole name, as words of its own, whatever the case and the spacing.
-    answer, _ = await propose(pause(row), "Bitte die morgenlage am   Montag anhalten.")
-    assert answer["status"] == "pending" and stored[-1][0].routine.action == "pause"
     refused = {"error": "explicit_routine_request_required"}
     for arguments, text in (
-        (pause(row), "Bitte die Morgenlage anhalten"),  # only a part of the name
-        (pause(row), "Die Morgenlage am Montagabend anhalten"),  # the name inside another word
-        (CREATE, "Bitte die Morgenlage am Montag anhalten"),  # a new routine needs more than a name
-        (pause(short), "Ab jetzt bitte anhalten"),  # a name too short to stand for a request
+        (pause(row), "Lage im Büro"),  # the name without an action word
+        (pause(row), "Was ist mit Lage im Büro?"),
+        (pause(row), "Bitte die Lage anhalten"),  # only a part of the name
+        (pause(row), "Die Lage im Bürohaus anhalten"),  # the name inside another word
+        (pause(row), "Bitte die Abendlage anhalten"),  # the name of another routine
+        (CREATE, "Bitte die Lage im Büro anhalten"),  # a new routine has no saved name to go by
         # A routine this turn may not see says nothing, not even that its name was used.
-        (pause(foreign), "Bitte die Abendlage anhalten"),
-        ({**pause(row), "routine_id": "unknown"}, "Bitte die Morgenlage am Montag anhalten"),
+        (pause(foreign), "Bitte die Nachtlage anhalten"),
+        ({**pause(row), "routine_id": "unknown"}, "Bitte die Lage im Büro anhalten"),
+        ({**pause(row), "routine_id": None}, "Bitte die Lage im Büro anhalten"),
     ):
         answer, _ = await propose(arguments, text)
-        assert answer == refused
-    assert len(stored) == 1 and all(item.is_active for item in routines.routines.values())
+        assert answer == refused, text
+    assert not stored and all(item.is_active for item in (row, other, foreign))
 
 
 async def test_changes_name_the_stored_version_and_show_the_routine_they_start_from(routines, stored):
@@ -464,6 +508,60 @@ async def test_a_click_changes_pauses_resumes_and_deletes_the_version_the_card_s
     assert row.is_active and row.next_run_at is not None
     await proposals.confirm(await click("delete"), selected_ids=[])
     assert not routines.routines
+
+
+async def test_a_chat_without_a_mail_account_creates_changes_pauses_resumes_and_deletes_a_routine_without_one(routines, stored, contexts, monkeypatch):
+    """An empty chat grant leaves tasks and calendars: a routine for them names no mail account."""
+    monkeypatch.setattr(chat_settings, "granted_ids", AsyncMock(return_value=[]))
+    routines.readable = ["a"]
+    contexts.rows["context"] = scope(account_ids=[], calendars=["a"], tasks={"source": "all"})
+
+    def turn():
+        return owner(account_ids=[], calendar_source_ids=["a"], task_scope={"source": "all"})
+
+    async def click(arguments):
+        answer, outcome = await propose(arguments, ctx=turn())
+        assert answer["status"] == "pending", answer
+        return await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+
+    # The default of a turn without an account is a routine without one; the list may be named too.
+    for accounts in ({}, {"account_ids": []}):
+        await click({**CREATE, **accounts, "task_source": "all"})
+    first, second = routines.routines.values()
+    for row in (first, second):
+        assert (row.account_ids, row.calendar_source_ids, row.task_source, row.is_active) == ([], None, "all", True)
+    assert await listed(turn()) == ["Morgenlage", "Morgenlage"]
+
+    def change(action, **extra):
+        return {"action": action, "routine_id": first.id, "expected_version": first.version, "reason": "x", **extra}
+
+    # A change that keeps the empty account scope, and one that turns a calendar-only routine out of it.
+    await click(change("update", name="Aufgabenlage"))
+    await click(change("update", task_source="none", calendar_source_ids=["a"]))
+    assert (first.name, first.account_ids, first.calendar_source_ids, first.task_source) == ("Aufgabenlage", [], ["a"], "none")
+    await click(change("pause"))
+    assert not first.is_active
+    await click(change("resume"))
+    assert first.is_active and first.next_run_at is not None
+    await click(change("delete"))
+    assert list(routines.routines.values()) == [second]
+    # An account is still refused while the grant holds none, as is a task account without mail.
+    for arguments, expected in (({**CREATE, "account_ids": ["granted"]}, "account_out_of_scope"),
+                                ({**CREATE, "task_source": "account", "task_source_account_id": "granted"}, "task_scope_unavailable")):
+        answer, _ = await propose(arguments, ctx=turn())
+        assert answer == {"error": expected}
+
+
+async def test_a_turn_with_mail_accounts_may_still_propose_a_routine_without_one(routines, stored, contexts):
+    _, outcome = await propose({**CREATE, "account_ids": []})
+    assert stored[-1][0].routine.account_ids == []
+    await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    row, = routines.routines.values()
+    assert row.account_ids == []
+    # Its task account would have to be one of its accounts, and it has none.
+    answer, _ = await propose({**CREATE, "account_ids": [], "task_source": "account", "task_source_account_id": "granted"},
+                              ctx=owner(task_scope={"source": "all"}))
+    assert answer == {"error": "routine_invalid"}
 
 
 INSIDE = {"account_ids": ["granted"], "calendar_source_ids": ["a"], "task_source": "account", "task_source_account_id": "granted"}

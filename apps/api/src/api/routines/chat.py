@@ -11,9 +11,15 @@ itself, and "every readable calendar" (``calendar_source_ids`` ``None``) only wh
 every calendar the chat can read. The same check runs when the card is confirmed, against the
 scopes stored on the turn context (``proposals._confirm_routine``).
 
-**Request.** A card needs the owner's own request in the stored user message of the turn
-(:func:`requested`): the message mentions a routine or a repetition, or names the routine a change
-is about. Who wrote the message is checked by the caller.
+**Request.** A card needs a word of the owner's own in the stored user message of the turn
+(:func:`requested`), as a mail rule does: a routine word, a recurrence word, or the name of the
+saved routine a change is about together with an action word. The server reads no sentence; what
+the message asks for is the model's decision, and the card does nothing before the owner's click.
+Who wrote the message is checked by the caller.
+
+**No mail account.** A routine may name no mail account at all (``account_ids`` ``[]``): it reads
+tasks or calendars only. That is inside every turn, so such a routine can be proposed, changed,
+paused, resumed and deleted while the chat grant is empty.
 
 A routine run never gets these tools (``UNATTENDED_EXCLUDED_TOOLS``), so a run cannot set up
 another one. Routine names and prompts reach the model as untrusted data.
@@ -36,31 +42,47 @@ _EDITABLE = ("name", "prompt", "account_ids", "calendar_source_ids", "task_sourc
 _ALLOWED = frozenset(_EDITABLE) | {"action", "routine_id", "expected_version", "skill", "reason"}
 ACTIONS = ("create", "update", "pause", "resume", "delete")
 
-# What the stored user message must say before a routine card is stored. The server does not parse
-# sentences: it looks for the word ("Routine", "Routinen", "routines", also at the end of a
-# compound) or for a repetition, which is what "summarise my new mail every weekday at 7" asks
-# for. Whether a message that passes is a request, a question or a refusal is the model's decision
-# (system prompt), as for mail rules. Every alternative is a literal or reads at most one word
-# ahead, so the search stays linear.
+# What the stored user message must hold before a routine card is stored: one word from the fixed
+# lists below, as a mail rule needs "Regel" or "rule" (``agent_tools._RULE_WORD``). The server
+# parses no sentence. Whether a message that passes is a request, a question or a refusal is the
+# model's decision (system prompt), and the card it may then store does nothing before the owner's
+# click. The gate only keeps a turn whose message holds none of these words, such as one that
+# reads a mail, from storing a routine card at all. Every alternative is a literal, or reads at
+# most one word ahead, so the search stays linear.
+#
+# The routine word: "Routine", "Routinen", "routines", also at the end of a compound.
 _ROUTINE_WORD = re.compile(r"routine[ns]?\b", re.IGNORECASE)
-_DE_UNIT = (r"(?:tag|morgen|vormittag|mittag|nachmittag|abend|nacht|woche|monat|stunde|werktag|wochentag|arbeitstag"
-            r"|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag)")
-_EN_UNIT = (r"(?:day|morning|noon|afternoon|evening|night|week|workday|month|hour"
-            r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday)")
-_REPETITION = re.compile(
-    r"\b(?:täglich|taeglich|wöchentlich|woechentlich|monatlich|stündlich|stuendlich|werktags|wochentags"
-    r"|regelmäßig|regelmässig|regelmaessig|wiederkehrend"
-    r"|montags|dienstags|mittwochs|donnerstags|freitags|samstags|sonntags"
+_DAY_DE = r"montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag"
+_DAY_EN = r"monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+# A recurrence word: a frequency ("täglich", "weekly"), "jeden", "every" or "each", "immer" or
+# "always", a weekday, the working week or the weekend, a time of day said as a habit ("morgens",
+# "evenings"), and the German interval "alle … Stunden", "Tage", "Wochen" or "Monate".
+_RECURRENCE_WORD = re.compile(
+    r"\b(?:"
+    r"jede[mnrs]?|immer|stets"
+    r"|(?:t(?:ä|ae)glich|w(?:ö|oe)chentlich|monatlich|st(?:ü|ue)ndlich|regelm(?:ä|ae)(?:ß|ss)ig|wiederkehrend)(?:e[mnrs]?)?"
+    r"|wiederhol(?:e|en|t|ung|ungen)"
+    rf"|(?:{_DAY_DE})s?"
+    r"|(?:werk|wochen|arbeits)tag(?:s|e|en)?|werkt(?:ä|ae)glich|wochenenden?"
     r"|morgens|vormittags|mittags|nachmittags|abends|nachts"
-    r"|daily|weekly|monthly|hourly|weekdays|recurring|regularly"
-    r"|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays)"
-    rf"|\bjede[nmrs]?\s+(?:\w+\s+)?{_DE_UNIT}"
-    r"|\balle\s+(?:\w+\s+)?(?:stunden|tage|wochen|monate)\b"
-    r"|\bimmer\s+(?:um|am)\b"
-    rf"|\b(?:every|each)\s+(?:\w+\s+)?{_EN_UNIT}",
+    r"|alle\s+(?:\w+\s+)?(?:stunden|tage|wochen|monate)"
+    r"|every|each|always"
+    r"|daily|weekly|monthly|hourly|nightly|regularly|recurring|repeat(?:s|ed|ing|edly)?"
+    rf"|(?:{_DAY_EN})s?"
+    r"|weekdays?|workdays?|business\s+days?|weekends?"
+    r"|mornings|afternoons|evenings|nights"
+    r")\b",
     re.IGNORECASE)
-# A name shorter than this says too little to stand for a request.
-_MIN_NAME = 3
+# An action word, for a message that names a saved routine without calling it one ("Pause AI",
+# "Benenne die Morgenlage um"). German verbs come with the prefixes they take ("anhalten" and
+# "halte … an", "fortsetzen", "umbenennen"); any ending counts.
+_ACTION_WORD = re.compile(
+    r"\b(?:"
+    r"(?:an|ab|aus|ein|um|fort|weiter|de|re)?"
+    r"(?:paus|stopp|halt|schalt|setz|stell|start|aktivier|(?:ä|ae)nder|l(?:ö|oe)sch|entfern|benenn|bearbeit|aktualisier|verschieb|verleg)"
+    r"|stop|resum|continu|activat|deactivat|reactivat|enabl|disabl|turn|switch|chang|updat|edit|renam|mov|reschedul|delet|remov|cancel|set"
+    r")\w*",
+    re.IGNORECASE)
 
 
 class RoutineRefused(Exception):
@@ -159,30 +181,38 @@ def _text(value: Any) -> bool:
 
 
 def mentions_routine(text: str) -> bool:
-    """Whether the stored user message mentions a routine or a repetition at all."""
-    return bool(_ROUTINE_WORD.search(text) or _REPETITION.search(text))
+    """Whether the stored user message holds a routine word or a recurrence word."""
+    return bool(_ROUTINE_WORD.search(text) or _RECURRENCE_WORD.search(text))
+
+
+def mentions_action(text: str) -> bool:
+    """Whether the stored user message holds an action word."""
+    return bool(_ACTION_WORD.search(text))
 
 
 def names(text: str, name: str) -> bool:
-    """Whether the message contains the routine's whole name as words of its own."""
+    """Whether the message contains the routine's whole name as words of its own.
+
+    Any name the editor accepts counts, however short: the action word beside it is the second
+    half of the gate.
+    """
     wanted = " ".join(name.split()).casefold()
-    if len(wanted) < _MIN_NAME:
-        return False
-    return bool(re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", " ".join(text.split()).casefold()))
+    return bool(wanted) and bool(re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", " ".join(text.split()).casefold()))
 
 
 async def requested(text: str, arguments: dict, ctx) -> bool:
-    """Whether the owner's message of this turn asks for what the card would do.
+    """Whether the owner's message of this turn holds the word a routine card needs.
 
-    A new routine needs the word or a repetition in the message. A change, pause, resume or
-    deletion may instead name the routine it is about, for a routine this turn may see.
+    A routine word or a recurrence word admits every action. Without one, a change, pause, resume
+    or deletion passes when the message names the saved routine it is about, for a routine this
+    turn may see, together with an action word. What the message asks for is not read here.
     """
     if not isinstance(text, str):
         return False
     if mentions_routine(text):
         return True
     routine_id = arguments.get("routine_id")
-    if arguments.get("action", "create") == "create" or not _text(routine_id):
+    if arguments.get("action", "create") == "create" or not _text(routine_id) or not mentions_action(text):
         return False
     row = await routine.get(routine_id)
     return row is not None and scope_refusal(row, await turn_scopes(ctx)) is None and names(text, row.name)
@@ -203,12 +233,11 @@ async def prepare(arguments: dict, ctx) -> RoutineCommand:
         if arguments.keys() & {"routine_id", "expected_version"}:
             raise RoutineRefused("routine_invalid")
         # The defaults are the turn's own scopes, named one by one where the turn reads less than
-        # the chat could: a focused account, or fewer calendars than are readable.
+        # the chat could: a focused account, or fewer calendars than are readable. A turn without
+        # a mail account (an empty chat grant) gets a routine without one, for tasks or calendars.
         values: dict = {"account_ids": sorted(held.account_ids),
                         "calendar_source_ids": None if held.every_calendar else sorted(held.calendar_ids),
                         "task_source": "none", "task_source_account_id": None, "skill_id": None, "is_active": True} | edits
-        if not held.account_ids and "account_ids" not in edits:
-            raise RoutineRefused("routine_account_required")
         values.setdefault("timezone", ctx.calendar_timezone)
     else:
         routine_id, version = arguments.get("routine_id"), arguments.get("expected_version")
@@ -245,9 +274,8 @@ async def prepare(arguments: dict, ctx) -> RoutineCommand:
         raise RoutineRefused("routine_invalid") from None
     # The complete values the card names must stay inside what this turn reads, whether the model
     # supplied them, a default filled them in or the stored routine carried them forward. An
-    # empty account list names nothing to read and is no selection.
-    if command.account_ids is not None and not command.account_ids:
-        raise RoutineRefused("routine_invalid")
+    # empty account list is a selection like any other: the routine reads no mail, which is
+    # inside every turn, also one whose chat grant is empty.
     if (code := scope_refusal(command, held)) is not None:
         raise RoutineRefused(code)
     if action in ("create", "update", "resume"):

@@ -21,11 +21,29 @@ type Props = {
 type Values = RoutineCommand | RoutineSnapshot
 
 /**
+ * One text per id that no other id on the card shares. Two accounts or calendars of the same name
+ * get what tells them apart (`detail`), and the id where that is the same too, so a change from
+ * one to the other never reads the same on both sides of the card.
+ */
+export function distinctLabels(ids: readonly string[], label: (id: string) => string | undefined, detail: (id: string) => string | undefined) {
+  const all = [...new Set(ids)]
+  const forms = (id: string): [string, string, string] => { const own = label(id) ?? id; return [own, `${own} (${detail(id) ?? id})`, `${own} (${id})`] }
+  return (id: string): string => {
+    const own = forms(id)
+    return own.find((text, level) => !all.some(other => other !== id && forms(other)[level] === text)) ?? own[2]
+  }
+}
+
+/**
  * The card for a routine the chat proposes (#305): schedule, start, time zone, accounts and the
  * stored prompt, so the owner sees exactly what will exist. Every card says them in full from its
  * own values, whether it creates, changes, pauses, resumes or deletes; the next runs from the
  * server are an addition that may be missing. Nothing exists before the click, and no standing
  * approval is offered for it.
+ *
+ * The three scopes are always said, also where they are empty: no mail account, no calendar, no
+ * tasks. A change card shows the stored routine beside the proposed one, so every scope names
+ * what it reads in a way that differs whenever the scope does.
  */
 export function RoutineProposal({ routine, reason, busy, error, stale, confirm, cancel }: Props) {
   const { texts, locale } = useI18n()
@@ -33,18 +51,30 @@ export function RoutineProposal({ routine, reason, busy, error, stale, confirm, 
   const action = routine.action ?? 'create'
   const before = action === 'update' ? routine.previous ?? undefined : undefined
   const versions: Values[] = before ? [before, routine] : [routine]
-  const needsAccounts = versions.some(value => value.account_ids?.length)
-  const needsCalendars = versions.some(value => value.calendar_source_ids?.length)
+  // The account whose tasks a routine reads is named like the accounts it reads mail from.
+  const accountIds = versions.flatMap(value => [...(value.account_ids ?? []), ...(value.task_source === 'account' && value.task_source_account_id ? [value.task_source_account_id] : [])])
+  const calendarIds = versions.flatMap(value => value.calendar_source_ids ?? [])
+  const needsAccounts = accountIds.length > 0
+  const needsCalendars = calendarIds.length > 0
   const accounts = useQuery({ ...accountsQuery(), enabled: needsAccounts })
   const calendars = useQuery({ ...calendarSourcesQuery(), enabled: needsCalendars })
   const loading = (needsAccounts && accounts.isPending) || (needsCalendars && calendars.isPending)
   const loadError = (needsAccounts && accounts.isError) || (needsCalendars && calendars.isError)
-  const missingAccount = !loading && !loadError && versions.some(value => value.account_ids?.some(id => !accounts.data?.some(row => row.id === id)))
+  const missingAccount = !loading && !loadError && accountIds.some(id => !accounts.data?.some(row => row.id === id))
   const unavailable = loading || loadError || missingAccount || stale
   const upcoming = useQuery({ ...routinePreviewQuery({ start_local: routine.start_local, timezone: routine.timezone, rrule: routine.rrule }, 3),
     enabled: action === 'create' || action === 'update' || action === 'resume' })
+  const account = (id: string) => accounts.data?.find(item => item.id === id)
+  const calendar = (id: string) => calendars.data?.find(item => item.id === id)
+  const accountName = distinctLabels(accountIds, id => { const row = account(id); return row ? row.display_name || row.email_address : undefined }, id => account(id)?.email_address)
+  const calendarName = distinctLabels(calendarIds, id => calendar(id)?.name, id => calendar(id)?.provider)
+  const tasksOf = (value: Values) => value.task_source === 'account' && value.task_source_account_id
+    ? t.tasksOfAccount(accountName(value.task_source_account_id)) : texts.routines.taskSources[value.task_source ?? 'none']
+  // The stored routine carries no skill name; an unchanged skill reads as the proposed one does.
+  const skillOf = (value: Values) => ('skill_name' in value && value.skill_name)
+    || (value.skill_id ? (value.skill_id === routine.skill_id && routine.skill_name) || value.skill_id : t.noSkill)
   const details = (value: Values, heading?: string, showNext = false) => {
-    const names = (ids: string[], lookup: (id: string) => string | undefined) => ids.map(id => lookup(id) ?? id).join(', ')
+    const names = (ids: string[], name: (id: string) => string, none: string) => ids.length ? ids.map(name).join(', ') : none
     return <section>
       {heading && <h4>{heading}</h4>}
       <strong>{value.name}</strong>
@@ -55,10 +85,10 @@ export function RoutineProposal({ routine, reason, busy, error, stale, confirm, 
       <p>{t.timezone}: {value.timezone}</p>
       {showNext && upcoming.data && upcoming.data.times.length > 0 && <p>{t.nextRuns}: {upcoming.data.times.map(time => plannedTime(time, value.timezone, locale)).join(' · ')}</p>}
       {showNext && upcoming.isError && <p className="le-hint">{t.nextRunsUnavailable}</p>}
-      <p>{t.accounts}: {value.account_ids ? names(value.account_ids, id => { const row = accounts.data?.find(item => item.id === id); return row ? row.display_name || row.email_address : undefined }) : t.allAccounts}</p>
-      <p>{t.calendars}: {value.calendar_source_ids ? names(value.calendar_source_ids, id => calendars.data?.find(item => item.id === id)?.name) : t.allCalendars}</p>
-      {value.task_source !== undefined && value.task_source !== 'none' && <p>{t.tasks}: {texts.routines.taskSources[value.task_source]}</p>}
-      <p>{t.skill}: {('skill_name' in value && value.skill_name) || (value.skill_id ? value.skill_id : t.noSkill)}</p>
+      <p>{t.accounts}: {value.account_ids ? names(value.account_ids, accountName, t.noAccounts) : t.allAccounts}</p>
+      <p>{t.calendars}: {value.calendar_source_ids ? names(value.calendar_source_ids, calendarName, t.noCalendars) : t.allCalendars}</p>
+      <p>{t.tasks}: {tasksOf(value)}</p>
+      <p>{t.skill}: {skillOf(value)}</p>
       <p className="le-routine-card-prompt">{t.prompt}: {value.prompt}</p>
     </section>
   }

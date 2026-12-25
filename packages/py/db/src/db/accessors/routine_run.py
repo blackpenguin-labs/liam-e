@@ -14,10 +14,11 @@ Settling and the sweep store the run's notification in their own transaction
 from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import distinct_on
 
 from db.accessors.notification import Entry, create_in_session
+from db.accessors.routine import OPEN_STATUSES
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.routine_run import RoutineRun
@@ -114,12 +115,21 @@ async def list_for_routine(routine_id: str, *, limit: int) -> list[RoutineRun]:
 
 
 async def latest_by_routine(routine_ids: Collection[str]) -> dict[str, RoutineRun]:
-    """The newest run of each given routine."""
+    """The run that says where each given routine stands: its open run, else the one that ended last.
+
+    A routine has at most one open run (``queued`` or ``running``), and that one is returned while
+    it exists, whatever was recorded since: a planned time that arrives during a run is stored as a
+    newer ``skipped`` row, and the run the owner is waiting for must not disappear behind it. Once
+    nothing is open, the run that ended last is returned, which is the run that was open and not
+    the planned time skipped while it ran.
+    """
     if not routine_ids:
         return {}
     query = (select(RoutineRun).where(RoutineRun.routine_id.in_(sorted(routine_ids)))
              .ext(distinct_on(RoutineRun.routine_id))
-             .order_by(RoutineRun.routine_id, RoutineRun.created_at.desc(), RoutineRun.id.desc()))
+             .order_by(RoutineRun.routine_id, RoutineRun.status.in_(OPEN_STATUSES).desc(),
+                       func.coalesce(RoutineRun.finished_at, RoutineRun.created_at).desc(),
+                       RoutineRun.created_at.desc(), RoutineRun.id.desc()))
     async with get_session_maker()() as session:
         return {row.routine_id: row for row in (await session.scalars(query)).all()}
 

@@ -110,7 +110,7 @@ export const de = {
       custom: (rule: string) => `Eigener Zeitplan (${rule})`,
     },
     preview: 'Nächste Läufe', previewLoading: 'Vorschau wird geladen …', previewError: 'Die Vorschau ist nicht verfügbar. Prüfe Uhrzeit und Zeitzone.', previewEmpty: 'Es gibt keinen weiteren Lauf.',
-    accounts: 'Konten', allAccounts: 'Alle Konten, die der Chat lesen darf', accountsNone: 'Wähle mindestens ein Konto.',
+    accounts: 'Konten', allAccounts: 'Alle Konten, die der Chat lesen darf', accountsNone: 'Ohne Konto liest die Routine keine Mails, nur die unten gewählten Aufgaben und Kalender.',
     // Saved selections that are not offered right now stay on the routine; the editor says so.
     accountsKept: (count: number) => count === 1 ? 'Ein weiteres Konto dieser Routine ist gerade nicht für den Chat freigegeben. Es bleibt gespeichert.'
       : `${count} weitere Konten dieser Routine sind gerade nicht für den Chat freigegeben. Sie bleiben gespeichert.`,
@@ -165,6 +165,8 @@ export const de = {
       nextRunsUnavailable: 'Die nächsten Läufe lassen sich gerade nicht berechnen. Zeitplan, Beginn und Zeitzone stehen oben.',
       accounts: 'Konten', calendars: 'Kalender', tasks: 'Aufgaben', skill: 'Skill',
       allAccounts: 'Alle Konten, die der Chat lesen darf', allCalendars: 'Alle lesbaren Kalender', noSkill: 'Keiner', accountGone: 'Ein Konto gibt es nicht mehr.',
+      // An empty selection is said, never left blank; the task account is named so two of them differ.
+      noAccounts: 'Keine Mailkonten', noCalendars: 'Keine Kalender', tasksOfAccount: (account: string) => `Aufgaben des Kontos ${account}`,
       deleteWarning: 'Die Routine und ihre Läufe werden gelöscht. Das lässt sich nicht rückgängig machen.',
       stale: 'Die Routine wurde inzwischen geändert. Bitte liam-e um einen neuen Vorschlag.',
       readOnly: 'Jeder Lauf liest nur und startet eine neue Unterhaltung. Vorschläge daraus brauchen deinen Klick.',
