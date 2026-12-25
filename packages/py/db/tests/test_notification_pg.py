@@ -325,15 +325,17 @@ def test_an_expiry_stays_open_whatever_error_follows_until_the_sign_in_works_aga
 
 
 def test_a_lost_connector_proof_opens_an_expiry_and_a_renewed_sign_in_ends_it(pg_db):
-    """Fourth rework, finding 3: the connector route ends the episode through ``renew_sign_in``."""
+    """Fourth rework, finding 3: the connector route ends the episode through ``renew_sign_in``
+    only when the locked sync state still matches what the proof saw."""
     async def run():
         from db.accessors import chat_settings, mail_account, mail_sync_state
+        from db.models.mail_sync_state import MailSyncState
 
         account = await mail_account.create_account(provider='gmail', auth_type='mistral_connector', email_address='me@example.org')
         # Nothing to renew before the first sync.
-        await mail_sync_state.renew_sign_in(account.id)
+        assert await mail_sync_state.renew_sign_in(account.id, MailSyncState(account_id=account.id)) is False
         assert await mail_sync_state.get_state(account.id) is None
-        await mail_sync_state.save_state(account_id=account.id)
+        before = await mail_sync_state.save_state(account_id=account.id)
 
         await chat_settings.invalidate_connector(account.id)
 
@@ -341,14 +343,25 @@ def test_a_lost_connector_proof_opens_an_expiry_and_a_renewed_sign_in_ends_it(pg
         assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ('error', 'auth_expired', True, 0)
         assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 0}
 
-        await mail_sync_state.renew_sign_in(account.id)
+        # A stale proof taken before the invalidation must leave the newer expiry open.
+        assert await mail_sync_state.renew_sign_in(account.id, before) is False
+        still_expired = await mail_sync_state.get_state(account.id)
+        assert (still_expired.status, still_expired.last_error, still_expired.sign_in_expired, still_expired.auth_epoch) == ('error', 'auth_expired', True, 0)
+        assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 0}
+
+        # Renewing with the current state ends the old episode.
+        assert await mail_sync_state.renew_sign_in(account.id, state) is True
 
         renewed = await mail_sync_state.get_state(account.id)
         assert (renewed.status, renewed.last_error, renewed.sign_in_expired, renewed.auth_epoch) == ('idle', '', False, 1)
         assert renewed.connector_generation == state.connector_generation + 1
         assert await mail_sync_state.sign_in_epochs(expired_only=True) == {}
-        # The renewed sign-in is lost before any sync ran: an expiry of the new episode.
-        await chat_settings.invalidate_connector(account.id)
+
+        # An in-flight sync failing with auth_expired between proof and renewal leaves the expiry open.
+        claim = await mail_sync_state.save_state(account_id=account.id, cursor=None, status='syncing', claim_poll=True)
+        observed = await mail_sync_state.get_state(account.id)
+        await mail_sync_state.fail_poll(account.id, claim, 'auth_expired')
+        assert await mail_sync_state.renew_sign_in(account.id, observed) is False
         assert await mail_sync_state.sign_in_epochs(expired_only=True) == {account.id: 1}
 
     asyncio.run(run())

@@ -13,11 +13,12 @@ import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
 import { OpenTargetPrompt } from './OpenTargetPrompt'
-import { OPEN_TARGET_ACK, OPEN_TARGET_MESSAGE } from './target'
+import { OPEN_TARGET_MESSAGE } from './target'
 
 type Listener = (event: MessageEvent) => void
 
 let listeners: Set<Listener>
+let startedMessages = 0
 const t = de.notifications
 
 /** A page that keeps what is typed in its own state, as a form does. */
@@ -47,11 +48,13 @@ function GuardedPage() {
 
 function setup(path: string, pages: Record<string, () => ReactNode> = {}, locale: 'de' | 'en' = 'de') {
   listeners = new Set()
+  startedMessages = 0
   Object.defineProperty(navigator, 'serviceWorker', {
     configurable: true,
     value: {
       addEventListener: (type: string, listener: Listener) => { if (type === 'message') listeners.add(listener) },
       removeEventListener: (type: string, listener: Listener) => { if (type === 'message') listeners.delete(listener) },
+      startMessages: () => { startedMessages += 1 },
     },
   })
   // As in the app: the prompt sits in the document, the chat text lives above the pages
@@ -78,16 +81,12 @@ function setup(path: string, pages: Record<string, () => ReactNode> = {}, locale
   return { router, view: render(<QueryClientProvider client={query}><I18nProvider locale={locale}><RouterProvider router={router} /></I18nProvider></QueryClientProvider>) }
 }
 
-/** The worker's message; the answers the page sent back on its port. */
-async function workerSays(data: unknown): Promise<unknown[]> {
-  const answers: unknown[] = []
-  const port = { postMessage: (answer: unknown) => { answers.push(answer) } }
-  await act(async () => { for (const listener of listeners) listener({ data, ports: [port] } as unknown as MessageEvent) })
-  return answers
+/** Deliver one worker message to the mounted page. */
+async function workerSays(data: unknown): Promise<void> {
+  await act(async () => { for (const listener of listeners) listener({ data } as MessageEvent) })
 }
 
 const click = (target: string) => workerSays({ type: OPEN_TARGET_MESSAGE, target })
-const taken = [{ type: OPEN_TARGET_ACK }]
 
 afterEach(() => {
   cleanup()
@@ -97,9 +96,9 @@ afterEach(() => {
 test('a window on another page asks even when nothing was entered, and the owner’s choice goes through the router', async () => {
   const { router } = setup('/')
   await screen.findByText('Chat')
+  expect(startedMessages).toBe(1)
 
-  // The worker gets its answer: the window took the target over and opens no second one.
-  expect(await click('/accounts?from=push')).toEqual(taken)
+  await click('/accounts?from=push')
 
   // The window did not move: no check decides what a page holds, so the owner does.
   await screen.findByRole('dialog', { name: t.openTitle })
@@ -138,8 +137,7 @@ test('a window with typed input stays where it is and asks; staying keeps the in
   await screen.findByText('Form')
   fireEvent.input(screen.getByLabelText('note'), { target: { value: 'half a thought' } })
 
-  // The worker still gets its answer: the window took the target over and opens no second one.
-  expect(await click('/accounts')).toEqual(taken)
+  await click('/accounts')
 
   const dialog = await screen.findByRole('dialog', { name: t.openTitle })
   expect(dialog.textContent).toContain(t.openDescription)
@@ -395,7 +393,7 @@ test('a window that already shows the target stays as it is and asks nothing', a
   await screen.findByText('Form')
   fireEvent.input(screen.getByLabelText('note'), { target: { value: 'half a thought' } })
 
-  expect(await click('/form')).toEqual(taken)
+  await click('/form')
 
   expect(screen.queryByRole('dialog')).toBeNull()
   await waitFor(() => expect(router.state.status).toBe('idle'))
@@ -415,7 +413,7 @@ test('a push about important mail opens the inbox with its account, unread and i
   const { router } = setup('/', { '/mail': () => <p>Inbox</p> })
   await screen.findByText('Chat')
 
-  expect(await click(target)).toEqual(taken)
+  await click(target)
   fireEvent.click(await screen.findByRole('button', { name: t.openLeave }))
 
   await screen.findByText('Inbox')
@@ -423,7 +421,7 @@ test('a push about important mail opens the inbox with its account, unread and i
   expect(router.state.location.search).toEqual({ account: ['acc-1'], unread: true, important: true })
   // The window shows that filtered inbox now, so the same click again has nothing to ask.
   await waitFor(() => expect(router.state.status).toBe('idle'))
-  expect(await click(target)).toEqual(taken)
+  await click(target)
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
@@ -440,11 +438,12 @@ test('a target that would leave the app leads to the notification list instead',
   }
 })
 
-test('other messages move nothing and get no answer, and the listener goes with the page', async () => {
+test('other messages move nothing, and the listener goes with the page', async () => {
   const { router, view } = setup('/')
   await screen.findByText('Chat')
 
-  for (const data of [null, 'text', { target: '/accounts' }, { type: 'other', target: '/accounts' }]) expect(await workerSays(data)).toEqual([])
+  for (const data of [null, 'text', { target: '/accounts' }, { type: 'other', target: '/accounts' }]) await workerSays(data)
+  expect(screen.queryByRole('dialog')).toBeNull()
   await waitFor(() => expect(router.state.status).toBe('idle'))
   expect(router.state.location.pathname).toBe('/')
 

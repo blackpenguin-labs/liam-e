@@ -179,25 +179,27 @@ def test_mail_the_account_already_holds_is_not_marked_as_a_delivery(pg_db):
             return row.id
 
         await _turn_on(important_mail=True)
-        # Rows a mail left behind when it was moved out of the inbox, in whatever folder they are now.
+        # Rows the account already holds in any folder: left behind on a move, or still in the inbox.
         await stored('inbox:7:5', '<archived@example.org>', folder='ARCHIVE')
         await stored('t-6', '<trashed@example.org>', folder='TRASH')
+        await stored('7', '<inbox@example.org>', folder='INBOX')
         await stored('1', '<elsewhere@example.org>', account='b')
 
-        # The provider renumbered them on the way back: new rows, with the old delivery time.
+        # The provider renumbered them on the way back, or delivered a second copy later.
         async with get_session_maker().begin() as session:
             from_archive = await stored('8', '<archived@example.org>', session=session)
             from_trash = await stored('9', '<trashed@example.org>', session=session)
+            from_inbox = await stored('16', '<inbox@example.org>', session=session)
             fresh = await stored('10', '<fresh@example.org>', session=session)
             # Another account holding the same Message-ID says nothing about this one.
             foreign = await stored('11', '<elsewhere@example.org>', session=session)
             # Two new rows with one Message-ID, and mail without one: nothing held them before.
             twin_a, twin_b = await stored('12', '<twin@example.org>', session=session), await stored('13', '<twin@example.org>', session=session)
             bare_a, bare_b = await stored('14', '', session=session), await stored('15', '', session=session)
-            everything = [from_archive, from_trash, fresh, foreign, twin_a, twin_b, bare_a, bare_b]
+            everything = [from_archive, from_trash, from_inbox, fresh, foreign, twin_a, twin_b, bare_a, bare_b]
             assert await mail_message.mark_important_candidates(session, {message_id: T0 for message_id in everything}) == 6
 
-        assert await _markers(from_archive, from_trash) == [(None, None), (None, None)]
+        assert await _markers(from_archive, from_trash, from_inbox) == [(None, None)] * 3
         assert await _markers(fresh, foreign, twin_a, twin_b, bare_a, bare_b) == [(T0, None)] * 6
 
     asyncio.run(run())
@@ -779,20 +781,28 @@ def test_the_task_summary_is_stored_once_and_only_while_its_kind_is_on(pg_db):
         summary = notification.Entry('due_tasks', {'count': 2, 'date': '2026-12-02'}, '/tasks', 'due_tasks:2026-12-02')
 
         # Off, also before the settings row exists: nothing is stored.
-        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        assert await notification_settings.store_due_summary(summary, expected_since=T0, now=LATER) is False
         await _turn_on(important_mail=True)
-        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        assert await notification_settings.store_due_summary(summary, expected_since=T0, now=LATER) is False
         assert await _entries() == []
 
         await _turn_on(due_tasks=True)
-        assert await notification_settings.store_due_summary(summary, now=LATER) is True
-        assert await notification_settings.store_due_summary(summary, now=LATER) is False
+        assert await notification_settings.store_due_summary(summary, expected_since=T0, now=LATER) is True
+        assert await notification_settings.store_due_summary(summary, expected_since=T0, now=LATER) is False
         assert await _entries() == [('due_tasks', {'count': 2, 'date': '2026-12-02'})]
 
         await _turn_on(due_tasks=False)
         next_day = notification.Entry('due_tasks', {'count': 1, 'date': '2026-12-03'}, '/tasks', 'due_tasks:2026-12-03')
-        assert await notification_settings.store_due_summary(next_day, now=LATER) is False
+        assert await notification_settings.store_due_summary(next_day, expected_since=T0, now=LATER) is False
         assert len(await _entries()) == 1
+
+        # Turned on again: a summary counted under the earlier activation is refused, and one
+        # counted under the new activation is stored.
+        await _turn_on(due_tasks=True, now=LATER)
+        assert await notification_settings.store_due_summary(next_day, expected_since=T0, now=LATER) is False
+        assert len(await _entries()) == 1
+        assert await notification_settings.store_due_summary(next_day, expected_since=LATER, now=LATER) is True
+        assert len(await _entries()) == 2
 
     asyncio.run(run())
 
@@ -845,7 +855,8 @@ def test_an_entry_is_never_dated_before_its_kind_was_turned_on(pg_db):
         assert await _mark({important: on}) == 1
         assert (await _settle(now=LATER)).stored == 1
         summary = notification.Entry('due_tasks', {'count': 1, 'date': '2026-12-01'}, '/tasks', 'due_tasks:2026-12-01')
-        assert await notification_settings.store_due_summary(summary, now=LATER) is True
+        assert await notification_settings.store_due_summary(summary, expected_since=T0, now=LATER) is False
+        assert await notification_settings.store_due_summary(summary, expected_since=on, now=LATER) is True
 
         rows, _, _ = await notification.listing(None, 50, now=on)
         assert [row.created_at for row in rows] == [on, on]
