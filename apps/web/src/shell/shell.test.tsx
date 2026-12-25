@@ -84,6 +84,24 @@ test('all twelve conversations appear as links in the sidebar', async () => {
   expect(list?.querySelectorAll('a')).toHaveLength(12)
   for (const entry of entries) expect(list?.querySelector(`a[href="/chat/${entry.id}"]`)).toBeTruthy()
 })
+test('routine runs are listed apart, capped, and never push the own conversations out', async () => {
+  width = 1200
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ error: {} })) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  setup('/chat/run-7', client)
+  const own = Array.from({ length: 3 }, (_, index) => ({ id: `own-${index}`, title: `Eigene ${index + 1}`, updated_at: new Date().toISOString(), routine_id: null }))
+  const runs = Array.from({ length: 8 }, (_, index) => ({ id: `run-${index}`, title: `Lauf ${index + 1}`, updated_at: new Date().toISOString(), routine_id: 'r1' }))
+  act(() => { client.setQueryData(['conversations'], [runs[0], ...own, ...runs.slice(1)]) })
+  const list = (await screen.findByText('Eigene 3')).closest('.le-shell-conversations')!
+  const links = [...list.querySelectorAll('a')].map(link => link.getAttribute('href'))
+  // The owner's conversations come first even though a run is the newest entry.
+  expect(links.slice(0, 3)).toEqual(['/chat/own-0', '/chat/own-1', '/chat/own-2'])
+  expect(list.textContent).toContain('Routinen')
+  // Five runs are shown, and the open one stays reachable although it is further down.
+  expect(links.slice(3)).toEqual(['/chat/run-0', '/chat/run-1', '/chat/run-2', '/chat/run-3', '/chat/run-4', '/chat/run-7'])
+  expect(list.querySelector('a[href="/chat/run-0"]')?.className).toContain('le-conv--routine')
+  expect(list.querySelector('a[href="/chat/own-0"]')?.className).not.toContain('le-conv--routine')
+})
 test('only conversations are inside the sidebar scroll container', async () => {
   width = 1200
   spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)

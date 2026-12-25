@@ -292,7 +292,7 @@ async def test_an_excluded_card_never_runs_even_with_a_stored_approval(store, cl
     unsubscribe.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["send", "unsubscribe", "rule", "preference", "skill", "delete", "empty_trash"])
+@pytest.mark.parametrize("kind", ["send", "unsubscribe", "rule", "routine", "preference", "skill", "delete", "empty_trash"])
 def test_the_kinds_that_change_what_the_agent_does_or_cannot_be_undone_are_never_allowed(kind):
     assert not proposals.standing_approval_allowed(proposals.Proposal.model_construct(kind=kind, irreversible=False))
 

@@ -45,11 +45,12 @@ from api.tasks import state as task_state
 from api.preferences import candidates as preference_candidates
 from api.calendar.proposals import CalendarCommand
 from api.calendar import writes as calendar_writes
+from api.routines.command import RoutineCommand
 from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
 
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
-                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "skill", "flag", "unflag",
+                       "unsubscribe", "task", "google_task", "preference", "calendar", "filing", "rule", "routine", "skill", "flag", "unflag",
                        "provider_destination", "provider_destination_rename", "provider_destination_delete",
                        "destination_rename", "destination_delete", "delete", "empty_trash"]
 
@@ -242,6 +243,7 @@ class ProposalResult(BaseModel):
     calendar_write_id: str | None = None
     calendar_status: str | None = None
     rule_id: str | None = None
+    routine_id: str | None = None
     skill_id: str | None = None
     # A send card settled by "save as draft": the draft is in the provider's drafts folder, unsent.
     draft_saved: bool = False
@@ -263,6 +265,7 @@ class Proposal(BaseModel):
     calendar: CalendarCommand | None = None
     filing: FilingCommand | None = None
     rule: RuleCommand | None = None
+    routine: RoutineCommand | None = None
     skill: SkillDraft | None = None
     provider_changes: dict[str, ProviderLabelChange] = Field(default_factory=dict)
     provider_folders: dict[str, ProviderFolder] = Field(default_factory=dict)
@@ -298,6 +301,11 @@ class Proposal(BaseModel):
             raise ValueError("filing and rule commands cannot contain other actions")
         if self.kind == "rule" and self.items:
             raise ValueError("rule commands do not select mail items")
+        if (self.kind == "routine") != (self.routine is not None):
+            raise ValueError("routine requires one typed command")
+        if self.kind == "routine" and (self.items or self.draft or self.task or self.preference or self.calendar
+                                       or self.filing or self.rule or self.skill or self.google_task or self.search):
+            raise ValueError("routine commands cannot contain other actions")
         if (self.kind == "skill") != (self.skill is not None):
             raise ValueError("skill requires one typed draft")
         if self.kind == "skill" and (self.items or self.draft or self.task or self.preference or self.calendar or self.filing or self.rule):
@@ -328,6 +336,8 @@ class Proposal(BaseModel):
             or self.kind == "destination_delete" \
             or (self.provider_destination is not None and self.provider_destination.action == "delete" and self.provider_destination.deletes_mail)
         if self.rule and self.rule.action == "delete":
+            self.irreversible = True
+        if self.routine and self.routine.action == "delete":
             self.irreversible = True
         if (self.kind == "google_task") != (self.google_task is not None):
             raise ValueError("google_task requires one typed command")
@@ -1086,6 +1096,79 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
         return updated
 
 
+async def _confirm_routine(message: ChatMessage) -> ChatMessage:
+    """Create, change, pause, resume or delete one routine: claim, write and finish in one transaction.
+
+    Never reached by a standing approval (``routine`` is not an approvable kind). The values are
+    checked against the current grant, calendars and skills before the claim, so a refusal leaves
+    the card pending; a refusal after the claim rolls the transaction back and does the same. That
+    includes a card whose routine reaches beyond the scopes of its own turn (``routines/chat.py``).
+    """
+    from datetime import UTC
+    from db.accessors import calendar_source
+    from db.accessors import routine as routine_access
+
+    from api.routines import chat as routine_chat
+    from api.routines import service
+
+    stored = proposal_view(message)
+    assert stored is not None and stored.routine is not None
+    command, previous = stored.routine, stored.routine.previous
+    values: dict = {}
+    next_run_at = None
+    if command.action in ("create", "update"):
+        changed = frozenset(name for name in service.SCOPE_FIELDS if previous is None or getattr(command, name) != getattr(previous, name))
+        values, next_run_at = await service.checked(command.values(), now=datetime.now(UTC), verify=changed)
+    elif command.action == "resume":
+        schedule = service.checked_schedule(command.start_local, command.timezone, command.rrule)
+        next_run_at = schedule.next_after(datetime.now(UTC))
+    async with get_session_maker()() as session:
+        claimed = await message_access.claim_proposal_in_session(session, message.id)
+        if claimed is None:
+            current = await message_access.get_message(message.id)
+            if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
+                raise ProposalContextRevokedError
+            raise ProposalStateError
+        proposal = proposal_view(claimed)
+        assert proposal is not None and proposal.routine is not None
+        context = await context_access.get_context_in_session(session, claimed.context_id) if claimed.context_id else None
+        if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
+            raise ProposalContextRevokedError
+        # A card cannot reach further than its turn did. The routine it names and the one it
+        # changes stay inside the accounts, calendars and task scope stored on the turn context:
+        # "every account" needs a turn that followed the whole grant, "every calendar" one whose
+        # calendars are still all the chat can read.
+        held = routine_chat.scopes(json.loads(context.account_scope_json), json.loads(context.calendar_scope_json),
+                                   await calendar_source.readable_ids(session), json.loads(context.task_scope_json))
+        if any(routine_chat.scope_refusal(named, held) is not None for named in (command, previous) if named is not None):
+            raise ProposalContextRevokedError
+        try:
+            if previous is None:
+                routine_id = (await routine_access.create_in_session(session, next_run_at=next_run_at, **values)).id
+            else:
+                routine_id = previous.id
+                if command.action == "delete":
+                    await routine_access.delete_in_session(session, routine_id, previous.version)
+                elif command.action == "pause":
+                    await routine_access.pause_in_session(session, routine_id, expected_version=previous.version)
+                elif command.action == "resume":
+                    await routine_access.resume_in_session(session, routine_id, previous.version, next_run_at=next_run_at)
+                else:
+                    reschedule = any(getattr(command, name) != getattr(previous, name) for name in ("start_local", "timezone", "rrule"))
+                    await routine_access.update_in_session(session, routine_id, previous.version, next_run_at=next_run_at,
+                                                           reschedule=reschedule, **values)
+        except routine_access.VersionConflict:
+            raise refuse(409, "routine_version_conflict", "Die Routine wurde inzwischen geändert.") from None
+        except routine_access.ActiveLimit:
+            raise refuse(409, "routine_limit", f"Mehr als {routine_access.MAX_ACTIVE} aktive Routinen sind nicht möglich. Pausiere oder lösche eine andere.") from None
+        except LookupError:
+            raise refuse(404, "routine_not_found", "Die Routine ist nicht mehr da.") from None
+        proposal.result = ProposalResult(done=1, routine_id=routine_id)
+        updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
+        await session.commit()
+        return updated
+
+
 async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal, *, standing: bool = False) -> ChatMessage:
     """Create, rename or delete exactly one folder or label at the provider; nothing local changes on a refusal."""
     assert proposal.provider_destination is not None
@@ -1544,6 +1627,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         if selected_ids or body is not None or task_edit is not None or attachment_ids:
             raise ProposalSelectionError('selection_invalid')
         return await _confirm_rule(message)
+    if proposal.kind == 'routine':
+        if selected_ids or body is not None or task_edit is not None or attachment_ids:
+            raise ProposalSelectionError('selection_invalid')
+        return await _confirm_routine(message)
     if proposal.kind in PROVIDER_DESTINATION_ACTIONS:
         if selected_ids or body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')

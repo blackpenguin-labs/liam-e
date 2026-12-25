@@ -69,7 +69,7 @@ const settingsExceptions = new Set<string>([
 const settingsNamespaces = [
   'settingsNav', 'settingsUi', 'language', 'chatModel', 'voiceModel', 'voiceSelection', 'speechPace', 'audioSettings',
   'agentAccess', 'mcpAccounts', 'chatAccounts', 'chatApprovals', 'calendarSettings', 'calendar', 'googleCalendarAccount', 'googleTasks', 'chatTasks',
-  'skills', 'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls', 'pushSettings',
+  'skills', 'skillSettings', 'preferences', 'preferenceCandidates', 'mailFiling', 'prompts', 'controls', 'pushSettings', 'routines',
 ] as const
 // The namespaces of other pages. Those in `settingsKeys` lend settings pages single keys.
 const otherNamespaces = [

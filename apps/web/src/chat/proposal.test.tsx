@@ -6,7 +6,9 @@ import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
+import { startText } from '../settings/routineText'
 import { ProposalCard } from './ProposalCard'
+import { distinctLabels } from './RoutineProposal'
 import { ChatSessionProvider, useChatSession } from './session'
 
 const cardRoot = createRootRoute()
@@ -1453,4 +1455,198 @@ test('rule update card separates alternatives, newsletter and exceptions on both
   expect(screen.getByText('Ausnahme – Absenderadresse: billing@example.org')).toBeTruthy()
   expect(screen.getByText('Ausnahme – Absenderdomain: other.example')).toBeTruthy()
   expect(screen.getByText('Ausnahme – Empfängeradresse: work@example.org')).toBeTruthy()
+})
+
+type RoutineAction = 'create' | 'update' | 'pause' | 'resume' | 'delete'
+const routineValues = {
+  name: 'Morgenlage', prompt: 'Fasse neue Mails zusammen.', start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin',
+  rrule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', account_ids: ['a'], calendar_source_ids: null, task_source: 'none' as const, task_source_account_id: null, skill_id: null, is_active: true,
+}
+/** A routine card as the server stores it: a change carries the routine it starts from. */
+const routineCard = (action: RoutineAction = 'create', values: Partial<typeof routineValues> = {}, before: Partial<typeof routineValues> = values) => {
+  const initial = message()
+  const previous = action === 'create' ? null : { ...routineValues, ...before, id: 'r1', version: 1, is_active: action !== 'resume' }
+  initial.proposal = {
+    kind: 'routine', reason: 'Jeden Morgen', items: [],
+    routine: { ...routineValues, ...values, action, previous, is_active: action !== 'pause' },
+  }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }] } as never)
+  spyOn(sdk, 'routinePreview').mockResolvedValue({ data: { times: ['2027-03-02T06:00:00Z'] } } as never)
+  return initial
+}
+
+test('a routine card shows schedule, time zone, accounts and prompt, offers no standing approval and creates nothing before the click', async () => {
+  const initial = routineCard()
+  const create = spyOn(sdk, 'routineCreate')
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 1, routine_id: 'r1' } } } })) as never)
+  setup(initial)
+  expect(await screen.findByText('Routine anlegen?')).toBeTruthy()
+  expect(await screen.findByText('Zeitplan: Montag bis Freitag um 07:00')).toBeTruthy()
+  expect(screen.getByText('Zeitzone: Europe/Berlin')).toBeTruthy()
+  expect(await screen.findByText('Konten: Work')).toBeTruthy()
+  expect(screen.getByText('Auftrag: Fasse neue Mails zusammen.')).toBeTruthy()
+  expect(screen.getByText(/Es ändert sich nichts, bis du bestätigst/)).toBeTruthy()
+  expect(screen.queryByText(/immer erlauben/)).toBeNull()
+  expect(confirm).not.toHaveBeenCalled()
+  expect(create).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Routine anlegen' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [] }, throwOnError: true }))
+  expect(await screen.findByText('Routine angelegt.')).toBeTruthy()
+  expect(create).not.toHaveBeenCalled()
+})
+
+test('a routine card says a stale version needs a new proposal, and a deletion warns first', async () => {
+  const initial = routineCard('delete')
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'routine_version_conflict', message: 'x' } } as never)
+  setup(initial)
+  expect(await screen.findByText('Routine löschen?')).toBeTruthy()
+  expect(screen.getByText(/lässt sich nicht rückgängig machen/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Routine löschen' }))
+  expect(await screen.findByText(/Die Routine wurde inzwischen geändert/)).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Routine löschen' }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+const routineConfirm = { create: 'Routine anlegen', update: 'Routine ändern', pause: 'Pausieren', resume: 'Fortsetzen', delete: 'Routine löschen' }
+for (const action of ['create', 'pause', 'resume', 'delete'] as const) {
+  test(`a routine card that asks to ${action} says the complete schedule, start and time zone, whatever the preview does`, async () => {
+    // Every other Monday: a recurrence the editor cannot show, and one the card must still say.
+    const initial = routineCard(action, { rrule: 'FREQ=WEEKLY;INTERVAL=2;BYDAY=MO' })
+    const preview = spyOn(sdk, 'routinePreview').mockRejectedValue({ detail: { code: 'unavailable', message: 'x' } } as never)
+    setup(initial)
+    expect(await screen.findByText('Zeitplan: Alle 2 Wochen am Mo. um 07:00')).toBeTruthy()
+    expect(screen.getByText(`Beginn: ${startText('2027-03-01T07:00', 'de')}`)).toBeTruthy()
+    expect(screen.getByText('Zeitzone: Europe/Berlin')).toBeTruthy()
+    expect(screen.queryByText(/Eigener Zeitplan/)).toBeNull()
+    if (action === 'pause' || action === 'delete') expect(preview).not.toHaveBeenCalled()
+    // The failed preview is said, and the card stays complete without it.
+    else expect(await screen.findByText(/Die nächsten Läufe lassen sich gerade nicht berechnen/)).toBeTruthy()
+    expect(screen.queryByText(/Nächste Läufe:/)).toBeNull()
+    await waitFor(() => expect((screen.getByRole('button', { name: routineConfirm[action] }) as HTMLButtonElement).disabled).toBe(false))
+  })
+}
+
+test('a routine card that changes the schedule says the stored one and the new one in full', async () => {
+  const initial = routineCard('update', { rrule: 'FREQ=MONTHLY;BYMONTHDAY=31', start_local: '2027-03-31T18:30' }, { rrule: 'FREQ=HOURLY;INTERVAL=4' })
+  spyOn(sdk, 'routinePreview').mockReturnValue(new Promise(() => {}) as never)
+  setup(initial)
+  // An hourly rule counts from its start; the 31st is not a day the editor offers.
+  expect(await screen.findByText('Zeitplan: Alle 4 Stunden ab 07:00')).toBeTruthy()
+  expect(screen.getByText('Zeitplan: Jeden Monat am 31. um 18:30')).toBeTruthy()
+  expect(screen.getByText(`Beginn: ${startText('2027-03-01T07:00', 'de')}`)).toBeTruthy()
+  expect(screen.getByText(`Beginn: ${startText('2027-03-31T18:30', 'de')}`)).toBeTruthy()
+  expect(screen.getAllByText('Zeitzone: Europe/Berlin')).toHaveLength(2)
+  // The preview is still loading: nothing on the card waits for it.
+  expect(screen.queryByText(/Nächste Läufe/)).toBeNull()
+  expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test('a routine card shows a rule it has no words for as it is stored', async () => {
+  setup(routineCard('create', { rrule: 'FREQ=YEARLY;BYMONTH=3' }))
+  expect(await screen.findByText('Zeitplan: Eigener Zeitplan (FREQ=YEARLY;BYMONTH=3)')).toBeTruthy()
+})
+
+type RoutineScope = { account_ids?: string[] | null; calendar_source_ids?: string[] | null; task_source?: 'none' | 'all' | 'unlinked' | 'account'; task_source_account_id?: string | null }
+/** A change card between two scopes, with the accounts and calendars the app knows. */
+const scopeChange = (before: RoutineScope, after: RoutineScope, accounts = [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }, { id: 'b', email_address: 'b@example.test', display_name: 'Home' }],
+  calendars = [{ id: 'k1', name: 'Familie', provider: 'google' }, { id: 'k2', name: 'Team', provider: 'ics' }]) => {
+  const initial = routineCard('update', after as never, before as never)
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: accounts } as never)
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: calendars } as never)
+  setup(initial)
+}
+/** The lines of the stored routine and of the proposed one, by their heading. */
+const sides = async () => {
+  const [before, proposed] = await Promise.all(['Bisher', 'Neu'].map(async heading => (await screen.findByRole('heading', { name: heading })).parentElement!))
+  const lines = (side: HTMLElement) => Array.from(side.querySelectorAll('p'), line => line.textContent ?? '')
+  return { before: lines(before!), proposed: lines(proposed!) }
+}
+
+test('a routine card that moves the tasks from one account to another names both accounts', async () => {
+  scopeChange({ account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'b' })
+  const { before, proposed } = await sides()
+  expect(before).toContain('Aufgaben: Aufgaben des Kontos Work')
+  expect(proposed).toContain('Aufgaben: Aufgaben des Kontos Home')
+})
+
+test('a routine card says a switch to no tasks, to no calendar and to no mail account', async () => {
+  scopeChange({ account_ids: ['a'], calendar_source_ids: ['k1'], task_source: 'all' }, { account_ids: [], calendar_source_ids: [], task_source: 'none' })
+  const { before, proposed } = await sides()
+  expect(before).toEqual(expect.arrayContaining(['Konten: Work', 'Kalender: Familie', 'Aufgaben: Alle Aufgaben']))
+  expect(proposed).toEqual(expect.arrayContaining(['Konten: Keine Mailkonten', 'Kalender: Keine Kalender', 'Aufgaben: Keine Aufgaben']))
+  // A routine without a mail account needs no account to be looked up, and can be confirmed.
+  await waitFor(() => expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(false))
+})
+
+test('every routine card says its three scopes, also the empty ones', async () => {
+  for (const action of ['create', 'pause', 'resume', 'delete'] as const) {
+    const initial = routineCard(action, { account_ids: [], calendar_source_ids: [] } as never)
+    setup(initial)
+    expect(await screen.findByText('Konten: Keine Mailkonten')).toBeTruthy()
+    expect(screen.getByText('Kalender: Keine Kalender')).toBeTruthy()
+    expect(screen.getByText('Aufgaben: Keine Aufgaben')).toBeTruthy()
+    cleanup()
+  }
+})
+
+const scopeLines = ['Konten', 'Kalender', 'Aufgaben']
+const scopeCases: [string, RoutineScope, RoutineScope][] = [
+  ['every account to one', { account_ids: null }, { account_ids: ['a'] }],
+  ['one account to another', { account_ids: ['a'] }, { account_ids: ['b'] }],
+  ['one account to none', { account_ids: ['a'] }, { account_ids: [] }],
+  ['every account to none', { account_ids: null }, { account_ids: [] }],
+  ['every calendar to one', { calendar_source_ids: null }, { calendar_source_ids: ['k1'] }],
+  ['one calendar to another', { calendar_source_ids: ['k1'] }, { calendar_source_ids: ['k2'] }],
+  ['every calendar to none', { calendar_source_ids: null }, { calendar_source_ids: [] }],
+  ['a calendar the app no longer lists', { calendar_source_ids: ['k1'] }, { calendar_source_ids: ['gone'] }],
+  ['all tasks to none', { task_source: 'all' }, { task_source: 'none' }],
+  ['all tasks to those without an email', { task_source: 'all' }, { task_source: 'unlinked' }],
+  ['the tasks of one account to all', { account_ids: ['a'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a'], task_source: 'all' }],
+  ['the tasks of one account to those of another', { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'a' }, { account_ids: ['a', 'b'], task_source: 'account', task_source_account_id: 'b' }],
+]
+for (const [name, from, to] of scopeCases) {
+  test(`a routine card reads differently on both sides for a change from ${name}`, async () => {
+    scopeChange(from, to)
+    const { before, proposed } = await sides()
+    const scopes = (lines: string[]) => lines.filter(line => scopeLines.some(label => line.startsWith(`${label}: `)))
+    // All three scopes are on both sides, and the two sides are not the same text.
+    expect(scopes(before)).toHaveLength(3)
+    expect(scopes(proposed)).toHaveLength(3)
+    expect(scopes(proposed)).not.toEqual(scopes(before))
+    expect(scopes(proposed).every(line => line.split(': ')[1]!.trim().length > 0)).toBe(true)
+  })
+}
+
+test('a routine card tells two accounts or calendars of the same name apart', async () => {
+  scopeChange({ account_ids: ['a'], calendar_source_ids: ['k1'], task_source: 'account', task_source_account_id: 'a' },
+    { account_ids: ['b'], calendar_source_ids: ['k2'], task_source: 'account', task_source_account_id: 'b' },
+    [{ id: 'a', email_address: 'a@example.test', display_name: 'Work' }, { id: 'b', email_address: 'b@example.test', display_name: 'Work' }],
+    [{ id: 'k1', name: 'Familie', provider: 'google' }, { id: 'k2', name: 'Familie', provider: 'google' }])
+  const { before, proposed } = await sides()
+  expect(before).toEqual(expect.arrayContaining(['Konten: Work (a@example.test)', 'Kalender: Familie (k1)', 'Aufgaben: Aufgaben des Kontos Work (a@example.test)']))
+  expect(proposed).toEqual(expect.arrayContaining(['Konten: Work (b@example.test)', 'Kalender: Familie (k2)', 'Aufgaben: Aufgaben des Kontos Work (b@example.test)']))
+})
+
+test('a label is told apart by its detail, then by its id, and only where another entry shares it', () => {
+  const rows: Record<string, { label?: string; detail?: string }> = {
+    one: { label: 'Work', detail: 'one@example.test' }, two: { label: 'Work', detail: 'two@example.test' },
+    three: { label: 'Home', detail: 'three@example.test' }, four: { label: 'Team', detail: 'google' }, five: { label: 'Team', detail: 'google' }, six: {},
+  }
+  const name = distinctLabels([...Object.keys(rows), 'one'], id => rows[id]?.label, id => rows[id]?.detail)
+  expect(Object.keys(rows).map(name)).toEqual(['Work (one@example.test)', 'Work (two@example.test)', 'Home', 'Team (four)', 'Team (five)', 'six'])
+  expect(new Set(Object.keys(rows).map(name)).size).toBe(6)
+})
+
+test('a routine card whose task account no longer exists says so and cannot be confirmed', async () => {
+  scopeChange({ account_ids: null, task_source: 'all' }, { account_ids: null, task_source: 'account', task_source_account_id: 'gone' })
+  expect(await screen.findByText('Ein Konto gibt es nicht mehr.')).toBeTruthy()
+  expect((screen.getByRole('button', { name: routineConfirm.update }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+test('an unchanged skill reads the same on both sides of a routine change', async () => {
+  const initial = routineCard('update', { name: 'Abendlage', skill_id: 's1' } as never, { skill_id: 's1' } as never)
+  initial.proposal!.routine!.skill_name = 'Tagesbriefing'
+  setup(initial)
+  const { before, proposed } = await sides()
+  expect(before).toContain('Skill: Tagesbriefing')
+  expect(proposed).toContain('Skill: Tagesbriefing')
 })

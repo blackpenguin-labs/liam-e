@@ -57,7 +57,17 @@ def test_two_workers_plan_one_run_and_an_open_run_makes_the_next_one_skipped(pg_
                                          next_run_at=tomorrow + timedelta(days=1))
         assert (skipped.status, skipped.error_code) == ('skipped', 'previous_run_active') and skipped.finished_at is not None
         assert [run.status for run in await routine_run.list_for_routine(row.id, limit=10)] == ['skipped', 'queued']
-        assert (await routine_run.latest_by_routine([row.id]))[row.id].id == skipped.id
+        # The open run is where the routine stands, not the newer row of the time it made skip.
+        assert (await routine_run.latest_by_routine([row.id]))[row.id].id == queued.id
+        # Once it has ended it is still the run that ended last: the skip was recorded before.
+        claimed = await routine_run.claim_next(tomorrow)
+        assert claimed.id == queued.id
+        assert await routine_run.finish(claimed.id, claimed.attempts, status='done', now=datetime.now(UTC) + timedelta(minutes=1))
+        assert (await routine_run.latest_by_routine([row.id]))[row.id].id == queued.id
+        # A run that is queued afterwards is open and comes first again.
+        manual = await routine.run_now(row.id)
+        assert (await routine_run.latest_by_routine([row.id]))[row.id].id == manual.id
+        assert await routine_run.finish((await routine_run.claim_next(tomorrow)).id, 1, status='done', now=datetime.now(UTC) + timedelta(minutes=2))
 
         # A planned time that already has its scheduled run gets no second one, even after a reset.
         await routine.update(row.id, 1, next_run_at=tomorrow)

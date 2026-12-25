@@ -790,6 +790,13 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   the index rows of the deleted mail are removed after the provider confirms.
   When a Gmail OAuth account lacks full mailbox access, the account page shows a notice pointing
   to its existing „Erneut anmelden“ action. Both destructive cards require the grant.
+- A routine card (`routine`: create, change, pause, resume or delete) says in full what the
+  routine is: name, status, the schedule in words („Alle 2 Wochen am Mo. um 07:00“), its start,
+  its time zone, accounts, calendars, tasks, skill and the prompt. These come from the card's own
+  values on every action; the next runs are an addition that may be missing, and the card says
+  when they could not be worked out. A change shows the stored routine next to the new one. A
+  schedule the app has no words for is shown as it is stored, never as a bare „Eigener Zeitplan“.
+  A deletion states that it cannot be undone. The card never carries the standing-approval checkbox.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt
@@ -1207,6 +1214,7 @@ Binding. `settingsGroups` matches this table in every entry, order, label and de
 | assistant | Assistent | Assistant | prompts | `/settings/prompts` | Vorlagen | Templates | Gespeicherte Anweisungen für den Chat | Saved instructions for the chat |
 | assistant | Assistent | Assistant | skills | `/settings/skills` | Skills | Skills | Befehle mit / im Chat | Commands with / in the chat |
 | assistant | Assistent | Assistant | preferences | `/settings/preferences` | Präferenzen | Preferences | Was liam-e beim Antworten beachtet | What liam-e keeps in mind when answering |
+| assistant | Assistent | Assistant | routines | `/settings/routines` | Routinen | Routines | Aufträge, die liam-e nach Zeitplan erledigt | Jobs liam-e does on a schedule |
 | privacy | Zugriff und Datenschutz | Access and privacy | chat | `/settings/chat` | Chat | Chat | Mailkonten und Freigaben für den Chat | Mail accounts and approvals for the chat |
 | privacy | Zugriff und Datenschutz | Access and privacy | access | `/settings/access` | Zugriff von außen | Outside access | Assistenten von außen und MCP-Clients | Outside assistants and MCP clients |
 
@@ -1248,6 +1256,9 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | preferences | `/settings/preferences` | Vorschläge | Suggestions |
 | preferences | `/settings/preferences/new` | Präferenz hinzufügen | Add a preference |
 | preferences | `/settings/preferences/$preferenceId` | Bearbeiten | Edit |
+| routines | `/settings/routines` | Routinen | Routines |
+| routines | `/settings/routines/new` | Neue Routine | New routine |
+| routines | `/settings/routines/$routineId` | Routine bearbeiten | Edit routine |
 | chat | `/settings/chat` | Mailkonten für den Chat freigeben | Allow mail accounts in chat |
 | chat | `/settings/chat` | Freigaben | Approvals |
 | chat | `/settings/chat` | Mails | Email |

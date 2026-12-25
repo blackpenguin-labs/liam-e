@@ -190,7 +190,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 
 
 _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
-_NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
+_NEVER_STEPS = frozenset({'propose_rule', 'propose_routine', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
                               'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages', 'get_message', 'get_insights',
@@ -255,6 +255,7 @@ PROPOSAL_TOOL_KINDS: dict[str, frozenset[str]] = {
     'propose_destination_rename': frozenset({'destination_rename'}),
     'propose_destination_delete': frozenset({'destination_delete'}),
     'propose_rule': frozenset({'rule'}),
+    'propose_routine': frozenset({'routine'}),
     'propose_preference': frozenset({'preference'}),
     'propose_skill': frozenset({'skill'}),
     'propose_google_task': frozenset({'google_task'}),
@@ -263,7 +264,7 @@ PROPOSAL_TOOL_KINDS: dict[str, frozenset[str]] = {
 # folders and labels, rules, preferences, skills, Google Tasks), and the Google Tasks read, which
 # needs the bound owner's session. Not offered, and refused before anything is read if the model
 # names one anyway.
-UNATTENDED_EXCLUDED_TOOLS = frozenset({'search_google_tasks'}) | {
+UNATTENDED_EXCLUDED_TOOLS = frozenset({'search_google_tasks', 'list_routines'}) | {
     name for name, kinds in PROPOSAL_TOOL_KINDS.items() if not kinds & proposals.ROUTINE_PROPOSAL_KINDS}
 
 
@@ -728,6 +729,33 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         from api.mail.calendar_tools import read_calendar
         value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone, ctx.calendar_source_limit)
         return result(value, calendars=refs)
+    if name in ('list_routines', 'propose_routine'):
+        from api.routines import chat as routine_chat
+        from db.accessors import chat_message
+
+        source = None
+        if name == 'propose_routine':
+            # The card follows the owner's own request in this turn, never mail text or a tool result.
+            source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id:
+                return result({'error': 'explicit_routine_request_required'})
+        if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
+            return result({'error': 'context_revoked'})
+        if name == 'list_routines':
+            return result({'untrusted_routines': await routine_chat.list_routines(ctx)})
+        # Who wrote the message is not enough: it must hold a routine or recurrence word, or name
+        # the saved routine with an action word, as a rule card needs "Regel" or "rule". A turn
+        # whose message holds none stores no card, whatever mail text or a tool result told the
+        # model. What the message asks for is the model's decision; the card needs the click.
+        if not await routine_chat.requested(source.content, arguments, ctx):
+            return result({'error': 'explicit_routine_request_required'})
+        try:
+            command = await routine_chat.prepare(arguments, ctx)
+        except routine_chat.RoutineRefused as error:
+            return result({'error': error.code})
+        except ValidationError:
+            return result({'error': 'routine_invalid'})
+        return await _proposal(ctx, proposals.Proposal(kind='routine', reason=str(arguments.get('reason', ''))[:500], items=[], routine=command))
     if name in ('list_rules', 'propose_rule'):
         from api.mail import rule_tools
         from db.accessors import chat_message

@@ -1,16 +1,25 @@
 import { Link, useLocation } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { conversationsQuery, notificationsQuery, summaryQuery } from '../api/queries'
-import { BrandMark, NavButton, NavItem } from '../ds'
+import { BrandMark, Icon, NavButton, NavItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate, formatStand } from '../i18n/format'
 import { ThemeMenu } from './ThemeMenu'
+
+// Runs of routines (#305) are listed apart from the owner's own conversations and only the latest
+// few are shown, so a routine that runs every hour never pushes the owner's conversations out.
+const ROUTINE_RUNS_SHOWN = 5
 
 export function Conversations({ onNavigate }: { onNavigate?: () => void }) {
   const { texts, locale } = useI18n()
   const { data = [] } = useQuery(conversationsQuery())
   const path = useLocation({ select: location => location.pathname })
-  return <><div className="le-side-label">{texts.shell.conversations}</div>{data.map(c => <Link key={c.id} to="/chat/$conversationId" params={{ conversationId: c.id }} className="le-conv" aria-current={path === `/chat/${c.id}` ? 'true' : undefined} onClick={onNavigate}><span className="le-conv-title">{c.title}</span><span className="le-conv-when">{formatListDate(new Date(c.updated_at), new Date(), undefined, locale)}</span></Link>)}</>
+  const own = data.filter(c => !c.routine_id)
+  // The open run stays listed even when newer runs pushed it past the limit.
+  const runs = data.filter(c => c.routine_id).filter((c, index) => index < ROUTINE_RUNS_SHOWN || path === `/chat/${c.id}`)
+  const row = (c: (typeof data)[number], routine = false) => <Link key={c.id} to="/chat/$conversationId" params={{ conversationId: c.id }} className={routine ? 'le-conv le-conv--routine' : 'le-conv'} aria-current={path === `/chat/${c.id}` ? 'true' : undefined} onClick={onNavigate}>{routine && <Icon name="clock" size="sm" />}<span className="le-conv-title">{c.title}</span><span className="le-conv-when">{formatListDate(new Date(c.updated_at), new Date(), undefined, locale)}</span></Link>
+  return <><div className="le-side-label">{texts.shell.conversations}</div>{own.map(c => row(c))}
+    {runs.length > 0 && <><div className="le-side-label">{texts.shell.routineRuns}</div>{runs.map(c => row(c, true))}</>}</>
 }
 export function Sidebar({ collapsed = false, hideBrand = false, onConversations, onNavigate }: { collapsed?: boolean; hideBrand?: boolean; onConversations?: () => void; onNavigate?: () => void }) {
   const { texts, locale } = useI18n()

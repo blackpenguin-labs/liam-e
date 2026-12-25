@@ -23,6 +23,10 @@ class RoutineStore:
         self.retention_calls: list[datetime] = []
         for name in ("list_routines", "get", "create", "update", "pause", "resume", "delete_routine", "due", "plan_run", "run_now"):
             monkeypatch.setattr(routine, name, getattr(self, name))
+        # The writes of a confirmed chat card run in the card's own transaction (#305).
+        for name, write in (("create_in_session", self.create), ("update_in_session", self.update), ("resume_in_session", self.resume),
+                            ("delete_in_session", self.delete_routine), ("pause_in_session", self.pause)):
+            monkeypatch.setattr(routine, name, lambda session, *args, _write=write, **kwargs: _write(*args, **kwargs))
         for name in ("claim_next", "set_conversation", "finish", "defer", "fail_stale", "list_for_routine", "latest_by_routine", "cleanup"):
             monkeypatch.setattr(routine_run, name, getattr(self, name))
         monkeypatch.setattr(routine_run, "get", self.get_run)
@@ -69,8 +73,10 @@ class RoutineStore:
         row.version += 1
         return row
 
-    async def pause(self, routine_id):
+    async def pause(self, routine_id, *, expected_version=None):
         row = self._locked(routine_id)
+        if expected_version is not None and row.version != expected_version:
+            raise routine.VersionConflict
         row.is_active, row.next_run_at, row.version = False, None, row.version + 1
         return row
 
@@ -164,7 +170,13 @@ class RoutineStore:
         return sorted(rows, key=lambda run: (run.created_at, run.id), reverse=True)[:limit]
 
     async def latest_by_routine(self, routine_ids):
-        return {routine_id: rows[0] for routine_id in routine_ids if (rows := await self.list_for_routine(routine_id, limit=1))}
+        """The open run of each routine, else the one that ended last (``routine_run.latest_by_routine``)."""
+        latest = {}
+        for routine_id in routine_ids:
+            rows = [run for run in self.runs.values() if run.routine_id == routine_id]
+            if rows:
+                latest[routine_id] = max(rows, key=lambda run: (run.status in OPEN, run.finished_at or run.created_at, run.created_at, run.id))
+        return latest
 
     async def cleanup(self, before):
         self.retention_calls.append(before)
