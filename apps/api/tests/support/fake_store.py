@@ -94,19 +94,26 @@ class FakeStore:
                     if state.account_id in self.accounts and account_id in (None, state.account_id)
                     and (not expired_only or state.sign_in_expired or state.last_error == mail_sync_state.AUTH_EXPIRED)}
 
-        async def renew_sign_in(account_id):
+        def end_sign_in_episode(account_id, *, observed=None) -> bool:
             """``end_sign_in_episode`` as the accessor commits it."""
             state = self.states.get(account_id)
-            if state is not None:
-                # A copy, so a poll that still holds the row it claimed is stale, as its row lock would find.
-                state = self.states[account_id] = state.model_copy(update={"connector_generation": state.connector_generation + 1})
-                state.start_sign_in_episode()
-                if state.status == "syncing" or state.last_error == mail_sync_state.AUTH_EXPIRED:
-                    state.status, state.last_error = "idle", ""
+            if state is None:
+                return False
+            if observed is not None and not mail_sync_state.same_sign_in_state(state, observed):
+                return False
+            # A copy, so a poll that still holds the row it claimed is stale, as its row lock would find.
+            state = self.states[account_id] = state.model_copy(update={"connector_generation": state.connector_generation + 1})
+            state.start_sign_in_episode()
+            if state.status == "syncing" or state.last_error == mail_sync_state.AUTH_EXPIRED:
+                state.status, state.last_error = "idle", ""
+            return True
+
+        async def renew_sign_in(account_id, observed):
+            return end_sign_in_episode(account_id, observed=observed)
 
         async def store_sign_in(*, account_id, kind, encrypted_payload):
             """One step, as the accessor's one commit: the credential and the ended sign-in episode."""
-            await renew_sign_in(account_id)
+            end_sign_in_episode(account_id)
             self.credentials[account_id, kind] = encrypted_payload
 
         monkeypatch.setattr(mail_sync_state, "sign_in_epochs", sign_in_epochs)
@@ -655,7 +662,8 @@ class FakeStore:
         self.credentials[account_id, kind] = encrypted_payload
 
     async def get_state(self, account_id):
-        return self.states.get(account_id)
+        state = self.states.get(account_id)
+        return state.model_copy() if state is not None else None
 
     async def fail_poll(self, account_id, previous, code):
         current = self.states.get(account_id)

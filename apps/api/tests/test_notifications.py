@@ -565,6 +565,90 @@ async def test_a_sync_credential_that_cannot_be_selected_proves_no_sign_in(fake_
 
 
 @pytest.mark.anyio
+async def test_an_expiry_between_connector_proof_and_renewal_stays_open_and_notifies_once(fake_store, studio, monkeypatch):
+    """If a sync records ``auth_expired`` between ``sync_sign_in_works`` and the row lock in
+    ``renew_sign_in``, rechecking the observed sync state keeps the newer expiry open so reconcile
+    reports it once; a later renewal without a newer expiry still ends the episode."""
+    account_id = studio.connect()
+    pinned = connector_mailbox.encode(("pinned", "thread-a", "message-a"), "5")
+    fake_store.states[account_id] = MailSyncState(account_id=account_id, status="ok", connector_verified=True, connector_cursor=pinned)
+
+    # Case 1: a new sync starts and records auth_expired between proof and renewal.
+    real_renew = mail_sync_state.renew_sign_in
+    interleaved = []
+
+    async def expire_before_renew(target_account_id, observed):
+        if not interleaved:
+            interleaved.append("new-sync")
+            claim = await mail_sync_state.save_state(account_id=target_account_id, cursor=None, status="syncing", claim_poll=True)
+            await mail_sync_state.fail_poll(target_account_id, claim, "auth_expired")
+        return await real_renew(target_account_id, observed)
+
+    monkeypatch.setattr(mail_sync_state, "renew_sign_in", expire_before_renew)
+    assert studio.connect() == account_id
+
+    state = fake_store.states[account_id]
+    assert interleaved == ["new-sync"]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("error", "auth_expired", True, 0)
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0"]
+
+    # Negative: a renewal without a newer expiry still ends the old episode.
+    assert studio.connect() == account_id
+    state = fake_store.states[account_id]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("idle", "", False, 1)
+
+    # Case 2: an in-flight sync claimed BEFORE the proof fails with auth_expired between proof
+    # and renewal (connector_generation does not change on fail_poll, only status/error/expiry).
+    in_flight = await mail_sync_state.save_state(account_id=account_id, cursor=None, status="syncing", claim_poll=True)
+
+    async def fail_in_flight_before_renew(target_account_id, observed):
+        if len(interleaved) == 1:
+            interleaved.append("in-flight")
+            await mail_sync_state.fail_poll(target_account_id, in_flight, "auth_expired")
+        return await real_renew(target_account_id, observed)
+
+    monkeypatch.setattr(mail_sync_state, "renew_sign_in", fail_in_flight_before_renew)
+    assert studio.connect() == account_id
+
+    state = fake_store.states[account_id]
+    assert interleaved == ["new-sync", "in-flight"]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("error", "auth_expired", True, 1)
+    assert await reconciled(fake_store) == [f"account_auth_expired:{account_id}:0", f"account_auth_expired:{account_id}:1"]
+
+    # Negative again: once no newer expiry races, re-registering ends episode 1.
+    assert studio.connect() == account_id
+    state = fake_store.states[account_id]
+    assert (state.status, state.last_error, state.sign_in_expired, state.auth_epoch) == ("idle", "", False, 2)
+
+
+@pytest.mark.anyio
+async def test_end_sign_in_episode_rechecks_observed_state_under_row_lock():
+    """The real DB accessor locks the ``mail_sync_state`` row with ``FOR UPDATE`` and skips the
+    renewal when the locked row no longer matches the state the proof was based on."""
+    row = MailSyncState(account_id="acct-1", status="ok", connector_verified=True, connector_cursor="mailbox-v1|x|1")
+    observed = row.model_copy()
+    statements = []
+
+    class FakeSession:
+        async def scalar(self, stmt):
+            statements.append(stmt)
+            return row
+
+    # An expiry recorded after ``observed`` was read leaves the episode open under the row lock.
+    row.record_error("auth_expired")
+    assert await mail_sync_state.end_sign_in_episode(FakeSession(), "acct-1", observed=observed) is False
+    assert statements[-1]._for_update_arg is not None
+    assert (row.status, row.last_error, row.sign_in_expired, row.auth_epoch) == ("error", "auth_expired", True, 0)
+
+    # With the current state observed and unchanged, the renewal ends the episode under the lock.
+    current = row.model_copy()
+    assert await mail_sync_state.end_sign_in_episode(FakeSession(), "acct-1", observed=current) is True
+    assert statements[-1]._for_update_arg is not None
+    assert (row.status, row.last_error, row.sign_in_expired, row.auth_epoch) == ("idle", "", False, 1)
+
+
+@pytest.mark.anyio
 async def test_registering_a_connector_again_does_not_end_the_expiry(fake_store, monkeypatch):
     """Third rework, finding 3: a fallback registration under the placeholder address read no
     mailbox and proves no sign-in. Only a successful sync ends that connector's expiry."""
