@@ -4,8 +4,8 @@ import { resolve } from 'node:path'
 
 import { LOCALE_COOKIE } from '../i18n/locales'
 import { registerServiceWorker, type VisibilityDocumentLike } from './register'
-import { OPEN_TARGET_ACK_MS, pushText, readPushMessage, setupServiceWorker, type WindowClientLike, type WorkerScopeLike } from './service-worker'
-import { OPEN_TARGET_ACK, OPEN_TARGET_MESSAGE, openTargetOf, safeTarget } from './target'
+import { pushText, readPushMessage, setupServiceWorker, type WindowClientLike, type WorkerScopeLike } from './service-worker'
+import { OPEN_TARGET_MESSAGE, openTargetOf, safeTarget } from './target'
 
 const ORIGIN = 'https://mail.example.test'
 
@@ -229,55 +229,57 @@ describe('PWA service worker', () => {
     expect(safeTarget('/mail//abc', ORIGIN)).toBe('/mail//abc')
   })
 
-  /** An open window whose page answers the worker's message, as `useOpenTarget.ts` does. */
-  const answering = (onMessage: (message: unknown) => void = () => {}): WindowClientLike['postMessage'] => (message, transfer) => {
-    onMessage(message)
-    const port = transfer[0] as MessagePort
-    port.postMessage({ type: OPEN_TARGET_ACK })
-    port.close()
-  }
-
   test('a click brings an open app window to the front and lets it go to the target itself', async () => {
     const { scope, listeners, windows, openWindow } = createScope()
     const steps: unknown[] = []
     windows.push(
       { url: 'https://other.example.test/', focus: async () => { steps.push('other') }, postMessage: () => { steps.push('other') } },
       { url: 'https://mail.example.test.other.example.test/', focus: async () => { steps.push('lookalike') }, postMessage: () => { steps.push('lookalike') } },
-      { url: 'https://mail.example.test/chat/abc', focus: async () => { steps.push('focus') }, postMessage: answering(message => { steps.push(message) }) },
+      { url: 'https://mail.example.test/chat/abc', focus: async () => { steps.push('focus') }, postMessage: message => { steps.push(message) } },
     )
     setupServiceWorker(scope)
     const close = mock(() => {})
     await dispatch(listeners, 'notificationclick', { notification: { close, data: { target: '/accounts' } } })
     expect(close).toHaveBeenCalledTimes(1)
-    // No navigation from the worker: the window keeps its document and what was typed in it.
+    // No navigation or `openWindow` from the worker: the window keeps its document and what was typed in it.
     expect(steps).toEqual(['focus', { type: OPEN_TARGET_MESSAGE, target: '/accounts' }])
     expect(openWindow).not.toHaveBeenCalled()
   })
 
-  test('a window that comes to the front but does not answer is not taken for one that goes to the target', async () => {
-    // The page has not started, shows the offline document, or sends something else back.
-    const silent: WindowClientLike['postMessage'] = () => {}
-    const other: WindowClientLike['postMessage'] = (_message, transfer) => { (transfer[0] as MessagePort).postMessage({ type: 'other' }) }
-    const broken: WindowClientLike['postMessage'] = () => { throw new DOMException('gone', 'InvalidStateError') }
-    for (const postMessage of [silent, other, broken]) {
+  test('a click while an open window is slow or fails to answer never falls back to openWindow', async () => {
+    // A slow/waking page does not acknowledge, and a broken client throws on postMessage: neither
+    // may trigger `clients.openWindow`, which a browser may reuse and replace the open window with.
+    const silent = mock((_message: unknown) => {})
+    const broken = mock((_message: unknown) => { throw new DOMException('gone', 'InvalidStateError') })
+    for (const postMessage of [silent, broken]) {
       const { scope, listeners, windows, openWindow } = createScope()
       const focus = mock(async () => {})
       windows.push({ url: 'https://mail.example.test/chat/abc', focus, postMessage })
       setupServiceWorker(scope)
-      const started = Date.now()
       await dispatch(listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
       expect(focus).toHaveBeenCalledTimes(1)
-      expect(openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
-      // The wait is short enough for the browser to still allow the new window.
-      expect(Date.now() - started).toBeLessThan(1000)
+      expect(postMessage).toHaveBeenCalledTimes(1)
+      expect(openWindow).not.toHaveBeenCalled()
     }
-    expect(OPEN_TARGET_ACK_MS).toBeLessThan(1000)
+    expect(silent.mock.calls).toEqual([[{ type: OPEN_TARGET_MESSAGE, target: '/accounts' }]])
+
+    // When one open window throws on postMessage, another open app window takes the target instead of openWindow.
+    const { scope, listeners, windows, openWindow } = createScope()
+    const received: unknown[] = []
+    windows.push(
+      { url: 'https://mail.example.test/chat/abc', focused: true, focus: async () => {}, postMessage: () => { throw new DOMException('gone', 'InvalidStateError') } },
+      { url: 'https://mail.example.test/mail', visibilityState: 'visible', focus: async () => {}, postMessage: message => { received.push(message) } },
+    )
+    setupServiceWorker(scope)
+    await dispatch(listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(received).toEqual([{ type: OPEN_TARGET_MESSAGE, target: '/accounts' }])
+    expect(openWindow).not.toHaveBeenCalled()
   })
 
   test('a click prefers the window the owner is looking at', async () => {
-    const { scope, listeners, windows } = createScope()
+    const { scope, listeners, windows, openWindow } = createScope()
     const asked: string[] = []
-    const client = (name: string, state: Partial<WindowClientLike>): WindowClientLike => ({ url: `https://mail.example.test/${name}`, focus: async () => {}, postMessage: answering(() => { asked.push(name) }), ...state })
+    const client = (name: string, state: Partial<WindowClientLike>): WindowClientLike => ({ url: `https://mail.example.test/${name}`, focus: async () => {}, postMessage: () => { asked.push(name) }, ...state })
     windows.push(client('hidden', { visibilityState: 'hidden' }), client('visible', { visibilityState: 'visible' }), client('focused', { visibilityState: 'visible', focused: true }))
     setupServiceWorker(scope)
     for (let round = 0; round < 3; round += 1) {
@@ -285,22 +287,60 @@ describe('PWA service worker', () => {
       windows.pop()
     }
     expect(asked).toEqual(['focused', 'visible', 'hidden'])
+    expect(openWindow).not.toHaveBeenCalled()
   })
 
-  test('a click opens the app at the target when no window is open or the open one cannot come to the front', async () => {
+  test('a failed focus never falls back to openWindow while an app window exists', async () => {
+    // Only one app window, and `focus()` rejects: still post to it and never call `openWindow`.
+    const stuck = createScope()
+    const asked = mock((_message: unknown) => {})
+    stuck.windows.push({ url: 'https://mail.example.test/', focus: async () => { throw new TypeError('not allowed') }, postMessage: asked })
+    setupServiceWorker(stuck.scope)
+    await dispatch(stuck.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(asked.mock.calls).toEqual([[{ type: OPEN_TARGET_MESSAGE, target: '/accounts' }]])
+    expect(stuck.openWindow).not.toHaveBeenCalled()
+
+    // Two app windows where the preferred one cannot focus: focus and message the other one alone.
+    const multi = createScope()
+    const firstAsked = mock((_message: unknown) => {})
+    const secondSteps: unknown[] = []
+    multi.windows.push(
+      { url: 'https://mail.example.test/chat/1', focused: true, focus: async () => { throw new TypeError('not allowed') }, postMessage: firstAsked },
+      { url: 'https://mail.example.test/mail', visibilityState: 'visible', focus: async () => { secondSteps.push('focus') }, postMessage: message => { secondSteps.push(message) } },
+    )
+    setupServiceWorker(multi.scope)
+    await dispatch(multi.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(firstAsked).not.toHaveBeenCalled()
+    expect(secondSteps).toEqual(['focus', { type: OPEN_TARGET_MESSAGE, target: '/accounts' }])
+    expect(multi.openWindow).not.toHaveBeenCalled()
+
+    // Both focus and postMessage fail on the existing window: settle cleanly without calling `openWindow`.
+    const failed = createScope()
+    failed.windows.push({
+      url: 'https://mail.example.test/',
+      focus: async () => { throw new TypeError('not allowed') },
+      postMessage: () => { throw new DOMException('gone', 'InvalidStateError') },
+    })
+    setupServiceWorker(failed.scope)
+    await dispatch(failed.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(failed.openWindow).not.toHaveBeenCalled()
+  })
+
+  test('without an open app window, a click opens the target directly', async () => {
     const closed = createScope()
     setupServiceWorker(closed.scope)
     await dispatch(closed.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
     expect(closed.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
 
-    const stuck = createScope()
-    const asked = mock((_message: unknown, _transfer: Transferable[]) => {})
-    stuck.windows.push({ url: 'https://mail.example.test/', focus: async () => { throw new TypeError('not allowed') }, postMessage: asked })
-    setupServiceWorker(stuck.scope)
-    await dispatch(stuck.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
-    expect(stuck.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
-    // One place goes to the target, never both.
-    expect(asked).not.toHaveBeenCalled()
+    // Other-origin windows do not count as an open app window.
+    const foreign = createScope()
+    foreign.windows.push(
+      { url: 'https://other.example.test/', focus: async () => {}, postMessage: () => {} },
+      { url: 'https://mail.example.test.other.example.test/', focus: async () => {}, postMessage: () => {} },
+    )
+    setupServiceWorker(foreign.scope)
+    await dispatch(foreign.listeners, 'notificationclick', { notification: { close: () => {}, data: { target: '/accounts' } } })
+    expect(foreign.openWindow.mock.calls).toEqual([['https://mail.example.test/accounts']])
   })
 
   test('the page reads a target only from the worker’s own message and checks it again', () => {

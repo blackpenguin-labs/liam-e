@@ -171,7 +171,9 @@ async def notify_due_tasks(*, now: datetime | None = None) -> bool:
         count = await due.count_open_due(day=day, zone=zone)
         if count == 0:
             return False
-        return await notification_settings.store_due_summary(entry(DUE_TASKS, {"count": count, "date": day.isoformat()}, "/tasks", key), now=stamp)
+        return await notification_settings.store_due_summary(
+            entry(DUE_TASKS, {"count": count, "date": day.isoformat()}, "/tasks", key),
+            expected_since=since, now=stamp)
     except Exception as error:  # noqa: BLE001 — the next check tries again
         _LOG.warning("notification=failed kind=%s cause=%s", DUE_TASKS, type(error).__name__)
         return False

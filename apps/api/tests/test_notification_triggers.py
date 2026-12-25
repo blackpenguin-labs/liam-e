@@ -23,7 +23,7 @@ from api.mail.sync_types import SyncChanges
 from api.notifications import triggers
 from api.tasks import due
 from conftest import build_app
-from db.accessors import mail_job, mail_message, notification_settings, task_occurrence, task_schedule_revision
+from db.accessors import mail_job, mail_message, notification, notification_settings, task_occurrence, task_schedule_revision
 from db.accessors.prompt_template import StaleVersion
 from db.models.mail_account import MailAccount
 from db.models.mail_insight import MailInsight
@@ -855,6 +855,29 @@ async def test_two_new_mails_with_one_message_id_are_both_deliveries(world, monk
 
 
 @pytest.mark.anyio
+async def test_a_second_copy_of_an_inbox_mail_in_a_later_sync_is_not_reported_again(world, monkeypatch):
+    """A second copy of the same message is not reported again, even while the earlier row stays in the inbox."""
+    world.turn_on()
+    delivered = NOW - timedelta(hours=1)
+    ids = {"5": "<five@example.org>", "6": "<six@example.org>"}
+    await _imap_poll(world, monkeypatch, cursor="7:1", rows={"5": (delivered, delivered), "6": (delivered, delivered)}, message_ids=ids)
+    world.summarize("m-6", needs_reply=False)
+    assert (await triggers.notify_important_mail(ACCOUNT, now=NOW)).reported == 1
+    assert world.notified() == {"m-5"}
+    assert (world.store.messages["m-5"].folder, world.store.messages["m-6"].folder) == ("INBOX", "INBOX")
+
+    # Both earlier rows stay in the inbox when a later sync delivers new UIDs with the same Message-IDs.
+    later = NOW + timedelta(minutes=10)
+    again = await _imap_poll(world, monkeypatch, message_ids={"8": ids["5"], "9": ids["6"], "10": "<ten@example.org>"}, rows={
+        "8": (later, later), "9": (later, later), "10": (later, later)})
+
+    assert sorted(again.new_message_ids) == ["m-10", "m-8", "m-9"]
+    assert world.pending() == {"m-10"}
+    report = await triggers.notify_important_mail(ACCOUNT, now=NOW + timedelta(hours=1))
+    assert report.reported == 1 and world.notified() == {"m-5", "m-10"} and world.counts == [1, 1]
+
+
+@pytest.mark.anyio
 async def test_mail_filed_into_an_app_folder_is_not_counted_because_the_target_hides_it(world):
     """Finding 8: the entry opens the inbox, which leaves filed mail out."""
     world.turn_on()
@@ -1237,6 +1260,79 @@ async def test_a_summary_is_not_stored_once_the_kind_was_turned_off_while_it_was
     monkeypatch.setattr(due, "count_open_due", count_then_switch_off)
     assert await triggers.notify_due_tasks(now=datetime(2026, 10, 24, 10, 0, tzinfo=UTC)) is False
     assert world.stored == {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reactivated_at", [
+    # Turned off and on again before the worker's clock (earlier on the same day).
+    datetime(2026, 10, 24, 9, 59, tzinfo=UTC),
+    # Turned off and on again at or after the worker's clock while the count ran.
+    datetime(2026, 10, 24, 10, 1, tzinfo=UTC),
+])
+async def test_a_summary_counted_before_a_restart_of_the_kind_is_not_stored_under_the_new_activation(world, monkeypatch, reactivated_at):
+    world.turn_on(mail=False, tasks=True, at=datetime(2026, 10, 1, tzinfo=UTC))
+    world.task("2026-10-24")
+
+    async def count_then_restart(*, day, zone):
+        world.turn_on(mail=False, tasks=False)
+        world.turn_on(mail=False, tasks=True, at=reactivated_at)
+        return 2
+
+    original_count = due.count_open_due
+    monkeypatch.setattr(due, "count_open_due", count_then_restart)
+    assert await triggers.notify_due_tasks(now=datetime(2026, 10, 24, 10, 0, tzinfo=UTC)) is False
+    assert world.stored == {} and world.store.jobs == {}
+
+    # Subsequent checks on the same day stay silent; the new activation's first summary is the next day.
+    monkeypatch.setattr(due, "count_open_due", original_count)
+    assert await triggers.notify_due_tasks(now=datetime(2026, 10, 24, 10, 2, tzinfo=UTC)) is False
+    assert world.stored == {}
+    assert await triggers.notify_due_tasks(now=datetime(2026, 10, 25, 7, 0, tzinfo=UTC)) is True
+    assert list(world.stored) == ["due_tasks:2026-10-25"]
+
+
+@pytest.mark.anyio
+async def test_store_due_summary_rechecks_the_activation_moment_in_the_accessor(monkeypatch):
+    """Exercise the real DB accessor's activation recheck directly, without the fake store."""
+    first_on = datetime(2026, 10, 1, tzinfo=UTC)
+    restarted = datetime(2026, 10, 24, 10, 1, tzinfo=UTC)
+    stamp = datetime(2026, 10, 24, 10, 0, tzinfo=UTC)
+    stored_since: list[datetime | None] = [None]
+    written: list[tuple[notification.Entry, datetime]] = []
+
+    class _Session:
+        async def scalar(self, _stmt):
+            return stored_since[0]
+
+    class _Begin:
+        async def __aenter__(self):
+            return _Session()
+
+        async def __aexit__(self, *_):
+            return False
+
+    class _SessionMaker:
+        def begin(self):
+            return _Begin()
+
+    async def fake_create(_session, kind, params, target, dedupe_key, job_kind=None, *, now=None):
+        written.append((notification.Entry(kind, params, target, dedupe_key, job_kind), now))
+        return object()
+
+    monkeypatch.setattr(notification_settings, "get_session_maker", lambda: _SessionMaker())
+    monkeypatch.setattr(notification, "create_in_session", fake_create)
+    summary = notification.Entry("due_tasks", {"count": 2, "date": "2026-10-24"}, "/tasks", "due_tasks:2026-10-24")
+
+    # Kind off -> refused.
+    assert await notification_settings.store_due_summary(summary, expected_since=first_on, now=stamp) is False
+    # Kind turned off and on again -> activation moment changed -> refused.
+    stored_since[0] = restarted
+    assert await notification_settings.store_due_summary(summary, expected_since=first_on, now=stamp) is False
+    assert written == []
+
+    # Same activation -> stored, dated no earlier than the activation moment.
+    assert await notification_settings.store_due_summary(summary, expected_since=restarted, now=stamp) is True
+    assert written == [(summary, restarted)]
 
 
 @pytest.mark.anyio

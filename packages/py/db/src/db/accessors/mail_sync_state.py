@@ -101,6 +101,24 @@ def same_connector_attempt(state: MailSyncState, previous: MailSyncState) -> boo
             and state.connector_cursor == previous.connector_cursor)
 
 
+def same_sign_in_state(state: MailSyncState, observed: MailSyncState) -> bool:
+    """Whether ``state`` still matches the sync state a connector sign-in proof was based on."""
+    return (
+        state.id == observed.id
+        and state.account_id == observed.account_id
+        and state.auth_epoch == observed.auth_epoch
+        and state.sign_in_expired == observed.sign_in_expired
+        and state.status == observed.status
+        and state.last_error == observed.last_error
+        and state.connector_generation == observed.connector_generation
+        and state.connector_proof_revision == observed.connector_proof_revision
+        and state.connector_verified == observed.connector_verified
+        and state.connector_cursor == observed.connector_cursor
+        and state.last_sync_at == observed.last_sync_at
+        and state.updated_at == observed.updated_at
+    )
+
+
 @asynccontextmanager
 async def sync_transaction(account_id: str, previous: MailSyncState | None, *, verified: bool, connector: bool = True):
     """Publish a still-current poll atomically. Only a proven connector can mark rows verified."""
@@ -127,31 +145,40 @@ async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> None
         return
 
 
-async def end_sign_in_episode(session, account_id: str) -> None:
+async def end_sign_in_episode(
+    session, account_id: str, *, observed: MailSyncState | None = None
+) -> bool:
     """The owner signed in again: end the account's sign-in episode in the caller's commit.
 
     The stored ``auth_expired`` described the replaced credential, so it is cleared, and a poll
     that still runs on that credential is fenced like a folder change, so its late error cannot
     count as an expiry of the new sign-in. An account without sync state has nothing to end.
+    When ``observed`` is given, the row is rechecked under its lock and left untouched if the sync
+    state changed since the sign-in proof was read.
     """
     state = await session.scalar(select(MailSyncState).where(MailSyncState.account_id == account_id).with_for_update())
     if state is None:
-        return
+        return False
+    if observed is not None and not same_sign_in_state(state, observed):
+        return False
     state.start_sign_in_episode()
     state.connector_generation += 1
     if state.status == "syncing" or state.last_error == AUTH_EXPIRED:
         state.status, state.last_error = "idle", ""
     state.updated_at = utcnow()
+    return True
 
 
-async def renew_sign_in(account_id: str) -> None:
+async def renew_sign_in(account_id: str, observed: MailSyncState) -> bool:
     """End the sign-in episode of an account whose sign-in was proven outside a credential write.
 
     A Studio connector keeps its credentials in Mistral, so its renewed sign-in stores nothing
-    here that :func:`db.accessors.mail_credential.store_sign_in` could commit with.
+    here that :func:`db.accessors.mail_credential.store_sign_in` could commit with. Rechecks
+    ``observed`` under the row lock so a newer expiry recorded between the proof and this commit
+    stays open.
     """
     async with get_session_maker().begin() as session:
-        await end_sign_in_episode(session, account_id)
+        return await end_sign_in_episode(session, account_id, observed=observed)
 
 
 async def sign_in_epochs(*, expired_only: bool = False, account_id: str | None = None) -> dict[str, int]:

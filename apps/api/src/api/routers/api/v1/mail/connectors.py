@@ -159,11 +159,16 @@ async def connect_connector(name: str) -> AccountOut:
         )
     except AccountConflictError as error:
         raise refuse(409, "account_exists", "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.") from error
-    if email_address != placeholder and await connector_mailbox.sync_sign_in_works(account):
-        # The read above named the mailbox through the connector's default credential. A sync may
-        # be pinned to another one, so only a read of this mailbox's own sent mail on the credential
-        # the sync uses proves that its sign-in works again and that an expiry from now on is a new
-        # one. Without that proof, and for a fallback registration under the placeholder address,
-        # which read nothing, the episode stays as it is.
-        await sync_state_access.renew_sign_in(account.id)
+    if email_address != placeholder:
+        state = await sync_state_access.get_state(account.id)
+        if state is not None:
+            observed = state.model_copy()
+            if await connector_mailbox.sync_sign_in_works(account, state=observed):
+                # The read above named the mailbox through the connector's default credential. A sync may
+                # be pinned to another one, so only a read of this mailbox's own sent mail on the credential
+                # the sync uses proves that its sign-in works again and that an expiry from now on is a new
+                # one. Without that proof, and for a fallback registration under the placeholder address,
+                # which read nothing, the episode stays as it is. Rechecking ``observed`` under the row lock
+                # leaves a newer expiry open if a sync changed the state meanwhile.
+                await sync_state_access.renew_sign_in(account.id, observed)
     return await current_account_out(account)

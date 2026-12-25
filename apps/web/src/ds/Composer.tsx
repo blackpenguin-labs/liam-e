@@ -7,7 +7,7 @@ import { Icon } from './Icon'
 import { Tooltip } from './Tooltip'
 import { coveredByDialog } from './useFocusTrap'
 
-type TextareaAccessibility = Pick<AriaAttributes, 'aria-autocomplete' | 'aria-controls' | 'aria-activedescendant' | 'aria-expanded'> & { role?: string; 'data-input-kept'?: '' }
+type TextareaAccessibility = Pick<AriaAttributes, 'aria-autocomplete' | 'aria-controls' | 'aria-activedescendant' | 'aria-expanded'> & { role?: string }
 
 export function Composer({
   value, onChange, onSubmit, onStop, busy, placeholder, compactPlaceholder, autoFocus, controls, audioControls, locked = false,
