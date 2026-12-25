@@ -114,7 +114,7 @@ function literal(css: string) {
     if (char === '{') { stack.push(buffer.trim()); buffer = '' }
     else if (char === '}') {
       const prelude = stack.pop() ?? ''
-      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d*\.?\d+(?:px|rem|em|pt|ch|vh)(?![\w-])/u.test(buffer)) out.push(...list(prelude).filter(part => (control.test(subject(part)) || row.test(subject(part))) && !dense.has(part)))
+      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d*\.?\d+(?:px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|[dsl]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max))(?![\w-])/iu.test(buffer)) out.push(...list(prelude).filter(part => (control.test(subject(part)) || row.test(subject(part))) && !dense.has(part)))
       buffer = ''
     } else buffer += char
   }
@@ -137,6 +137,8 @@ test('the literal-height guard flags controls only', () => {
   expect(literal('.x .le-chip { min-height: 36.5px; }')).toEqual(['.x .le-chip'])
   expect(literal('.x .le-btn { height: 2.5rem; }')).toEqual(['.x .le-btn'])
   expect(literal('.le-nav-item { min-height: .5em; }')).toEqual(['.le-nav-item'])
+  expect(literal('.x .le-btn { min-height: 4dvh; }')).toEqual(['.x .le-btn'])
+  expect(literal('.x .le-chip { height: 5vw; }')).toEqual(['.x .le-chip'])
   expect(literal('.le-conv-title { min-height: 36px; }')).toEqual([])
   expect(literal('.le-conv { min-height: var(--control-height); }')).toEqual([])
   expect(literal('.le-chip { min-height: var(--control-height); }')).toEqual([])

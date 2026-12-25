@@ -92,14 +92,29 @@ function stripComments(source: string, file: string) {
       while (i + 1 < source.length && source[i + 1] !== '\n') i++
       continue
     }
+    if (char === '/' && /(?:^|[(,=:[!&|?{};+\-*%~^]|\breturn|\btypeof)$/u.test(out.slice(-40).trimEnd())) {
+      // A regex literal: quotes inside it open no string; it ends at the first `/` outside a character class.
+      let j = i + 1
+      let inClass = false
+      for (; j < source.length && source[j] !== '\n'; j++) {
+        if (source[j] === '\\') j++
+        else if (source[j] === '[') inClass = true
+        else if (source[j] === ']') inClass = false
+        else if (source[j] === '/' && !inClass) break
+      }
+      if (source[j] === '/') { out += source.slice(i, j + 1); i = j; continue }
+    }
     if (char === '"' || char === "'" || char === '`') quote = char
     out += char
   }
   return out
 }
 
-const unit = /(-?\d*\.?\d+)(px|rem|em|pt)(?![\w-])/giu
-const literal = (value: string) => [...value.matchAll(unit)].filter(([, number]) => Number(number) !== 0).map(([text]) => text)
+// Every CSS length unit, including viewport, container and font-relative ones.
+const unit = /(-?\d*\.?\d+)(px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|(?:[dsl]?v(?:w|h|i|b|min|max))|cq(?:w|h|i|b|min|max))(?![\w-])/giu
+// Full viewport extents (`100dvh`) and one line height (`1lh`) are not spacing choices.
+const reference = /^(?:100(?:[dsl]?v(?:w|h|i|b|min|max))|1lh|1rlh)$/iu
+const literal = (value: string) => [...value.matchAll(unit)].filter(([, number]) => Number(number) !== 0).map(([text]) => text).filter(text => !reference.test(text))
 const hex = /(?<![\w&#])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])/giu
 const tailwind = /(?<![\w-])(?:[a-z-]+:)*-?(?:text|p[xytblrse]?|m[xytblrse]?|gap(?:-[xy])?|w|h|min-w|min-h|max-w|max-h|size|rounded(?:-[a-z]+)?|space-[xy]|leading|tracking)-(?:\d+(?:\.\d+)?|\[[^\]\s]+\]|xs|sm|md|lg|xl|[2-9]xl|base)(?![\w-])/gu
 const control = /<(button|input|select|textarea)\b/gu
@@ -109,8 +124,9 @@ const gap = '(?:grid-)?(?:row-|column-)?gap'
 const cssFont = /(?<![\w-])(?:font-size|font)\s*:\s*([^;}`'"]+)/giu
 const cssSpacing = new RegExp(`(?<![\\w-])(?:padding|margin|${gap})(?:-[a-z]+)*\\s*:\\s*([^;}\`'"]+)`, 'giu')
 const objectName = '(fontSize|(?:padding|margin)[a-z]*|(?:grid)?(?:row|column)?gap)'
-const objectNumber = new RegExp(`(?<![\\w-])${objectName}\\s*:\\s*(-?\\d*\\.?\\d+)(?![\\w%.])`, 'giu')
-const objectString = new RegExp(`(?<![\\w-])${objectName}\\s*:\\s*(['"\`])([^'"\`]*)\\2`, 'giu')
+// The key may be quoted: `'fontSize': 15`.
+const objectNumber = new RegExp(`(?<![\\w-])['"]?${objectName}['"]?\\s*:\\s*(-?\\d*\\.?\\d+)(?![\\w%.])`, 'giu')
+const objectString = new RegExp(`(?<![\\w-])['"]?${objectName}['"]?\\s*:\\s*(['"\`])([^'"\`]*)\\2`, 'giu')
 
 /** The opening tag that starts at `start`: up to its `>`, which a JSX expression in braces or a quoted value cannot end. */
 function openingTag(code: string, start: number) {
@@ -129,8 +145,35 @@ function openingTag(code: string, start: number) {
 
 /** Whether the tag's own class attribute carries the design system's `le-check` class; no other attribute counts. */
 function hasCheckClass(tag: string) {
-  const attribute = /(?<![\w-])class(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)\s*\})/u.exec(tag)
-  const classes = attribute?.slice(1).find(group => group !== undefined) ?? ''
+  let classes = ''
+  let i = tag.search(/\s/u)
+  while (i >= 0 && i < tag.length) {
+    while (i < tag.length && /\s/u.test(tag[i]!)) i++
+    const name = /^[\w:.-]+/u.exec(tag.slice(i))?.[0]
+    if (name === undefined) { i++; continue }
+    i += name.length
+    while (i < tag.length && /\s/u.test(tag[i]!)) i++
+    if (tag[i] !== '=') continue
+    i++
+    while (i < tag.length && /\s/u.test(tag[i]!)) i++
+    const start = i
+    let depth = 0
+    let quote = ''
+    for (; i < tag.length; i++) {
+      const char = tag[i]!
+      if (quote !== '') { if (char === quote) { quote = ''; if (depth === 0) { i++; break } } continue }
+      if (char === '"' || char === "'" || (char === '`' && depth > 0)) quote = char
+      else if (char === '{') depth++
+      else if (char === '}' && --depth === 0) { i++; break }
+      else if (depth === 0 && /\s/u.test(char)) break
+    }
+    if (name === 'class' || name === 'className') {
+      // Only a plain string value counts: "x", 'x', or {"x"} / {'x'} / {`x`}.
+      const value = /^(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)\s*\})$/u.exec(tag.slice(start, i))
+      classes = value?.slice(1).find(group => group !== undefined) ?? ''
+      break
+    }
+  }
   return /(?<![\w-])le-check(?![\w-])/u.test(classes)
 }
 
@@ -226,6 +269,12 @@ test.each([
   ['spacing in a style object', 'x.tsx', "<p style={{ paddingLeft: '8px' }} />", ['spacing']],
   ['a numeric margin in a style object', 'x.tsx', '<p style={{ marginTop: 8 }} />', ['spacing']],
   ['a margin shorthand string in a style object', 'x.tsx', "<p style={{ margin: '0 8px' }} />", ['spacing']],
+  ['a quoted font size key in a style object', 'x.tsx', "<p style={{ 'fontSize': 15 }} />", ['font-size']],
+  ['a double-quoted margin key in a style object', 'x.tsx', '<p style={{ "marginTop": 4 }} />', ['spacing']],
+  ['a viewport unit gap', 'x.css', '.a { gap: 2vw; }', ['spacing']],
+  ['a viewport unit next to a token in calc()', 'x.css', '.a { gap: calc(var(--space-2) + 2vw); }', ['spacing']],
+  ['a container unit padding', 'x.css', '.a { padding: 3cqw; }', ['spacing']],
+  ['an input with le-check only inside another attribute value', 'x.tsx', "<input type=\"checkbox\" title={'className=\"le-check\"'} />", ['control']],
   ['Tailwind size classes', 'x.tsx', '<p className="flex gap-2 p-8 text-sm" />', ['tailwind']],
   ['a Tailwind arbitrary value with a variant', 'x.tsx', '<p className="md:w-[320px]" />', ['tailwind']],
   ['Tailwind size classes in @apply', 'x.css', '.a { @apply flex p-4 text-sm; }', ['tailwind']],
@@ -253,7 +302,9 @@ test.each([
   ['a class that only looks like a size', () => kinds('x.tsx', '<p className="le-btn-sm le-menu-row-main" />')],
   ['a control inside ds/', () => kinds('ds/Button.tsx', '<button type="button" />')],
   ['createElement of an element that is not a control', () => kinds('x.ts', "const a = document.createElement('div')")],
-  ['a checkbox with the le-check class', () => kinds('x.tsx', '<input className="le-check" type="checkbox" />')],
+  ['a hex colour in a comment after a regex with quotes', () => kinds('x.ts', 'const q = /["\']/; // #fff')],
+  ['a full viewport height in calc() with a token', () => kinds('x.css', '.a { max-height: calc(100dvh - 2 * var(--space-2)); }')],
+  ['a checkbox with the le-check class',() => kinds('x.tsx', '<input className="le-check" type="checkbox" />')],
   ['a multi-line checkbox with the le-check class and a handler', () => kinds('x.tsx', '<input\n  className="le-check"\n  onChange={event => toggle(event.target.checked)}\n/>')],
 ])('the guard does not fail on %s', (_, run) => {
   const result = run()
