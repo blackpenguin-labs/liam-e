@@ -21,11 +21,12 @@ type Sent = { expected_version: number; task_source: ChatTaskSettingsOut['task_s
 let patches: Sent[]
 let summaries: string[]
 
-function setup({ stored = off, accounts = [account('a', 'Privat'), account('b', 'Arbeit')], refuse, locale = 'de' as 'de' | 'en' }: {
+function setup({ stored = off, accounts = [account('a', 'Privat'), account('b', 'Arbeit')], refuse, googleConnected = true, locale = 'de' as 'de' | 'en' }: {
   stored?: ChatTaskSettingsOut
   accounts?: ReturnType<typeof account>[]
   // Answers a save instead of storing it.
   refuse?: (body: Sent) => Response | undefined
+  googleConnected?: boolean
   locale?: 'de' | 'en'
 } = {}) {
   patches = []
@@ -45,6 +46,7 @@ function setup({ stored = off, accounts = [account('a', 'Privat'), account('b', 
       }
       return Response.json(state)
     }
+    if (url.pathname.endsWith('/google-tasks')) return Response.json({ binding_id: googleConnected ? 'binding' : null, needs_reconnect: false })
     if (url.pathname.endsWith('/mail/summary')) {
       summaries.push(url.search)
       return Response.json({ mail_scope_version: 1, accounts, unread_total: 0, newsletter_senders: 0, last_sync_at: null })
@@ -86,6 +88,12 @@ test('shows the saved default, offers every source and only the accounts the cha
   expect(items.map(item => item.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false', 'false', 'false'])
   // Nothing changed yet, so there is nothing to save.
   expect(screen.queryByRole('button', { name: de.settingsUi.save })).toBeNull()
+})
+
+test('an unavailable Google connection cannot be enabled and points to the connection', async () => {
+  setup({ googleConnected: false })
+  await screen.findByText(de.chatTasks.googleUnavailable)
+  expect((screen.getByRole('switch', { name: de.chatTasks.google }) as HTMLButtonElement).disabled).toBe(true)
 })
 
 test('saving sends the source, the Google Tasks switch and the version the choice was made from', async () => {

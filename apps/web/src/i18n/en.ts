@@ -247,6 +247,7 @@ export const en = {
     focusHint: 'When a conversation covers only one email account, “All tasks” means that account’s tasks and personal tasks with no account or email link. If the choice doesn’t fit that account, the conversation starts without tasks.',
     unavailableNotice: 'Chat can no longer use the saved account. New conversations start without tasks until you save another choice.',
     google: 'Google Tasks in chat',
+    googleUnavailable: 'Google Tasks is not connected or needs to be reconnected. Connect the account below under “Google Tasks”.',
     googleDescription: 'In new conversations, chat can read the saved copy of your selected Google lists and suggest changes.',
     conflict: 'The choice was changed on another device. Load the current choice.',
     invalid: 'Chat can’t use this account. Reload the choice and pick another account.',

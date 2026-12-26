@@ -302,3 +302,17 @@ async def test_pages_missing_lists_and_old_snapshot_without_etag(turn, provider)
     assert item["task_ref"] is None and last["next_offset"] is None
     outcome = await execute_tool("propose_google_task", {"task_ref": None, "action": "complete"}, turn)
     assert not outcome.proposal_message and not provider.methods
+
+
+@pytest.mark.parametrize("binding,reconnect", [(None, False), ("binding", True)])
+async def test_unavailable_connection_has_no_turn_scope(binding, reconnect):
+    from db.models.google_tasks_connection import GoogleTasksConnection
+    from api.mail.agent import _turn_scope_note
+
+    row = GoogleTasksConnection(binding_id=binding, needs_reconnect=reconnect)
+    scope = google_tasks_connection.chat_scope(row)
+    assert scope == {}
+    ctx = TurnContext("example", None, date.today(), google_tasks_scope=scope, task_scope={"source": "none"})
+    note, _ = await _turn_scope_note(ctx)
+    assert "Google Aufgaben: Freigegeben" not in note
+    assert "nicht verbunden" in note
