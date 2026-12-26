@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from db.accessors import chat_context, chat_settings, mail_insight, mail_message
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
+from env.mail_insight_max_tokens import env as insight_env
 from pydantic import BaseModel, ValidationError, field_validator
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
 from api.llm import chat_provider, insight_model
@@ -151,10 +152,6 @@ def _insight_schema() -> dict:
     return schema
 
 
-# The answer holds at most three points of about 200 characters each and two short follow-up keys
-# (about 300 tokens). A server whose remaining context cannot hold the reservation answers 400; the next
-# attempt then asks without a limit.
-INSIGHT_MAX_TOKENS = 800
 INSIGHT_SCHEMA = {"name": "mail_insight", "schema": _insight_schema()}
 
 
@@ -229,7 +226,7 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
     user = (f"<mail>\nBetreff: {escape_delimiters(message.subject)}\nAbsender: {escape_delimiters(message.sender)}\n"
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
     model = insight_model()
-    limit: int | None = INSIGHT_MAX_TOKENS
+    limit: int | None = insight_env.mail_insight_max_tokens
     # Two generations may try for a valid answer; the one-time retry without a token limit after a
     # 400 is not one of them (#278). So at most three model calls, each after its own grant check; the
     # JSON-format fallback may send a call's request twice, which makes at most six sends.
@@ -249,8 +246,6 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                 json_object=True,
                 json_schema=INSIGHT_SCHEMA,
-                # A degenerate answer (a small local model repeating one string) ends as a "length"
-                # failure instead of running on until the read timeout.
                 max_tokens=limit,
                 # A provider that sends the mail a second time (JSON-format fallback) asks first.
                 resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
