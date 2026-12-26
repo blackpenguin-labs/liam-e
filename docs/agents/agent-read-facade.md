@@ -109,8 +109,8 @@ row means off.
   owner's own browser session (`api/owner_access.py`, binding `AUDIO_STUDIO_OWNER`) and the
   current revision. Both changes take the same row lock. All three switch operations are
   browser-only.
-  The audio switches (#228) follow the same rules: `audio_settings_disable` is the only other
-  operation in `ALWAYS_ALLOWED_OPERATIONS`, so turning audio off never waits for the Users API, and
+  The always-allowed operations are `agent_access_disable`, `audio_settings_disable` and
+  `chat_approval_disable`. Turning audio off never waits for the Users API, and
   `audio_settings_get` is in `BROWSER_ONLY_GET_OPERATIONS`, so no agent reads the switches or the
   stored device-check results ([audio.md](audio.md#audio-switches-228)).
 

@@ -406,6 +406,20 @@ export type AudioSwitchDisable = {
 };
 
 /**
+ * AudioSwitchDisabled
+ */
+export type AudioSwitchDisabled = {
+    /**
+     * Feature
+     */
+    feature: 'voice_mode' | 'dictation' | 'read_aloud';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * AudioSwitchEnable
  *
  * Turning one switch on; the owner scope and identity are not part of the contract.
@@ -11688,7 +11702,7 @@ export type AudioSettingsDisableResponses = {
     /**
      * Successful Response
      */
-    200: AudioSettingsOut;
+    200: AudioSwitchDisabled;
 };
 
 export type AudioSettingsDisableResponse = AudioSettingsDisableResponses[keyof AudioSettingsDisableResponses];
