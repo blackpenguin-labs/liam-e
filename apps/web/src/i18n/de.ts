@@ -1308,6 +1308,7 @@ export const de = {
     },
     partialChanged: (n: number) => ` ${plural(n, { one: '# Absender hat seinen Abmeldeweg geändert.', other: '# Absender haben ihren Abmeldeweg geändert.' })}`,
     undo: 'Rückgängig', undone: 'Rückgängig gemacht.', cancelled: 'Abgebrochen, es wurde nichts geändert.', running: 'Wird ausgeführt …',
+    checkingStatus: 'Ich prüfe, was mit dem Vorschlag passiert ist …', statusCheckFailed: 'Der Stand des Vorschlags lässt sich gerade nicht abrufen.', retryStatusCheck: 'Stand erneut prüfen',
     uploading: 'Wird hochgeladen …', attachmentsUnavailable: 'Anhänge sind für dieses Konto nicht verfügbar.',
     saveDraft: 'Als Entwurf speichern', draftSaved: 'Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.',
     requestError: 'Das hat nicht geklappt. Versuch es gleich noch mal.',

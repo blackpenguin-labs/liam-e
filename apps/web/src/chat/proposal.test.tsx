@@ -48,6 +48,55 @@ function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout:
 }
 afterEach(() => { cleanup(); mock.restore() })
 
+test('a lost confirmation response locks the card until history reports the result', async () => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
+  let finishHistory!: (rows: ChatMessageOut[]) => void
+  const loadHistory = mock(() => new Promise<ChatMessageOut[]>(resolve => { finishHistory = resolve }))
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+  const cancel = screen.getByRole<HTMLButtonElement>('button', { name: 'Abbrechen' })
+
+  fireEvent.click(button)
+  expect(await screen.findByText('Ich prüfe, was mit dem Vorschlag passiert ist …')).toBeTruthy()
+  expect(loadHistory).toHaveBeenCalledTimes(1)
+  expect(button.disabled).toBe(true)
+  expect(cancel.disabled).toBe(true)
+  fireEvent.click(button)
+  expect(confirm).toHaveBeenCalledTimes(1)
+
+  await act(async () => { finishHistory([message('done', { done: 2 })]) })
+  expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '2 abbestellen und archivieren' })).toBeNull()
+})
+
+test('an unavailable history keeps the card locked until a status retry finds it pending', async () => {
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue('Bad Gateway')
+  const loadHistory = mock(async () => [message()]).mockRejectedValueOnce(new TypeError('Network error'))
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+
+  fireEvent.click(button)
+  const retry = await screen.findByRole('button', { name: 'Stand erneut prüfen' })
+  expect(button.disabled).toBe(true)
+
+  fireEvent.click(retry)
+  await waitFor(() => expect(button.disabled).toBe(false))
+  expect(loadHistory).toHaveBeenCalledTimes(2)
+})
+
+test('a coded confirmation refusal keeps its message and leaves the card usable', async () => {
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'proposal_context_revoked' } })
+  const loadHistory = mock(async () => [message()])
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+
+  fireEvent.click(button)
+  expect(await screen.findByText('Dieser Vorschlag stammt aus einem widerrufenen Kontext. Starte eine neue Unterhaltung.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Neue Unterhaltung' })).toBeTruthy()
+  expect(button.disabled).toBe(false)
+  expect(loadHistory).not.toHaveBeenCalled()
+})
+
 test('a search card shows the preview, polls for progress and reports a partial result', async () => {
   const initial: ChatMessageOut = {
     ...message(), proposal: {
