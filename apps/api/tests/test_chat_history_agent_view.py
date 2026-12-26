@@ -29,20 +29,20 @@ def test_browser_only_fields_are_stripped_and_readable_ones_kept():
     seen = history._agent_proposal(card)
     assert seen.filing is None
     assert seen.items[0].source_folder is None and seen.items[0].title == "Hello"
-    assert (seen.reason, seen.irreversible, seen.result.done) == ("Tidy up", True, 1)
+    assert (seen.reason, seen.irreversible, seen.result.done) == ("", True, 1)
     assert seen.result.rule_id is None and seen.result.skill_id is None
     # The browser's card is untouched.
     assert card.filing is not None and card.items[0].source_folder == "Projects/Secret"
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("by_search", [False, True])
-async def test_mail_action_text_gives_an_agent_caller_no_folder_or_label_name(client, store, monkeypatch, by_search):
+@pytest.mark.parametrize("kind,by_search", [("archive", False), ("archive", True), ("delete", False), ("empty_trash", False)])
+async def test_mail_action_text_gives_an_agent_caller_no_folder_or_label_name(client, store, monkeypatch, kind, by_search):
     from db.models.chat_message import ChatMessage
 
     conversation = await store.create(id="named-conversation")
     reason = f"Move to {FOLDER_NAME} and tag {LABEL_NAME}"
-    card = Proposal(kind="label", reason=reason, items=[_item()],
+    card = Proposal(kind=kind, reason=reason, items=[_item()],
                     search=ProposalSearch(query=FOLDER_NAME, folder="INBOX", provider_folder=FOLDER_NAME,
                                           accounts={"a1": "a@example.org"}, match_count=1) if by_search else None)
     store.rows.append(ChatMessage(conversation_id=conversation.id, role="proposal", content=reason,

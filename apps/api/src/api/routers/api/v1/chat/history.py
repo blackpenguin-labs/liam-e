@@ -11,7 +11,7 @@ from api.errors import refuse
 from api.mail.agent import visible_messages
 from api.mail.chat_schemas import ContextOut, to_message_out
 from api.mcp.exposure import agent_caller, agent_operation_refused
-from api.mail.proposals import MAIL_ACTION_FOLDERS
+from api.mail.proposals import MAIL_ACTION_FOLDERS, TRASH_DELETE_KINDS
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
 
 from . import schemas
@@ -35,6 +35,8 @@ BROWSER_ONLY_PROPOSAL_KINDS = frozenset({
     "rule", "routine", "skill", "preference", "filing", "google_task", "provider_destination",
     "provider_destination_rename", "provider_destination_delete", "destination_rename", "destination_delete",
 })
+# Kinds whose free-text reason can name provider folders and labels.
+_FREE_TEXT_ACTION_KINDS = frozenset(MAIL_ACTION_FOLDERS) | TRASH_DELETE_KINDS
 # Result and item fields that name browser-only objects or provider folders.
 _BROWSER_ONLY_RESULT_FIELDS = ("google_task", "rule_id", "routine_id", "skill_id")
 
@@ -46,7 +48,7 @@ def _agent_proposal(proposal):
     fields = type(proposal).model_fields
     update = {name: fields[name].get_default(call_default_factory=True) for name in BROWSER_ONLY_PROPOSAL_FIELDS}
     update["items"] = [item.model_copy(update={"source_folder": None}) for item in proposal.items]
-    if proposal.kind in MAIL_ACTION_FOLDERS:
+    if proposal.kind in _FREE_TEXT_ACTION_KINDS:
         # The model's free-text reason of a mail action can name provider folders and labels.
         update["reason"] = ""
     if proposal.result is not None:
@@ -93,7 +95,7 @@ async def history(
         if external and output.proposal:
             output.proposal = _agent_proposal(output.proposal)
             # The stored message text of a mail action card is its reason; it follows the stripped card.
-            if output.proposal.kind in MAIL_ACTION_FOLDERS:
+            if output.proposal.kind in _FREE_TEXT_ACTION_KINDS:
                 output.content = output.proposal.reason
         context = contexts.get(message.context_id)
         if context:
