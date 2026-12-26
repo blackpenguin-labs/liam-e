@@ -178,8 +178,10 @@ function code(file: string, source: string): Violation[] {
   // Strings that a style object property already read.
   const read = new Set<ts.Node>()
   const strings = (node: ts.Node, parts: string[]) => {
-    for (const [text] of parts.join(' ').matchAll(hex)) found.push({ kind: 'hex', text })
-    for (const [text] of parts.join(' ').matchAll(tailwind)) found.push({ kind: 'tailwind', text })
+    // CSS comments inside an embedded `<style>` element are not scanned.
+    const plain = parts.join(' ').replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/giu, (_all, open: string, body: string, close: string) => open + body.replace(/\/\*[\s\S]*?\*\//gu, ' ') + close)
+    for (const [text] of plain.matchAll(hex)) found.push({ kind: 'hex', text })
+    for (const [text] of plain.matchAll(tailwind)) found.push({ kind: 'tailwind', text })
     if (!read.has(node)) found.push(...embeddedCss(parts.join('--i:0')))
   }
   const visit = (node: ts.Node) => {
@@ -192,6 +194,11 @@ function code(file: string, source: string): Violation[] {
       const number = ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand) ? value.operand : value
       if (ts.isNumericLiteral(number)) { if (Number(number.text) !== 0) found.push({ kind, text: `${name}: ${value.getText(tree)}` }) }
       else if (isText(value)) { read.add(value); for (const text of literal(value.text)) found.push({ kind, text }) }
+      else if (ts.isTemplateExpression(value)) {
+        // A template with placeholders is still checked under its property name.
+        read.add(value)
+        for (const text of literal([value.head.text, ...value.templateSpans.map(span => span.literal.text)].join(' '))) found.push({ kind, text })
+      }
     } else if (!file.startsWith('ds/')) {
       // A checkbox that carries the design system's `le-check` class is the system's own control.
       if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && ts.isIdentifier(node.tagName) && controls.has(node.tagName.text)) {
@@ -274,6 +281,7 @@ test.each([
   ['a margin shorthand string in a style object', 'x.tsx', "<p style={{ margin: '0 8px' }} />", ['spacing']],
   ['a quoted font size key in a style object', 'x.tsx', "<p style={{ 'fontSize': 15 }} />", ['font-size']],
   ['a double-quoted margin key in a style object', 'x.tsx', '<p style={{ "marginTop": 4 }} />', ['spacing']],
+  ['a template with a placeholder in a style object property', 'x.tsx', '<p style={{ padding: `8px ${horizontal}` }} />', ['spacing']],
   ['a viewport unit gap', 'x.css', '.a { gap: 2vw; }', ['spacing']],
   ['a viewport unit next to a token in calc()', 'x.css', '.a { gap: calc(var(--space-2) + 2vw); }', ['spacing']],
   ['a container unit padding', 'x.css', '.a { padding: 3cqw; }', ['spacing']],
@@ -311,6 +319,7 @@ test.each([
   ['createElement of an element that is not a control', () => kinds('x.ts', "const a = document.createElement('div')")],
   ['a hex colour in a comment after a regex with quotes', () => kinds('x.ts', 'const q = /["\']/; // #fff')],
   ['a hex colour in a comment after a regex test in an arrow function', () => kinds('x.ts', 'values.filter(v => /["\']/.test(v)) // #fff')],
+  ['a CSS comment in an embedded stylesheet', () => kinds('x.ts', 'const a = `<style>/* Use #fff for the preview. */ p { color: var(--ink); }</style>`')],
   ['a style key that only ends in Margin', () => kinds('x.ts', "const a = { rootMargin: '200px' }")],
   ['a checkbox with the le-check class', () => kinds('x.tsx', '<input className="le-check" type="checkbox" />')],
   ['a checkbox with the le-check class and a template expression', () => kinds('x.tsx', '<input type="checkbox" className={`le-check ${extraClass}`} />')],
