@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import sys
+import smtplib
+from contextlib import suppress
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -28,6 +29,10 @@ from api.mail.seed_ids import is_seed_account
 
 class SeedAccountError(RuntimeError):
     """Sample accounts cannot send mail."""
+
+
+class SendUnconfirmed(RuntimeError):
+    """The provider may have accepted the send."""
 
 
 def reply_recipients(original: MailMessage, account: MailAccount, *, reply_all: bool) -> tuple[list[str], list[str]]:
@@ -99,17 +104,30 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
             # smtplib encodes commands as ASCII; the codec error quotes the offending
             # character of the password, so answer like a rejected login without chaining it.
             raise service.CredentialError("SMTP login rejected") from None
-        server.send_message(message, to_addrs=[*to, *cc])
+        try:
+            server.send_message(message, to_addrs=[*to, *cc])
+        except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError):
+            raise SendUnconfirmed() from None
     finally:
-        # A failing QUIT must not replace an error the send already raised (the sanitized
-        # credential error); it surfaces only when the send itself succeeded.
-        failed = sys.exc_info()[0] is not None
+        # QUIT cannot change the send outcome. Close the socket if QUIT did not.
         try:
             server.quit()
         except Exception:
-            if not failed:
-                raise
+            with suppress(Exception):
+                server.close()
     return {"status": "sent", "via": "smtp"}
+
+
+async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str], **kwargs: Any) -> httpx.Response:
+    """Classify ambiguous failures only on the request that submits the message."""
+    try:
+        response = await client.post(path, headers=headers, **kwargs)
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.DecodingError):
+        raise SendUnconfirmed() from None
+    if response.is_server_error:
+        raise SendUnconfirmed()
+    response.raise_for_status()
+    return response
 
 
 async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
@@ -118,8 +136,7 @@ async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Se
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
-        response = await client.post("/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
-        response.raise_for_status()
+        response = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
         return {"status": "sent", "via": "gmail", "id": response.json().get("id")}
 
 
@@ -178,12 +195,11 @@ async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Se
         if original:
             draft_id = await _graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all)
             await _graph_fill_draft(client, headers, draft_id, payload, attachments)
-            response = await client.post(f"/me/messages/{draft_id}/send", headers=headers)
+            await _post_send(client, f"/me/messages/{draft_id}/send", headers=headers)
         else:
             if attachments:
                 payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
-            response = await client.post("/me/sendMail", json={"message": payload}, headers=headers)
-        response.raise_for_status()
+            await _post_send(client, "/me/sendMail", json={"message": payload}, headers=headers)
         return {"status": "sent", "via": "graph"}
 
 
