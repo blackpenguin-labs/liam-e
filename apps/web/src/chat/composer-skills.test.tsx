@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import * as sdk from '../api/generated/sdk.gen'
 import type { ChatMessageOut, ChatModelOut, ConversationOut, PromptDetailOut, PromptOut, SkillOut } from '../api/generated/types.gen'
 import { Route as StartRoute } from '../routes/_app/index'
@@ -910,13 +911,17 @@ test('an attached skill and template each take one row, the duration note is a l
 
   // The steps chip keeps its label; its state and target are announced instead.
   expect(steps.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(steps)
+  const user = userEvent.setup()
+  act(() => steps.focus())
+  expect(document.activeElement).toBe(steps)
+  await user.keyboard('{Enter}')
   expect(steps.getAttribute('aria-label')).toBe(de.skills.showSteps(1))
   expect(steps.querySelector('.le-steps-full')?.textContent).toBe(de.skills.showSteps(1))
   expect(steps.querySelector('.le-steps-short')?.textContent).toBe('1')
   expect(steps.getAttribute('aria-expanded')).toBe('true')
   expect(document.getElementById(steps.getAttribute('aria-controls') ?? '')?.textContent).toContain(dailySkill.workflow_steps[0]!.title)
-  fireEvent.click(steps)
+  await user.keyboard(' ')
+  expect(steps.getAttribute('aria-expanded')).toBe('false')
   expect(steps.getAttribute('aria-controls')).toBeNull()
   expect(screen.queryByText(dailySkill.workflow_steps[0]!.title)).toBeNull()
 })
@@ -949,7 +954,7 @@ test.each([['de', de], ['en', en]] as const)('duration labels leave room for the
   expect(texts.skills.showSteps(12)).toContain('12')
 })
 
-test('the compact steps chip keeps the full name and toggles by keyboard; the full label stays for wide screens', () => {
+test('the compact steps chip has responsive CSS rules', () => {
   const css = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
   const narrow = css.match(/@media \(max-width: 374px\) \{([\s\S]*?)\n\}/u)?.[1] ?? ''
   expect(narrow).toContain('.le-steps-full { display: none; }')
