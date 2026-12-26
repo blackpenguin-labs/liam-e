@@ -27,6 +27,58 @@ async def setup_mail(fake_store, provider):
     return account, mail, ctx
 
 
+@pytest.mark.parametrize(("kind", "later_move"), [
+    ("move", None), ("archive", None), ("trash", None),
+    ("move", "move"), ("move", "archive"), ("archive", "move"), ("archive", "trash"),
+])
+async def test_folder_undo_after_opening_mail(fake_store, monkeypatch, kind, later_move):
+    account, mail, _ = await setup_mail(fake_store, "microsoft")
+    writes = []
+
+    def handle(request):
+        writes.append((request.method, request.url.path.split("/me/messages/")[1], json.loads(request.content)))
+        return httpx.Response(200, json={"id": f"message-{len(writes)}"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    if kind == "move":
+        action = await actions.apply_provider_move(mail, account, ProviderFolder(id="first", name="Invoices"))
+    else:
+        action = await actions.apply_action(mail.id, kind)
+    if later_move == "move":
+        await actions.apply_provider_move(mail, account, ProviderFolder(id="second", name="Receipts"))
+    elif later_move:
+        if later_move == "archive":
+            # A sync observed an external return to the inbox before the user archived it.
+            await fake_store.set_message_state(mail.id, folder="INBOX")
+        await actions.apply_action(mail.id, later_move)
+    assert not mail.is_read
+    uid = mail.provider_uid
+    read = await actions.apply_action(mail.id, "mark_read")
+    assert mail.is_read and writes[-1] == ("PATCH", uid, {"isRead": True})
+    folder = mail.folder
+    writes.clear()
+
+    undo = await actions.undo_actions([action.id], now=datetime.now(UTC))
+    if later_move:
+        assert undo.skipped == [action.id]
+        assert action.undone_at is None
+        assert mail.folder == folder and mail.is_read
+        assert not writes
+        return
+
+    assert undo.restored == [action.id]
+    assert mail.folder == "INBOX" and mail.is_read
+    assert writes == [("POST", f"{uid}/move", {"destinationId": "inbox"})]
+    assert (await actions.undo_actions([action.id], now=datetime.now(UTC))).skipped == [action.id]
+    uid = mail.provider_uid
+    writes.clear()
+    assert (await actions.undo_actions([read.id], now=datetime.now(UTC))).restored == [read.id]
+    assert mail.folder == "INBOX" and not mail.is_read
+    assert writes == [("PATCH", uid, {"isRead": False})]
+
+
 async def propose(ctx, name):
     return await execute_tool("propose_action", {"message_ids": ["m"], "kind": "move", "destination": name}, ctx)
 

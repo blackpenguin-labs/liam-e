@@ -248,6 +248,15 @@ async def test_gmail_archive_and_restore_labels(http):
 
 
 @pytest.mark.anyio
+async def test_gmail_folder_undo_preserves_read_status(http):
+    backend = backends.backend_for(account("google", "oauth2"))
+    archived = message(folder="ARCHIVE", is_read=True, labels_json='["custom"]')
+    result = await backend.revert(archived, {"folder": "INBOX", "labels_json": '["INBOX", "UNREAD", "custom"]'})
+    assert json.loads(result["labels_json"]) == ["INBOX", "custom"]
+    assert [call[2] for call in http] == [{"addLabelIds": ["INBOX"], "removeLabelIds": []}]
+
+
+@pytest.mark.anyio
 async def test_graph_revert_uses_current_id_and_preserves_it_for_read_only_undo(http):
     backend = backends.backend_for(account("microsoft", "oauth2"))
     previous = {"folder": "INBOX", "is_read": False, "provider_uid": "obsolete", "labels_json": "[]"}
