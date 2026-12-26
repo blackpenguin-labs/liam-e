@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import smtplib
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from db.models.chat_message import ChatMessage
 from db.models.mail_message import MailMessage
@@ -520,6 +522,73 @@ async def test_confirm_sends_connector_without_credentials(store, monkeypatch):
     await proposals.confirm(row.id, selected_ids=[])
     assert row.proposal_status == "done"
     call.assert_awaited_once_with(store, "send_email", {"to": ["toni@example.org"], "subject": "Hallo", "body": "Text"})
+
+
+@pytest.mark.parametrize("send_error,code", [
+    (None, None),
+    (smtplib.SMTPRecipientsRefused({}), "send_failed"),
+    (smtplib.SMTPServerDisconnected(), "send_unconfirmed"),
+    (TimeoutError(), "send_unconfirmed"),
+])
+async def test_confirm_smtp_outcome_despite_quit_failure(store, monkeypatch, send_error, code):
+    store.provider = "imap"
+    store.auth_type = "imap_password"
+    server = MagicMock()
+    server.send_message.side_effect = send_error
+    server.quit.side_effect = OSError()
+    monkeypatch.setattr(transport, "open_smtp", MagicMock(return_value=server))
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"smtp_host": "smtp.example.org"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="test-only"))
+
+    row = await proposals.create_proposal("chat", draft(store))
+    await proposals.confirm(row.id, selected_ids=[])
+
+    assert row.proposal_status == ("done" if code is None else "failed")
+    result = proposals.proposal_view(row).result
+    assert result.done == (1 if code is None else 0)
+    assert [problem.code for problem in result.failed] == ([code] if code else [])
+    server.send_message.assert_called_once()
+    server.quit.assert_called_once()
+
+
+@pytest.mark.parametrize("provider,path", [
+    ("google", "/messages/send"),
+    ("microsoft", "/me/sendMail"),
+])
+@pytest.mark.parametrize("response,code", [
+    (httpx.ReadTimeout, "send_unconfirmed"),
+    (httpx.ReadError, "send_unconfirmed"),
+    (504, "send_unconfirmed"),
+    (403, "send_failed"),
+    (httpx.ConnectError, "send_failed"),
+])
+async def test_confirm_http_send_outcome(store, monkeypatch, provider, path, response, code):
+    store.provider = provider
+    store.auth_type = "oauth2"
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if isinstance(response, int):
+            return httpx.Response(response)
+        raise response("synthetic transport error", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(proposals.send.httpx, "AsyncClient", lambda **kwargs: client)
+    row = await proposals.create_proposal("chat", draft(store))
+    await proposals.confirm(row.id, selected_ids=[])
+
+    assert row.proposal_status == "failed"
+    result = proposals.proposal_view(row).result
+    assert result.done == 0
+    assert [problem.code for problem in result.failed] == [code]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(row.id, selected_ids=[])
+    assert [(request.method, request.url.path) for request in requests] == [("POST", path)]
 
 
 @pytest.mark.parametrize("error,code", [(transport.MailHostNotAllowedError("private"), "host_not_allowed"), (RuntimeError("secret-ish provider text"), "send_failed")])

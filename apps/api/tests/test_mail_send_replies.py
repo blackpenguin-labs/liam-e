@@ -233,6 +233,41 @@ async def test_graph_reply_uses_create_reply_then_send(monkeypatch, mode, operat
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("failure_path,code", [
+    ("/me/messages/provider-id/createReply", "send_failed"),
+    ("/me/messages/draft-id/send", "send_unconfirmed"),
+])
+async def test_graph_reply_classifies_only_the_final_send_as_unconfirmed(monkeypatch, failure_path, code):
+    account = MailAccount(provider="microsoft", auth_type="oauth2", email_address="mira@example.org")
+    monkeypatch.setattr(proposals.account_access, "get_account", AsyncMock(return_value=account))
+    monkeypatch.setattr(proposals.mail_access, "get_message", AsyncMock(return_value=original()))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        if request.url.path == failure_path:
+            return httpx.Response(504)
+        return httpx.Response(200, json={"id": "draft-id", "value": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    result = proposals.ProposalResult()
+    draft = proposals.SendDraft(
+        account_id=account.id, mode="reply", to=["toni@example.org"], cc=[],
+        subject="Hallo", body="Antwort", quote="", reply_to_message_id=original().id,
+    )
+    await proposals._send(draft, result)
+
+    assert result.done == 0
+    assert [problem.code for problem in result.failed] == [code]
+    assert paths.count(failure_path) == 1
+    assert paths[-1] == failure_path
+
+
+@pytest.mark.anyio
 async def test_graph_reply_clears_provider_copied_bcc(monkeypatch):
     requests = []
     def handle(request):
