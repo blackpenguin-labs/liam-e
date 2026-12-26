@@ -11,12 +11,9 @@ from typing import Any, Literal
 
 import httpx
 from db.accessors import chat_settings
-from db.accessors import mail_insight as insight_access
-from db.accessors import mail_action as action_access
 from db.accessors import mail_account as account_access
 from db.accessors import mail_credential as credential_access
 from db.accessors import mail_message as message_access
-from db.accessors import mail_job as job_access
 from db.accessors import mail_sync_state as sync_state_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit

@@ -19,6 +19,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 from db.models.mail_rule import MailRule
 from db.models.mail_rule_action import MailRuleAction
+from db.models.mail_rule_run import MailRuleRun
 from db.models.mail_sync_state import MailSyncState
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -110,9 +111,16 @@ def test_shared_rule_stays_and_keeps_the_other_accounts_actions(pg_db):
             session.add_all([rule, first_message, second_message])
             session.add(MailRuleAction(rule_id=rule.id, message_id=first_message.id, kind="archive", run_id="run"))
             session.add(MailRuleAction(rule_id=rule.id, message_id=second_message.id, kind="archive", run_id="run"))
+            # A second mail of the first account was deleted earlier; its run and action remain.
+            gone_message_id = "deleted-message"
+            run = MailRuleRun(rule_id=rule.id, rule_version=1, message_id=gone_message_id, account_id=first.id)
+            session.add(run)
+            session.add(MailRuleAction(rule_id=rule.id, message_id=gone_message_id, kind="archive", run_id=run.id))
             ids = (rule.id, first_message.id, second_message.id)
 
         assert await mail_account.delete_account(first.id) is True
+        assert await _count(MailRuleAction, MailRuleAction.message_id == gone_message_id) == 0
+        assert await _count(MailRuleRun, MailRuleRun.account_id == first.id) == 0
         assert await _count(MailRule, MailRule.id == ids[0]) == 1
         assert await _count(MailRuleAction, MailRuleAction.message_id == ids[1]) == 0
         assert await _count(MailRuleAction, MailRuleAction.message_id == ids[2]) == 1

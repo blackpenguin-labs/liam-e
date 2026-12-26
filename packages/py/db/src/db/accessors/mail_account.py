@@ -116,10 +116,16 @@ async def delete_account(account_id: str) -> bool:
         await user_preference.remove_account_in_session(session, account_id)
         rule_ids = select(MailRule.id).where(MailRule.account_id == account_id)
         message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
-        # A rule that applies across accounts stays; only its actions on this account's mail go.
+        run_ids = select(MailRuleRun.id).where(MailRuleRun.account_id == account_id)
+        # A rule that applies across accounts stays; only its actions on this account's mail or
+        # claimed by this account's runs go (a run's action outlives its indexed message).
         await session.execute(
             delete(MailRuleAction).where(
-                or_(MailRuleAction.rule_id.in_(rule_ids), MailRuleAction.message_id.in_(message_ids))
+                or_(
+                    MailRuleAction.rule_id.in_(rule_ids),
+                    MailRuleAction.message_id.in_(message_ids),
+                    MailRuleAction.run_id.in_(run_ids),
+                )
             )
         )
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
