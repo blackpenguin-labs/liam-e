@@ -23,14 +23,14 @@ from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from env.mail import env as mail_env
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, model_validator, field_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
 from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, provider_folders, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
-from api.mail import jobs
+from api.mail import backfill, jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
 from api.mail.state import color_indexes
 from api.mail.service import AccountConflictError, check_imap_login, token_gate, upsert_account
@@ -44,7 +44,17 @@ _QuietConnectRoute = quiet_validation_route(
 )
 
 
+class BackfillChoice(BaseModel, extra="forbid"):
+    enabled: StrictBool
+    span: Literal["30d", "90d", "1y", "5y", "all"] | None = Field(description="Null follows the deployment default.")
+
+
+class BackfillOut(BackfillChoice):
+    default_days: int = Field(description="Zero disables the import for all accounts.")
+
+
 class AccountOut(AccountSummaryOut):
+    backfill: BackfillOut | None = None
     chat_eligibility: chat_settings.ChatEligibility | None = None
     auth_type: str
     is_active: bool
@@ -56,7 +66,12 @@ class AccountOut(AccountSummaryOut):
 async def account_out(account: MailAccount, accounts: list[MailAccount], unread: dict[str, int]) -> AccountOut:
     sync_state = await sync_state_access.get_state(account.id)
     summary = await account_summary(account, color_indexes(accounts), unread, sync_state)
+    history = None
+    if backfill.available(account, sync_state):
+        history = BackfillOut(enabled=account.backfill_enabled, span=account.backfill_span,
+                              default_days=backfill.env.mail_backfill_days)
     return AccountOut(**summary.model_dump(), chat_eligibility=chat_settings.eligibility(account, sync_state), auth_type=account.auth_type, is_active=account.is_active,
+                      backfill=history,
                       created_at=account.created_at, updated_at=account.updated_at,
                       message_count=await message_access.count_for_account(account.id))
 
@@ -149,7 +164,11 @@ async def list_provider_labels(account_id: str) -> list[NamedProviderLabelOut]:
     return [NamedProviderLabelOut(id=label_id, name=name) for label_id, name in labels.items()]
 
 
-class AccountUpdateIn(BaseModel):
+class AccountBackfillUpdateIn(BaseModel, extra="forbid"):
+    backfill: BackfillChoice
+
+
+class AccountUpdateIn(BaseModel, extra="forbid"):
     display_name: str = Field(min_length=1, max_length=80)
 
     @field_validator("display_name", mode="before")
@@ -480,9 +499,18 @@ async def account_options() -> AccountOptionsOut:
 
 
 @router.patch("/{account_id}", operation_id="mail_account_update")
-async def update_account(account_id: str, body: AccountUpdateIn) -> AccountOut:
-    """Rename an existing account."""
-    account = await account_access.update_display_name(account_id, body.display_name)
+async def update_account(account_id: str, body: AccountUpdateIn | AccountBackfillUpdateIn) -> AccountOut:
+    """Rename an account or change its historical mail import."""
+    if isinstance(body, AccountBackfillUpdateIn):
+        account = await account_access.get_account(account_id)
+        if account is not None:
+            if not backfill.available(account, await sync_state_access.get_state(account_id)):
+                raise refuse(409, "backfill_unavailable", "Für dieses Konto kannst du keine älteren Mails abrufen.")
+            account = await account_access.update_backfill(
+                account_id, enabled=body.backfill.enabled, span=body.backfill.span,
+            )
+    else:
+        account = await account_access.update_display_name(account_id, body.display_name)
     if account is None:
         raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
     return await current_account_out(account)

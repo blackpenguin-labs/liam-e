@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from db.accessors import mail_account, mail_message, mail_sync_state
 from db.models.mail_account import MailAccount, gmail_studio, inbox_only
-from db.models.mail_sync_state import MailSyncState
+from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from env.mail import env as mail_env
 from env.mail_backfill_days import env
 
@@ -21,12 +21,40 @@ logger = logging.getLogger(__name__)
 PAGE_DELAY = timedelta(seconds=30)
 RETRY_DELAY = timedelta(minutes=5)
 PAGE_TIMEOUT = 120
+SPAN_DAYS = {"30d": 30, "90d": 90, "1y": 365, "5y": 1825, "all": None}
+
+
+def supported(account: MailAccount) -> bool:
+    if not account.is_active or is_seed_account(account.id):
+        return False
+    if gmail_studio(account):
+        return not inbox_only(account)
+    return (account.provider, account.auth_type) in {
+        (providers.GOOGLE, "oauth2"), (providers.MICROSOFT, "oauth2"), (providers.IMAP, "imap_password"),
+    }
+
+
+def available(account: MailAccount, state: MailSyncState | None) -> bool:
+    if not supported(account):
+        return False
+    return not gmail_studio(account) or (
+        state is not None and state.connector_verified and state.connector_cursor.startswith(CONNECTOR_CURSOR_PREFIX)
+    )
+
+
+def effective_days(account: MailAccount) -> int | None:
+    """Zero stops the import. None means no lower date bound."""
+    if not env.mail_backfill_days or not account.backfill_enabled:
+        return 0
+    if account.backfill_span is None:
+        return env.mail_backfill_days
+    return SPAN_DAYS.get(account.backfill_span, 0)
 
 
 @dataclass
 class Progress:
-    days: int
-    since: int
+    days: int | None
+    since: int | None
     until: int
     # Insertion order rotates long listings behind the other folders after each page.
     pages: dict[str, str]
@@ -35,22 +63,31 @@ class Progress:
 
     @classmethod
     def resume(cls, saved: str, account: MailAccount, now: datetime, last_poll: datetime | None = None) -> "Progress":
-        days = env.mail_backfill_days
+        days = effective_days(account)
         previous = cls(**json.loads(saved)) if saved else None
+        upper = int(min(now, last_poll).timestamp()) if last_poll else int(now.timestamp())
         if previous and previous.days != days:
+            # A different span invalidates page tokens, but Gmail arrivals during
+            # the first live poll still belong to its delta, even after re-enabling.
+            if account.provider == providers.GOOGLE:
+                upper = min(upper, previous.until)
             previous = None
         if previous and previous.pages:
             return previous
+        if days == 0:
+            # Keep only the Gmail poll boundary, with no pending history pages.
+            return cls(0, None, upper, {})
+        since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         folders = ["SENT", "ARCHIVE"]
         # Graph delta and the bound connector's initial scan already page through INBOX.
-        if not previous and account.provider in (providers.GOOGLE, providers.IMAP):
+        gmail_inbox = account.provider == providers.GOOGLE and (since is None or since < upper)
+        if not previous and (account.provider == providers.IMAP or gmail_inbox):
             folders.insert(0, "INBOX")
-        since = int((now - timedelta(days=days)).timestamp())
+        else:
+            upper = int(now.timestamp())
         if previous and account.provider != providers.IMAP:
-            since = max(since, previous.until - 1)
-        # A new inbox delivery between polls belongs to the live worker and its rules.
-        upper = min(now, last_poll) if "INBOX" in folders and last_poll else now
-        return cls(days, since, int(upper.timestamp()), dict.fromkeys(folders, ""),
+            since = max(since, previous.until - 1) if since is not None else previous.until - 1
+        return cls(days, since, upper, dict.fromkeys(folders, ""),
                    previous.next_watermarks if previous else {})
 
     def encode(self) -> str:
@@ -87,20 +124,15 @@ async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress,
 
 
 async def run_page(account: MailAccount) -> None:
-    if not env.mail_backfill_days or not account.is_active or is_seed_account(account.id):
-        return
-    connector = gmail_studio(account) and not inbox_only(account)
-    if not connector and (account.provider, account.auth_type) not in {
-        (providers.GOOGLE, "oauth2"), (providers.MICROSOFT, "oauth2"), (providers.IMAP, "imap_password"),
-    }:
+    if not supported(account) or effective_days(account) == 0:
         return
     now = datetime.now(UTC)
-    state = await mail_sync_state.claim_backfill(account.id, now, now + timedelta(minutes=3))
+    state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
     if state is None:
         return
     retry_cursor = None
     try:
-        if connector and not state.connector_verified:
+        if not available(account, state):
             raise mail_sync_state.StaleMailSync
         progress = Progress.resume(state.backfill_cursor, account, now, state.last_sync_at)
         # Save the original continuation at the back of the queue even if the page

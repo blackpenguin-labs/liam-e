@@ -647,7 +647,7 @@ export const mailAccountDelete = <ThrowOnError extends boolean = false>(options:
 /**
  * Update Account
  *
- * Rename an existing account.
+ * Rename an account or change its historical mail import.
  */
 export const mailAccountUpdate = <ThrowOnError extends boolean = false>(options: Options<MailAccountUpdateData, ThrowOnError>): RequestResult<MailAccountUpdateResponses, MailAccountUpdateErrors, ThrowOnError> => (options.client ?? client).patch<MailAccountUpdateResponses, MailAccountUpdateErrors, ThrowOnError>({
     url: '/api/v1/mail/accounts/{account_id}',

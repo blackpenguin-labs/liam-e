@@ -7,6 +7,8 @@ import * as sdk from '../api/generated/sdk.gen'
 import type { AccountOptionsOut, AccountOut } from '../api/generated/types.gen'
 import { AccountCard } from '../ds/AccountCard'
 import { AccountsPage } from './AccountsPage'
+import { AccountBackfill } from './AccountBackfill'
+import { I18nProvider } from '../i18n/I18n'
 import { redirect } from './redirect'
 
 const account: AccountOut = { action_capabilities: mailCapabilities(), id: 'a1', email_address: 'x@yahoo.com', display_name: 'Privat', provider: 'imap', auth_type: 'imap_password', connection: 'imap', state: 'never', error_code: '', last_sync_at: null, message_count: 0, unread: 0, color_index: 0, is_active: true, created_at: '', updated_at: '' }
@@ -623,4 +625,53 @@ test('Gmail OAuth explains how to unlock permanent deletion until full access is
   expect(screen.getByRole('menuitem', { name: 'Erneut anmelden' })).toBeTruthy()
   act(() => { client.setQueryData(['accounts'], [{ ...gmail, action_capabilities: { ...gmail.action_capabilities, delete: true } }]) })
   await waitFor(() => expect(screen.queryByText(notice)).toBeNull())
+})
+
+test('the history switch and span save only this account and keep its choice while off', async () => {
+  const backfill = { enabled: true, span: null, default_days: 42 }
+  const update = spyOn(sdk, 'mailAccountUpdate').mockImplementation((async ({ body }: { body: { backfill: object } }) =>
+    ({ data: { ...account, backfill: { ...backfill, ...body.backfill } } })) as never)
+  setup('row', '/accounts', { ...account, backfill }, [{ ...account, id: 'a2', display_name: 'Arbeit', backfill }])
+  const toggle = await screen.findByRole('switch', { name: /Privat/ })
+  fireEvent.click(screen.getByRole('button', { name: /Zeitraum für „Privat“, Standard \(42\sTage\)/ }))
+  expect(screen.getAllByRole('menuitemradio').map(item => item.textContent?.replaceAll(' ', ' ')))
+    .toEqual(['Standard (42 Tage)', '30 Tage', '90 Tage', '1 Jahr', '5 Jahre', 'Alles'])
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Alles' }))
+  await screen.findByRole('button', { name: /Zeitraum für „Privat“, Alles/ })
+  fireEvent.click(toggle)
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'))
+  expect(screen.getByRole('switch', { name: /Arbeit/ }).getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(toggle)
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
+  fireEvent.click(screen.getByRole('button', { name: /Zeitraum für „Privat“, Alles/ }))
+  fireEvent.click(screen.getByRole('menuitemradio', { name: /Standard/ }))
+  await screen.findByRole('button', { name: /Zeitraum für „Privat“, Standard/ })
+  expect(update.mock.calls.map(([options]) => options.body)).toEqual([
+    { backfill: { enabled: true, span: 'all' } }, { backfill: { enabled: false, span: 'all' } },
+    { backfill: { enabled: true, span: 'all' } }, { backfill: { enabled: true, span: null } },
+  ])
+  expect(update.mock.calls.every(([options]) => options.path.account_id === 'a1')).toBe(true)
+})
+
+test('global off and unsupported accounts explain why no import controls are available', async () => {
+  setup('row', '/accounts', { ...account, backfill: { enabled: true, span: 'all', default_days: 0 } },
+    [{ ...account, id: 'a2', backfill: null }])
+  await screen.findByText('Der Abruf älterer Mails ist für alle Konten ausgeschaltet.')
+  expect(screen.getByText('Für dieses Konto kannst du keine älteren Mails abrufen.')).toBeTruthy()
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(screen.queryByRole('button', { name: /Zeitraum/ })).toBeNull()
+  await settle()
+})
+
+test('failed update leaves the last saved choice visible in English', async () => {
+  spyOn(sdk, 'mailAccountUpdate').mockRejectedValue(new Error())
+  const backfill = { enabled: false, span: null, default_days: 1 }
+  render(<QueryClientProvider client={new QueryClient()}><I18nProvider locale="en">
+    <AccountBackfill account={{ ...account, backfill }} />
+  </I18nProvider></QueryClientProvider>)
+  const toggle = screen.getByRole('switch', { name: /Import older email for/ })
+  fireEvent.click(toggle)
+  expect((await screen.findByRole('alert')).textContent).toContain('Couldn’t save your change.')
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByRole('button', { name: /Default \(1\sday\)/ })).toBeTruthy()
 })

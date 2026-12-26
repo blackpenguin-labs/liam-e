@@ -301,7 +301,7 @@ class HistoryRequest:
     """One bounded page of a fixed [since, until) window, in Unix seconds."""
 
     folder: str
-    since: int
+    since: int | None
     until: int
     limit: int
     max_body_chars: int
@@ -317,11 +317,13 @@ class HistoryRequest:
             raise
 
     def contains(self, date: datetime | None) -> bool:
-        return bool(date and date.tzinfo and self.since <= date.timestamp() < self.until)
+        return bool(date and date.tzinfo and date.timestamp() < self.until
+                    and (self.since is None or self.since <= date.timestamp()))
 
     def gmail_query(self) -> str:
         scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
-        return f"{scope} -in:drafts -in:chats -in:spam -in:trash after:{self.since - 1} before:{self.until}"
+        after = f" after:{self.since - 1}" if self.since is not None else ""
+        return f"{scope} -in:drafts -in:chats -in:spam -in:trash{after} before:{self.until}"
 
     def matches_labels(self, labels: list[str]) -> bool:
         if {"TRASH", "SPAM", "DRAFT", "CHAT"}.intersection(labels):

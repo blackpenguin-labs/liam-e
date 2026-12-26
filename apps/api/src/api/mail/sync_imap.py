@@ -405,9 +405,12 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         return page
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
     # below. UIDNEXT bounds the other end, including arrivals since the round started.
-    since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
+    criteria = ["UID", f"{low}:{high}", "UNDELETED"]
+    if request.since is not None:
+        since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
+        criteria.extend(["SINCE", _imap_date(since)])
     check_cancelled()
-    result = _ok(connection.uid("search", None, "UID", f"{low}:{high}", "UNDELETED", "SINCE", _imap_date(since)))
+    result = _ok(connection.uid("search", None, *criteria))
     found = {int(uid) for line in result if line for uid in line.split() if low <= int(uid) <= high}
     uids = sorted(found - known_inbox, reverse=True)
     selected = uids[:request.limit]
@@ -427,7 +430,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         flags = flags_match[1].lower().split() if flags_match else []
         if delivered is None:
             raise ValueError("Missing IMAP history delivery time")
-        if b"\\deleted" in flags or delivered.timestamp() < request.since:
+        if b"\\deleted" in flags or (request.since is not None and delivered.timestamp() < request.since):
             continue
         row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
         row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",

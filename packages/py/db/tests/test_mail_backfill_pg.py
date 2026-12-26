@@ -107,9 +107,9 @@ def test_page_lease_rollback_restart_and_live_poll_fence(pg_db):
         now = datetime.now(UTC)
         lease = timedelta(minutes=3)
         await mail_sync_state.save_state(account_id=account.id, cursor="7:100")
-        first = await mail_sync_state.claim_backfill(account.id, now, now + lease)
-        assert not await mail_sync_state.claim_backfill(account.id, now, now + lease)
-        second = await mail_sync_state.claim_backfill(account.id, now + lease, now + 2 * lease)
+        first = await mail_sync_state.claim_backfill(account, now, now + lease)
+        assert not await mail_sync_state.claim_backfill(account, now, now + lease)
+        second = await mail_sync_state.claim_backfill(account, now + lease, now + 2 * lease)
         await mail_sync_state.defer_backfill(first, now, cursor="stale")
         assert (await mail_sync_state.get_state(account.id)).backfill_after == second.backfill_after
         with pytest.raises(mail_sync_state.StaleMailSync):
@@ -131,7 +131,7 @@ def test_page_lease_rollback_restart_and_live_poll_fence(pg_db):
             state.backfill_after = now
         assert len(await mail_message.list_page(folder="SENT")) == 1
         assert len(await mail_message.list_page(folder="ARCHIVE")) == 1
-        third = await mail_sync_state.claim_backfill(account.id, now, now + lease)
+        third = await mail_sync_state.claim_backfill(account, now, now + lease)
         await mail_sync_state.save_state(account_id=account.id, cursor=None, status="syncing", claim_poll=True)
         with pytest.raises(mail_sync_state.StaleMailSync):
             async with mail_sync_state.backfill_transaction(account, third):
@@ -260,7 +260,7 @@ def test_failed_folder_yields_to_other_pages_across_restart(pg_db, monkeypatch, 
         account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
         now = datetime.now(UTC)
         await mail_sync_state.save_state(account_id=account.id, cursor="live")
-        state = await mail_sync_state.claim_backfill(account.id, now, now + timedelta(minutes=3))
+        state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
         async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
             progress = backfill.Progress.resume("", account, now)
             progress.pages["SENT"] = "resume"
@@ -279,8 +279,8 @@ def test_failed_folder_yields_to_other_pages_across_restart(pg_db, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("rebuild", [True, False])
-def test_gmail_live_delivery_during_poll_is_left_to_delta_and_rules(pg_db, monkeypatch, rebuild):
+@pytest.mark.parametrize("rebuild,enable", [(True, False), (False, False), (False, True)])
+def test_gmail_live_delivery_during_poll_is_left_to_delta_and_rules(pg_db, monkeypatch, rebuild, enable):
     from api.mail import sync, sync_gmail
     from api.mail.sync_types import SyncChanges
 
@@ -314,6 +314,8 @@ def test_gmail_live_delivery_during_poll_is_left_to_delta_and_rules(pg_db, monke
         await mail_account.touch_account(account)
         await notification_settings.update(1, important_mail=True, now=account.created_at)
         await mail_rule.create(name="Read", account_id=account.id, mark_read=True)
+        if enable:
+            await mail_account.update_backfill(account.id, enabled=False, span=None)
         if rebuild:
             await save(account_id=account.id, cursor="expired")
         with monkeypatch.context() as patch:
@@ -323,6 +325,15 @@ def test_gmail_live_delivery_during_poll_is_left_to_delta_and_rules(pg_db, monke
                 full_rebuild=True, cursor="live", upserts=rows)))
             assert (await sync.sync_account(account.id)).status == "ok"
         await engine.dispose_engine()
+        if rebuild:
+            # The original INBOX listing can finish before the next delta arrives.
+            await backfill.run_page(account)
+            state = await mail_sync_state.get_state(account.id)
+            assert "INBOX" not in json.loads(state.backfill_cursor)["pages"]
+            await mail_sync_state.defer_backfill(state, now)
+        if rebuild or enable:
+            # A change after the poll must not let history claim an arrival during it.
+            account = await mail_account.update_backfill(account.id, enabled=True, span="all")
         await backfill.run_page(account)
         state = await mail_sync_state.get_state(account.id)
         assert json.loads(state.backfill_cursor)["until"] == int(start.timestamp())
@@ -357,6 +368,68 @@ def test_gmail_self_delivery_preserves_existing_references(pg_db):
         assert await mail_message.known_uids(account.id, "SENT") == {"sent": original.pop("sent")}
         assert await mail_message.known_uids(account.id, "INBOX") == original
         assert not await mail_message.list_page(folder="ARCHIVE")
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_account_choice_fences_old_pages_and_extends_without_duplicates(pg_db, monkeypatch):
+    from api.mail.sync_types import HistoryPage
+
+    now = datetime.now(UTC)
+    calls = []
+
+    async def fetch(account, state, progress, request):
+        calls.append(account.id)
+        return HistoryPage(rows=[
+            dict(folder=request.folder, provider_uid=str(age))
+            for age in (10, 60, 2000) if request.contains(now - timedelta(days=age))
+        ])
+
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        first, other = [await mail_account.create_account(
+            provider="google", auth_type="oauth2", email_address=f"{name}@example.test",
+        ) for name in ("first", "other")]
+        for row in (first, other):
+            await mail_sync_state.save_state(account_id=row.id, cursor="live")
+        await backfill.run_page(first)
+        initial = await mail_message.known_uids(first.id, "INBOX")
+        assert initial.keys() == {"10"}
+        state = await mail_sync_state.get_state(first.id)
+        await mail_sync_state.defer_backfill(state, now)
+        lease = await mail_sync_state.claim_backfill(first, now, now + timedelta(minutes=3))
+        for enabled, span in ((False, None), (True, "90d")):
+            await mail_account.update_backfill(first.id, enabled=enabled, span=span)
+            with pytest.raises(mail_sync_state.StaleMailSync):
+                async with mail_sync_state.backfill_transaction(first, lease):
+                    pytest.fail("A page fetched before the setting changed cannot publish")
+        disabled = await mail_account.update_backfill(first.id, enabled=False, span=None)
+        await mail_sync_state.defer_backfill(lease, now)
+        await backfill.run_page(first)  # A stale snapshot from list_accounts.
+        await backfill.run_page(disabled)
+        await backfill.run_page(other)
+        assert calls == [first.id, other.id]
+        assert await mail_message.known_uids(first.id, "INBOX") == initial
+
+        for span, expected in (("90d", {"10", "60"}), ("all", {"10", "60", "2000"}), ("30d", {"10", "60", "2000"})):
+            await mail_account.update_backfill(first.id, enabled=True, span=span)
+            await backfill.run_page(first)  # Still enabled in this snapshot, with a stale span.
+            await engine.dispose_engine()
+            current = await mail_account.get_account(first.id)
+            assert current.backfill_span == span
+            await backfill.run_page(current)
+            indexed = await mail_message.known_uids(first.id, "INBOX")
+            assert indexed.keys() == expected and indexed["10"] == initial["10"]
+            state = await mail_sync_state.get_state(first.id)
+            assert state.cursor == "live"
+            await mail_sync_state.defer_backfill(state, now)
+        assert calls == [first.id, other.id, first.id, first.id, first.id]
+        monkeypatch.setattr(backfill.env, "mail_backfill_days", 0)
+        await backfill.run_page(current)
+        assert len(calls) == 5
         await engine.dispose_engine()
 
     asyncio.run(run())

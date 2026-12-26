@@ -1,6 +1,19 @@
 {
   "components": {
     "schemas": {
+      "AccountBackfillUpdateIn": {
+        "additionalProperties": false,
+        "properties": {
+          "backfill": {
+            "$ref": "#/components/schemas/BackfillChoice"
+          }
+        },
+        "required": [
+          "backfill"
+        ],
+        "title": "AccountBackfillUpdateIn",
+        "type": "object"
+      },
       "AccountCount": {
         "properties": {
           "account_id": {
@@ -103,6 +116,16 @@
           "auth_type": {
             "title": "Auth Type",
             "type": "string"
+          },
+          "backfill": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BackfillOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "chat_eligibility": {
             "anyOf": [
@@ -314,6 +337,7 @@
         "type": "object"
       },
       "AccountUpdateIn": {
+        "additionalProperties": false,
         "properties": {
           "display_name": {
             "maxLength": 80,
@@ -696,6 +720,80 @@
           "url"
         ],
         "title": "AuthorizeOut",
+        "type": "object"
+      },
+      "BackfillChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "span": {
+            "anyOf": [
+              {
+                "enum": [
+                  "30d",
+                  "90d",
+                  "1y",
+                  "5y",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null follows the deployment default.",
+            "title": "Span"
+          }
+        },
+        "required": [
+          "enabled",
+          "span"
+        ],
+        "title": "BackfillChoice",
+        "type": "object"
+      },
+      "BackfillOut": {
+        "additionalProperties": false,
+        "properties": {
+          "default_days": {
+            "description": "Zero disables the import for all accounts.",
+            "title": "Default Days",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "span": {
+            "anyOf": [
+              {
+                "enum": [
+                  "30d",
+                  "90d",
+                  "1y",
+                  "5y",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null follows the deployment default.",
+            "title": "Span"
+          }
+        },
+        "required": [
+          "enabled",
+          "span",
+          "default_days"
+        ],
+        "title": "BackfillOut",
         "type": "object"
       },
       "BrowserLocaleIn": {
@@ -17156,7 +17254,7 @@
         "summary": "Delete an account and all its data"
       },
       "patch": {
-        "description": "Rename an existing account.",
+        "description": "Rename an account or change its historical mail import.",
         "operationId": "mail_account_update",
         "parameters": [
           {
@@ -17173,7 +17271,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AccountUpdateIn"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AccountUpdateIn"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AccountBackfillUpdateIn"
+                  }
+                ],
+                "title": "Body"
               }
             }
           },

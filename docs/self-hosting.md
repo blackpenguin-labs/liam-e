@@ -235,6 +235,11 @@ and allow notifications when the browser asks. „Test senden“ sends one to th
 
 ## 4. Connect mail
 
+On the Accounts page you can turn the import of older mail on or off for each account and
+choose how far back it goes. Accounts without a custom span use `MAIL_BACKFILL_DAYS` from
+`deploy/selfhost/.env` (365 by default). Zero stops the import for every account. Shortening
+the span or stopping the import keeps mail already indexed.
+
 - **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's
   connect form; liam-e checks the login and stores the password encrypted, and no secret file is
   needed. As the operator alternative, write the app password into

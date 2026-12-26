@@ -304,9 +304,10 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     def stamp(seconds: int) -> str:
         return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    lower = f"{date_field} ge {stamp(request.since)} and " if request.since is not None else ""
     params = {
         "$top": str(request.limit), "$orderby": f"{date_field} desc",
-        "$filter": f"{date_field} ge {stamp(request.since)} and {date_field} lt {stamp(request.until)}",
+        "$filter": f"{lower}{date_field} lt {stamp(request.until)}",
         "$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
         "$expand": "attachments($select=id,name,size,contentType)",
     }
