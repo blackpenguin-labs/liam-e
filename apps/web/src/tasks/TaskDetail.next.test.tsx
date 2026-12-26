@@ -5,7 +5,7 @@ import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import { de } from '../i18n/de'
-import { formatTaskDue } from './format'
+import { formatTaskDue, formatTaskDueRange } from './format'
 import { TaskDetail } from './TaskDetail'
 import { taskWindow } from './window'
 
@@ -38,7 +38,7 @@ function setup(open: ReturnType<typeof due>[], complete = true) {
   return { reads, posts }
 }
 const nextBlock = async () => (await screen.findByRole('heading', { name: de.tasks.nextDue })).closest('section') as HTMLElement
-const range = () => { const window = taskWindow(new Date()); return `${formatTaskDue(window.due_from)} – ${formatTaskDue(window.due_to)}` }
+const range = () => { const window = taskWindow(new Date()); return formatTaskDueRange(window.due_from, window.due_to).join(' – ') }
 
 test('the next due date comes from its own open read, not from the first history page', async () => {
   const { reads, posts } = setup([due('o1', '2027-03-04')])
@@ -56,7 +56,7 @@ test('changing the history period updates the shown range and keeps the same nex
   await within(await nextBlock()).findByText(formatTaskDue('2027-03-04'))
   fireEvent.click(screen.getByRole('button', { name: de.tasks.previousPeriod }))
   const earlier = taskWindow(new Date(), -1)
-  await screen.findByText(de.tasks.duePeriod(formatTaskDue(earlier.due_from), formatTaskDue(earlier.due_to)))
+  await screen.findByText(de.tasks.duePeriod(...formatTaskDueRange(earlier.due_from, earlier.due_to)))
   expect(reads.some(params => !params.get('status') && params.get('due_from') === earlier.due_from)).toBe(true)
   expect(within(await nextBlock()).getByText(formatTaskDue('2027-03-04'))).toBeTruthy()
   expect(new Set(reads.filter(params => params.get('status') === 'open').map(params => params.get('due_from'))).size).toBe(1)

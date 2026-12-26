@@ -13,7 +13,7 @@ import { reconcileTask } from './reconcile'
 import { deviceZone, taskWindow } from './window'
 import { SourceMail } from './SourceMail'
 import { TaskSelect } from './TaskSelect'
-import { formatTaskDue, formatTaskRule } from './format'
+import { formatTaskDue, formatTaskDueRange, formatTaskRule } from './format'
 import './tasks.css'
 
 export function TaskDetail({ id }: { id: string }) {
@@ -65,8 +65,8 @@ export function TaskDetail({ id }: { id: string }) {
     void run(() => fn({ path: { occurrence_id: item.id }, body: { version: item.version } }))
   }
   const next = nextQuery.data?.occurrences.items[0]
-  const nextRange = `${formatTaskDue(nextWindow.due_from, locale)} – ${formatTaskDue(nextWindow.due_to, locale)}`
-  const from = formatTaskDue(window.due_from, locale), to = formatTaskDue(window.due_to, locale)
+  const nextRange = formatTaskDueRange(nextWindow.due_from, nextWindow.due_to, locale).join(' – ')
+  const [from, to] = formatTaskDueRange(window.due_from, window.due_to, locale)
   const zone = series.schedule?.timezone, device = deviceZone()
   const blocked = busy || conflict
   const edit = (item: Occurrence) => { setEditing(item); setStart(item.due_local); setScope('occurrence') }

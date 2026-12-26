@@ -9,7 +9,7 @@ import { TasksPage } from './TasksPage'
 import { Route as TasksRoute } from '../routes/_app/tasks'
 import { TaskDetail } from './TaskDetail'
 import { de } from '../i18n/de'
-import { formatTaskDue } from './format'
+import { formatTaskDueRange } from './format'
 import { taskWindow } from './window'
 
 const oldFetch = globalThis.fetch, oldConfig = api.getConfig()
@@ -310,7 +310,7 @@ test('the empty text and the period buttons name the covered due dates', async (
     const path = new URL(input instanceof Request ? input.url : input).pathname
     return path.endsWith('/tasks') || path.endsWith('/occurrences') ? Response.json({ window: windowData, items: [], next_cursor: null }) : answer(input, init)
   }) as typeof fetch
-  const range = (page: number) => { const window = taskWindow(new Date(), page); return [formatTaskDue(window.due_from), formatTaskDue(window.due_to)] as const }
+  const range = (page: number) => { const window = taskWindow(new Date(), page); return formatTaskDueRange(window.due_from, window.due_to) }
   expect(await screen.findByText(de.tasks.empty(...range(0)))).toBeTruthy()
   const earlier = screen.getByRole('button', { name: de.tasks.previousPeriod })
   expect(earlier.parentElement!.textContent).toContain(de.tasks.duePeriod(...range(0)))
