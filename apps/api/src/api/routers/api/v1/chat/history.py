@@ -11,6 +11,7 @@ from api.errors import refuse
 from api.mail.agent import visible_messages
 from api.mail.chat_schemas import ContextOut, to_message_out
 from api.mcp.exposure import agent_caller, agent_operation_refused
+from api.mail.proposals import MAIL_ACTION_FOLDERS
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
 
 from . import schemas
@@ -45,6 +46,9 @@ def _agent_proposal(proposal):
     fields = type(proposal).model_fields
     update = {name: fields[name].get_default(call_default_factory=True) for name in BROWSER_ONLY_PROPOSAL_FIELDS}
     update["items"] = [item.model_copy(update={"source_folder": None}) for item in proposal.items]
+    if proposal.kind in MAIL_ACTION_FOLDERS:
+        # The model's free-text reason of a mail action can name provider folders and labels.
+        update["reason"] = ""
     if proposal.result is not None:
         result_fields = type(proposal.result).model_fields
         update["result"] = proposal.result.model_copy(
@@ -88,6 +92,9 @@ async def history(
         output = to_message_out(message)
         if external and output.proposal:
             output.proposal = _agent_proposal(output.proposal)
+            # The stored message text of a mail action card is its reason; it follows the stripped card.
+            if output.proposal.kind in MAIL_ACTION_FOLDERS:
+                output.content = output.proposal.reason
         context = contexts.get(message.context_id)
         if context:
             output.context = ContextOut.model_validate(context, from_attributes=True)

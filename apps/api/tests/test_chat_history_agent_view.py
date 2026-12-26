@@ -2,8 +2,12 @@
 import pytest
 from fastapi import HTTPException
 
-from api.mail.proposals import FilingCommand, Proposal, ProposalItem, ProposalResult
+from api.mail.proposals import FilingCommand, Proposal, ProposalItem, ProposalResult, ProposalSearch
 from api.routers.api.v1.chat import history
+from test_chat_agent import store  # noqa: F401
+
+FOLDER_NAME = "Secret Folder"
+LABEL_NAME = "Secret Label"
 
 
 def _item(**extra):
@@ -29,6 +33,43 @@ def test_browser_only_fields_are_stripped_and_readable_ones_kept():
     assert seen.result.rule_id is None and seen.result.skill_id is None
     # The browser's card is untouched.
     assert card.filing is not None and card.items[0].source_folder == "Projects/Secret"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("by_search", [False, True])
+async def test_mail_action_text_gives_an_agent_caller_no_folder_or_label_name(client, store, monkeypatch, by_search):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="named-conversation")
+    reason = f"Move to {FOLDER_NAME} and tag {LABEL_NAME}"
+    card = Proposal(kind="label", reason=reason, items=[_item()],
+                    search=ProposalSearch(query=FOLDER_NAME, folder="INBOX", provider_folder=FOLDER_NAME,
+                                          accounts={"a1": "a@example.org"}, match_count=1) if by_search else None)
+    store.rows.append(ChatMessage(conversation_id=conversation.id, role="proposal", content=reason,
+                                  proposal_json=card.model_dump_json(context={"storage": True}),
+                                  proposal_status="pending"))
+    params = {"conversation_id": conversation.id}
+
+    browser = client.get("/api/v1/chat/history", params=params)
+    assert browser.status_code == 200
+    assert browser.json()[0]["content"] == reason and browser.json()[0]["proposal"]["reason"] == reason
+
+    monkeypatch.setattr(history, "agent_caller", lambda request: True)
+    seen = client.get("/api/v1/chat/history", params=params)
+    assert seen.status_code == 200
+    assert FOLDER_NAME not in seen.text and LABEL_NAME not in seen.text
+    assert seen.json()[0]["proposal"]["items"][0]["title"] == "Hello"
+
+
+@pytest.mark.anyio
+async def test_ordinary_conversation_stays_readable_for_an_agent_caller(client, store, monkeypatch):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="plain-conversation")
+    store.rows.append(ChatMessage(conversation_id=conversation.id, role="user", content="Hello there"))
+    monkeypatch.setattr(history, "agent_caller", lambda request: True)
+    response = client.get("/api/v1/chat/history", params={"conversation_id": conversation.id})
+    assert response.status_code == 200 and response.json()[0]["content"] == "Hello there"
 
 
 @pytest.mark.parametrize("kind", sorted(history.BROWSER_ONLY_PROPOSAL_KINDS))
