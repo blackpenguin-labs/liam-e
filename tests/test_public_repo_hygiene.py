@@ -20,6 +20,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 from functools import cache
 from pathlib import Path
 
@@ -226,6 +227,26 @@ def test_local_fingerprints_cover_every_deployment_file(tmp_path: Path, monkeypa
 )
 def test_deployment_block_rule(manifest: dict[str, object], flagged: bool) -> None:
     assert has_deployment_block(manifest) is flagged
+
+
+def test_gitleaks_allowlist_contains_only_reviewed_exceptions() -> None:
+    config = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+    assert config.get("allowlists") == [
+        {
+            "description": "Placeholder user name in an earlier version of the hygiene test's own fixture; not a real account.",
+            "targetRules": ["home-directory-path"],
+            "condition": "AND",
+            "paths": [r"^tests/test_public_repo_hygiene\.py$"],
+            "regexes": [r"^someone$"],
+        },
+        {
+            "description": "Port and path of the synthetic telemetry test URLs in test_selfhost_profile.py, which the generic-api-key rule reads as a key; both are public path literals of the API's own exporter tests, not credentials.",
+            "targetRules": ["generic-api-key"],
+            "condition": "AND",
+            "paths": [r"^apps/api/tests/test_selfhost_profile\.py$"],
+            "regexes": [r"^(?:443|8443)/telemetry/v1/logs$"],
+        },
+    ]
 
 
 def test_no_links_to_private_claude_resources() -> None:
