@@ -132,6 +132,8 @@ async def _sync_account(account: MailAccount) -> SyncResult:
 
                     async def save_checkpoint(current):
                         nonlocal checkpoint
+                        # Before the ids are copied and compared below: what is held back is looked up by id.
+                        current.drop_unstorable_ids()
                         if not progress.startswith("initial:"):
                             if not (known_deferred or current.restored_members or label_jobs):
                                 return
@@ -170,6 +172,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 options["poll"] = previous.connector_generation
             changes = await provider.fetch_changes(account, cursor=cursor, **options)
             stored_progress = changes.cursor
+            changes.drop_unstorable_ids()
             native_moves = await _check_native_returns(account, changes)
         async with sync_state_access.sync_transaction(account_id, previous, verified=verified, connector=is_connector) as (session, state):
             import_id = import_state.get('id', '')
@@ -300,6 +303,7 @@ async def _refine_connector_changes(
         changes.initial_history_uids.update(row['provider_uid'] for row in recovered.upserts
             if row.get('thread_id') in initial_threads)
         sync_connector.merge_observations(changes, recovered)
+    changes.drop_unstorable_ids()
     excluded = set(changes.moved_out) | changes.unconfirmed_uids
     changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in excluded]
     possible = {row["provider_uid"] for row in changes.upserts} | changes.read_updates.keys() | changes.flag_updates.keys()
@@ -322,6 +326,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     label_folders = connector or account.provider == providers.GOOGLE
     unverified = connector and not verified
     invalidated = []
+    # Every query below binds the ids of the whole page. A mail whose id the database cannot take
+    # is left out first, so it costs the page nothing and the cursor moves past it.
+    changes.drop_unstorable_ids()
+    for _ in range(changes.unstorable_ids):
+        logger.warning("Mail skipped: the index cannot hold it (id)")
     moved = set(changes.moved_out) - changes.confirmed_inbox
     graph = account.provider == providers.MICROSOFT
     imap_validity = changes.cursor.partition(":")[0] if account.provider == providers.IMAP and not connector else None
@@ -419,9 +428,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         if uid not in known:
             continue
         updates = {}
-        if uid in changes.read_updates:
+        # Read and star state belong to the refresh: a row whose refresh was refused keeps both, so
+        # it never shows half of a mail the index does not hold. Leaving the inbox is not part of it.
+        if uid in changes.read_updates and uid not in skipped:
             updates["is_read"] = changes.read_updates[uid]
-        if uid in changes.flag_updates:
+        if uid in changes.flag_updates and uid not in skipped:
             updates["is_flagged"] = changes.flag_updates[uid]
         if imap_validity and updates:
             updates["imap_uidvalidity"] = imap_validity

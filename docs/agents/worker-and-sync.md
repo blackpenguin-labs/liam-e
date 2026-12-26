@@ -41,12 +41,25 @@ their own loop beside this worker, so a model call that takes minutes never hold
 One mail never costs the page it came with. Every provider parser returns its row through
 `sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
 half a surrogate pair), caps subject and sender at 2,000 characters and stores a sender address
-above 320 characters as none; the provider's own ids stay as they are. `upsert_message` writes
-each row inside a savepoint. A row the database still refuses (SQLSTATE class 22 or 54000, or a
-value the driver cannot encode) raises `UnstorableMessage`: the live poll and the history import
-leave that mail out, log the reason code and nothing of the mail, store the rest of the page and
-move the cursor on. A stored row whose refresh is refused keeps its old values. Every other
+above 320 characters as none. `upsert_message` writes each row inside a savepoint. A row the
+database still refuses (SQLSTATE class 22 or 54000; the driver reports a value it cannot encode
+as 22000) raises `UnstorableMessage`: the live poll and the history import leave that mail out,
+log the reason code and nothing of the mail, store the rest of the page and move the cursor on.
+A stored row whose refresh is refused keeps its old values, and the read and star state the same
+poll reports beside the row is not applied to it either; leaving the inbox still is. Every other
 database error still fails the page.
+
+The provider's own ids (message id, thread id) are never cleaned: they are compared with the
+provider's answers and sent back to it, so a changed id would name another mail or none. A mail
+whose thread id the index cannot hold is refused with its row as above. A message id is also
+bound in queries over the whole page, where it would fail the statement and not one row, so a
+mail whose message id no query can take (`db.models.mail_message.storable_id`) is left out before
+those queries, with the reason `id`: `SyncChanges.drop_unstorable_ids` in the live poll, which
+also drops such ids from the removals and flag changes, and `insert_history` in the history
+import. Lookups by the ids of a provider listing (`known_uids` with candidates,
+`archived_connector_members`) ignore such ids. Only IMAP has no thread id of its own: the
+`Message-ID` header stands in, and one the index cannot hold is left out, so that mail is stored
+without a thread link.
 
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider

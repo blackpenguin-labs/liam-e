@@ -450,7 +450,7 @@ def _rfc822(subject, sender, body, snippet):
 
 
 def _gmail(subject, sender, body, snippet):
-    return sync_gmail.parse_message({"id": "1", "threadId": f"t{NUL}1", "snippet": snippet, "payload": {
+    return sync_gmail.parse_message({"id": "1", "threadId": "t1", "snippet": snippet, "payload": {
         "mimeType": "text/plain", "headers": [{"name": "From", "value": sender}, {"name": "Subject", "value": subject}],
         "body": {"data": base64.urlsafe_b64encode(body.encode()).decode()}}}, max_body_chars=10_000)
 
@@ -514,5 +514,56 @@ def test_every_parser_keeps_an_ordinary_mail_unchanged(provider):
 
 
 def test_storable_leaves_the_provider_ids_alone():
-    row = sync_types.storable({"folder": "INBOX", "provider_uid": f"a{NUL}b", "imap_uidvalidity": "7", "subject": f"a{NUL}b", "is_read": False})
-    assert row == {"folder": "INBOX", "provider_uid": f"a{NUL}b", "imap_uidvalidity": "7", "subject": "ab", "is_read": False}
+    ids = {"folder": "INBOX", "provider_uid": f"a{NUL}b", "imap_uidvalidity": "7", "thread_id": f"t{HALF}1"}
+    row = sync_types.storable({**ids, "subject": f"a{NUL}b", "is_read": False})
+    assert row == {**ids, "subject": "ab", "is_read": False}
+
+
+def _provider_thread(provider, thread):
+    """The thread id a provider's own answer names, as its parser returns it."""
+    if provider == "gmail":
+        return sync_gmail.parse_message({"id": "1", "threadId": thread, "payload": {}}, max_body_chars=100)["thread_id"]
+    if provider == "graph":
+        return sync_graph.parse_message({"id": "1", "conversationId": thread}, folder="INBOX", max_body_chars=100)["thread_id"]
+    return sync_connector.parse_message({"id": "1"}, thread_id=thread, folder="INBOX", max_body_chars=100)["thread_id"]
+
+
+@pytest.mark.parametrize("provider", ["gmail", "graph", "connector"])
+@pytest.mark.parametrize("thread", ["AAQkAGI2-thread_1=", f"thread{NUL}1", f"thread{HALF}1"], ids=["ordinary", "U+0000", "U+D83D"])
+def test_a_thread_id_from_the_provider_is_never_changed(provider, thread):
+    # It goes back to the provider (a reread by thread, a reply): a cleaned id would name another thread.
+    assert _provider_thread(provider, thread) == thread
+
+
+def _imap_thread(message_id):
+    raw = f"From: sender@example.org\r\nMessage-ID: {message_id}\r\n\r\nBody".encode()
+    row = sync_imap.parse_rfc822(raw, max_body_chars=100)
+    return row["thread_id"], row["rfc_message_id"]
+
+
+def test_an_imap_mail_is_linked_by_its_message_id_unless_the_index_cannot_hold_it():
+    assert _imap_thread("<thread-1@example.org>") == ("<thread-1@example.org>", "<thread-1@example.org>")
+    # No link instead of a changed one; the header itself is stored cleaned, like every other header.
+    assert _imap_thread(f"<thread{NUL}1@example.org>") == ("", "<thread1@example.org>")
+
+
+def test_storable_id_names_what_the_database_takes_as_an_id():
+    assert all(map(sync_types.storable_id, ["", "18c2f0a1b2c3d4e5", "AAMkAGI2=_-", "7:42", "id 東京 🙂"]))
+    assert not any(map(sync_types.storable_id, [f"a{NUL}b", f"a{HALF}", "\udc00", None, 7]))
+
+
+def test_dropping_unstorable_ids_leaves_out_every_reference_to_them_and_counts_each_mail_once():
+    bad = [f"a{NUL}", f"b{HALF}"]
+    upserts, moved_out = [{"provider_uid": uid} for uid in ("1", *bad, "2")], ["3", *bad]
+    changes = sync_types.SyncChanges(
+        upserts=upserts, moved_out=moved_out, read_updates=dict.fromkeys(["1", *bad], True), flag_updates=dict.fromkeys(["2", *bad], False),
+        deleted={"3", *bad}, confirmed_inbox={"1", *bad}, trashed={"3", *bad}, unconfirmed_uids={"2", *bad})
+
+    changes.drop_unstorable_ids()
+    changes.drop_unstorable_ids()
+
+    assert [row["provider_uid"] for row in changes.upserts] == ["1", "2"] and changes.unstorable_ids == 2
+    # In place: a provider still filling the page keeps writing to the same collections.
+    assert changes.upserts is upserts and changes.moved_out is moved_out and moved_out == ["3"]
+    assert (changes.read_updates, changes.flag_updates) == ({"1": True}, {"2": False})
+    assert (changes.deleted, changes.confirmed_inbox, changes.trashed, changes.unconfirmed_uids) == ({"3"}, {"1"}, {"3"}, {"2"})

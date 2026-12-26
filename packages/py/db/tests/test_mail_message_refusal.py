@@ -36,7 +36,11 @@ def test_only_a_refusal_of_the_rows_values_counts(sqlstate, reason):
 
 
 def test_a_value_the_driver_cannot_encode_counts():
-    assert _refused_values(_error(cause=DataError("invalid input for query argument"))) == "client"
+    # asyncpg raises its own data exception before anything reaches the server. SQLAlchemy copies
+    # that exception's state, the general one of class 22, to the error it raises in its place.
+    refusal = DataError("invalid input for query argument")
+    assert refusal.sqlstate == "22000"
+    assert _refused_values(_error(refusal.sqlstate, cause=refusal)) == "22000"
     assert _refused_values(_error(cause=InterfaceError("connection is closed"))) is None
 
 

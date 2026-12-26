@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
-from asyncpg.exceptions import DataError as ClientDataError
 from sqlalchemy import (
     String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
     tuple_, update,
@@ -27,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage, storable_id
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -64,9 +63,8 @@ _HTML_UNSET = object()
 class UnstorableMessage(Exception):
     """The database refused the values of one mail; the caller's transaction goes on without it.
 
-    ``reason`` is the SQLSTATE, or ``client`` when the driver could not encode a value. It never
-    holds a value, and neither does the exception: the cause is dropped, because a driver error
-    quotes the value it refused.
+    ``reason`` is the SQLSTATE. It never holds a value, and neither does the exception: the cause
+    is dropped, because a driver error quotes the value it refused.
     """
 
     def __init__(self, reason: str) -> None:
@@ -79,16 +77,13 @@ def _refused_values(error: DBAPIError) -> str | None:
 
     Class 22 is a data exception (a character outside the encoding, a value too long for its
     column) and 54000 a program limit (an index entry or a search vector above its maximum size).
-    A value the driver cannot encode never reaches the server and has no SQLSTATE. Locks,
+    A value the driver cannot encode (half a surrogate pair) never reaches the server: asyncpg
+    raises its own data exception for it, which carries the class's general state, 22000. Locks,
     conflicts, constraint violations and connection errors say nothing about the mail and are
     raised unchanged.
     """
     state = str(getattr(error.orig, "sqlstate", "") or "")
-    if state.startswith("22") or state == "54000":
-        return state
-    if isinstance(getattr(error.orig, "__cause__", None), ClientDataError):
-        return "client"
-    return None
+    return state if state.startswith("22") or state == "54000" else None
 
 
 async def upsert_message(
@@ -946,7 +941,8 @@ async def known_uids(account_id: str, folder: str, *, verified_only: bool = Fals
                      candidates: Collection[str] | None = None) -> dict[str, str]:
     query = select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.folder == folder)
     if candidates is not None:
-        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(candidates), type_=ARRAY(String))))
+        # A provider listing is asked for before any of its mails is parsed. An id no row can hold is not known.
+        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(filter(storable_id, candidates)), type_=ARRAY(String))))
     if verified_only:
         query = query.where(MailMessage.unverified_connector.is_(False))
     async with (nullcontext(session) if session is not None else get_session_maker()()) as session:
@@ -1289,6 +1285,8 @@ async def commit_trash_move(
 
 async def archived_connector_members(account_id: str, listed: Collection[str], threads: Collection[str], since: datetime):
     """Find scoped archive candidates when a provider lists message IDs or just thread IDs."""
+    # Both come straight from a provider listing. An id no row can hold matches none.
+    listed, threads = list(filter(storable_id, listed)), list(filter(storable_id, threads))
     if not listed and not threads:
         return []
     async with get_session_maker()() as session:
@@ -1557,9 +1555,12 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
 
     A row the database refuses is left out and the page goes on. Returns the reason of each
-    such row (``UnstorableMessage.reason``).
+    such row: ``UnstorableMessage.reason``, or ``id`` for a row whose provider id no query can
+    take. That row is left out before the queries below bind the ids of the whole page.
     """
-    refused: list[str] = []
+    storable = [row for row in rows if storable_id(row["provider_uid"])]
+    refused: list[str] = ["id"] * (len(rows) - len(storable))
+    rows = storable
     if not rows:
         return refused
     # An external move can reach the archive before or after the live removal.

@@ -24,16 +24,20 @@ NUL, HALF = "\x00", "\ud83d"
 DATE = datetime(2026, 3, 1, 12, tzinfo=UTC)
 ORDINARY = dict(subject="Größe der Lieferung 東京 🙂", sender="Erika Beispiel <erika@example.org>",
                 sender_address="erika@example.org", body_text="Zeile eins\nZeile zwei 🙂", snippet="Zeile eins",
-                rfc_message_id="<m1@example.org>", recipients_json='["owner@example.test"]')
+                rfc_message_id="<m1@example.org>", recipients_json='["owner@example.test"]', thread_id="AAQkAGI2-thread_1=")
 
 
 def row(uid, **fields):
     return {"folder": "INBOX", "provider_uid": uid, "internal_date": DATE, "html_version": 1, **ORDINARY, **fields}
 
 
-def long_address():
+def long_value():
     """Random, so the index entry does not shrink under compression."""
-    return "hidden" + "".join(uuid4().hex for _ in range(150)) + "@example.org"
+    return "hidden" + "".join(uuid4().hex for _ in range(150))
+
+
+def long_address():
+    return long_value() + "@example.org"
 
 
 def refused_rows():
@@ -41,9 +45,16 @@ def refused_rows():
     marked ``hidden``: none of it may reach a log line."""
     return [
         ("22021", row("character", subject=f"hidden{NUL}subject")),                # no text value holds U+0000
-        ("client", row("encoding", body_text=f"hidden {HALF} body")),             # half a surrogate pair has no UTF-8 form
+        ("22000", row("encoding", body_text=f"hidden {HALF} body")),              # half a surrogate pair has no UTF-8 form: the driver refuses it
         ("54000", row("index-entry", sender_address=long_address())),             # a B-tree entry has a maximum size
         ("54000", row("search-vector", subject=" ".join(f"hidden{i:07d}" for i in range(140_000)))),  # and so has a tsvector
+        # The provider's own ids are stored as they came or not at all. A thread id is refused with its row.
+        ("22021", row("thread-character", thread_id=f"hidden{NUL}thread")),
+        ("22000", row("thread-encoding", thread_id=f"hidden{HALF}thread")),
+        ("54000", row(long_value())),                                              # the id is part of a unique index
+        # An id no query can take is left out before the queries that bind the ids of the whole page.
+        ("id", row(f"hidden{NUL}id")),
+        ("id", row(f"hidden{HALF}id")),
     ]
 
 
@@ -53,7 +64,9 @@ def stored_values(message):
 
 def test_live_page_is_stored_without_the_mails_the_database_refuses(pg_db, monkeypatch, caplog):
     refused = refused_rows()
-    pages = [SyncChanges(full_rebuild=True, cursor="first", upserts=[row("before"), *(mail for _, mail in refused), row("after")]),
+    # A provider also names mail it only reports on: gone, read or starred. Such an id matches no stored row.
+    pages = [SyncChanges(full_rebuild=True, cursor="first", upserts=[row("before"), *(mail for _, mail in refused), row("after")],
+                         moved_out=[f"hidden{NUL}gone"], read_updates={f"hidden{HALF}read": True}, flag_updates={f"hidden{NUL}star": True}),
              SyncChanges(cursor="second", upserts=[row("later")])]
     monkeypatch.setattr(sync_graph, "fetch_changes", AsyncMock(side_effect=pages))
 
@@ -88,8 +101,10 @@ def test_live_page_is_stored_without_the_mails_the_database_refuses(pg_db, monke
 
 def test_a_stored_mail_keeps_its_values_when_its_refresh_is_refused(pg_db, monkeypatch):
     pages = [SyncChanges(full_rebuild=True, cursor="first", upserts=[row("kept"), row("other")]),
+             # Read and star state also arrive beside the rows (IMAP flags, a connector's labels).
              SyncChanges(cursor="second", upserts=[row("kept", subject=f"hidden{NUL}subject", is_read=True),
-                                                    row("other", subject="Changed", is_read=True)])]
+                                                    row("other", subject="Changed", is_read=True)],
+                         read_updates={"kept": True, "other": True}, flag_updates={"kept": True, "other": True})]
     monkeypatch.setattr(sync_graph, "fetch_changes", AsyncMock(side_effect=pages))
 
     async def run():
@@ -102,8 +117,8 @@ def test_a_stored_mail_keeps_its_values_when_its_refresh_is_refused(pg_db, monke
         assert await mail_message.known_uids(account.id, "INBOX") == before
         kept, other = [await mail_message.get_message(before[uid]) for uid in ("kept", "other")]
         # Nothing of the refused refresh is stored, not even the fields the database would take.
-        assert stored_values(kept) == ORDINARY and not kept.is_read
-        assert other.subject == "Changed" and other.is_read
+        assert stored_values(kept) == ORDINARY and (kept.is_read, kept.is_flagged) == (False, False)
+        assert other.subject == "Changed" and (other.is_read, other.is_flagged) == (True, True)
         await engine.dispose_engine()
 
     asyncio.run(run())
@@ -157,7 +172,8 @@ def test_what_each_parser_returns_for_an_unstorable_mail_is_stored(pg_db, monkey
 def test_history_page_is_stored_without_the_mail_the_database_refuses(pg_db, monkeypatch, caplog):
     async def fetch(account, state, progress, request):
         return HistoryPage(rows=[row(uid, folder=request.folder, **fields) for uid, fields in (
-            ("before", {}), ("refused", {"subject": f"hidden{NUL}subject"}), ("after", {}))])
+            ("before", {}), ("refused", {"subject": f"hidden{NUL}subject"}), (f"hidden{NUL}id", {}), (f"hidden{HALF}id", {}),
+            ("thread", {"thread_id": f"hidden{HALF}thread"}), ("after", {}))])
 
     monkeypatch.setattr(backfill, "_fetch", fetch)
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
@@ -175,8 +191,28 @@ def test_history_page_is_stored_without_the_mail_the_database_refuses(pg_db, mon
         for local_id in known.values():
             stored = await mail_message.get_message(local_id)
             assert stored_values(stored) == ORDINARY and stored.backfilled
-        assert "Mail history: mail skipped, the index cannot hold it (22021)" in caplog.text
+        skipped = [record.getMessage() for record in caplog.records if "mail skipped" in record.getMessage()]
+        assert sorted(skipped) == sorted(f"Mail history: mail skipped, the index cannot hold it ({reason})"
+                                         for reason in ("22021", "id", "id", "22000"))
         assert "deferred" not in caplog.text and "hidden" not in caplog.text
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_a_lookup_by_listed_ids_ignores_the_ids_the_database_cannot_take(pg_db):
+    """A provider's listing is looked up before any of its mails is parsed."""
+    unstorable = [f"hidden{NUL}id", f"hidden{HALF}id"]
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        inbox = await mail_message.upsert_message(account_id=account.id, **row("inbox"))
+        await mail_message.upsert_message(account_id=account.id, **row("archived", folder="ARCHIVE"))
+        assert await mail_message.known_uids(account.id, "INBOX", candidates=["inbox", "absent", *unstorable]) == {"inbox": inbox.id}
+        assert await mail_message.known_uids(account.id, "INBOX", candidates=unstorable) == {}
+        found = await mail_message.archived_connector_members(account.id, ["archived", *unstorable], unstorable, DATE)
+        assert [tuple(member) for member in found] == [("archived", ORDINARY["thread_id"])]
+        assert await mail_message.archived_connector_members(account.id, unstorable, unstorable, DATE) == []
         await engine.dispose_engine()
 
     asyncio.run(run())

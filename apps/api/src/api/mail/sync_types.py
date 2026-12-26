@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 import httpx
+from db.models.mail_message import UNSTORABLE_CHARACTERS, storable_id
 
 from api.mail.headers import sender_address
 
@@ -44,6 +45,25 @@ class SyncChanges:
     # IMAP only, by UID: when the server took the mail in (INTERNALDATE). A row's ``internal_date``
     # is the sender's ``Date`` header there, which says nothing about delivery.
     imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
+    # Mails left out because the database cannot take their provider id (``drop_unstorable_ids``).
+    unstorable_ids: int = 0
+
+    def drop_unstorable_ids(self) -> None:
+        """Leave out every mail whose provider id the database cannot take as a value.
+
+        The ids of a page are bound in queries over the whole page before any row is written, so
+        one such id would fail the page and not just its own row. The sync calls this before each
+        of those queries; it changes the collections in place and counts each mail once.
+        """
+        kept = [row for row in self.upserts if storable_id(row.get("provider_uid"))]
+        self.unstorable_ids += len(self.upserts) - len(kept)
+        self.upserts[:] = kept
+        self.moved_out[:] = [uid for uid in self.moved_out if storable_id(uid)]
+        for updates in (self.read_updates, self.flag_updates):
+            for uid in [uid for uid in updates if not storable_id(uid)]:
+                del updates[uid]
+        for uids in (self.deleted, self.confirmed_inbox, self.trashed, self.unconfirmed_uids):
+            uids.intersection_update([uid for uid in uids if storable_id(uid)])
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
@@ -83,21 +103,27 @@ def addresses(value: str) -> str:
     return json.dumps([address for _, address in getaddresses([value]) if address])
 
 
-# What no Postgres text value takes: U+0000, and a surrogate, which is half a character and has no
-# UTF-8 form. The JSON columns never hold either: ``json.dumps`` writes both as escapes.
-_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+# What no Postgres text value takes (U+0000 and half a surrogate pair). The JSON columns never hold
+# either: ``json.dumps`` writes both as escapes.
+_UNSTORABLE = UNSTORABLE_CHARACTERS
 # Subject and From are part of every search vector, and a vector has a size limit.
 MAX_HEADER_CHARS = 2_000
 # An address has at most 64 characters before the "@" and 255 after it (RFC 5321). The column has a
 # B-tree index, whose entries are bounded, so anything longer is no address and is stored as none.
 MAX_ADDRESS_CHARS = 320
-# The provider's own ids. They are compared with the provider's answers, so they stay as they are.
-_IDENTITY = frozenset({"folder", "provider_uid", "imap_uidvalidity"})
+# The provider's own ids. They are compared with the provider's answers and sent back to it (a
+# Studio connector reads a mail again by its thread, a reply names its thread), so they are never
+# cleaned: a changed id would name another mail or none.
+_IDENTITY = frozenset({"folder", "provider_uid", "imap_uidvalidity", "thread_id"})
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:
     """The parsed mail as the index can hold it. Every provider parser returns its row through this:
-    mail is untrusted input, and one row the database refuses fails the write of its whole page."""
+    mail is untrusted input, and one row the database refuses fails the write of its whole page.
+
+    The provider's ids stay as they came. A mail whose id the index cannot hold is left out
+    instead: before the page is looked up for a message id (``SyncChanges.drop_unstorable_ids``,
+    ``mail_message.insert_history``), and by the database when it refuses the row for a thread id."""
     for key, value in row.items():
         if isinstance(value, str) and key not in _IDENTITY:
             row[key] = _UNSTORABLE.sub("", value)
