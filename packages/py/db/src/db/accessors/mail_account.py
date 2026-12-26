@@ -1,6 +1,6 @@
 """Accessor for ``mail_account`` rows: the only place that reads or writes them."""
 
-from sqlalchemy import cast, delete, func, select
+from sqlalchemy import cast, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -115,7 +115,13 @@ async def delete_account(account_id: str) -> bool:
         await mcp_settings.remove_account(session, account_id)
         await user_preference.remove_account_in_session(session, account_id)
         rule_ids = select(MailRule.id).where(MailRule.account_id == account_id)
-        await session.execute(delete(MailRuleAction).where(MailRuleAction.rule_id.in_(rule_ids)))
+        message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        # A rule that applies across accounts stays; only its actions on this account's mail go.
+        await session.execute(
+            delete(MailRuleAction).where(
+                or_(MailRuleAction.rule_id.in_(rule_ids), MailRuleAction.message_id.in_(message_ids))
+            )
+        )
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
         await session.refresh(account, with_for_update=True)
@@ -123,7 +129,6 @@ async def delete_account(account_id: str) -> bool:
         await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
         # Everything below belongs to the account too. It goes in this one transaction, so a failure
         # leaves the account and all its rows in place and the delete can simply be repeated.
-        message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
         await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(message_ids)))
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(message_ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(message_ids)))

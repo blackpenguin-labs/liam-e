@@ -18,6 +18,7 @@ from db.models.mail_insight import MailInsight
 from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 from db.models.mail_rule import MailRule
+from db.models.mail_rule_action import MailRuleAction
 from db.models.mail_sync_state import MailSyncState
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -33,13 +34,15 @@ async def _populate(account_id: str) -> str:
     async with get_session_maker().begin() as session:
         message = MailMessage(account_id=account_id, provider_uid="1")
         session.add(message)
-        session.add(MailInsight(message_id=message.id, summary="summary"))
+        session.add(MailInsight(message_id=message.id, model="test-only"))
         session.add(MailFiling(message_id=message.id, folder_id=None))
         session.add(MailAction(message_id=message.id, account_id=account_id, kind="archive", previous_json="{}"))
         session.add(MailJob(kind="sync", payload_json=json.dumps({"account_id": account_id}), dedupe_key=f"sync:{account_id}"))
         session.add(MailCredential(account_id=account_id, kind="imap_password", encrypted_payload="test-only"))
         session.add(MailSyncState(account_id=account_id))
-        session.add(MailRule(account_id=account_id, name="rule"))
+        rule = MailRule(account_id=account_id, name="rule")
+        session.add(rule)
+        session.add(MailRuleAction(rule_id=rule.id, message_id=message.id, kind="archive", run_id="run"))
         return message.id
 
 
@@ -54,6 +57,7 @@ async def _rows(account_id: str, message_id: str) -> dict[str, int]:
         "credential": await _count(MailCredential, MailCredential.account_id == account_id),
         "sync_state": await _count(MailSyncState, MailSyncState.account_id == account_id),
         "rule": await _count(MailRule, MailRule.account_id == account_id),
+        "rule_action": await _count(MailRuleAction, MailRuleAction.message_id == message_id),
     }
 
 
@@ -91,5 +95,26 @@ def test_failed_delete_changes_nothing_and_a_retry_removes_every_row(pg_db, monk
         other_message = await _populate(other.id)
         assert await mail_account.delete_account(account.id) is False
         assert all(count == 1 for count in (await _rows(other.id, other_message)).values())
+
+    asyncio.run(run())
+
+
+def test_shared_rule_stays_and_keeps_the_other_accounts_actions(pg_db):
+    async def run():
+        first = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        second = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        async with get_session_maker().begin() as session:
+            rule = MailRule(account_id=None, name="shared")
+            first_message = MailMessage(account_id=first.id, provider_uid="1")
+            second_message = MailMessage(account_id=second.id, provider_uid="1")
+            session.add_all([rule, first_message, second_message])
+            session.add(MailRuleAction(rule_id=rule.id, message_id=first_message.id, kind="archive", run_id="run"))
+            session.add(MailRuleAction(rule_id=rule.id, message_id=second_message.id, kind="archive", run_id="run"))
+            ids = (rule.id, first_message.id, second_message.id)
+
+        assert await mail_account.delete_account(first.id) is True
+        assert await _count(MailRule, MailRule.id == ids[0]) == 1
+        assert await _count(MailRuleAction, MailRuleAction.message_id == ids[1]) == 0
+        assert await _count(MailRuleAction, MailRuleAction.message_id == ids[2]) == 1
 
     asyncio.run(run())
