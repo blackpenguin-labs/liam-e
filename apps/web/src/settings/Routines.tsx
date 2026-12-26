@@ -81,7 +81,11 @@ function useRoutineActions(rows: readonly RoutineOut[] | undefined, { onChanged,
       started.current.add(queued.id)
       // The answer is the routine's open run. Showing it at once keeps the list polling until the
       // run ends even when the read that follows fails, as that read would be the first to show it.
-      if (isOpenRun(queued)) client.setQueryData<RoutineOut[]>(['routines'], current => current?.map(item => item.id === row.id ? { ...item, last_run: queued } : item))
+      if (isOpenRun(queued)) {
+        const { queryKey } = routinesQuery()
+        await client.cancelQueries({ queryKey, exact: true })
+        client.setQueryData<RoutineOut[]>(queryKey, current => current?.map(item => item.id === row.id ? { ...item, last_run: queued } : item))
+      }
       return undefined
     }, t.queued),
   }

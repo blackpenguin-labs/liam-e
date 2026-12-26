@@ -735,7 +735,8 @@ Quoted German labels in this section are UI text.
   there like a click on a link inside the app, without reloading, so a chat message that was typed
   but not sent stays. The dialog lies above every other overlay and keeps the keyboard focus until
   it is answered; a dialog beneath that wants the focus gets it afterwards. The entry stays in the
-  list either way.
+  list either way. If the open page has no message listener, as on the offline page, a notification
+  click can only bring it to the front. The entry can be opened from the list once the app loads.
 
 ## 8. Accessibility
 

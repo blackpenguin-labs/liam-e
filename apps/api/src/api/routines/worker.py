@@ -163,7 +163,7 @@ async def _turn(row: Routine, run: RoutineRun, attempt: _Attempt) -> None:
 
 
 async def _give_back(run: RoutineRun, attempt: _Attempt) -> None:
-    """Return the run to the queue without the conversation of the attempt that is given up."""
+    """Discard the attempt's conversation before deferring the run or settling it after a pause."""
     if attempt.conversation_id is not None:
         await chat_conversation.delete_routine_conversation(attempt.conversation_id)
     await routine_run.defer(run.id, run.attempts)

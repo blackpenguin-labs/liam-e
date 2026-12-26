@@ -25,7 +25,7 @@ let requests: { method: string; path: string; body: any }[]
 let current: typeof routine[]
 let queries: QueryClient
 
-function setup(path: string, rows = [routine], respond?: (request: Request) => Response | undefined) {
+function setup(path: string, rows = [routine], respond?: (request: Request) => Response | Promise<Response> | undefined) {
   requests = []
   current = rows
   api.setConfig({ baseUrl: 'https://api.example.test' })
@@ -452,23 +452,42 @@ test('a pause that changed only the state is adopted, and the draft is saved wit
   await waitFor(() => expect(requests.find(request => request.method === 'PATCH')?.body).toEqual({ expected_version: 2, name: 'Abendlage' }))
 })
 
-test('the list keeps polling for a queued run although the read after „Jetzt ausführen“ fails', async () => {
+test('Run now cancels a stale list read before showing the queued run and polls through a failed refresh', async () => {
   const queued = { ...routine.last_run, id: 'run2', origin: 'manual', status: 'queued', conversation_id: null as never, finished_at: null as never }
+  const stale = Promise.withResolvers<Response>()
   let reads = 0
+  let staleSignal: AbortSignal | undefined
   setup('/settings/routines', [routine], request => {
     const path = new URL(request.url).pathname
     if (path.endsWith('/routines/r1/run')) return Response.json(queued, { status: 202 })
     if (request.method === 'GET' && path.endsWith('/routines')) {
       reads += 1
-      // The first read shows the page; the one right after the action fails; later ones work.
-      if (reads === 2) return Response.json({ detail: { code: 'unavailable', message: 'x' } }, { status: 503 })
-      if (reads > 2) return Response.json([{ ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', conversation_id: 'c2' } }])
+      // The first read shows the page. A background read is still in flight when Run now returns.
+      if (reads === 2) {
+        staleSignal = request.signal
+        return stale.promise
+      }
+      if (reads === 3) return Response.json({ detail: { code: 'unavailable', message: 'x' } }, { status: 503 })
+      if (reads > 3) return Response.json([{ ...routine, last_run: { ...routine.last_run, id: 'run2', origin: 'manual', conversation_id: 'c2' } }])
     }
     return undefined
   })
-  fireEvent.click(await screen.findByRole('button', { name: de.routines.runNow }))
+  const button = await screen.findByRole('button', { name: de.routines.runNow })
+  const background = queries.refetchQueries({ queryKey: ['routines'], exact: true })
+  await waitFor(() => expect(staleSignal?.aborted).toBe(false))
+  const abortedAtWrite: (boolean | undefined)[] = []
+  const unsubscribe = queries.getQueryCache().subscribe(event => {
+    if (event.type !== 'updated' || event.action.type !== 'success') return
+    const data = event.query.state.data as typeof routine[] | undefined
+    if (data?.[0]?.last_run.status === 'queued') abortedAtWrite.push(staleSignal?.aborted)
+  })
+  fireEvent.click(button)
   expect(await screen.findByText(de.routines.queued)).toBeTruthy()
-  await waitFor(() => expect(reads).toBe(2))
+  unsubscribe()
+  stale.resolve(Response.json([routine]))
+  await background
+  expect(abortedAtWrite).toEqual([true])
+  await waitFor(() => expect(reads).toBe(3))
   // The failed read left the queued run on the page, so the list is read again until it has ended.
   expect(await screen.findByText(/Letzter Lauf: wartet/)).toBeTruthy()
   await waitFor(() => expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c2'), { timeout: RUN_POLL_MS + 2500 })

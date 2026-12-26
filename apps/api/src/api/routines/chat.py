@@ -47,8 +47,7 @@ ACTIONS = ("create", "update", "pause", "resume", "delete")
 # parses no sentence. Whether a message that passes is a request, a question or a refusal is the
 # model's decision (system prompt), and the card it may then store does nothing before the owner's
 # click. The gate only keeps a turn whose message holds none of these words, such as one that
-# reads a mail, from storing a routine card at all. Every alternative is a literal, or reads at
-# most one word ahead, so the search stays linear.
+# reads a mail, from storing a routine card at all.
 #
 # The routine word: "Routine", "Routinen", "routines", also at the end of a compound.
 _ROUTINE_WORD = re.compile(r"routine[ns]?\b", re.IGNORECASE)
@@ -92,6 +91,8 @@ _ACTION_WORD = re.compile(
     r"|end(?:s|ed|ing)?\b|finish|quit|kill"
     r")\w*",
     re.IGNORECASE)
+_CONTINUE_VERB = re.compile(r"\b(?:mach|f(?:ü|ue)hr)(?:e|en|st|t)?\b", re.IGNORECASE)
+_CONTINUE_PARTICLE = re.compile(r"\bweiter\b", re.IGNORECASE)
 
 
 class RoutineRefused(Exception):
@@ -196,7 +197,14 @@ def mentions_routine(text: str) -> bool:
 
 def mentions_action(text: str) -> bool:
     """Whether the stored user message holds an action word."""
-    return bool(_ACTION_WORD.search(text))
+    if _ACTION_WORD.search(text):
+        return True
+    # A separated "weiter" belongs with a preceding verb in the same sentence.
+    for sentence in re.split(r"[.!?\r\n]", text):
+        verb = _CONTINUE_VERB.search(sentence)
+        if verb and _CONTINUE_PARTICLE.search(sentence, verb.end()):
+            return True
+    return False
 
 
 def names(text: str, name: str) -> bool:

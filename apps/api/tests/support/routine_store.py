@@ -163,6 +163,9 @@ class RoutineStore:
         run = self._claimed(run_id, attempt)
         if run is not None:
             run.status, run.locked_at, run.started_at, run.conversation_id = "queued", None, None, None
+            row = self.routines.get(run.routine_id)
+            if run.origin == "schedule" and row is not None and not row.is_active:
+                run.status, run.error_code, run.finished_at = "skipped", "routine_paused", datetime.now(UTC)
         return run is not None
 
     async def fail_stale(self, now, *, stale_after, notification=None):

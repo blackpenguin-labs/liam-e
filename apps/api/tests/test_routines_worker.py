@@ -786,7 +786,9 @@ async def test_a_run_past_its_time_limit_fails_as_time_limit(lane, monkeypatch):
     assert (entry.kind, entry.target) == ("routine_run_failed", f"/chat/{run.conversation_id}")
 
 
-async def test_a_run_the_shutdown_interrupts_goes_back_into_the_queue(lane, monkeypatch):
+@pytest.mark.parametrize("origin", ["schedule", "manual"])
+@pytest.mark.parametrize("paused", [False, True])
+async def test_a_run_the_shutdown_interrupts_is_requeued_unless_it_was_scheduled_and_paused(lane, monkeypatch, origin, paused):
     started = asyncio.Event()
 
     class Hanging:
@@ -799,15 +801,27 @@ async def test_a_run_the_shutdown_interrupts_goes_back_into_the_queue(lane, monk
 
     monkeypatch.setattr(agent, "mistral_client", Hanging)
     row = daily(lane)
-    await lane.routines.run_now(row.id, now=lane.now)
+    if origin == "schedule":
+        lane.now = row.next_run_at
+    else:
+        await lane.routines.run_now(row.id, now=lane.now)
     ticking = asyncio.create_task(lane.tick())
     await asyncio.wait_for(started.wait(), 5)
+    if paused:
+        await lane.routines.pause(row.id)
     lane.stop.set()
     await asyncio.wait_for(ticking, 5)
 
     run, = lane.routines.runs.values()
-    assert (run.status, run.conversation_id) == ("queued", None)
+    assert (run.conversation_id, run.locked_at) == (None, None)
     assert len(lane.routines.removed_conversations) == 1 and not lane.notifications
+    if paused and origin == "schedule":
+        assert (run.status, run.error_code) == ("skipped", "routine_paused")
+        assert run.finished_at is not None
+        await lane.routines.resume(row.id, row.version, next_run_at=lane.now + timedelta(days=1))
+        assert await lane.routines.claim_next(lane.now) is None
+    else:
+        assert (run.status, run.error_code, run.finished_at) == ("queued", "", None)
 
 
 async def test_a_claim_whose_worker_died_fails_as_interrupted_and_is_reported_once(lane):
