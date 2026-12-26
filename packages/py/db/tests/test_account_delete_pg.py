@@ -100,6 +100,70 @@ def test_failed_delete_changes_nothing_and_a_retry_removes_every_row(pg_db, monk
     asyncio.run(run())
 
 
+async def _blocked(task: asyncio.Task) -> bool:
+    done, _ = await asyncio.wait({task}, timeout=0.5)
+    return not done
+
+
+def test_delete_waits_for_a_writer_in_flight_and_removes_its_rows(pg_db):
+    from db.accessors import mail_account as accessor, mail_rule_run
+
+    async def run():
+        account = await accessor.create_account(provider="imap", auth_type="imap_password", email_address="w@example.org")
+        async with get_session_maker().begin() as session:
+            rule = MailRule(account_id=account.id, name="rule")
+            message = MailMessage(account_id=account.id, provider_uid="1")
+            session.add_all([rule, message])
+            ids = (rule.id, message.id)
+
+        # The writer (a rule worker claiming a run) is mid-transaction when the delete starts.
+        writer = get_session_maker()()
+        await writer.begin()
+        created, _ = await mail_rule_run._create_once(writer, ids[0], 1, ids[1], account.id)
+        deleter = asyncio.create_task(accessor.delete_account(account.id))
+        assert await _blocked(deleter)
+        await writer.commit()
+        await writer.close()
+        assert await deleter is True
+        assert await _count(MailRuleRun, MailRuleRun.account_id == account.id) == 0
+        assert await _count(MailAccount, MailAccount.id == account.id) == 0
+
+    asyncio.run(run())
+
+
+def test_writer_waiting_on_a_delete_stores_nothing(pg_db):
+    from db.accessors import mail_account as accessor, mail_insight, mail_rule_run
+
+    async def run():
+        account = await accessor.create_account(provider="imap", auth_type="imap_password", email_address="x@example.org")
+        async with get_session_maker().begin() as session:
+            rule = MailRule(account_id=account.id, name="rule")
+            message = MailMessage(account_id=account.id, provider_uid="1", body_text="body")
+            session.add_all([rule, message])
+            ids = (rule.id, message.id)
+
+        # A delete is in progress: it holds the account exclusively and has removed the row.
+        deleting = get_session_maker()()
+        await deleting.begin()
+        await accessor.get_account(account.id, deleting)
+        await deleting.execute(select(MailAccount.id).where(MailAccount.id == account.id).with_for_update())
+        summary = asyncio.create_task(mail_insight.store_if_missing(
+            ids[1], points=[], deadline=None, needs_reply=False, followups=[], model="test-only"))
+        claim = asyncio.create_task(mail_rule_run.create_once(ids[0], 1, ids[1], account.id))
+        assert await _blocked(summary) and await _blocked(claim)
+        await deleting.execute(MailAccount.__table__.delete().where(MailAccount.id == account.id))
+        await deleting.commit()
+        await deleting.close()
+
+        assert await summary is None
+        with pytest.raises(accessor.AccountGone):
+            await claim
+        assert await _count(MailInsight, MailInsight.message_id == ids[1]) == 0
+        assert await _count(MailRuleRun, MailRuleRun.account_id == account.id) == 0
+
+    asyncio.run(run())
+
+
 def test_shared_rule_stays_and_keeps_the_other_accounts_actions(pg_db):
     async def run():
         first = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")

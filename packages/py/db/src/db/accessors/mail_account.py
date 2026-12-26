@@ -91,6 +91,23 @@ async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -
         return account
 
 
+class AccountGone(LookupError):
+    """The account was deleted before a background writer could store its row."""
+
+
+async def lock_for_write(session: AsyncSession, account_id: str) -> None:
+    """Share-lock the account row so ``delete_account`` cannot commit under the caller's writes.
+
+    Writers that add rows for an account (rule runs and actions, summaries) call this first in their
+    transaction, before locking any of the account's other rows. ``delete_account`` takes the same row
+    exclusively before it deletes anything, so the two never overlap: a writer that started first
+    finishes before the delete cleans up, and one that starts later finds no account and stores nothing.
+    """
+    found = await session.scalar(select(MailAccount.id).where(MailAccount.id == account_id).with_for_update(read=True))
+    if found is None:
+        raise AccountGone("Account not found")
+
+
 async def delete_account(account_id: str) -> bool:
     from db.accessors import chat_settings, mcp_settings, user_preference
     from db.models.mail_action import MailAction
@@ -108,7 +125,9 @@ async def delete_account(account_id: str) -> bool:
     from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
     async with get_session_maker()() as session:
         await user_preference.lock(session)
-        account = await session.get(MailAccount, account_id)
+        # Exclusive from the start: writers that hold or wait for the share lock (`lock_for_write`)
+        # finish first or find the account gone, so nothing is added behind the cleanup below.
+        account = await session.get(MailAccount, account_id, with_for_update=True)
         if account is None:
             return False
         await chat_settings.remove_account(session, account_id)
@@ -130,7 +149,6 @@ async def delete_account(account_id: str) -> bool:
         )
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
-        await session.refresh(account, with_for_update=True)
         await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
         await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
         # Everything below belongs to the account too. It goes in this one transaction, so a failure

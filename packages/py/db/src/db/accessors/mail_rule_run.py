@@ -241,6 +241,9 @@ async def create_once(rule_id: str, rule_version: int, message_id: str, account_
 
 
 async def _create_once(session, rule_id: str, rule_version: int, message_id: str, account_id: str) -> tuple[MailRuleRun, bool]:
+    from db.accessors import mail_account
+
+    await mail_account.lock_for_write(session, account_id)
     candidate = MailRuleRun(rule_id=rule_id, rule_version=rule_version, message_id=message_id, account_id=account_id)
     stmt = insert(MailRuleRun).values(**candidate.model_dump()).on_conflict_do_nothing(
         constraint="uq_mail_rule_run_version_message").returning(MailRuleRun)
@@ -393,7 +396,12 @@ async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) 
     from db.models.mail_message import MailMessage
     from db.models.mail_rule import MailRule
 
+    from db.accessors import mail_account
+
     async with get_session_maker().begin() as session:
+        # Account first (shared), as in every writer, so an account delete never overlaps this claim.
+        account_id = (await session.scalars(select(MailRuleRun.account_id).where(MailRuleRun.id == run_id))).one()
+        await mail_account.lock_for_write(session, account_id)
         run = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())).one()
         if run.status != "queued":
             return run
