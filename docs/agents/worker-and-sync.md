@@ -81,9 +81,10 @@ After a round it checks for newer sent and archived mail at the sync interval, a
 five minutes apart. Search and chat accept `folder=SENT` explicitly. The default inbox,
 unread counts, newsletter detection and the INBOX-only agent read facade exclude sent mail.
 
-- Gmail lists messages in a fixed time window and follows page tokens. SENT takes precedence
-  when the same message also carries INBOX. Archive includes user-labelled mail outside
-  INBOX, SENT, drafts, spam and trash.
+- Gmail lists messages in a fixed time window and follows page tokens. The first window
+  ends when the live poll started, so the next delta handles arrivals during that poll.
+  A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
+  Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next
   links for archive and sent items ordered by receipt and sending time respectively.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
@@ -95,11 +96,19 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   `search_threads` and per-message labels, with the same mailbox proof before and after each
   page. Unbound accounts and other Studio connectors have no additional scan.
 
+An IMAP archive action stores the destination UIDVALIDITY and UID when COPYUID supplies them.
+For legacy and external IMAP and Graph moves, the archive scan skips a copy matching the
+account's indexed Message-ID, sender address, subject and body. It never uses this comparison
+to redirect a stored reference or authorize actions on the new provider ID.
+
 The worker leases a page for three minutes in `mail_sync_state.backfill_after`. It holds no
 database locks during provider reads. The lease and live sync generation must still match
-when the page and `backfill_cursor` commit together. Errors keep the cursor and defer the page
-for at least five minutes, respecting Retry-After. A quota refusal never expires a sign-in.
-Imported rows receive no rule job, notification marker or automatic insight job.
+when the page and `backfill_cursor` commit together. A failed page keeps its continuation
+behind the other folders. An expired continuation restarts just that folder. Other errors
+pause the account's scan for at least five minutes, respecting Retry-After. A quota refusal
+never expires a sign-in. On timeout the IMAP thread stops after the outstanding command.
+Only the independent history worker marks rows as backfilled. Its imports receive no rule job,
+notification marker or automatic insight job.
 `mail_message.backfilled` also excludes them from later automatic insight batches.
 An explicit summary request still works.
 

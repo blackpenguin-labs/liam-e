@@ -43,7 +43,9 @@ async def test_imap_restore_keeps_inbox_uid_policy(imap, fake_store):
     fake_store.accounts["a"] = account()
     fake_store.messages["m"] = message()
     await actions.apply_action("m", "archive")
-    assert fake_store.messages["m"].provider_uid == "12"
+    assert fake_store.messages["m"].provider_uid == "1:91"
+    assert fake_store.messages["m"].imap_uidvalidity == "1"
+    imap.response.side_effect = lambda name: (name, [b"7 91 91"] if name == "COPYUID" else [b"1"])
     await actions.apply_action("m", "restore")
     assert fake_store.messages["m"].provider_uid == "91"
     assert fake_store.messages["m"].folder == "INBOX"
@@ -115,6 +117,13 @@ async def test_imap_backend_prefers_special_use_folder(imap):
     result = await backends.backend_for(account()).apply(message(), "archive")
     imap.list.assert_called_once_with('""', '"*"')
     assert any(call.args == ("MOVE", "12", '"Archiv"') for call in imap.uid.call_args_list)
+    assert result["provider_uid"] == "1:91"
+
+
+@pytest.mark.anyio
+async def test_imap_archive_without_copyuid_retains_the_legacy_lookup(imap):
+    imap.response.side_effect = lambda name: (name, [None] if name == "COPYUID" else [b"7"])
+    result = await backends.backend_for(account()).apply(message(), "archive")
     assert result["provider_uid"] == "12"
 
 

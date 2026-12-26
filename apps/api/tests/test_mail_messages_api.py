@@ -1,6 +1,7 @@
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from db.accessors import agent_access
@@ -91,8 +92,7 @@ def test_messages_list_named_folder_needs_exactly_one_account(client, access, ac
 
 
 def test_messages_list_named_folder_stays_browser_only(client, access, monkeypatch):
-    # An agent caller (workspace key, outside access on) keeps the built-in folders but is
-    # refused the named folder keys, which hold private per-account names.
+    # An agent caller can list the inbox but cannot filter by private folder keys.
     monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
     headers = {"x-api-key": "workspace-key-test-only"}
     response = client.get("/api/v1/mail/messages", params={"folder": "INBOX"}, headers=headers)
@@ -214,3 +214,17 @@ def test_sent_search_is_explicit_and_never_offers_unsubscribe(client, access):
     access.get.return_value = row
     assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
     access.sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize("suffix", ["?folder=SENT", "/m1", "/m1/original", "/m1/insight"])
+def test_sent_mail_is_private_even_with_outside_access_enabled(client, access, monkeypatch, suffix):
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    access.get.return_value = message(folder="SENT")
+    compute = AsyncMock()
+    monkeypatch.setattr(messages.insights, "get_or_compute", compute)
+    response = client.get("/api/v1/mail/messages" + suffix, headers={"x-api-key": uuid4().hex})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "agent_operation_refused"
+    access.page.assert_not_awaited()
+    access.insights.assert_not_awaited()
+    compute.assert_not_awaited()

@@ -17,7 +17,7 @@ from db.models.mail_message import IMAP_RETIRED
 from env.mail import env as mail_env
 from utils.mistral import MistralNotConfiguredError
 
-from api.mail import connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
+from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
 from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
 
@@ -173,8 +173,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             native_moves = await _check_native_returns(account, changes)
         async with sync_state_access.sync_transaction(account_id, previous, verified=verified, connector=is_connector) as (session, state):
             import_id = import_state.get('id', '')
-            if not import_id and (first_import or (provider is sync_gmail and changes.full_rebuild)
-                                  or (is_connector and progress.startswith('initial:'))):
+            if not import_id and (first_import or (is_connector and progress.startswith('initial:'))):
                 import_id = str(previous.connector_generation)
             # Deferred history can outlive the initial scan. Do not suppress unrelated steady-state
             # gaps after that scan has completed merely because a deferred thread is still pending.
@@ -210,6 +209,12 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = changes.cursor
                 if changes.full_rebuild:
                     state.backfill_cursor = ""
+                # Gmail takes the historyId before listing the inbox. Arrivals during
+                # that request belong to the next delta, even after a worker restart.
+                if provider is sync_gmail and not state.backfill_cursor and backfill.env.mail_backfill_days:
+                    state.backfill_cursor = backfill.Progress.resume(
+                        "", account, datetime.now(UTC), previous.last_sync_at,
+                    ).encode()
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.
             state.start_sign_in_episode()
@@ -384,12 +389,6 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         outdated = uid in old_texts and insight_outdated(old_texts[uid], parsed.get("body_text", ""))
         row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
                                                   unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
-        # Graph delta and Studio already page through old inbox deliveries. Keep their
-        # historical rows out of automatic triage just like the independent page worker.
-        historical = (graph and suppress_import_page) or uid in changes.initial_history_uids
-        delivered = parsed.get("internal_date")
-        if historical and delivered and delivered.tzinfo and delivered < account.created_at and row.id in created:
-            row.backfilled = True
         if uid not in known and not imap_reset and not getattr(row, "backfilled", False):
             new_ids.append(row.id)
             if not suppress_import_page and uid not in changes.initial_history_uids:

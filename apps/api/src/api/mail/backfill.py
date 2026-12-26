@@ -20,6 +20,7 @@ from api.mail.sync_types import BODY_VERSION, HistoryCursorExpired, HistoryPage,
 logger = logging.getLogger(__name__)
 PAGE_DELAY = timedelta(seconds=30)
 RETRY_DELAY = timedelta(minutes=5)
+PAGE_TIMEOUT = 120
 
 
 @dataclass
@@ -52,15 +53,24 @@ class Progress:
         return cls(days, since, int(upper.timestamp()), dict.fromkeys(folders, ""),
                    previous.next_watermarks if previous else {})
 
+    def encode(self) -> str:
+        return json.dumps(asdict(self))
+
+    def next_folder(self) -> str:
+        folder = next(iter(self.pages))
+        self.pages[folder] = self.pages.pop(folder)
+        return folder
+
     def advance(self, folder: str, page: HistoryPage) -> None:
         if page.cursor and page.cursor == self.pages[folder]:
             raise ValueError("Repeated history page")
         if page.watermark and (not self.pages[folder] or
                                page.watermark.partition(":")[0] != self.pages[folder].partition(":")[0]):
             self.next_watermarks[folder] = page.watermark
-        del self.pages[folder]
         if page.cursor:
             self.pages[folder] = page.cursor
+        else:
+            del self.pages[folder]
 
 
 async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress, request: HistoryRequest) -> HistoryPage:
@@ -88,15 +98,19 @@ async def run_page(account: MailAccount) -> None:
     state = await mail_sync_state.claim_backfill(account.id, now, now + timedelta(minutes=3))
     if state is None:
         return
+    retry_cursor = None
     try:
         if connector and not state.connector_verified:
             raise mail_sync_state.StaleMailSync
         progress = Progress.resume(state.backfill_cursor, account, now, state.last_sync_at)
-        folder = next(iter(progress.pages))
+        # Save the original continuation at the back of the queue even if the page
+        # times out, repeats its cursor or fails during publication.
+        folder = progress.next_folder()
+        retry_cursor = progress.encode()
         request = HistoryRequest(folder, progress.since, progress.until, max(1, min(25, mail_env.mail_sync_page_size)),
                                  mail_env.mail_sync_max_body_chars, progress.pages[folder])
         try:
-            async with asyncio.timeout(120):
+            async with asyncio.timeout(PAGE_TIMEOUT):
                 page = await _fetch(account, state, progress, request)
         except HistoryCursorExpired:
             # A provider may expire a continuation. Restart just that listing in its original window.
@@ -107,7 +121,7 @@ async def run_page(account: MailAccount) -> None:
                 progress.advance(folder, page)
                 await mail_message.insert_history(session, account.id, page.rows,
                                                   imap=account.provider == providers.IMAP, body_version=BODY_VERSION)
-            locked.backfill_cursor = json.dumps(asdict(progress))
+            locked.backfill_cursor = progress.encode()
             delay = PAGE_DELAY if progress.pages else timedelta(minutes=max(5, mail_env.mail_sync_interval_minutes))
             locked.backfill_after = datetime.now(UTC) + delay
     except mail_sync_state.StaleMailSync:
@@ -118,7 +132,7 @@ async def run_page(account: MailAccount) -> None:
         if isinstance(error, httpx.HTTPStatusError):
             seconds = connector_throttle._retry_after(error.response.headers.get("Retry-After"))
             delay = max(delay, timedelta(seconds=min(seconds, 86400 * 365)))
-        await mail_sync_state.defer_backfill(state, datetime.now(UTC) + delay)
+        await mail_sync_state.defer_backfill(state, datetime.now(UTC) + delay, cursor=retry_cursor)
         logger.warning("Mail history page deferred: %s", type(error).__name__)
 
 

@@ -1,8 +1,10 @@
 """Read-only provider contracts for historical pages."""
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -43,7 +45,7 @@ async def test_gmail_follows_token_at_equal_dates_and_checks_live_labels(monkeyp
                 return httpx.Response(200, json={"messages": [{"id": "a"}, {"id": "b"}], "nextPageToken": "continue"})
             assert req.url.params["pageToken"] == "continue"
             return httpx.Response(200, json={"messages": [{"id": "c"}, {"id": "d"}]})
-        labels = ["TRASH", "SENT"] if uid == "b" else ["SENT", "INBOX", "UNREAD"]
+        labels = ["TRASH", "SENT"] if uid == "b" else ["SENT", "UNREAD"]
         return httpx.Response(200, json={"id": uid, "labelIds": labels,
                                          "internalDate": 1 if uid == "d" else int(STAMP.timestamp()) * 1000})
 
@@ -52,7 +54,10 @@ async def test_gmail_follows_token_at_equal_dates_and_checks_live_labels(monkeyp
     second = await sync_gmail.fetch_history(account("google"), replace(PAGE, cursor=first.cursor))
     assert [(row["provider_uid"], row["folder"]) for row in first.rows + second.rows] == [("a", "SENT"), ("c", "SENT")]
     assert not second.cursor and queries[0] == queries[1] and "in:sent" in queries[0]
-    assert not replace(PAGE, folder="INBOX").matches_labels(["INBOX", "SENT"])
+    inbox = replace(PAGE, folder="INBOX")
+    assert "-in:sent" not in inbox.gmail_query()
+    assert inbox.matches_labels(["INBOX", "SENT"])
+    assert not PAGE.matches_labels(["INBOX", "SENT"])
 
 
 @pytest.mark.parametrize(("folder", "path", "field"), [
@@ -149,6 +154,8 @@ async def test_quota_defers_the_same_page_without_expiring_sign_in(monkeypatch, 
     start = datetime.now(UTC)
     await backfill.run_page(owner)
     assert defer.await_args.args[1] >= start + timedelta(seconds=900 if status else 300)
+    pending = json.loads(defer.await_args.kwargs["cursor"])["pages"]
+    assert list(pending) == (["ARCHIVE", "SENT"] if provider == "microsoft" else ["SENT", "ARCHIVE", "INBOX"])
     assert state.cursor == "7:5" and state.status == "ok" and not state.sign_in_expired and not state.backfill_cursor
     failed.assert_not_awaited()
 
@@ -268,3 +275,37 @@ async def test_disabled_and_unsupported_accounts_never_take_a_lease(monkeypatch)
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 0)
     await backfill.run_page(account("google"))
     claim.assert_not_awaited()
+
+
+async def test_cancelling_imap_page_stops_after_the_current_fetch(monkeypatch):
+    import asyncio
+    from threading import Event
+
+    started, release, closed = Event(), Event(), Event()
+
+    class SlowMailbox(Mailbox):
+        def uid(self, command, *args):
+            if command == "fetch":
+                started.set()
+                assert release.wait(5)
+            return super().uid(command, *args)
+
+        def logout(self):
+            closed.set()
+            return super().logout()
+
+    server = SlowMailbox([1, 2])
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "mail.example"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=uuid4().hex))
+    monkeypatch.setattr(sync_imap.transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: server)
+    task = asyncio.create_task(sync_imap.fetch_history(account("imap", "imap_password"), PAGE, "7:2", ""))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    assert await asyncio.to_thread(closed.wait, 2)
+    assert [cmd[1] for cmd in server.commands if cmd[0] == "fetch"] == ["2"]

@@ -110,8 +110,10 @@ a named folder stays reachable without the chat. An account without folder suppo
 409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
-`mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
-the built-in folders keep working for them. Folder keys share one byte limit
+`mail_messages_list` are refused for `PROVIDER:` keys and `SENT` with 403 `agent_operation_refused`.
+The same refusal protects sent mail by ID, including original and insight reads. The owner's
+chat can search sent mail explicitly within the chat grant. In the reader, sent mail has no
+provider actions and opening it leaves its read status alone. Folder keys share one byte limit
 (`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
 refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
 2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to

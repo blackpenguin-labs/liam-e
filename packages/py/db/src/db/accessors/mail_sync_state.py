@@ -260,12 +260,17 @@ async def claim_backfill(account_id: str, now: datetime, lease_until: datetime) 
         return state
 
 
-async def defer_backfill(previous: MailSyncState, until: datetime) -> None:
-    """A refusal or stale page changes only its own due time, never the sign-in or live cursor."""
+async def defer_backfill(previous: MailSyncState, until: datetime, *, cursor: str | None = None) -> None:
+    """Respect cooldowns across live polls, but never undo a cursor reset or a new lease."""
     async with get_session_maker().begin() as session:
-        await session.execute(update(MailSyncState).where(
+        state = await session.scalar(select(MailSyncState).where(
             MailSyncState.id == previous.id, MailSyncState.backfill_after == previous.backfill_after,
-        ).values(backfill_after=until))
+        ).with_for_update())
+        if state is not None:
+            state.backfill_after = until
+            if (cursor is not None and same_connector_attempt(state, previous)
+                    and state.backfill_cursor == previous.backfill_cursor):
+                state.backfill_cursor = cursor
 
 
 @asynccontextmanager

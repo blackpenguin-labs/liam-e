@@ -66,7 +66,7 @@ class SyncChanges:
 
 
 def inbox_labels(labels) -> bool:
-    return "INBOX" in labels and "TRASH" not in labels and "SENT" not in labels
+    return "INBOX" in labels and "TRASH" not in labels
 
 
 @dataclass
@@ -320,13 +320,13 @@ class HistoryRequest:
         return bool(date and date.tzinfo and self.since <= date.timestamp() < self.until)
 
     def gmail_query(self) -> str:
-        scope = {"INBOX": "in:inbox -in:sent", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
+        scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
         return f"{scope} -in:drafts -in:chats -in:spam -in:trash after:{self.since - 1} before:{self.until}"
 
     def matches_labels(self, labels: list[str]) -> bool:
         if {"TRASH", "SPAM", "DRAFT", "CHAT"}.intersection(labels):
             return False
-        return self.folder == ("SENT" if "SENT" in labels else "INBOX" if "INBOX" in labels else "ARCHIVE")
+        return self.folder == ("INBOX" if "INBOX" in labels else "SENT" if "SENT" in labels else "ARCHIVE")
 
 
 @dataclass

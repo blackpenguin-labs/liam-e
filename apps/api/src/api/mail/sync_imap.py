@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
 from email.utils import parsedate_to_datetime
+from threading import Event
 from typing import Any
 
 from db.accessors import mail_message as message_access
@@ -357,15 +358,22 @@ _HISTORY_UID_RANGE = 4096
 
 
 def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: str,
-             known_inbox: frozenset[int] = frozenset()) -> HistoryPage:
+             known_inbox: frozenset[int] = frozenset(), cancelled: Event | None = None) -> HistoryPage:
     from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
 
+    def check_cancelled():
+        if cancelled is not None and cancelled.is_set():
+            raise TimeoutError
+
+    check_cancelled()
     listing = _ok(connection.list('""', '"*"')) if request.folder != "INBOX" else []
     try:
         mailbox = _folder(request.folder, listing)
     except ActionUnsupportedError:
         return HistoryPage()
+    check_cancelled()
     counts = _ok(connection.select(_quoted(mailbox), readonly=True))
+    check_cancelled()
     validity = _uidvalidity(connection)
     if request.folder == "INBOX":
         live, _, last = inbox_cursor.partition(":")
@@ -398,6 +406,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
     # below. UIDNEXT bounds the other end, including arrivals since the round started.
     since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
+    check_cancelled()
     result = _ok(connection.uid("search", None, "UID", f"{low}:{high}", "UNDELETED", "SINCE", _imap_date(since)))
     found = {int(uid) for line in result if line for uid in line.split() if low <= int(uid) <= high}
     uids = sorted(found - known_inbox, reverse=True)
@@ -406,6 +415,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     if upper >= floor:
         page.cursor = f"{validity}:{upper}"
     for uid in selected:
+        check_cancelled()
         data = _ok(connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE BODY.PEEK[])"))
         part = _message_part(data)
         if part is None:
@@ -442,12 +452,20 @@ async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cur
         known = await message_access.known_uids(account.id, "INBOX", candidates=candidates)
         known_inbox = frozenset(map(int, known))
 
+    # Cancelling to_thread alone leaves the thread issuing FETCH commands.
+    cancelled = Event()
+
     def read():
         connection = transport.open_imap(host, int(credentials.get("imap_port", 993)))
         try:
+            if cancelled.is_set():
+                raise TimeoutError
             connection.login(account.email_address, password)
-            return _history(connection, request, inbox_cursor, watermark, known_inbox)
+            return _history(connection, request, inbox_cursor, watermark, known_inbox, cancelled)
         finally:
             _logout(connection)
 
-    return await asyncio.to_thread(read)
+    try:
+        return await asyncio.to_thread(read)
+    finally:
+        cancelled.set()

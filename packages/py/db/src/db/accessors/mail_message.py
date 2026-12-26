@@ -950,7 +950,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
         return set(), {}
     rows = (await session.scalars(select(MailMessage).where(
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
-        MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox))),
     ).order_by(MailMessage.id).with_for_update())).all()
     by_uid: dict[str, dict[str, MailMessage]] = {}
     for row in rows:
@@ -961,7 +962,7 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
     for uid, copies in by_uid.items():
         target = "TRASH" if uid in trashed else "ARCHIVE" if uid in archived else "INBOX"
         active = copies.get("INBOX")
-        stored = copies.get("ARCHIVE")
+        stored = copies.get("ARCHIVE") or copies.get("SENT")
         if trash := copies.get("TRASH"):
             keep = next((row for row in copies.values() if not row.unverified_connector), trash) if trash.unverified_connector else trash
             if uid in inbox and uid in restored:
@@ -1506,11 +1507,27 @@ async def important_candidate_accounts() -> list[str]:
 async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int) -> None:
     """Fill holes only. Live sync and owner actions own changes to existing rows.
 
-    The caller holds the account lock. Gmail and Graph IDs span folders. IMAP IDs are
+    The caller holds the account lock. Graph can renumber on a move. IMAP IDs are
     mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
     """
     if not rows:
         return
+    # An external move can reach the archive before or after the live removal.
+    # Older IMAP archives also still carry their inbox UID. Suppress matching
+    # copies without ever rebinding a stored reference or granting write access
+    # based on a sender-controlled Message-ID.
+    archive_ids = {row["rfc_message_id"] for row in rows
+                   if row["folder"] == "ARCHIVE" and row.get("rfc_message_id", "").strip()}
+    archived = set()
+    if archive_ids and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
+        archived = set((await session.execute(select(
+            MailMessage.rfc_message_id, MailMessage.sender_address, MailMessage.subject, MailMessage.body_text,
+        ).where(
+            MailMessage.account_id == account_id, MailMessage.rfc_message_id.in_(archive_ids),
+            or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED, "IMAP_DELETED")),
+                MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        ))).all())
+
     existing = await session.scalars(select(MailMessage).options(load_only(
         MailMessage.folder, MailMessage.provider_uid, MailMessage.unverified_connector)).where(
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_([row["provider_uid"] for row in rows])
@@ -1522,12 +1539,15 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     for row in rows:
         identity = (row["folder"] if imap else None, row["provider_uid"])
         if copies := known.get(identity):
-            # Before SENT was a folder, Gmail messages to oneself could already be
-            # indexed under INBOX or ARCHIVE. Keep their local ID and owner metadata.
-            if (not imap and row["folder"] == "SENT" and "SENT" in json.loads(row["labels_json"]) and len(copies) == 1
-                    and copies[0].folder in ("INBOX", "ARCHIVE") and not copies[0].unverified_connector):
-                copies[0].folder = "SENT"
+            # An earlier scan could classify a Gmail delivery to oneself as sent.
+            if (not imap and row["folder"] == "INBOX" and len(copies) == 1
+                    and copies[0].folder == "SENT" and not copies[0].unverified_connector):
+                copies[0].folder = "INBOX"
                 copies[0].labels_json = row["labels_json"]
+            continue
+        if row["folder"] == "ARCHIVE" and (
+            row.get("rfc_message_id"), row.get("sender_address", "").lower(), row.get("subject", ""), row.get("body_text", "")
+        ) in archived:
             continue
         message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
         message.backfilled = True

@@ -94,9 +94,6 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = _InboxCheck()
-        if pending is not None:
-            changes.initial_history_uids.update(row["provider_uid"] for row in changes.upserts
-                                                if row.get("internal_date") and row["internal_date"] < account.created_at)
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
         if pending is not None and not changes.initial_pending:

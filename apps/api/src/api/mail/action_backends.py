@@ -992,7 +992,9 @@ class ImapBackend:
                     match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
                     if match and match[2].decode() == uid:
                         validity, copied_uid = match[1].decode(), match[3].decode()
-                if folder == "TRASH" or named:
+                # Archive history uses the destination UIDVALIDITY and UID as well.
+                # Without COPYUID keep the existing Message-ID lookup for archive.
+                if folder == "TRASH" or named or (folder == "ARCHIVE" and copied_uid is not None):
                     if copied_uid is None:
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
@@ -1004,6 +1006,8 @@ class ImapBackend:
                             if message.folder == "INBOX":
                                 _search(connection, message, uid)
                     stored_uid = f"{validity}:{copied_uid}"
+                    if folder == "ARCHIVE" and not named:
+                        updates["imap_uidvalidity"] = validity
                 if "MOVE" not in capabilities:
                     _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
                     if plain_expunge:

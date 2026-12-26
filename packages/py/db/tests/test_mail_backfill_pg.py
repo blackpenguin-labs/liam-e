@@ -5,6 +5,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from api.mail import agent_tools, backfill, service
 from db import engine
 from db.accessors import mail_account, mail_message, mail_rule, mail_sync_state, notification_settings
 from db.models.mail_job import MailJob
+from db.models.mail_message import IMAP_RETIRED
 from db.models.notification import Notification
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -108,6 +110,8 @@ def test_page_lease_rollback_restart_and_live_poll_fence(pg_db):
         first = await mail_sync_state.claim_backfill(account.id, now, now + lease)
         assert not await mail_sync_state.claim_backfill(account.id, now, now + lease)
         second = await mail_sync_state.claim_backfill(account.id, now + lease, now + 2 * lease)
+        await mail_sync_state.defer_backfill(first, now, cursor="stale")
+        assert (await mail_sync_state.get_state(account.id)).backfill_after == second.backfill_after
         with pytest.raises(mail_sync_state.StaleMailSync):
             async with mail_sync_state.backfill_transaction(account, first):
                 pytest.fail("Expired lease published")
@@ -132,6 +136,7 @@ def test_page_lease_rollback_restart_and_live_poll_fence(pg_db):
         with pytest.raises(mail_sync_state.StaleMailSync):
             async with mail_sync_state.backfill_transaction(account, third):
                 pytest.fail("Published across a live poll")
+        await mail_sync_state.defer_backfill(third, now, cursor="stale")
         assert (await mail_sync_state.get_state(account.id)).backfill_cursor == "saved"
         assert len(await mail_message.list_page()) == 1
         await engine.dispose_engine()
@@ -170,7 +175,8 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
     async def run():
         account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
         assert (await sync.sync_account(account.id)).status == "ok"
-        assert (await mail_message.list_page())[0].backfilled
+        # Graph's existing inbox delta (including the first page) stays a regular poll.
+        assert not (await mail_message.list_page())[0].backfilled
         for _ in range(3):
             await backfill.run_page(account)
         await engine.dispose_engine()
@@ -185,7 +191,172 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
         assert calls[2:] == [link, link]
         assert len(await mail_message.list_page(folder="SENT")) == 1
         async with engine.get_session_maker()() as session:
-            assert not await session.scalar(select(MailJob))
+            assert list(await session.scalars(select(MailJob.kind))) == ["insights"]
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("provider", "source", "old_uid"), [
+    ("imap", "ARCHIVE", "12"),             # Legacy archive action without COPYUID.
+    ("imap", IMAP_RETIRED, "inbox:4:12"),
+    ("imap", "INBOX", "12"),               # History sees the move before live removal.
+    ("microsoft", "ARCHIVE", "before"),
+    ("microsoft", "INBOX", "before"),
+])
+def test_archive_replay_after_renumbering_keeps_the_original_reference(pg_db, provider, source, old_uid):
+    async def run():
+        imap = provider == "imap"
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+        original = dict(rfc_message_id="<m@example.test>", subject="Receipt", body_text="One")
+        stored = await mail_message.upsert_message(account_id=account.id, folder=source, provider_uid=old_uid,
+                                                   is_flagged=True, **original)
+        moved = dict(original, folder="ARCHIVE", provider_uid="7:91" if imap else "after")
+        rows = [moved, dict(moved, provider_uid="7:92", body_text="Another delivery"),
+                dict(moved, provider_uid="7:93", rfc_message_id=""), dict(moved, folder="SENT", provider_uid="7:94")]
+        for _ in range(2):
+            async with mail_message.writing() as session:
+                await mail_message.insert_history(session, account.id, rows, imap=imap, body_version=1)
+        if source == "INBOX":
+            from api.mail import sync
+            from api.mail.sync_types import SyncChanges
+
+            changes = SyncChanges(cursor="4:12" if imap else "delta", moved_out=[old_uid])
+            async with mail_message.writing() as session:
+                await sync._apply_changes(account, changes, session, False, {})
+        archived = await mail_message.list_page(folder="ARCHIVE")
+        assert len(archived) == 3
+        assert {m.id for m in archived if m.is_flagged} == {stored.id}
+        assert not (await mail_message.get_message(stored.id)).backfilled
+        assert len(await mail_message.list_page(folder="SENT")) == 1
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout", "expired", "repeated"])
+def test_failed_folder_yields_to_other_pages_across_restart(pg_db, monkeypatch, failure):
+    from api.mail.sync_types import HistoryCursorExpired, HistoryPage
+
+    calls = []
+
+    async def fetch(account, state, progress, request):
+        calls.append((request.folder, request.cursor))
+        if request.folder == "SENT":
+            if failure == "expired":
+                raise HistoryCursorExpired
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            if failure == "repeated":
+                return HistoryPage(cursor=request.cursor)
+            raise ValueError
+        return HistoryPage(cursor="more" if request.cursor else "next")
+
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill, "PAGE_TIMEOUT", 0.02)
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        now = datetime.now(UTC)
+        await mail_sync_state.save_state(account_id=account.id, cursor="live")
+        state = await mail_sync_state.claim_backfill(account.id, now, now + timedelta(minutes=3))
+        async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
+            progress = backfill.Progress.resume("", account, now)
+            progress.pages["SENT"] = "resume"
+            locked.backfill_cursor = progress.encode()
+            locked.backfill_after = now
+        for _ in range(4):
+            await backfill.run_page(account)
+            await engine.dispose_engine()
+            state = await mail_sync_state.get_state(account.id)
+            assert state.status == "ok" and state.cursor == "live"
+            await mail_sync_state.defer_backfill(state, now)
+        assert calls == [("SENT", "resume"), ("ARCHIVE", ""),
+                         ("SENT", "" if failure == "expired" else "resume"), ("ARCHIVE", "next")]
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_gmail_live_delivery_during_poll_is_left_to_delta_and_rules(pg_db, monkeypatch, rebuild):
+    from api.mail import sync, sync_gmail
+    from api.mail.sync_types import SyncChanges
+
+    now = datetime.now(UTC)
+    arrival = now.replace(microsecond=0) - timedelta(minutes=1)
+    start = now - timedelta(minutes=2)
+    save = mail_sync_state.save_state
+
+    async def claim(**kwargs):
+        return await save(**kwargs, last_sync_at=start)
+
+    def respond(request):
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": [{"id": "self"}]})
+        if request.url.path.endswith("/history"):
+            return httpx.Response(200, json={"historyId": "later", "history": [
+                {"messagesAdded": [{"message": {"id": "self"}}]},
+            ]})
+        assert request.url.path.endswith("/messages/self")
+        return httpx.Response(200, json={"id": "self", "labelIds": ["SENT", "INBOX", "UNREAD"],
+                                         "internalDate": int(arrival.timestamp()) * 1000})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value=uuid4().hex))
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        account.created_at = now - timedelta(days=1)
+        await mail_account.touch_account(account)
+        await notification_settings.update(1, important_mail=True, now=account.created_at)
+        await mail_rule.create(name="Read", account_id=account.id, mark_read=True)
+        if rebuild:
+            await save(account_id=account.id, cursor="expired")
+        with monkeypatch.context() as patch:
+            patch.setattr(mail_sync_state, "save_state", claim)
+            rows = [{"folder": "INBOX", "provider_uid": "other", "html_version": 1}] if rebuild else []
+            patch.setattr(sync_gmail, "fetch_changes", AsyncMock(return_value=SyncChanges(
+                full_rebuild=True, cursor="live", upserts=rows)))
+            assert (await sync.sync_account(account.id)).status == "ok"
+        await engine.dispose_engine()
+        await backfill.run_page(account)
+        state = await mail_sync_state.get_state(account.id)
+        assert json.loads(state.backfill_cursor)["until"] == int(start.timestamp())
+        assert "self" not in await mail_message.known_uids(account.id, "INBOX")
+        assert (await sync.sync_account(account.id)).status == "ok"
+        uid = (await mail_message.known_uids(account.id, "INBOX"))["self"]
+        row = await mail_message.get_message(uid)
+        assert not row.backfilled and row.important_candidate_at == arrival
+        async with engine.get_session_maker()() as session:
+            jobs = list(await session.scalars(select(MailJob).where(MailJob.kind == "mail_rule_apply")))
+            assert {json.loads(job.payload_json)["message_id"] for job in jobs} == {m.id for m in await mail_message.list_page()}
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_gmail_self_delivery_preserves_existing_references(pg_db):
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, [
+                dict(folder="SENT", provider_uid=uid, labels_json='["SENT"]') for uid in ("delta", "older", "sent")
+            ], imap=False, body_version=1)
+        original = await mail_message.known_uids(account.id, "SENT")
+        async with mail_message.writing() as session:
+            await mail_message.reconcile_label_folders(session, account.id, {"delta"}, {"sent"},
+                                                        verified=True, restored=set(), trashed=set())
+            await mail_message.insert_history(session, account.id, [
+                dict(folder="INBOX", provider_uid="older", labels_json='["SENT", "INBOX"]'),
+                dict(folder="SENT", provider_uid="delta", labels_json='["SENT"]'),
+            ], imap=False, body_version=1)
+        assert await mail_message.known_uids(account.id, "SENT") == {"sent": original.pop("sent")}
+        assert await mail_message.known_uids(account.id, "INBOX") == original
+        assert not await mail_message.list_page(folder="ARCHIVE")
         await engine.dispose_engine()
 
     asyncio.run(run())
