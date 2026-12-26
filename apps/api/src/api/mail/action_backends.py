@@ -664,6 +664,11 @@ def _role_aware_list(connection, capabilities: set[str]) -> list:
         raise ActionUnsupportedError() from error
 
 
+def _listing_with_roles(connection) -> list:
+    """The role-aware LIST for lookups that decide whether a mailbox may be changed."""
+    return _role_aware_list(connection, _capabilities_after_login(connection))
+
+
 def _search(connection, message: MailMessage, uid: str | None = None) -> str:
     if not message.rfc_message_id:
         raise ActionUnsupportedError()
@@ -764,7 +769,7 @@ class ImapBackend:
 
     def _list_folders(self, host: str, port: int, password: str, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
         with self._connection(host, port, password) as connection:
-            listing = _ok(connection.list('""', '"*"'))
+            listing = _listing_with_roles(connection) if mutable_only else _ok(connection.list('""', '"*"'))
         special = {}
         for key in ("ARCHIVE", "TRASH", "SPAM"):
             with suppress(ActionUnsupportedError):
@@ -837,7 +842,7 @@ class ImapBackend:
     def _rename_mailbox(self, host: str, port: int, password: str, wire: str, name: str) -> ProviderFolder:
         new_wire = imap_wire_name(name)
         with self._connection(host, port, password) as connection:
-            listing = _ok(connection.list('""', '"*"'))
+            listing = _listing_with_roles(connection)
             delimiter = imap_hierarchy_delimiter(listing)
             if delimiter and (delimiter in name or delimiter in new_wire):
                 # As with CREATE, the server's delimiter must not split the new name into a hierarchy.
@@ -866,7 +871,7 @@ class ImapBackend:
 
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
-            listing = _ok(connection.list('""', '"*"'))
+            listing = _listing_with_roles(connection)
             if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             if not deletes_mail:

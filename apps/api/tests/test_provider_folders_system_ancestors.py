@@ -48,17 +48,19 @@ def test_imap_mixed_namespaces_use_the_delimiter_of_each_system_mailbox():
 
 async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store, fake_store, monkeypatch):
     server = FilingImapServer()
-    server.boxes.update({"Other", "Mail", "Mail.Sent"})
+    server.boxes.update({"Zebra", "Mail", "Mail.Sent"})
     server.flags["Mail.Sent"] = r"\HasNoChildren \Sent"
 
     def mixed_list(*args):
         rows = []
-        for name in sorted(server.boxes):
+        # The "/" namespace comes first, so its delimiter is the first one in the answer.
+        for name in sorted(server.boxes, key=lambda box: (box.startswith("Mail"), box)):
             delimiter = "." if name.startswith("Mail") else "/"
             rows.append(f'({server.flags.get(name, "")}) "{delimiter}" "{name}"'.encode())
         return "OK", rows
 
     server.list = mixed_list
+    server._untagged_response = lambda *args: mixed_list()
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
@@ -71,6 +73,24 @@ async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store,
         assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
     assert not server.renamed and not server.deleted
     assert "Mail" in server.boxes and "Mail.Sent" in server.boxes
+
+
+async def test_imap_confirm_uses_the_role_aware_listing_when_plain_list_omits_roles(store, fake_store, monkeypatch):
+    server = FilingImapServer()
+    server.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"SPECIAL-USE")
+    server.boxes.update({"Mail", "Mail/Sent"})
+    server.role_flags["Mail/Sent"] = r"\Sent"  # only the role-aware LIST reports it
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
+        card = await proposals.create_proposal("chat", proposals.Proposal(
+            kind=f"provider_destination_{kind}", reason="", items=[],
+            provider_destination=provider_destinations.ProviderDestination(
+                account_id=row.id, name="Mail", kind="folder", id="Mail", action=kind, **extra)))
+        confirmed = await proposals.confirm(card.id, selected_ids=[])
+        assert confirmed.proposal_status == "failed"
+    assert not server.renamed and not server.deleted
+    assert {"Mail", "Mail/Sent"} <= server.boxes
 
 
 @pytest.fixture
