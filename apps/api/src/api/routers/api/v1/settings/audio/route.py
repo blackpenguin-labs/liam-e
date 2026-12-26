@@ -127,6 +127,11 @@ class AudioSwitchDisable(BaseModel):
     feature: AudioFeature
 
 
+class AudioSwitchDisabled(BaseModel):
+    feature: AudioFeature
+    revision: int
+
+
 def get_audio_settings_owner_verifier() -> OwnerCheck:
     return studio_owner_verdict
 
@@ -156,11 +161,11 @@ async def get_audio_settings() -> AudioSettingsOut:
 @router.post("/disable", operation_id="audio_settings_disable", responses={
     422: {"description": "Unknown feature; the rejected payload is not echoed"},
 })
-async def disable_audio_switch(body: AudioSwitchDisable) -> AudioSettingsOut:
+async def disable_audio_switch(body: AudioSwitchDisable) -> AudioSwitchDisabled:
     """Turn one switch off at once. No revision or identity check; always advances the revision."""
     row = await audio_settings.disable(body.feature)
     _LOG.info("audio_switch=disabled feature=%s", body.feature)
-    return _out(row)
+    return AudioSwitchDisabled(feature=body.feature, revision=row.revision)
 
 
 @router.post("/enable", operation_id="audio_settings_enable", responses={
