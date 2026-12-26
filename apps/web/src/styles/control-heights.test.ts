@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { parse, type AtRule, type Container, type Declaration, type Rule } from 'postcss'
 
 // DESIGN.md §6 and §7.2: controls are control-height (38 px) tall; the 44 px of control-height-lg
 // is the touch target for a coarse pointer, which ds.css already gives every base control.
@@ -9,7 +10,7 @@ const root = new URL('..', import.meta.url).pathname
 const control = /\.le-(btn|chip|icon-btn|send|link)(?![\w-])/u
 // Navigation items and conversation rows are controls too: they may not set a literal height either.
 const row = /\.le-(nav-item|conv)(?![\w-])/u
-const large =/(?<![\w-])(?:min-)?height\s*:\s*var\(--control-height-lg\)/u
+const large = /^\s*var\(--control-height-lg\)/u
 // The reader bottom bar is mobile-only. Quick filing has an explicit narrow-screen exception.
 const allowed = new Set(['.le-mail-bottom .le-btn'])
 const mobileAllowed = new Set(['.le-quick-actions .le-btn', '.le-menu--mailrow .le-menu-item'])
@@ -59,18 +60,29 @@ function mobileOrCoarse(chain: string[]) {
   })
 }
 
-/** Rules giving a control the large height outside a coarse pointer; comments removed, nesting by braces. */
+/** The enclosing at-rules of a rule, outermost first, as `@name params`. */
+function enclosing(rule: Rule) {
+  const out: string[] = []
+  for (let node = rule.parent as Container | undefined; node !== undefined && node.type !== 'root'; node = node.parent as Container | undefined) {
+    if (node.type === 'atrule') out.unshift(`@${(node as AtRule).name} ${(node as AtRule).params}`)
+  }
+  return out
+}
+
+/** The rules of a style sheet that have a declaration of `wanted`, with their selector parts and enclosing at-rules. Comments are not part of the syntax tree. */
+function rulesWith(css: string, wanted: (declaration: Declaration) => boolean) {
+  const out: { parts: string[]; chain: string[] }[] = []
+  parse(css).walkRules(rule => {
+    if (rule.some(node => node.type === 'decl' && wanted(node))) out.push({ parts: list(rule.selector), chain: enclosing(rule) })
+  })
+  return out
+}
+
+/** Rules giving a control the large height outside a coarse pointer. */
 function offending(css: string) {
   const out: string[] = []
-  const stack: string[] = []
-  let buffer = ''
-  for (const char of css.replace(/\/\*[\s\S]*?\*\//gu, '')) {
-    if (char === '{') { stack.push(buffer.trim()); buffer = '' }
-    else if (char === '}') {
-      const prelude = stack.pop() ?? ''
-      if (!prelude.startsWith('@') && large.test(buffer) && !coarse(stack)) out.push(...list(prelude).filter(part => control.test(subject(part)) && !allowed.has(part) && !(mobileAllowed.has(part) && mobileOrCoarse(stack))))
-      buffer = ''
-    } else buffer += char
+  for (const { parts, chain } of rulesWith(css, declaration => /^(?:min-)?height$/iu.test(declaration.prop) && large.test(declaration.value)) ) {
+    if (!coarse(chain)) out.push(...parts.filter(part => control.test(subject(part)) && !allowed.has(part) && !(mobileAllowed.has(part) && mobileOrCoarse(chain))))
   }
   return out
 }
@@ -105,18 +117,15 @@ test.each([
 // Dense in-row controls that predate the three heights; they are 24 and 20 px and need a layout decision of their own.
 const dense = new Set(['.le-mailrow-actions .le-icon-btn', '.le-mailrow-actions .le-quick-actions .le-btn', '.le-month-more.le-btn'])
 
-/** Rules of a control that set a literal pixel height or min-height instead of a control-height token. */
+// A literal length in any CSS unit, wherever it stands in the value: `max(var(--control-height), 4dvh)` has one too.
+const length = /(-?\d*\.?\d+)(?:px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|[dsl]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max))(?![\w-])/giu
+const hasLiteralLength = (value: string) => [...value.matchAll(length)].some(([, number]) => Number(number) !== 0)
+
+/** Rules of a control that set a literal height or min-height, alone or inside a function, instead of a control-height token. */
 function literal(css: string) {
   const out: string[] = []
-  const stack: string[] = []
-  let buffer = ''
-  for (const char of css.replace(/\/\*[\s\S]*?\*\//gu, '')) {
-    if (char === '{') { stack.push(buffer.trim()); buffer = '' }
-    else if (char === '}') {
-      const prelude = stack.pop() ?? ''
-      if (!prelude.startsWith('@') && /(?<![\w-])(?:min-)?height\s*:\s*\d*\.?\d+(?:px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|[dsl]?v(?:w|h|i|b|min|max)|cq(?:w|h|i|b|min|max))(?![\w-])/iu.test(buffer)) out.push(...list(prelude).filter(part => (control.test(subject(part)) || row.test(subject(part))) && !dense.has(part)))
-      buffer = ''
-    } else buffer += char
+  for (const { parts } of rulesWith(css, declaration => /^(?:min-)?height$/iu.test(declaration.prop) && hasLiteralLength(declaration.value))) {
+    out.push(...parts.filter(part => (control.test(subject(part)) || row.test(subject(part))) && !dense.has(part)))
   }
   return out
 }
@@ -138,6 +147,8 @@ test('the literal-height guard flags controls only', () => {
   expect(literal('.x .le-btn { height: 2.5rem; }')).toEqual(['.x .le-btn'])
   expect(literal('.le-nav-item { min-height: .5em; }')).toEqual(['.le-nav-item'])
   expect(literal('.x .le-btn { min-height: 4dvh; }')).toEqual(['.x .le-btn'])
+  expect(literal('.le-nav-item { min-height: max(var(--control-height), 4dvh); }')).toEqual(['.le-nav-item'])
+  expect(literal('/* .le-nav-item { min-height: 40px; } */ .le-nav-item { min-height: var(--control-height); }')).toEqual([])
   expect(literal('.x .le-chip { height: 5vw; }')).toEqual(['.x .le-chip'])
   expect(literal('.le-conv-title { min-height: 36px; }')).toEqual([])
   expect(literal('.le-conv { min-height: var(--control-height); }')).toEqual([])

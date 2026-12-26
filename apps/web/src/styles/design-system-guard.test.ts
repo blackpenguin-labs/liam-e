@@ -1,10 +1,14 @@
 import { expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { parse, type Root } from 'postcss'
+import * as ts from 'typescript'
 
 // DESIGN.md: every colour, size and space comes from tokens.css, every control from `ds/`.
 // This guard scans all of `apps/web/src` for the four ways around that: hex colours, literal font
-// sizes and spacing, Tailwind size classes, and own controls outside `ds/`.
+// sizes and spacing, Tailwind size classes, and own controls outside `ds/`. Style sheets are read
+// with postcss and code with the TypeScript compiler API, so comments and regex literals are never
+// scanned and a string is only ever read as a string.
 const root = new URL('..', import.meta.url).pathname
 
 type Kind = 'hex' | 'font-size' | 'spacing' | 'tailwind' | 'control'
@@ -19,6 +23,8 @@ type Exception = { kind: Kind; file: string; text: string; count: number; reason
 const mailDocument = 'the mail renderer maps colours of untrusted mail HTML and gives the sandboxed document its own canvas; app tokens do not reach into it'
 const offlinePage = 'the offline page is a standalone document; no stylesheet or token is available when the network is gone'
 const fallback = 'fallback that runs when no screen is contributed and must work without the ds styles'
+const viewportCap = 'caps the box at the viewport width or height minus token gaps; the viewport extent has no token'
+const lineHeight = 'one line of text, used to centre a target on the line; the line height has no token'
 const EXCEPTIONS: Exception[] = [
   { kind: 'hex', file: 'mail/mail-html.ts', text: '#ffffff', count: 1, reason: mailDocument },
   { kind: 'hex', file: 'mail/mail-html.ts', text: '#000000', count: 1, reason: mailDocument },
@@ -38,6 +44,11 @@ const EXCEPTIONS: Exception[] = [
   { kind: 'spacing', file: 'pwa/service-worker.ts', text: '1rem', count: 1, reason: offlinePage },
   { kind: 'hex', file: 'routes/__root.tsx', text: '#0e6b5e', count: 1, reason: 'the theme-color meta tag takes a literal colour for the browser chrome; CSS variables do not resolve there' },
   { kind: 'spacing', file: 'styles/ds.css', text: '16px', count: 1, reason: 'centres a text line on the 16 px icon that follows it; the icon size has no token' },
+  { kind: 'spacing', file: 'styles/ds.css', text: '1lh', count: 1, reason: lineHeight },
+  { kind: 'spacing', file: 'styles/ds-app.css', text: '1lh', count: 2, reason: lineHeight },
+  { kind: 'spacing', file: 'styles/ds-app.css', text: '100dvh', count: 1, reason: viewportCap },
+  { kind: 'spacing', file: 'styles/ds-app.css', text: '100vw', count: 2, reason: viewportCap },
+  { kind: 'spacing', file: 'chat/composer-skills.css', text: '100vw', count: 2, reason: viewportCap },
   { kind: 'spacing', file: 'settings/settings.css', text: '15rem', count: 1, reason: 'the settings page width adds the two column measures to the token gaps; the column measures have no token' },
   { kind: 'spacing', file: 'settings/settings.css', text: '45rem', count: 1, reason: 'the settings page width adds the two column measures to the token gaps; the column measures have no token' },
   { kind: 'tailwind', file: 'not-found.tsx', text: 'gap-2', count: 1, reason: fallback },
@@ -63,155 +74,142 @@ function skipped(file: string) {
   return !/\.(css|tsx?)$/u.test(file) || /\.test\.[tj]sx?$/u.test(file) || file.startsWith('api/generated/') || file.startsWith('test/') || file === 'routeTree.gen.ts' || file === 'styles/tokens.css'
 }
 
-/** Replaces comments with a space. In code a `//` inside a string is not a comment; a one-line string ends at its line. */
-function stripComments(source: string, file: string) {
-  if (file.endsWith('.css')) return source.replace(/\/\*[\s\S]*?\*\//gu, ' ')
-  let out = ''
-  let quote = ''
-  for (let i = 0; i < source.length; i++) {
-    const char = source[i]!
-    const next = source[i + 1]
-    if (quote !== '' && char === '\\') { out += char + (next ?? ''); i++; continue }
-    if (quote !== '') {
-      if (char === quote || (char === '\n' && quote !== '`')) quote = ''
-      else if (quote === '`' && char === '/' && next === '*') {
-        const end = source.indexOf('*/', i + 2)
-        if (end >= 0) { out += ' '; i = end + 1; continue }
-      }
-      out += char
-      continue
+// Every CSS length unit, including viewport, container and font-relative ones. No unit is exempt:
+// a formula that needs one is an exception for its file and exact text.
+const unit = /(-?\d*\.?\d+)(px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|(?:[dsl]?v(?:w|h|i|b|min|max))|cq(?:w|h|i|b|min|max))(?![\w-])/giu
+const literal = (value: string) => [...value.matchAll(unit)].filter(([, number]) => Number(number) !== 0).map(([text]) => text)
+const hex = /(?<![\w&#])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])/giu
+const tailwind = /(?<![\w-])(?:[a-z-]+:)*-?(?:text|p[xytblrse]?|m[xytblrse]?|gap(?:-[xy])?|w|h|min-w|min-h|max-w|max-h|size|rounded(?:-[a-z]+)?|space-[xy]|leading|tracking)-(?:\d+(?:\.\d+)?|\[[^\]\s]+\]|xs|sm|md|lg|xl|[2-9]xl|base)(?![\w-])/gu
+const controls = new Set(['button', 'input', 'select', 'textarea'])
+// CSS property names, in any case: font size and spacing.
+const fontProperty = /^(?:font-size|font)$/u
+const spacingProperty = /^(?:padding|margin|(?:grid-)?(?:row-|column-)?gap)(?:-[a-z]+)*$/u
+// The same properties as the keys of a style object.
+const styleKey = /^(?:fontSize|(?:padding|margin)[a-z]*|(?:grid)?(?:row|column)?gap)$/iu
+
+/** The literal lengths inside every `calc()` of a value that also holds a token. */
+function calcLiterals(value: string) {
+  const out: string[] = []
+  const lower = value.toLowerCase()
+  for (let start = lower.indexOf('calc('); start >= 0; start = lower.indexOf('calc(', start + 1)) {
+    let depth = 0
+    let end = start + 4
+    for (; end < value.length; end++) {
+      if (value[end] === '(') depth++
+      else if (value[end] === ')' && --depth === 0) break
     }
-    if (char === '/' && next === '*') {
-      const end = source.indexOf('*/', i + 2)
-      out += ' '
-      if (end < 0) break
-      i = end + 1
-      continue
-    }
-    if (char === '/' && next === '/' && source[i - 1] !== ':') {
-      while (i + 1 < source.length && source[i + 1] !== '\n') i++
-      continue
-    }
-    if (char === '/' && /(?:^|[(,=:[!&|?{};+\-*%~^]|\breturn|\btypeof)$/u.test(out.slice(-40).trimEnd())) {
-      // A regex literal: quotes inside it open no string; it ends at the first `/` outside a character class.
-      let j = i + 1
-      let inClass = false
-      for (; j < source.length && source[j] !== '\n'; j++) {
-        if (source[j] === '\\') j++
-        else if (source[j] === '[') inClass = true
-        else if (source[j] === ']') inClass = false
-        else if (source[j] === '/' && !inClass) break
-      }
-      if (source[j] === '/') { out += source.slice(i, j + 1); i = j; continue }
-    }
-    if (char === '"' || char === "'" || char === '`') quote = char
-    out += char
+    const expression = value.slice(start, end + 1)
+    if (expression.includes('var(--')) out.push(...literal(expression))
+    start = end
   }
   return out
 }
 
-// Every CSS length unit, including viewport, container and font-relative ones.
-const unit = /(-?\d*\.?\d+)(px|rem|rex|rch|rlh|ric|rcap|em|ex|ch|ic|lh|cap|pt|pc|cm|mm|in|q|(?:[dsl]?v(?:w|h|i|b|min|max))|cq(?:w|h|i|b|min|max))(?![\w-])/giu
-// Full viewport extents (`100dvh`) and one line height (`1lh`) are not spacing choices.
-const reference = /^(?:100(?:[dsl]?v(?:w|h|i|b|min|max))|1lh|1rlh)$/iu
-const literal = (value: string) => [...value.matchAll(unit)].filter(([, number]) => Number(number) !== 0).map(([text]) => text).filter(text => !reference.test(text))
-const hex = /(?<![\w&#])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])/giu
-const tailwind = /(?<![\w-])(?:[a-z-]+:)*-?(?:text|p[xytblrse]?|m[xytblrse]?|gap(?:-[xy])?|w|h|min-w|min-h|max-w|max-h|size|rounded(?:-[a-z]+)?|space-[xy]|leading|tracking)-(?:\d+(?:\.\d+)?|\[[^\]\s]+\]|xs|sm|md|lg|xl|[2-9]xl|base)(?![\w-])/gu
-const control = /<(button|input|select|textarea)\b/gu
-const createdControl = /createElement\(\s*['"`](?:button|input|select|textarea)['"`]/gu
-// CSS property names, in any case, and the camelCase and bare spellings of a style object.
-const gap = '(?:grid-)?(?:row-|column-)?gap'
-const cssFont = /(?<![\w-])(?:font-size|font)\s*:\s*([^;}`'"]+)/giu
-const cssSpacing = new RegExp(`(?<![\\w-])(?:padding|margin|${gap})(?:-[a-z]+)*\\s*:\\s*([^;}\`'"]+)`, 'giu')
-const objectName = '(fontSize|(?:padding|margin)[a-z]*|(?:grid)?(?:row|column)?gap)'
-// The key may be quoted: `'fontSize': 15`.
-const objectNumber = new RegExp(`(?<![\\w-])['"]?${objectName}['"]?\\s*:\\s*(-?\\d*\\.?\\d+)(?![\\w%.])`, 'giu')
-const objectString = new RegExp(`(?<![\\w-])['"]?${objectName}['"]?\\s*:\\s*(['"\`])([^'"\`]*)\\2`, 'giu')
-
-/** The opening tag that starts at `start`: up to its `>`, which a JSX expression in braces or a quoted value cannot end. */
-function openingTag(code: string, start: number) {
-  let depth = 0
-  let quote = ''
-  for (let i = start; i < code.length; i++) {
-    const char = code[i]!
-    if (quote !== '') { if (char === quote) quote = ''; continue }
-    if (depth === 0 && (char === '"' || char === "'")) quote = char
-    else if (char === '{') depth++
-    else if (char === '}') depth--
-    else if (char === '>' && depth === 0) return code.slice(start, i)
-  }
-  return code.slice(start)
+/** The font size and spacing violations of one declaration; a literal length next to a token inside calc() counts as spacing in any property. */
+function declaration(prop: string, value: string): Violation[] {
+  const name = prop.toLowerCase()
+  if (fontProperty.test(name)) return literal(value).map(text => ({ kind: 'font-size', text }))
+  if (spacingProperty.test(name)) return literal(value).map(text => ({ kind: 'spacing', text }))
+  return calcLiterals(value).map(text => ({ kind: 'spacing', text }))
 }
 
-/** Whether the tag's own class attribute carries the design system's `le-check` class; no other attribute counts. */
-function hasCheckClass(tag: string) {
-  let classes = ''
-  let i = tag.search(/\s/u)
-  while (i >= 0 && i < tag.length) {
-    while (i < tag.length && /\s/u.test(tag[i]!)) i++
-    const name = /^[\w:.-]+/u.exec(tag.slice(i))?.[0]
-    if (name === undefined) { i++; continue }
-    i += name.length
-    while (i < tag.length && /\s/u.test(tag[i]!)) i++
-    if (tag[i] !== '=') continue
-    i++
-    while (i < tag.length && /\s/u.test(tag[i]!)) i++
-    const start = i
-    let depth = 0
-    let quote = ''
-    for (; i < tag.length; i++) {
-      const char = tag[i]!
-      if (quote !== '') { if (char === quote) { quote = ''; if (depth === 0) { i++; break } } continue }
-      if (char === '"' || char === "'" || (char === '`' && depth > 0)) quote = char
-      else if (char === '{') depth++
-      else if (char === '}' && --depth === 0) { i++; break }
-      else if (depth === 0 && /\s/u.test(char)) break
-    }
-    if (name === 'class' || name === 'className') {
-      // Only a plain string value counts: "x", 'x', or {"x"} / {'x'} / {`x`}.
-      const value = /^(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)\s*\})$/u.exec(tag.slice(start, i))
-      classes = value?.slice(1).find(group => group !== undefined) ?? ''
-      break
+/** The violations on the syntax tree of a style sheet: declarations and `@apply`; comments are not part of the tree. */
+function sheet(tree: Root, withHex: boolean) {
+  const found: Violation[] = []
+  let declarations = 0
+  tree.walkDecls(decl => {
+    declarations++
+    found.push(...declaration(decl.prop, decl.value))
+    if (withHex) for (const [text] of decl.value.matchAll(hex)) found.push({ kind: 'hex', text })
+  })
+  tree.walkAtRules(rule => {
+    if (/^apply$/iu.test(rule.name)) for (const [text] of rule.params.matchAll(tailwind)) found.push({ kind: 'tailwind', text })
+  })
+  return { found, declarations }
+}
+
+/** CSS written in a string: the content of its `<style>` elements, or else the string as the body of a rule. A string that is not CSS parses to nothing. */
+function embeddedCss(text: string): Violation[] {
+  const styles = [...text.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/giu)].map(match => match[1] ?? '')
+  const found: Violation[] = []
+  let declarations = 0
+  for (const source of styles.length > 0 ? styles : [`a{${text}}`]) {
+    try {
+      const result = sheet(parse(source), false)
+      found.push(...result.found)
+      declarations += result.declarations
+    } catch {
+      // Not CSS.
     }
   }
-  return /(?<![\w-])le-check(?![\w-])/u.test(classes)
+  // A bare value such as `calc(var(--space-2) + 3px)` has no declaration around it.
+  if (declarations === 0) found.push(...calcLiterals(text).map((length): Violation => ({ kind: 'spacing', text: length })))
+  return found
+}
+
+const unwrap = (node: ts.Expression): ts.Expression => ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) ? unwrap(node.expression) : node
+const isText = (node: ts.Node): node is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+const joint = '\u0000'
+
+/** The static text of a class attribute's value, with `\0` where a template expression stands; any other expression is not text. */
+function classText(initializer: ts.JsxAttribute['initializer']): string {
+  if (initializer === undefined) return ''
+  if (ts.isStringLiteral(initializer)) return initializer.text
+  if (!ts.isJsxExpression(initializer) || initializer.expression === undefined) return ''
+  const value = unwrap(initializer.expression)
+  if (isText(value)) return value.text
+  if (ts.isTemplateExpression(value)) return value.head.text + value.templateSpans.map(span => joint + span.literal.text).join('')
+  return ''
+}
+
+/** Whether the element's own `class` or `className` attribute carries the design system's `le-check` class; no other attribute counts. */
+function hasCheckClass(attributes: ts.JsxAttributes) {
+  for (const attribute of attributes.properties) {
+    if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name) || (attribute.name.text !== 'class' && attribute.name.text !== 'className')) continue
+    return /(?<![\w\u0000-])le-check(?![\w\u0000-])/u.test(classText(attribute.initializer))
+  }
+  return false
+}
+
+/** The violations on the syntax tree of a TypeScript or TSX file: string literals, style object properties, JSX elements and calls. */
+function code(file: string, source: string): Violation[] {
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const found: Violation[] = []
+  // Strings that a style object property already read.
+  const read = new Set<ts.Node>()
+  const strings = (node: ts.Node, parts: string[]) => {
+    for (const [text] of parts.join(' ').matchAll(hex)) found.push({ kind: 'hex', text })
+    for (const [text] of parts.join(' ').matchAll(tailwind)) found.push({ kind: 'tailwind', text })
+    if (!read.has(node)) found.push(...embeddedCss(parts.join('--i:0')))
+  }
+  const visit = (node: ts.Node) => {
+    if (isText(node)) strings(node, [node.text])
+    else if (ts.isTemplateExpression(node)) strings(node, [node.head.text, ...node.templateSpans.map(span => span.literal.text)])
+    else if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || isText(node.name)) && styleKey.test(node.name.text)) {
+      const name = node.name.text
+      const kind = /^fontsize$/iu.test(name) ? 'font-size' : 'spacing'
+      const value = unwrap(node.initializer)
+      const number = ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand) ? value.operand : value
+      if (ts.isNumericLiteral(number)) { if (Number(number.text) !== 0) found.push({ kind, text: `${name}: ${value.getText(tree)}` }) }
+      else if (isText(value)) { read.add(value); for (const text of literal(value.text)) found.push({ kind, text }) }
+    } else if (!file.startsWith('ds/')) {
+      // A checkbox that carries the design system's `le-check` class is the system's own control.
+      if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && ts.isIdentifier(node.tagName) && controls.has(node.tagName.text)) {
+        if (!(node.tagName.text === 'input' && hasCheckClass(node.attributes))) found.push({ kind: 'control', text: `<${node.tagName.text}` })
+      } else if (ts.isCallExpression(node) && (ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : '') === 'createElement') {
+        const first = node.arguments[0]
+        if (first !== undefined && isText(first) && controls.has(first.text)) found.push({ kind: 'control', text: `createElement(${first.text})` })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(tree)
+  return found
 }
 
 /** Everything in one file that steps outside the design system, before exceptions. */
 function violations(file: string, source: string): Violation[] {
-  const code = stripComments(source, file)
-  const out: Violation[] = []
-  const covered: [number, number][] = []
-  for (const [text] of code.matchAll(hex)) out.push({ kind: 'hex', text })
-  // CSS declarations, in style sheets and in CSS strings inside code.
-  for (const match of code.matchAll(cssFont)) for (const text of literal(match[1] ?? '')) { out.push({ kind: 'font-size', text }); covered.push([match.index, match.index + match[0].length]) }
-  for (const match of code.matchAll(cssSpacing)) for (const text of literal(match[1] ?? '')) { out.push({ kind: 'spacing', text }); covered.push([match.index, match.index + match[0].length]) }
-  // A literal length next to a token inside calc(), in any property; declarations above already counted theirs.
-  for (const match of code.matchAll(/calc\(/gu)) {
-    if (covered.some(([from, to]) => match.index >= from && match.index < to)) continue
-    let depth = 0
-    let end = match.index + match[0].length - 1
-    for (; end < code.length; end++) {
-      if (code[end] === '(') depth++
-      else if (code[end] === ')' && --depth === 0) break
-    }
-    const expression = code.slice(match.index, end + 1)
-    if (expression.includes('var(--')) for (const text of literal(expression)) out.push({ kind: 'spacing', text })
-  }
-  if (file.endsWith('.css')) {
-    for (const [, classes = ''] of code.matchAll(/@apply\s+([^;}]+)/gu)) for (const [text] of classes.matchAll(tailwind)) out.push({ kind: 'tailwind', text })
-  } else {
-    // Style objects in components.
-    for (const [, name = '', number = ''] of code.matchAll(objectNumber)) if (Number(number) !== 0) out.push({ kind: /^fontsize$/iu.test(name) ? 'font-size' : 'spacing', text: `${name}: ${number}` })
-    for (const [, name = '', , value = ''] of code.matchAll(objectString)) for (const text of literal(value)) out.push({ kind: /^fontsize$/iu.test(name) ? 'font-size' : 'spacing', text })
-    for (const [text] of code.matchAll(tailwind)) out.push({ kind: 'tailwind', text })
-    if (!file.startsWith('ds/')) {
-      // A checkbox that carries the design system's `le-check` class is the system's own control.
-      if (file.endsWith('.tsx')) for (const match of code.matchAll(control)) if (!(match[1] === 'input' && hasCheckClass(openingTag(code, match.index)))) out.push({ kind: 'control', text: match[0] })
-      for (const [text] of code.matchAll(createdControl)) out.push({ kind: 'control', text })
-    }
-  }
-  return out
+  return file.endsWith('.css') ? sheet(parse(source), true).found : code(file, source)
 }
 
 /** The violations of a file that no exception covers: an exception covers its exact text as often as its count says. */
@@ -252,29 +250,38 @@ test.each([
   ['a hex colour in a style sheet', 'x.css', '.a { color: #0e6b5e; }', ['hex']],
   ['a short hex colour in code', 'x.tsx', "const c = '#fff'", ['hex']],
   ['a hex colour after a // inside a string', 'x.ts', "const a = 'a // b'; const c = '#fff'", ['hex']],
+  ['a hex colour in a template literal', 'x.ts', 'const c = `color: #fff ${a}`', ['hex']],
   ['a literal font size', 'x.css', '.a { font-size: 15px; }', ['font-size']],
   ['a literal font size with an upper case property', 'x.css', '.a { FONT-SIZE: 15px; }', ['font-size']],
   ['a literal font size in a font shorthand', 'x.css', '.a { font: 600 15px sans-serif; }', ['font-size']],
   ['a font size in a style object', 'x.tsx', '<p style={{ fontSize: 15 }} />', ['font-size']],
   ['a font size string in a style object', 'x.tsx', "<p style={{ fontSize: '1.2rem' }} />", ['font-size']],
+  ['a font size in a CSS string', 'x.ts', "const a = 'font-size: 15px'", ['font-size']],
+  ['a font size in a style element of a string', 'x.ts', 'const a = `<style>h1 { font-size: 1.5rem; }</style>`', ['font-size']],
   ['literal padding', 'x.css', '.a { padding: 0 var(--space-2) 6px; }', ['spacing']],
   ['literal padding with an upper case property', 'x.css', '.a { PADDING: 6px; }', ['spacing']],
   ['literal spacing hidden in calc()', 'x.css', '.a { gap: calc(var(--space-2) + 3px); }', ['spacing']],
   ['a literal next to a token inside calc() of another property', 'x.css', '.a { width: calc(var(--space-2) + 3px); }', ['spacing']],
   ['a literal next to a token inside calc() in a template literal', 'x.ts', 'const a = `inset: calc(var(--space-2) + 3px)`', ['spacing']],
+  ['a literal next to a token inside a bare calc() string', 'x.ts', "const a = 'calc(var(--space-2) + 3px)'", ['spacing']],
   ['literal margin on one side', 'x.css', '.a { margin-inline-start: 1rem; }', ['spacing']],
   ['literal grid-gap', 'x.css', '.a { grid-gap: 6px; }', ['spacing']],
   ['literal grid-row-gap', 'x.css', '.a { grid-row-gap: 6px; }', ['spacing']],
   ['literal grid-column-gap', 'x.css', '.a { grid-column-gap: 6px; }', ['spacing']],
   ['spacing in a style object', 'x.tsx', "<p style={{ paddingLeft: '8px' }} />", ['spacing']],
   ['a numeric margin in a style object', 'x.tsx', '<p style={{ marginTop: 8 }} />', ['spacing']],
+  ['a negative margin in a style object', 'x.tsx', '<p style={{ marginTop: -8 }} />', ['spacing']],
   ['a margin shorthand string in a style object', 'x.tsx', "<p style={{ margin: '0 8px' }} />", ['spacing']],
   ['a quoted font size key in a style object', 'x.tsx', "<p style={{ 'fontSize': 15 }} />", ['font-size']],
   ['a double-quoted margin key in a style object', 'x.tsx', '<p style={{ "marginTop": 4 }} />', ['spacing']],
   ['a viewport unit gap', 'x.css', '.a { gap: 2vw; }', ['spacing']],
   ['a viewport unit next to a token in calc()', 'x.css', '.a { gap: calc(var(--space-2) + 2vw); }', ['spacing']],
   ['a container unit padding', 'x.css', '.a { padding: 3cqw; }', ['spacing']],
+  ['a line height unit padding', 'x.css', '.a { padding-block: 1lh; }', ['spacing']],
+  ['a full viewport width in a gap formula', 'x.css', '.a { gap: calc(100vw / 20); }', ['spacing']],
+  ['a full viewport height next to a token in calc()', 'x.css', '.a { max-height: calc(100dvh - 2 * var(--space-2)); }', ['spacing']],
   ['an input with le-check only inside another attribute value', 'x.tsx', "<input type=\"checkbox\" title={'className=\"le-check\"'} />", ['control']],
+  ['an input with le-check only in a spread object', 'x.tsx', "<input {...{ title: 'className=\"le-check\"' }} />", ['control']],
   ['Tailwind size classes', 'x.tsx', '<p className="flex gap-2 p-8 text-sm" />', ['tailwind']],
   ['a Tailwind arbitrary value with a variant', 'x.tsx', '<p className="md:w-[320px]" />', ['tailwind']],
   ['Tailwind size classes in @apply', 'x.css', '.a { @apply flex p-4 text-sm; }', ['tailwind']],
@@ -303,8 +310,11 @@ test.each([
   ['a control inside ds/', () => kinds('ds/Button.tsx', '<button type="button" />')],
   ['createElement of an element that is not a control', () => kinds('x.ts', "const a = document.createElement('div')")],
   ['a hex colour in a comment after a regex with quotes', () => kinds('x.ts', 'const q = /["\']/; // #fff')],
-  ['a full viewport height in calc() with a token', () => kinds('x.css', '.a { max-height: calc(100dvh - 2 * var(--space-2)); }')],
-  ['a checkbox with the le-check class',() => kinds('x.tsx', '<input className="le-check" type="checkbox" />')],
+  ['a hex colour in a comment after a regex test in an arrow function', () => kinds('x.ts', 'values.filter(v => /["\']/.test(v)) // #fff')],
+  ['a style key that only ends in Margin', () => kinds('x.ts', "const a = { rootMargin: '200px' }")],
+  ['a checkbox with the le-check class', () => kinds('x.tsx', '<input className="le-check" type="checkbox" />')],
+  ['a checkbox with the le-check class and a template expression', () => kinds('x.tsx', '<input type="checkbox" className={`le-check ${extraClass}`} />')],
+  ['a checkbox with the le-check class in braces', () => kinds('x.tsx', '<input type="checkbox" class={"le-check"} />')],
   ['a multi-line checkbox with the le-check class and a handler', () => kinds('x.tsx', '<input\n  className="le-check"\n  onChange={event => toggle(event.target.checked)}\n/>')],
 ])('the guard does not fail on %s', (_, run) => {
   const result = run()
@@ -326,4 +336,5 @@ test('the real exceptions do not hide a further match in their file', () => {
   expect(unexcepted('routes/__root.tsx', [{ kind: 'hex', text: '#0e6b5e' }, { kind: 'hex', text: '#0e6b5e' }])).toHaveLength(1)
   expect(unexcepted('routes/__root.tsx', [{ kind: 'hex', text: '#123456' }])).toHaveLength(1)
   expect(unexcepted('mail/MailView.tsx', [{ kind: 'hex', text: '#fff' }])).toHaveLength(1)
+  expect(unexcepted('styles/ds-app.css', [{ kind: 'spacing', text: '100vw' }, { kind: 'spacing', text: '100vw' }, { kind: 'spacing', text: '100vw' }])).toHaveLength(1)
 })
