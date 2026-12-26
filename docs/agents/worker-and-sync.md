@@ -73,8 +73,15 @@ answers. A mail that leaves after its check comes back as a removal in a later d
 ## Historical mail
 
 With periodic sync enabled, `api/mail/backfill.py` runs in its own task. `MAIL_BACKFILL_DAYS`
-defaults to 365. Zero disables the task. Changing the span starts a new scan and leaves
-indexed mail intact. Each account needs a successful live poll first. The worker rotates
+defaults to 365. Zero disables the task for every account. The browser-only
+`mail_account_update` operation accepts a `backfill` choice with `enabled` and `span`.
+An empty span (`null`) follows the deployment default. The other choices are `30d`, `90d`,
+`1y` (365 days), `5y` (1825 days) and `all` (no lower date bound). Switching off keeps the
+span and checkpoint. A changed effective span starts a new scan at the next due page.
+Neither change removes indexed mail or resets a provider cooldown. The worker checks the
+account choice both when claiming a page and before publishing it.
+
+Each account needs a successful live poll first. The worker rotates
 through folders, newest first within each folder, with at most 25 messages per request
 (`MAIL_SYNC_PAGE_SIZE` if smaller) or ten Studio threads. It waits 30 seconds between pages.
 After a round it checks for newer sent and archived mail at the sync interval, at least
@@ -83,6 +90,7 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
 
 - Gmail lists messages in a fixed time window and follows page tokens. The first window
   ends when the live poll started, so the next delta handles arrivals during that poll.
+  Even with the account switch off, the live poll saves that boundary without queuing pages.
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next

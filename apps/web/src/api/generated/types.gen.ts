@@ -5,6 +5,13 @@ export type ClientOptions = {
 };
 
 /**
+ * AccountBackfillUpdateIn
+ */
+export type AccountBackfillUpdateIn = {
+    backfill: BackfillChoice;
+};
+
+/**
  * AccountCount
  */
 export type AccountCount = {
@@ -87,6 +94,7 @@ export type AccountOut = {
      * Auth Type
      */
     auth_type: string;
+    backfill?: BackfillOut | null;
     /**
      * Chat Eligibility
      */
@@ -435,6 +443,44 @@ export type AuthorizeOut = {
      * Url
      */
     url: string;
+};
+
+/**
+ * BackfillChoice
+ */
+export type BackfillChoice = {
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Span
+     *
+     * Null follows the deployment default.
+     */
+    span: '30d' | '90d' | '1y' | '5y' | 'all' | null;
+};
+
+/**
+ * BackfillOut
+ */
+export type BackfillOut = {
+    /**
+     * Default Days
+     *
+     * Zero disables the import for all accounts.
+     */
+    default_days: number;
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Span
+     *
+     * Null follows the deployment default.
+     */
+    span: '30d' | '90d' | '1y' | '5y' | 'all' | null;
 };
 
 /**
@@ -9499,7 +9545,10 @@ export type MailAccountDeleteResponses = {
 export type MailAccountDeleteResponse = MailAccountDeleteResponses[keyof MailAccountDeleteResponses];
 
 export type MailAccountUpdateData = {
-    body: AccountUpdateIn;
+    /**
+     * Body
+     */
+    body: AccountUpdateIn | AccountBackfillUpdateIn;
     path: {
         /**
          * Account Id

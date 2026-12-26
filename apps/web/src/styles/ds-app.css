@@ -106,6 +106,9 @@
 .le-accounts-list { flex: 1 1 460px; min-width: 0; }
 .le-accounts-list > h2 { margin: 0 0 var(--space-5); }
 .le-accounts-list ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+.le-account-group { background: var(--surface-soft); border-radius: var(--radius-md); }
+.le-account-history { display: grid; gap: var(--space-2); padding: 0 var(--space-4) var(--space-4); }
+.le-history-span { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 /* Notifications: one row per entry, the whole row leads to its target. */
 .le-notifications { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--space-2); max-width: 720px; }
 .le-notification { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-height-lg); padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); color: inherit; text-decoration: none; transition: background-color var(--le-dur) ease; }

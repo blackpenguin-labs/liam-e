@@ -244,11 +244,12 @@ async def retry_connector_writes(account_id: str) -> bool:
         return True
 
 
-async def claim_backfill(account_id: str, now: datetime, lease_until: datetime) -> MailSyncState | None:
+async def claim_backfill(account: MailAccount, now: datetime, lease_until: datetime) -> MailSyncState | None:
     """Lease one page after a successful inbox poll, without holding locks over provider I/O."""
     async with get_session_maker().begin() as session:
         state = await session.scalar(select(MailSyncState).join(MailAccount, MailAccount.id == MailSyncState.account_id).where(
-            MailSyncState.account_id == account_id, MailSyncState.status == "ok",
+            MailSyncState.account_id == account.id, MailSyncState.status == "ok",
+            MailAccount.backfill_enabled.is_(True), MailAccount.backfill_span == account.backfill_span,
             MailAccount.is_active.is_(True), MailSyncState.cursor != "", MailSyncState.sign_in_expired.is_(False),
             MailSyncState.last_error != AUTH_EXPIRED,
             or_(MailAccount.auth_type != "mistral_connector", MailSyncState.connector_verified.is_(True)),
@@ -281,7 +282,8 @@ async def backfill_transaction(account: MailAccount, previous: MailSyncState):
         current = await session.get(MailAccount, account.id)
         if (state.id != previous.id or state.backfill_after != previous.backfill_after
                 or state.status != "ok" or (connector and not state.connector_verified)
-                or current is None or not current.is_active or current.provider != account.provider
+                or current is None or not current.backfill_enabled or current.backfill_span != account.backfill_span
+                or not current.is_active or current.provider != account.provider
                 or current.auth_type != account.auth_type or current.email_address != account.email_address):
             raise StaleMailSync
         yield session, state

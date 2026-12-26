@@ -431,7 +431,7 @@ class FakeStore:
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
         for module, names in (
-            (mail_account, ("list_accounts", "get_account", "get_account_by_email", "create_account", "touch_account", "update_display_name", "delete_account")),
+            (mail_account, ("list_accounts", "get_account", "get_account_by_email", "create_account", "touch_account", "update_display_name", "update_backfill", "delete_account")),
             (mail_credential, ("load_credential", "store_credential")),
             (mail_sync_state, ("get_state", "save_state", "fail_poll")),
         ):
@@ -653,6 +653,13 @@ class FakeStore:
         account = self.accounts.get(account_id)
         if account:
             account.display_name = display_name
+        return account
+
+    async def update_backfill(self, account_id, *, enabled, span):
+        account = self.accounts.get(account_id)
+        if account:
+            account.backfill_enabled = enabled
+            account.backfill_span = span
         return account
 
     async def delete_account(self, account_id):

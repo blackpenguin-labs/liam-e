@@ -78,6 +78,7 @@ ENV
 echo "== the production defaults preserve the project name and the basic OIDC scope"
 "${docker_cli[@]}" config --format json | jq --exit-status '
   .name == "liam-e-selfhost" and
+  .services.api.environment.MAIL_BACKFILL_DAYS == "365" and
   .services["oauth2-proxy"].environment.OAUTH2_PROXY_SCOPE == "openid email profile"
 ' > /dev/null
 printf 'COMPOSE_PROJECT_NAME=liam-e-second-test\n' > "$work/second.env"
@@ -85,8 +86,9 @@ printf 'COMPOSE_PROJECT_NAME=liam-e-second-test\n' > "$work/second.env"
   .name == "liam-e-second-test" and .volumes["db-data"].name == "liam-e-second-test_db-data"
 ' > /dev/null
 
-printf 'OIDC_ALLOWED_GROUPS=app-test\n' >> "$env_file"
+printf 'OIDC_ALLOWED_GROUPS=app-test\nMAIL_BACKFILL_DAYS=0\n' >> "$env_file"
 "${compose[@]}" config --format json | jq --exit-status --arg dir "$secrets" '
+  .services.api.environment.MAIL_BACKFILL_DAYS == "0" and
   .services["oauth2-proxy"].environment.OAUTH2_PROXY_SCOPE == "openid email profile groups" and
   (.secrets | length == 5 and all(to_entries[]; .value.file == ($dir + "/" + .key))) and
   ([.services.api.volumes, .services.migrate.volumes] | all(.[];

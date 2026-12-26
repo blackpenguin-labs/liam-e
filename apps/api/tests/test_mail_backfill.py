@@ -309,3 +309,72 @@ async def test_cancelling_imap_page_stops_after_the_current_fetch(monkeypatch):
         release.set()
     assert await asyncio.to_thread(closed.wait, 2)
     assert [cmd[1] for cmd in server.commands if cmd[0] == "fetch"] == ["2"]
+
+
+@pytest.mark.parametrize(("span", "days"), [(None, 42), ("30d", 30), ("90d", 90), ("1y", 365), ("5y", 1825), ("all", None)])
+async def test_account_span_replaces_the_default_and_resets_only_a_different_window(monkeypatch, span, days):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 42)
+    owner = account("google")
+    original = backfill.Progress.resume("", owner, STAMP)
+    original.pages["INBOX"] = "page"
+    owner.backfill_span = span
+    current = backfill.Progress.resume(original.encode(), owner, STAMP)
+    assert current.days == days
+    assert current.since == (int((STAMP - timedelta(days=days)).timestamp()) if days else None)
+    assert current.pages["INBOX"] == ("page" if span is None else "")
+    current.pages.clear()
+    follow_up = backfill.Progress.resume(current.encode(), owner, STAMP + timedelta(minutes=5))
+    assert follow_up.since == current.until - 1
+    assert list(follow_up.pages) == ["SENT", "ARCHIVE"]
+
+
+async def test_all_history_omits_provider_lower_bounds(monkeypatch):
+    request = replace(PAGE, since=None)
+    assert "after:" not in request.gmail_query() and "before:" in request.gmail_query()
+    assert request.contains(datetime(1960, 1, 1, tzinfo=UTC))
+    assert not request.contains(datetime.fromtimestamp(request.until, UTC))
+    server = Mailbox([1])
+    assert sync_imap._history(server, request, "7:1", "").rows
+    assert "SINCE" not in next(cmd for cmd in server.commands if cmd[0] == "search")
+
+    def respond(req):
+        assert req.url.params["$filter"] == "sentDateTime lt 2026-12-01T12:01:00Z"
+        return httpx.Response(200, json={"value": []})
+
+    http(monkeypatch, respond)
+    await sync_graph.fetch_history(account("microsoft"), request)
+
+
+async def test_account_patch_preserves_rename_and_rejects_invalid_or_unavailable_choices(client, fake_store, monkeypatch):
+    from db.accessors import agent_access
+
+    owner = account("google")
+    fake_store.accounts[owner.id] = owner
+    base = "/api/v1/mail/accounts"
+    url = f"{base}/{owner.id}"
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 42)
+    assert client.get(base).json()[0]["backfill"] == {"enabled": True, "span": None, "default_days": 42}
+    choice = {"backfill": {"enabled": False, "span": "5y"}}
+    for _ in range(2):
+        assert client.patch(url, json=choice).json()["backfill"] == {**choice["backfill"], "default_days": 42}
+    assert client.patch(url, json={"display_name": "Work"}).json()["backfill"]["span"] == "5y"
+    for span in ("31d", "0", 10, True):
+        assert client.patch(url, json={"backfill": {"enabled": True, "span": span}}).status_code == 422
+    assert not owner.backfill_enabled and owner.backfill_span == "5y"
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    reset = {"backfill": {"enabled": True, "span": None}}
+    denied = client.patch(url, json=reset, headers={"x-api-key": uuid4().hex})
+    assert denied.status_code == 403 and denied.json()["detail"] == "agent_operation_refused"
+    assert not owner.backfill_enabled
+    assert client.patch(url, json=reset).json()["display_name"] == "Work"
+    assert owner.backfill_span is None and owner.backfill_enabled
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 0)
+    assert client.get(base).json()[0]["backfill"]["default_days"] == 0
+    owner.provider, owner.auth_type = "gmail", connectors.CONNECTOR
+    assert client.get(base).json()[0]["backfill"] is None
+    assert client.patch(url, json=choice).status_code == 409
+    fake_store.states[owner.id] = MailSyncState(account_id=owner.id, connector_verified=True)
+    assert client.patch(url, json=choice).status_code == 409
+    fake_store.states[owner.id].connector_cursor = connector_mailbox.encode((uuid4().hex, "anchor", "proof"), "7")
+    assert client.patch(url, json=choice).status_code == 200
+    assert client.patch(f"{base}/gone", json=choice).status_code == 404

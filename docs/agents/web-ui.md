@@ -14,7 +14,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
   `/mail/$messageId` — opened mail with reading pane; the detail returns the folder only as a
   category (`named` for a named provider folder, whose raw key stays private), and the reader
   hides the refused actions from it.
-- `/accounts` — mail accounts only: overview, connect, fetch, sign in again, rename and remove ([DESIGN.md §7.8](../../DESIGN.md#78-accounts)).
+- `/accounts` — mail accounts only: overview, connect, fetch, [import older mail](worker-and-sync.md#historical-mail), sign in again, rename and remove ([DESIGN.md §7.8](../../DESIGN.md#78-accounts)).
 - `/notifications` — the owner's in-app notifications, newest first, with the unread count as a badge on the navigation entry. The badge and the list read one query (`notificationsQuery`), so they cannot disagree. A target is a whole address inside the app and may carry search parameters (`/mail?account=…&unread=true&important=true` for important mail), so the list never passes it as `to` alone: `targetLink` splits it into path, search parameters and fragment after the same `safeTarget` check a push click gets ([DESIGN.md §7.9](../../DESIGN.md#79-notifications), [worker-and-sync.md](worker-and-sync.md#notifications)).
 - `/tasks` and `/tasks/$taskId` — task list, manual creation and due dates with history.
 - `/calendar` and `/calendar/$occurrenceId` — calendar with month, week, day and list views (`view` and `date` as search parameters) and an opened occurrence, shown beside the calendar on desktop and wide screens and in its place otherwise ([calendar.md](calendar.md)).

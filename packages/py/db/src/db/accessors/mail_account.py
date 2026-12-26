@@ -79,6 +79,17 @@ async def update_display_name(account_id: str, display_name: str) -> MailAccount
         return account
 
 
+async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -> MailAccount | None:
+    """Keep the live cursor, history checkpoints and provider cooldowns across edits."""
+    async with get_session_maker().begin() as session:
+        account = await session.get(MailAccount, account_id, with_for_update=True)
+        if account is not None:
+            account.backfill_enabled = enabled
+            account.backfill_span = span
+            account.updated_at = utcnow()
+        return account
+
+
 async def delete_account(account_id: str) -> bool:
     from db.accessors import chat_settings, mcp_settings, user_preference
     from db.models.mail_rule import MailRule

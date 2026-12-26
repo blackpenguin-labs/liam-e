@@ -11,6 +11,7 @@ import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
 import { redirect } from './redirect'
 import { RemoveDialog } from './RemoveDialog'
 import { ConnectPanel } from './ConnectPanel'
+import { AccountBackfill } from './AccountBackfill'
 import { GmailCapabilitiesNotice } from './GmailCapabilitiesNotice'
 
 type PageNotice = { tone: 'success' | 'info' | 'danger'; text: string }
@@ -104,7 +105,10 @@ export function AccountsPage() {
       <div className="le-accounts-layout">
         {(accounts.isPending || Boolean(accounts.data?.length)) && <section className="le-accounts-list"><h2 className="heading" id="accounts-heading" ref={listHeading} tabIndex={-1}>{texts.accounts.connectedAccounts}</h2>
           {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}>
-            <AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />
+            <div className="le-account-group">
+              <AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />
+              <AccountBackfill account={account} />
+            </div>
             {gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}
             {account.is_active && account.provider === 'google' && account.connection === 'oauth' && account.action_capabilities.delete === false &&
               <Notice tone="info">{texts.accounts.gmailDeleteUnavailable}</Notice>}
