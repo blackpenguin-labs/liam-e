@@ -5701,10 +5701,11 @@
             "title": "Deadline"
           },
           "folder": {
-            "description": "Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
+            "description": "Folder category of the message: inbox, archive, sent, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
             "enum": [
               "inbox",
               "archive",
+              "sent",
               "trash",
               "spam",
               "named"
@@ -17833,7 +17834,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Named folder\nkeys are private per-account names, so that filter stays browser-only: agent callers keep\nthe built-in folders.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent mail\nand named folder filters are browser-only.",
         "operationId": "mail_messages_list",
         "parameters": [
           {
@@ -17976,7 +17977,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "List the synced inbox"
+        "summary": "List indexed messages by folder"
       }
     },
     "/api/v1/mail/messages/actions": {

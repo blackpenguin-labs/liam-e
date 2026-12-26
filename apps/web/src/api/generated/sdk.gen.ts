@@ -813,15 +813,14 @@ export const mailFolderUpdate = <ThrowOnError extends boolean = false>(options: 
 });
 
 /**
- * List the synced inbox
+ * List indexed messages by folder
  *
  * List messages with filters and an opaque cursor for the next page.
  *
- * ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+ * ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
  * folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
- * exactly one ``account_id`` because folder keys are only unique per account. Named folder
- * keys are private per-account names, so that filter stays browser-only: agent callers keep
- * the built-in folders.
+ * exactly one ``account_id`` because folder keys are only unique per account. Sent mail
+ * and named folder filters are browser-only.
  */
 export const mailMessagesList = <ThrowOnError extends boolean = false>(options?: Options<MailMessagesListData, ThrowOnError>): RequestResult<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError> => (options?.client ?? client).get<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError>({ url: '/api/v1/mail/messages', ...options });
 

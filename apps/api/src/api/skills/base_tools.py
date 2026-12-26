@@ -306,7 +306,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         kind="read",
         status_code="searching",
         description=(
-            "Search the inbox by default, or the archive or trash when looking for messages to restore. Set important_only=true to find flagged emails "
+            "Search the inbox by default. Use SENT for sent mail, ARCHIVE for archived mail and TRASH for deleted mail. Set important_only=true to find flagged emails "
             "or emails with a stored deadline or reply need. For indexed mail in an Outlook or IMAP folder, "
             "use account_id and provider_folder from list_provider_folders instead of folder."
         ),
@@ -314,7 +314,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             {
                 "query": _S,
                 "account_id": _S,
-                "folder": {"type": "string", "enum": ["INBOX", "ARCHIVE", "TRASH"]},
+                "folder": {"type": "string", "enum": ["INBOX", "ARCHIVE", "SENT", "TRASH"]},
                 "provider_folder": _S,
                 "unread_only": {"type": "boolean"},
                 "important_only": {"type": "boolean"},

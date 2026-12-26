@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -289,3 +290,47 @@ def attachments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{'id': attachment_key(item.get('id')), 'name': item.get('name') or item.get('filename') or '',
              'size': item.get('size', 0),
              'content_type': item.get('contentType') or item.get('content_type') or ''} for item in items]
+
+
+class HistoryCursorExpired(Exception):
+    """Only a rejected listing continuation can restart a folder scan."""
+
+
+@dataclass(frozen=True)
+class HistoryRequest:
+    """One bounded page of a fixed [since, until) window, in Unix seconds."""
+
+    folder: str
+    since: int
+    until: int
+    limit: int
+    max_body_chars: int
+    cursor: str = ""
+
+    @contextmanager
+    def listing(self):
+        try:
+            yield
+        except httpx.HTTPStatusError as error:
+            if self.cursor and error.response.status_code in (400, 410):
+                raise HistoryCursorExpired from None
+            raise
+
+    def contains(self, date: datetime | None) -> bool:
+        return bool(date and date.tzinfo and self.since <= date.timestamp() < self.until)
+
+    def gmail_query(self) -> str:
+        scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
+        return f"{scope} -in:drafts -in:chats -in:spam -in:trash after:{self.since - 1} before:{self.until}"
+
+    def matches_labels(self, labels: list[str]) -> bool:
+        if {"TRASH", "SPAM", "DRAFT", "CHAT"}.intersection(labels):
+            return False
+        return self.folder == ("INBOX" if "INBOX" in labels else "SENT" if "SENT" in labels else "ARCHIVE")
+
+
+@dataclass
+class HistoryPage:
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    cursor: str = ""
+    watermark: str = ""

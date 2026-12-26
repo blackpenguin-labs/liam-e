@@ -23,7 +23,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels
 
 
 logger = logging.getLogger(__name__)
@@ -145,12 +145,12 @@ def merge_observations(current: SyncChanges, later: SyncChanges) -> None:
         current.restored_members.setdefault(thread, {}).update(labels)
 
 
-async def _thread_messages(provider: str, thread_id: str):
+async def _thread_messages(provider: str, thread_id: str, *, history: bool = False):
     try:
         thread = await connectors.call_read_tool_json(provider, "get_thread",
             {"threadId": thread_id, "messageFormat": "FULL_CONTENT"})
     except httpx.HTTPStatusError as error:
-        if error.response.status_code in (401, 403):
+        if error.response.status_code in (401, 403) or (history and error.response.status_code in (429, 503)):
             raise
         return [] if error.response.status_code == 404 else None
     except (ValueError, TypeError, httpx.TransportError):
@@ -606,3 +606,34 @@ def parse_message(message: dict[str, Any], *, thread_id: str, folder: str, max_b
             'snippet': ' '.join((message.get('snippet') or body).split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status if 'htmlBody' in message else 'pending', 'html_version': HTML_VERSION if 'htmlBody' in message else None,
             'internal_date': date, 'has_attachments': bool(message.get('attachmentIds') or files),
             'attachments_json': json.dumps(files), **_label_fields(labels)}
+
+
+async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
+    """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail."""
+    args = {"query": request.gmail_query(), "pageSize": min(request.limit, 10)}
+    if request.cursor:
+        args["pageToken"] = request.cursor
+    with request.listing():
+        threads, cursor = await _thread_page(account.provider, args)
+    if len(threads) > args["pageSize"]:
+        raise ValueError("Oversized connector history page")
+    page = HistoryPage(cursor=cursor)
+    for thread in threads:
+        thread_id = thread["id"]
+        messages = await _thread_messages(account.provider, thread_id, history=True)
+        if messages is None:
+            raise ValueError("Incomplete history thread")
+        members = _member_labels(thread) or {}
+        missing = {item["id"] for item in messages if item.get("labelIds") is None and members.get(item["id"]) is None}
+        if missing:
+            members.update(await connectors.thread_labels(account.provider, thread_id, missing, minimal_only=True))
+        for item in messages:
+            labels = item.get("labelIds")
+            if labels is None:
+                labels = members.get(item["id"])
+            if not isinstance(labels, list) or not request.matches_labels(labels):
+                continue
+            row = _indexed_message(item, thread_id, request.max_body_chars)
+            if row and request.contains(row["internal_date"]):
+                page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
+    return page

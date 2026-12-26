@@ -899,13 +899,14 @@ async def test_connector_skips_messages_without_inbox_label(monkeypatch):
         if tool == "get_thread":
             return {"id": "t", "messages": [
                 {"id": "in", "date": "1970-01-01T00:01:40+00:00", "labelIds": ["INBOX"]},
+                {"id": "self", "date": "1970-01-01T00:02:40+00:00", "labelIds": ["SENT", "INBOX"]},
                 {"id": "sent", "date": "1970-01-01T00:03:20+00:00", "labelIds": ["SENT"]},
             ]}
         return {"threads": [{"id": "t"}]}
     monkeypatch.setattr(sync_connector.message_access, "known_uids", known)
     monkeypatch.setattr(sync_connector.connectors, "call_read_tool_json", call)
     result = await sync_connector.fetch_changes(account("gmail", "connector"), cursor="", folders=["INBOX"], limit=10, max_body_chars=100)
-    assert [m["provider_uid"] for m in result.upserts] == ["in"]
+    assert [m["provider_uid"] for m in result.upserts] == ["in", "self"]
     assert result.cursor == "200"
 
 

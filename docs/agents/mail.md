@@ -13,6 +13,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `insights.py` — generate and cache summaries and deadlines; without mail text there is no model call, but an empty summary. If the model API rejects the call with 401, 402 or 403, the on-demand route answers `503 insight_model_access` (reopening does not help until access is restored) instead of `503 insight_unavailable`, and insight jobs pause ([worker-and-sync.md](worker-and-sync.md)). Follow-ups are keys from `InsightFollowup` (`create_task`, `add_to_calendar`, `unsubscribe`, `sender_mails`), never free text: unknown or duplicate keys from the model are dropped without failing the summary, and every reader goes through `stored_followups`, so text stored before #341 is not returned. The web maps each key to an existing mail-view handler and shows a chip only where the chat turn it starts can act: the mail's account is in the chat grant, `add_to_calendar` needs an active writable default calendar, and `unsubscribe` needs `can_unsubscribe`, which is true only for inbox mail whose sender the chat resolves (`newsletters.sender_by_id`) with a method other than `none`. While the mail's account is known to be outside the chat grant, the reader disables every chat-started action (draft, task, forward, unsubscribe) and shows the reason. Add a key only together with that handler.
 - `original.py` — retrieve mail headers and source read-only from the provider; none is stored. For an IMAP inbox row the mailbox generation (UIDVALIDITY) is resolved first — from the row or the committed sync cursor — and an unknown or changed generation is rejected before anything is fetched, because a bare UID is a reusable message number.
 - `jobs.py` — durable jobs and periodic sync scheduling.
+- `backfill.py` — [historical mail](worker-and-sync.md#historical-mail) for older inbox mail, archive and sent mail.
 - `sync.py` — apply incremental index changes and reread outdated body text; `sync_connector.py`, `sync_gmail.py`,
   `sync_graph.py`, `sync_imap.py` — fetching, parsing and rereading (`fetch_bodies`) per provider; `sync_types.py` — shared sync types and helpers,
   including `body_text`/`html_to_text` (one text version for all providers: `text/plain` first, unless it is only a short
@@ -109,8 +110,10 @@ a named folder stays reachable without the chat. An account without folder suppo
 409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
-`mail_messages_list` are refused for `PROVIDER:` keys with 403 `agent_operation_refused` while
-the built-in folders keep working for them. Folder keys share one byte limit
+`mail_messages_list` are refused for `PROVIDER:` keys and `SENT` with 403 `agent_operation_refused`.
+The same refusal protects sent mail by ID, including original and insight reads. The owner's
+chat can search sent mail explicitly within the chat grant. In the reader, sent mail has no
+provider actions and opening it leaves its read status alone. Folder keys share one byte limit
 (`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
 refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
 2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to
@@ -126,7 +129,7 @@ not offering it. When live discovery fails for an account that supports folders 
 provider error), the answer still lists the folders that hold indexed mail, so that mail stays
 reachable from the picker; an account without folder support keeps its 409.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
-callers included: it reduces the folder to a category (`inbox`, `archive`, `trash`, `spam`,
+callers included: it reduces the folder to a category (`inbox`, `archive`, `sent`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named
 folder. The web compares account and folder key together for the folder menu's checked
 state and the heading, which the desktop list's top bar and the phone header share (on

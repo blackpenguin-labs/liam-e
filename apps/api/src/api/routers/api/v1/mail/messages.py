@@ -30,7 +30,7 @@ from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActi
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
+BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "SENT", "TRASH"})
 
 
 def valid_folder(folder: str) -> bool:
@@ -45,7 +45,7 @@ def valid_folder(folder: str) -> bool:
 
 # The message detail reduces the indexed folder to a category: a raw PROVIDER: key is a private
 # per-account name and is never returned to any caller (agent callers included).
-FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
+FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", "SENT": "sent", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
 
 
 def folder_category(folder: str) -> FolderCategory:
@@ -87,7 +87,7 @@ def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight
     )
 
 
-@router.get("", operation_id="mail_messages_list", summary="List the synced inbox")
+@router.get("", operation_id="mail_messages_list", summary="List indexed messages by folder")
 async def list_messages(
     request: Request,
     cursor: str = "",
@@ -103,19 +103,17 @@ async def list_messages(
 ) -> MessagePageOut:
     """List messages with filters and an opaque cursor for the next page.
 
-    ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+    ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
-    exactly one ``account_id`` because folder keys are only unique per account. Named folder
-    keys are private per-account names, so that filter stays browser-only: agent callers keep
-    the built-in folders.
+    exactly one ``account_id`` because folder keys are only unique per account. Sent mail
+    and named folder filters are browser-only.
     """
     if not valid_folder(folder):
         raise refuse(422, "folder_invalid", "Dieser Ordner ist ungültig.")
-    if folder.startswith(PROVIDER_FOLDER):
-        if agent_caller(request):
-            raise agent_operation_refused()
-        if len(account_id) != 1:
-            raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
+    if (folder == "SENT" or folder.startswith(PROVIDER_FOLDER)) and agent_caller(request):
+        raise agent_operation_refused()
+    if folder.startswith(PROVIDER_FOLDER) and len(account_id) != 1:
+        raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
         folder=folder, account_ids=account_id or None, unread_only=unread,
@@ -228,10 +226,20 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
 
 
+async def _read_message(message_id: str, request: Request | None) -> MailMessage | None:
+    message = await message_access.get_message(message_id)
+    if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
+        raise agent_operation_refused()
+    return message
+
+
 @router.get("/{message_id}/insight", operation_id="mail_message_insight", summary="Get a concise mail insight")
-async def message_insight(message_id: str, locale: Locale | None = None) -> InsightOut:
+async def message_insight(message_id: str, locale: Locale | None = None, request: Request = None) -> InsightOut:
     """Return the cached insight or generate it for this message."""
     try:
+        # Cached insights can be returned without loading the mail, including through an alias.
+        if request is not None and agent_caller(request) and await _read_message(message_id, request) is None:
+            raise insights.MessageNotFound
         row = await insights.get_or_compute(message_id, locale=locale)
     except insights.MessageNotFound:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
@@ -259,9 +267,9 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")
-async def message_original(message_id: str) -> MessageOriginalOut:
+async def message_original(message_id: str, request: Request = None) -> MessageOriginalOut:
     """Fetch the original without storing it or changing its read status."""
-    message = await message_access.get_message(message_id)
+    message = await _read_message(message_id, request)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await account_access.get_account(message.account_id)
@@ -287,14 +295,14 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
 
 
 @router.get("/{message_id}", operation_id="mail_message_get", summary="Read one synced message in full")
-async def get_message(message_id: str) -> MessageDetailOut:
+async def get_message(message_id: str, request: Request = None) -> MessageDetailOut:
     """Return one indexed message or 404 if it does not exist.
 
     The detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private
     per-account mailbox and is never returned, to browser and agent callers alike. The reader
     uses the category to hide the actions the backend refuses in a named folder.
     """
-    message = await message_access.get_message(message_id)
+    message = await _read_message(message_id, request)
     local_reference = message is None
     if local_reference:
         message = await mail_reference_snapshot.read(message_id)

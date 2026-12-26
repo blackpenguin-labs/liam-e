@@ -151,6 +151,7 @@ async def invalidate_connector(account_id: str, generation: int | None = None, *
             state.connector_proof_revision += 1
             state.connector_deferred_threads = []
             state.connector_verified = False
+            state.backfill_cursor = ""
             state.record_error(AUTH_EXPIRED)
             await session.execute(sql_update(MailMessage).where(MailMessage.account_id == account_id).values(
                 unverified_connector=True, connector_alias_ids=[]))

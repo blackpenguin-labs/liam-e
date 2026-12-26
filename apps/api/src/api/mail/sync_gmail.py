@@ -7,11 +7,12 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+from db.accessors import mail_message
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http
 
 
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
@@ -118,7 +119,7 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
         )
 
 
-async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any], headers: dict[str, str]) -> None:
+async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any], headers: dict[str, str], *, history: bool = False) -> None:
     """Fetch only HTML body parts referenced by Gmail, with bounded bytes and part count."""
     pending = [message.get('payload') or {}]
     checked = 0
@@ -151,7 +152,9 @@ async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any]
                     result = json.loads(payload)
                     data = result.get('data') if isinstance(result, dict) else None
                     if isinstance(data, str): body['data'] = data
-        except (httpx.HTTPError, ValueError, KeyError):
+        except (httpx.HTTPError, ValueError, KeyError) as error:
+            if history and isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (403, 429, 503):
+                raise
             continue  # do not silently mark a failed HTML fetch as absent
 
 
@@ -191,3 +194,39 @@ def parse_message(message: dict[str, Any], *, max_body_chars: int) -> dict[str, 
             'body_text': body, 'body_html': None if oversized_html else html, 'html_status': 'pending' if missing_html else 'too_large' if oversized_html else html_status, 'html_version': None if missing_html else HTML_VERSION, 'internal_date': datetime.fromtimestamp(int(message['internalDate']) / 1000, tz=UTC) if message.get('internalDate') else None,
             'has_attachments': bool(files), 'attachments_json': json.dumps(files),
             'is_read': 'UNREAD' not in labels, 'is_flagged': 'STARRED' in labels, 'labels_json': json.dumps(labels)}
+
+
+async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
+    """Follow a messages.list continuation independently of the live historyId."""
+    token = await service.valid_access_token(account, await service.load_credentials(account))
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"q": request.gmail_query(), "maxResults": str(request.limit)}
+    if request.cursor:
+        params["pageToken"] = request.cursor
+    async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
+        with request.listing():
+            response = await client.get("/messages", params=params, headers=headers)
+            response.raise_for_status()
+        listing = response.json()
+        page = HistoryPage(cursor=listing.get("nextPageToken", ""))
+        ids = list(dict.fromkeys(ref["id"] for ref in listing.get("messages", [])))
+        if len(ids) > request.limit:
+            raise ValueError("Oversized Gmail history page")
+        known = await mail_message.known_uids(account.id, request.folder, candidates=ids) if ids else {}
+        for uid in ids:
+            if uid in known:
+                continue
+            response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "full"}, headers=headers)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            message = response.json()
+            if message["id"] != uid:
+                raise ValueError("Unexpected Gmail message")
+            if not request.matches_labels(message.get("labelIds", [])):
+                continue
+            await _hydrate_html_parts(client, message, headers, history=True)
+            row = parse_message(message, max_body_chars=request.max_body_chars)
+            if request.contains(row["internal_date"]):
+                page.rows.append({**row, "folder": request.folder})
+        return page

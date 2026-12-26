@@ -60,11 +60,11 @@ class MessageHtmlOut(BaseModel):
 
 # The folder category of one message. The detail returns it instead of a raw PROVIDER: key, which
 # names a private per-account mailbox and must not reach any caller.
-FolderCategory = Literal["inbox", "archive", "trash", "spam", "named"]
+FolderCategory = Literal["inbox", "archive", "sent", "trash", "spam", "named"]
 
 
 class MessageDetailOut(MessageListItemOut):
-    folder: FolderCategory = Field(description="Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.")
+    folder: FolderCategory = Field(description="Folder category of the message: inbox, archive, sent, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.")
     local_reference_only: bool = False
     to: list[str]
     cc: list[str]

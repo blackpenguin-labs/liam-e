@@ -515,6 +515,7 @@ def _ok(result):
 # "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
 _FOLDER_NAME_FALLBACKS = {
     "ARCHIVE": ("Archive", "Archiv"),
+    "SENT": ("Sent", "Sent Items", "Sent Messages", "Sent Mail", "Gesendet", "Gesendete Elemente", "INBOX.Sent"),
     "TRASH": ("Trash", "Papierkorb", "Deleted Items"),
     "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
     "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts"),
@@ -530,7 +531,7 @@ def _folder(folder: str, listing: list) -> str:
         if any(name == wire for _, name in parsed):
             return wire
         raise ActionUnsupportedError()
-    special = {"ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
+    special = {"SENT": "\\sent", "ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
     if special is None:
         raise ActionUnsupportedError()
     for flags, name in parsed:
@@ -991,7 +992,9 @@ class ImapBackend:
                     match = re.fullmatch(rb"(\d+) (\d+) (\d+)", copy_data[0])
                     if match and match[2].decode() == uid:
                         validity, copied_uid = match[1].decode(), match[3].decode()
-                if folder == "TRASH" or named:
+                # Archive history uses the destination UIDVALIDITY and UID as well.
+                # Without COPYUID keep the existing Message-ID lookup for archive.
+                if folder == "TRASH" or named or (folder == "ARCHIVE" and copied_uid is not None):
                     if copied_uid is None:
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
@@ -1003,6 +1006,8 @@ class ImapBackend:
                             if message.folder == "INBOX":
                                 _search(connection, message, uid)
                     stored_uid = f"{validity}:{copied_uid}"
+                    if folder == "ARCHIVE" and not named:
+                        updates["imap_uidvalidity"] = validity
                 if "MOVE" not in capabilities:
                     _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
                     if plain_expunge:

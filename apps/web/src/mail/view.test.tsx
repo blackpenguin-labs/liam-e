@@ -13,7 +13,7 @@ import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
-function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, namedFolder = false, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; namedFolder?: boolean } = {}) {
+function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, folder = mail.folder, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; folder?: string } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -25,7 +25,7 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
     return Promise.resolve(new Response(new ReadableStream({ start(controller) { if (stream) controller.enqueue(new TextEncoder().encode('event: start\ndata: {"event":"start","conversation_id":"c1","user_message_id":"u1"}\n\n')) } })))
   }) as typeof fetch
   // The detail returns the folder as a category; a named provider folder is 'named' and its raw key stays private.
-  const base = namedFolder ? { ...mail, folder: 'named' } : mail
+  const base = { ...mail, folder }
   const rows = [{ ...base, is_read: !unread }, { ...base, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
@@ -879,7 +879,7 @@ test('the paused mail notice opens Accounts and Spam keeps its unsupported reaso
 })
 
 test('the reader offers no archive, trash or spam for mail in a named provider folder', async () => {
-  const { action } = setup({ namedFolder: true })
+  const { action } = setup({ folder: 'named' })
   await screen.findByRole('heading', { name: 'Termin' })
   // Scope to the reading pane: the split view mounts the list next to the reader.
   const reading = document.querySelector<HTMLElement>('.le-inbox-reading')!
@@ -892,5 +892,21 @@ test('the reader offers no archive, trash or spam for mail in a named provider f
   expect(within(menu).queryByRole('menuitem', { name: /Als Spam markieren/ })).toBeNull()
   expect(within(menu).getByRole('menuitem', { name: /Als wichtig markieren/ })).toBeTruthy()
   fireEvent.keyDown(menu, { key: 'Escape' })
+  expect(action).not.toHaveBeenCalled()
+})
+
+test('opening unread sent mail keeps it readable without provider actions', async () => {
+  const { action } = setup({ mobile: true, unread: true, folder: 'sent' })
+  await screen.findByRole('heading', { name: 'Termin' })
+  await settle()
+  for (const name of [de.controls.archive, de.controls.trash, de.controls.markRead, de.controls.markUnread]) {
+    expect(screen.queryByRole('button', { name })).toBeNull()
+  }
+  fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
+  const menu = await screen.findByRole('menu')
+  for (const name of [de.mail.spam, de.mail.flag, de.mail.unflag]) {
+    expect(within(menu).queryByRole('menuitem', { name })).toBeNull()
+  }
+  expect(within(menu).getByRole('menuitem', { name: de.mail.original })).toBeTruthy()
   expect(action).not.toHaveBeenCalled()
 })

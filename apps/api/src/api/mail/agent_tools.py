@@ -1035,7 +1035,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='filing', reason=str(arguments.get('reason', ''))[:500], items=items, filing=command))
     if name == 'search_messages':
         folder = arguments.get('folder', 'INBOX')
-        if folder not in ('INBOX', 'ARCHIVE', 'TRASH'):
+        if folder not in ('INBOX', 'ARCHIVE', 'SENT', 'TRASH'):
             return result({'error': 'invalid_arguments'})
         account_id = arguments.get('account_id') or ctx.account_id
         if 'provider_folder' in arguments:
