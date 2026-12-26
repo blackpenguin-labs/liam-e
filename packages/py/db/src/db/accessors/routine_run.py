@@ -14,7 +14,7 @@ Settling and the sweep store the run's notification in their own transaction
 from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import distinct_on
 
 from db.accessors.notification import Entry, create_in_session
@@ -99,7 +99,7 @@ async def finish(run_id: str, attempt: int, *, status: str, error_code: str = ""
 
 
 async def defer(run_id: str, attempt: int) -> bool:
-    """Give up the attempt and requeue the run, or skip a scheduled run if its routine is paused."""
+    """Give up the attempt and requeue the run, or skip a scheduled run invalidated by a pause."""
     async with get_session_maker().begin() as session:
         # Take the same routine lock as pause before updating the run. Whichever writes first,
         # either the pause settles the queued run or the deferral sees the pause and skips it.
@@ -107,10 +107,14 @@ async def defer(run_id: str, attempt: int) -> bool:
             select(Routine.is_active).join(RoutineRun, RoutineRun.routine_id == Routine.id)
             .where(*_claimed(run_id, attempt), RoutineRun.origin == "schedule")
             .with_for_update(of=Routine))).scalar_one_or_none()
-        values = {"status": "queued", "locked_at": None, "started_at": None, "conversation_id": None}
-        if active is False:
-            values.update(status="skipped", error_code="routine_paused", finished_at=utcnow())
-        statement = update(RoutineRun).where(*_claimed(run_id, attempt)).values(**values).returning(RoutineRun.id)
+        # Read the run's pause marker in the update, after the routine lock has been acquired.
+        skipped = (RoutineRun.origin == "schedule") & or_(active is False, RoutineRun.error_code == "routine_paused")
+        statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
+                     .values(status=case((skipped, "skipped"), else_="queued"),
+                             error_code=case((skipped, "routine_paused"), else_=RoutineRun.error_code),
+                             finished_at=case((skipped, utcnow()), else_=RoutineRun.finished_at),
+                             locked_at=None, started_at=None, conversation_id=None)
+                     .returning(RoutineRun.id))
         return (await session.execute(statement)).scalar_one_or_none() is not None
 
 
@@ -133,12 +137,19 @@ async def fail_stale(now: datetime, *, stale_after: timedelta,
         return rows
 
 
+def _reported_run(row: RoutineRun) -> RoutineRun:
+    # While the claim is still running, the pause marker only decides whether it can be requeued.
+    if row.status == "running" and row.error_code == "routine_paused":
+        return row.model_copy(update={"error_code": ""})
+    return row
+
+
 async def list_for_routine(routine_id: str, *, limit: int) -> list[RoutineRun]:
     """The routine's runs, newest first."""
     query = (select(RoutineRun).where(RoutineRun.routine_id == routine_id)
              .order_by(RoutineRun.created_at.desc(), RoutineRun.id.desc()).limit(limit))
     async with get_session_maker()() as session:
-        return list((await session.scalars(query)).all())
+        return [_reported_run(row) for row in (await session.scalars(query)).all()]
 
 
 async def latest_by_routine(routine_ids: Collection[str]) -> dict[str, RoutineRun]:
@@ -158,7 +169,7 @@ async def latest_by_routine(routine_ids: Collection[str]) -> dict[str, RoutineRu
                        func.coalesce(RoutineRun.finished_at, RoutineRun.created_at).desc(),
                        RoutineRun.created_at.desc(), RoutineRun.id.desc()))
     async with get_session_maker()() as session:
-        return {row.routine_id: row for row in (await session.scalars(query)).all()}
+        return {row.routine_id: _reported_run(row) for row in (await session.scalars(query)).all()}
 
 
 async def cleanup(before: datetime) -> int:

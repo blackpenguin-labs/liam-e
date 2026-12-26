@@ -173,7 +173,8 @@ def test_a_routine_has_one_open_run_whoever_asks(pg_db):
     asyncio.run(run())
 
 
-def test_pausing_settles_queued_scheduled_runs_but_leaves_manual_and_claimed_ones(pg_db):
+@pytest.mark.parametrize("resume_before_deferral", [False, True])
+def test_pausing_settles_queued_scheduled_runs_but_leaves_manual_and_claimed_ones(pg_db, resume_before_deferral):
     async def run():
         from db.accessors import routine, routine_run
 
@@ -203,13 +204,20 @@ def test_pausing_settles_queued_scheduled_runs_but_leaves_manual_and_claimed_one
         assert claimed.id == second.id
         paused = await routine.pause(row.id)
         assert (await routine_run.get(second.id)).status == 'running'
+        if resume_before_deferral:
+            await routine.resume(row.id, paused.version, next_run_at=T0 + timedelta(days=5))
         assert not await routine_run.defer(claimed.id, claimed.attempts - 1)
         assert await routine_run.set_conversation(claimed.id, claimed.attempts, 'conversation')
+        listed = (await routine_run.latest_by_routine([row.id]))[row.id]
+        assert (listed.status, listed.error_code) == ('running', '')
+        assert (await routine_run.list_for_routine(row.id, limit=1))[0].error_code == ''
         assert await routine_run.defer(claimed.id, claimed.attempts)
         settled = await routine_run.get(second.id)
         assert (settled.status, settled.error_code, settled.locked_at, settled.conversation_id) == ('skipped', 'routine_paused', None, None)
         assert settled.finished_at is not None
-        await routine.resume(row.id, paused.version, next_run_at=T0 + timedelta(days=5))
+        assert not await routine_run.defer(claimed.id, claimed.attempts)
+        if not resume_before_deferral:
+            await routine.resume(row.id, paused.version, next_run_at=T0 + timedelta(days=5))
         assert await routine_run.claim_next(T0 + timedelta(days=4)) is None
 
     asyncio.run(run())

@@ -20,7 +20,7 @@ as ``skipped`` (``routine_paused``), so a resume before they are claimed does no
 
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, text, update as sql_update
+from sqlalchemy import case, delete, func, select, text, update as sql_update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,13 +130,14 @@ async def pause_in_session(session: AsyncSession, routine_id: str, *, expected_v
     row.next_run_at = None
     row.version += 1
     row.updated_at = utcnow()
-    # A scheduled run planned before the pause and not claimed yet is settled here, under the same
-    # row lock as the pause: resuming before a claim must not execute a time the owner paused
-    # through. Manual runs are the owner's own request and stay queued; a claimed run is settled by
-    # the lane (it checks the routine again).
+    # Settle queued scheduled runs and mark running ones so a later deferral skips them, even
+    # after a resume. A claim can change queued to running while the pause holds the routine lock,
+    # so decide which action to take in the same update. Manual runs are the owner's own request.
+    queued = RoutineRun.status == "queued"
     await session.execute(sql_update(RoutineRun).where(
-        RoutineRun.routine_id == routine_id, RoutineRun.status == "queued", RoutineRun.origin == "schedule",
-    ).values(status="skipped", error_code="routine_paused", finished_at=row.updated_at))
+        RoutineRun.routine_id == routine_id, RoutineRun.status.in_(OPEN_STATUSES), RoutineRun.origin == "schedule",
+    ).values(status=case((queued, "skipped"), else_=RoutineRun.status), error_code="routine_paused",
+             finished_at=case((queued, row.updated_at), else_=RoutineRun.finished_at)))
     await session.flush()
     return row
 
