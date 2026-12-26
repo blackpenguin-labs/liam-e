@@ -180,11 +180,11 @@ async def test_search_proposal_applies_confirmation_matches_in_batches(store, fa
                  "unverified-mail", "wrong-sender", "wrong-folder"} & set(applied))
 
 
-@pytest.mark.parametrize("stored", ["current", "before", "later"])
+@pytest.mark.parametrize("stored", ["current", "before", "previous", "later"])
 async def test_search_card_previewed_with_another_matcher_asks_for_a_new_preview(store, fake_store, search_index, monkeypatch, stored):
     """A card stored before the wider matching names no matcher. A search finds other mail today
-    than its preview counted, so confirming it acts on nothing: it fails, and asking again
-    previews the search as it works now. The same holds for a card of a later matcher."""
+    than its preview counted, so confirming it fails and asking again previews the current search.
+    This also covers a card with an explicit earlier or later matcher number."""
     await fake_store.save_state(account_id=store.id, connector_verified=True,
                                 connector_cursor=encode(("named", "anchor", "proof"), ""))
 
@@ -211,13 +211,17 @@ async def test_search_card_previewed_with_another_matcher_asks_for_a_new_preview
     assert row is not None and row.proposal_status == "pending", outcome.content
     current = proposals.mail_access.SEARCH_MATCHER
     card = json.loads(row.proposal_json)
-    assert card["search"]["matcher"] == current == 2
+    assert card["search"]["matcher"] == current
     if stored == "before":
         del card["search"]["matcher"]
+    elif stored == "previous":
+        card["search"]["matcher"] = 2
     elif stored == "later":
         card["search"]["matcher"] = current + 1
     row.proposal_json = json.dumps(card)
-    assert proposals.proposal_view(row).search.matcher == {"current": current, "before": 1, "later": current + 1}[stored]
+    assert proposals.proposal_view(row).search.matcher == {
+        "current": current, "before": 1, "previous": 2, "later": current + 1,
+    }[stored]
     # Mail the preview never counted: it arrived afterwards and matches the stored search.
     add("arrived-later")
 

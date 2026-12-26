@@ -2,14 +2,17 @@
 
 import json
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
-from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select, tuple_, update
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
+from sqlalchemy import (
+    String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, literal_column, not_, or_, select,
+    tuple_, update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSQUERY, insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -23,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_VALUES, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -318,7 +321,8 @@ def _important():
 # on mail its preview never counted. A change that lets a query find other mail needs a new number.
 #   1: subject, sender and body in the German configuration, whole words only.
 #   2: every search field, plus word beginnings, parts of addresses and codes, and parts of words.
-SEARCH_MATCHER = 2
+#   3: phrases and codes stay within one value, and an unsafe exclusion run only drops its alternative.
+SEARCH_MATCHER = 3
 # A query with more terms than this is matched by whole words only, which bounds the statement.
 MAX_SEARCH_ITEMS = 12
 # pg_trgm needs three characters to narrow a search inside words.
@@ -328,18 +332,20 @@ MIN_SUBSTRING_CHARS = 3
 # exclusion signs pile up, because each "-" waits for the term it excludes; every other operator is
 # settled by the term before it. A run the server certainly reads as exclusion signs (after a
 # space or one of the characters it skips) is shortened by its meaning, a run that only may be one
-# is counted, and a query above this many finds nothing.
+# is counted, and an alternative above this many is dropped.
 MAX_EXCLUSION_RUN = 16
 _QUOTED = re.compile(r'("[^"]*"?)')
-_SKIPPED = r' \t\n\r\f\v!&|()'
+_ASCII_SPACE = " \t\n\r\f\v"
+_WEB_OPERATORS = "!&|()<"
+_SKIPPED = r' \t\n\r\f\v' + _WEB_OPERATORS
 _CERTAIN_EXCLUSION_RUN = re.compile(rf'(?:^|(?<=[{_SKIPPED}]))-(?:[{_SKIPPED}]*-)+')
 _POSSIBLE_EXCLUSION_RUN = re.compile(r'(?:^|(?<=[^\w\-]))-(?:[^\w\-]*-)*')
 # A "-" behind a space character that not every server takes for one: it excludes the next term or
 # belongs to a word, depending on the server.
-_UNCLEAR_EXCLUSION = re.compile(r'[^\S \t\n\r\f\v][\s!&|()]*-')
+_UNCLEAR_EXCLUSION = re.compile(r'[^\S \t\n\r\f\v][\s!&|()<]*-')
 # A quoted phrase or a word. The server ends a word at the characters it skips, too.
-_QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()]+)')
-_OR_EDGES = ' \t\n\r\f\v"'
+_QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()<]+)')
+_OR_EDGES = _ASCII_SPACE + '"'
 
 
 @dataclass(frozen=True)
@@ -420,27 +426,156 @@ def _server_query(query: str) -> str | None:
     return "".join(parts)
 
 
-def _former_match(websearch: str):
-    """What a query found before the wider matching and still finds: whole German words in
-    subject, sender and body. An excluded term is looked up here too, so ``-term`` excludes exactly
-    the mail it always excluded."""
-    return MailMessage.search_tsv.bool_op("@@")(func.websearch_to_tsquery("german", websearch))
+def _websearch(text):
+    return cast(func.websearch_to_tsquery("german", text), String)
 
 
-def _whole_words(websearch: str):
-    """Whole German words in subject, sender and body, or in the other search fields."""
-    query = func.websearch_to_tsquery("german", websearch)
-    return or_(MailMessage.search_tsv.bool_op("@@")(query), MailMessage.search_words.bool_op("@@")(query))
+async def _safe_alternatives(query: str, session: AsyncSession | None) -> list[str]:
+    """Recover independent alternatives when the full query cannot go to the server.
+
+    Scan the websearch token boundaries, including a pending ``-`` and punctuation such as the
+    colon that ends a word. Only an ``or`` after an operand can start an alternative. In particular,
+    skipping an unsafe run must not turn a following literal ``or`` into an operator.
+    """
+    if "or" not in query.lower():
+        return []
+    spaces = set(_ASCII_SPACE)
+    non_or_edges = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+    non_ascii = sorted({char for char in query if not char.isascii()})
+    if non_ascii:
+        # Probe how this server classifies the characters in its websearch tokenizer. Python and
+        # PostgreSQL need not agree about Unicode whitespace or which characters can follow OR.
+        char = func.unnest(cast(non_ascii, ARRAY(String))).column_valued("search_char")
+        space = _websearch(literal("leftprobe") + char + "-rightprobe").contains("!")
+        or_edge = _websearch(literal("leftprobe or") + char + " rightprobe").contains(" | ")
+        rows = await _search_read(select(char, space, or_edge), session)
+        if rows is None:
+            return []
+        spaces.update(char for char, space, _ in rows if space)
+        non_or_edges.update(char for char, _, or_edge in rows if not or_edge)
+
+    delimiters = spaces | set(_WEB_OPERATORS + '":')
+    end = len(query.rstrip("".join(spaces)))
+    alternatives = []
+    start = position = 0
+    after_operand = False
+    while position < end:
+        char = query[position]
+        if char in spaces or char in _WEB_OPERATORS:
+            position += 1
+            continue
+        if (after_operand and position + 3 < end and query[position:position + 2].lower() == "or"
+                and query[position + 2] not in non_or_edges):
+            alternatives.append(query[start:position])
+            position += 2
+            start = position
+            after_operand = False
+        elif char == "-":
+            after_operand = False
+            position += 1
+        elif char == '"':
+            close = query.find('"', position + 1)
+            position = end if close == -1 else close + 1
+            after_operand = True
+        else:
+            position += 1
+            while position < end and query[position] not in delimiters:
+                position += 1
+            after_operand = True
+    alternatives.append(query[start:])
+    return [safe for alternative in alternatives if (safe := _server_query(alternative)) is not None]
 
 
-def _wider_match(item: _SearchItem, *, whole: bool):
+def _same_search_value(query, *, config: str, all_fields: bool):
+    """Recheck an indexed candidate on its individual field values, each with its own positions."""
+    def matches(value):
+        if config == "simple":
+            value = func.regexp_replace(value, SEARCH_PUNCTUATION, " ", "g")
+        return func.to_tsvector(config, value).bool_op("@@")(query)
+
+    fields = [MailMessage.subject, MailMessage.sender, MailMessage.body_text]
+    if not all_fields:
+        return or_(*(matches(field) for field in fields))
+    # Keep the JSON quoting and escapes the generated columns index. Extract each string from the
+    # same flat, sanitized array used at index time, so older or malformed rows are safe to read.
+    value = func.jsonb_array_elements(literal_column(SEARCH_JSON_VALUES)).column_valued("search_value")
+    json_match = exists(select(1).where(matches(cast(value, String))))
+    return or_(*(matches(field) for field in (*fields, MailMessage.sender_address)), json_match)
+
+
+# The server's canonical tsquery output quotes every lexeme, doubles quotes and escapes backslashes.
+# Read its separators outside those lexemes. The websearch grammar joins operands with AND or OR.
+# a whole quoted phrase or compound term occupies one operand, even inside parentheses under NOT.
+_TSQUERY_TOKENS = re.compile(r"'(?:''|\\.|[^'\\])*'|[()&|]|<->|<\d+>")
+
+
+def _german_alternatives(normalized: str):
+    """Yield each alternative's ordinary and positional operands separately."""
+    operand = depth = 0
+    positional = False
+    words, phrases = [], []
+    for token in _TSQUERY_TOKENS.finditer(normalized):
+        symbol = token[0]
+        if symbol == "(":
+            depth += 1
+        elif symbol == ")":
+            depth -= 1
+        elif symbol.startswith("<"):
+            positional = True
+        elif not depth and symbol in ("&", "|"):
+            (phrases if positional else words).append(normalized[operand:token.start()].strip())
+            positional = False
+            operand = token.end()
+            if symbol == "|":
+                yield words, phrases
+                words, phrases = [], []
+    (phrases if positional else words).append(normalized[operand:].strip())
+    yield words, phrases
+
+
+def _german_match(normalized: str):
+    """Keep the German whole-word logic, with a field check on each positional operand."""
+    def indexed(value):
+        return MailMessage.search_tsv.bool_op("@@")(cast(value, TSQUERY))
+
+    if "<" not in normalized:
+        return indexed(normalized)
+    matches = []
+    for words, phrases in _german_alternatives(normalized):
+        checks = [indexed(" & ".join(words))] if words else []
+        for phrase in phrases:
+            positive = phrase.lstrip("!")
+            match = and_(indexed(positive), _same_search_value(cast(positive, TSQUERY), config="german", all_fields=False))
+            negated = (len(phrase) - len(positive)) % 2
+            checks.append(not_(match) if negated else match)
+        matches.append(and_(*checks))
+    return or_(*matches)
+
+
+def _whole_words(normalized: str, *, multipart: bool):
+    query = cast(normalized, TSQUERY)
+    indexed = or_(MailMessage.search_tsv.bool_op("@@")(query), MailMessage.search_words.bool_op("@@")(query))
+    if multipart:
+        return and_(indexed, _same_search_value(query, config="german", all_fields=True))
+    return indexed
+
+
+def _simple_match(query, *, multipart: bool):
+    indexed = MailMessage.search_parts.bool_op("@@")(query)
+    if multipart:
+        return and_(indexed, _same_search_value(query, config="simple", all_fields=True))
+    return indexed
+
+
+def _wider_match(item: _SearchItem, *, whole: str):
     """One wanted term: as a part of a word (from three characters, which covers its beginning), as
     the beginning of a word, as an address or code given by its parts, or as whole words. None if
     nothing can match it. The whole words come last: they cost the most to check row by row."""
     ways = []
     parts = item.parts
+    multipart = len(parts) > 1
     if parts and item.phrase:
-        ways.append(MailMessage.search_parts.bool_op("@@")(func.phraseto_tsquery("simple", " ".join(parts))))
+        ways.append(_simple_match(func.phraseto_tsquery("simple", " ".join(parts)), multipart=multipart))
     elif len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
         # search_terms holds lowercase words, so the server lowercases the term the same way and
         # compares with LIKE: ILIKE would lowercase the whole column value for every row it checks.
@@ -448,27 +583,23 @@ def _wider_match(item: _SearchItem, *, whole: bool):
     elif parts:
         # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
         prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
-        ways.append(MailMessage.search_parts.bool_op("@@")(func.to_tsquery("simple", prefix)))
+        ways.append(_simple_match(func.to_tsquery("simple", prefix), multipart=multipart))
     if whole:
-        ways.append(_whole_words(item.websearch))
+        ways.append(_whole_words(whole, multipart=multipart))
     return or_(*ways) if ways else None
 
 
-async def _indexed_texts(texts: Sequence[str], session: AsyncSession | None) -> list[bool] | None:
-    """Whether the German configuration keeps anything of each text, or None if the server refuses
-    one: as beyond its limits (SQLSTATE class 54) or with an internal error (XX000), which is how
-    some releases report an exhausted parser. The statement reads no table, so neither can come
-    from anything but the texts.
+async def _search_read(statement, session: AsyncSession | None):
+    """Read how PostgreSQL parses query text, or None on a parser limit (54 or XX000).
 
     A plain read in a session of its own, so a refusal ends no caller's transaction and read-only
     callers still send nothing but SELECT. A caller that passes its session holds a transaction and
     a lock, so the read stays on its connection and a refusal is raised: it acts on a stored card,
     whose query the server accepted when the card was previewed.
     """
-    statement = select(*(func.numnode(func.websearch_to_tsquery("german", text)) for text in texts))
     try:
         async with (nullcontext(session) if session is not None else get_session_maker()()) as reader:
-            return [count > 0 for count in (await reader.execute(statement)).one()]
+            return (await reader.execute(statement)).all()
     except DBAPIError as error:
         state = str(getattr(error.orig, "sqlstate", ""))
         if session is not None or not (state.startswith("54") or state == "XX000"):
@@ -477,28 +608,28 @@ async def _indexed_texts(texts: Sequence[str], session: AsyncSession | None) -> 
 
 
 async def _text_matches(query: str, *, session: AsyncSession | None = None):
-    """The condition for a text query. It always holds for mail the query found before the wider
-    matching: whole German words in subject, sender and body (``websearch_to_tsquery``: quoted
-    phrases, ``-`` exclusion, ``or``). In addition it holds, per alternative, for mail in which
-    every wanted term matches in one of the wider ways and no excluded term occurs as a whole word
-    in subject, sender or body.
+    """Match German whole words and wider forms, keeping multipart terms inside one value.
 
-    One short read first asks the server what it makes of the query and of each term
-    (``_indexed_texts``). A term its German dictionary drops (a stop word) is ignored beside other
-    terms, as before, and alone matches by its letters. A query that could exhaust the server's
-    parser (``_server_query``), or that the server refuses, finds nothing instead of failing.
+    Ask PostgreSQL what it keeps of the query and each term before searching. A stop word is ignored
+    beside other terms and alone matches by its letters. If a possible exclusion run risks the
+    parser's limit, keep the remaining alternatives.
     """
-    query = _server_query(query.replace("\x00", ""))
+    raw_query = query.replace("\x00", "")
+    query = _server_query(raw_query)
     if query is None:
+        query = " or ".join(await _safe_alternatives(raw_query, session))
+    if not query:
         return false()
+
     groups = _parse_search(query)
     items = [item for group in groups for item in group]
     if len(items) > MAX_SEARCH_ITEMS:
         groups, items = [], []
-    kept = await _indexed_texts((query, *(item.websearch for item in items)), session)
-    if kept is None:
+    texts = (query, *(item.websearch for item in items))
+    rows = await _search_read(select(*(_websearch(text) for text in texts)), session)
+    if rows is None:
         return false()
-    whole_query, *indexed = kept
+    whole_query, *indexed = rows[0]
     # A single wanted term is the whole query: its own whole-word match below covers the former one.
     alone = len(items) == 1 and not items[0].negated and items[0].websearch == query.strip()
     matches = []
@@ -512,10 +643,11 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
         ways = [_wider_match(item, whole=whole) for item, whole in required]
         if not ways or any(way is None for way in ways):
             continue
-        excluded = [not_(_former_match(item.websearch)) for item, whole in known if item.negated and whole]
+        # Exclusions retain their original scope and German whole-word meaning.
+        excluded = [not_(_german_match(whole)) for item, whole in known if item.negated and whole]
         matches.append(and_(*ways, *excluded))
     if whole_query and not alone:
-        matches.append(_former_match(query))
+        matches.append(_german_match(whole_query))
     return or_(*matches) if matches else false()
 
 

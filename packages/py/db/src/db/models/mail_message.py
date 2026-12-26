@@ -81,7 +81,7 @@ def _sql_literal(value: str) -> str:
     return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
-def _json_strings(column: str, *, key: str = "") -> str:
+def _json_strings(column: str, *, key: str = "", as_array: bool = False) -> str:
     r"""SQL for the strings in a JSON column as text, or for the string values of one key only.
 
     ``IS JSON`` does not promise that a value converts to jsonb: ``\u0000``, a lone surrogate, a
@@ -103,16 +103,20 @@ def _json_strings(column: str, *, key: str = "") -> str:
     # only the comma. The last alternative takes the quote of a string that never closes.
     strings = f"regexp_replace({storable}, {_sql_literal(wanted + '|[^\"]+|\"')}, {_sql_literal(r',\1')}, 'g')"
     array = f"regexp_replace('[\"\"' || {strings} || ',\"\"]', ',+', ',', 'g')"
+    if as_array:
+        return f"CASE WHEN {array} IS JSON THEN ({array})::jsonb ELSE '[]'::jsonb END"
     return f"CASE WHEN {array} IS JSON THEN ({array})::jsonb::text ELSE '' END"
 
 
+_SEARCH_JSON_FIELDS = {"recipients": ("recipients_json", ""), "cc": ("cc_json", ""),
+                       "attachments": ("attachments_json", "name")}
+SEARCH_JSON_VALUES = " || ".join(f"({_json_strings(column, key=key, as_array=True)})"
+                                 for column, key in _SEARCH_JSON_FIELDS.values())
 _SEARCH_FIELDS = {
     "subject": "coalesce(subject,'')",
     "sender": "coalesce(sender,'')",
     "sender_address": "coalesce(sender_address,'')",
-    "recipients": _json_strings("recipients_json"),
-    "cc": _json_strings("cc_json"),
-    "attachments": _json_strings("attachments_json", key="name"),
+    **{field: _json_strings(column, key=key) for field, (column, key) in _SEARCH_JSON_FIELDS.items()},
     "body": "coalesce(body_text,'')",
 }
 
@@ -125,12 +129,12 @@ def _search_text(*fields: str) -> str:
 _SEARCH_WORDS = f"to_tsvector('german', {_search_text('sender_address', 'recipients', 'cc', 'attachments')})"
 # Every ASCII punctuation character, written as ranges so the pattern needs no quote and no
 # backslash. db.accessors.mail_message splits a search term at the same characters.
-_SEARCH_PUNCTUATION = "[!-/:-@[-`{-~]+"
+SEARCH_PUNCTUATION = "[!-/:-@[-`{-~]+"
 # The short fields come first: word positions end at 16383, and an address must keep its parts next
 # to each other however long the body is.
 _SEARCH_PARTS = ("to_tsvector('simple', regexp_replace("
                  f"{_search_text('subject', 'sender', 'sender_address', 'recipients', 'cc', 'attachments', 'body')}, "
-                 f"'{_SEARCH_PUNCTUATION}', ' ', 'g'))")
+                 f"'{SEARCH_PUNCTUATION}', ' ', 'g'))")
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 _search_words_column = Column("search_words", TSVECTOR, Computed(_SEARCH_WORDS, persisted=True))
 _search_parts_column = Column("search_parts", TSVECTOR, Computed(_SEARCH_PARTS, persisted=True))

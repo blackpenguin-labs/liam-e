@@ -265,6 +265,82 @@ def test_search_only_reads_also_when_the_server_refuses_the_query(pg_db, monkeyp
     _run(scenario)
 
 
+def test_an_oversized_exclusion_run_only_discards_its_own_alternative(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+        from db.engine import get_session_maker
+
+        ids = await _fixture()
+        account = ids["first"]
+
+        async def found(query):
+            hits = {row.id for row in await m.list_page(account_ids=[account], query=query)}
+            filters = m.ProposalSearchFilters(account_ids=[account], folder="INBOX", query=query,
+                                              sender_address=None, include_retired=False)
+            async with get_session_maker().begin() as session:
+                assert set(await m.proposal_search_ids(filters, session=session)) == hits
+            return hits
+
+        for size in (17, 40):
+            long_term = f"ABC:{'-' * size}XYZ"
+            assert await found(f"Stromrechnung or {long_term}") == {ids["bill"]}
+            assert await found(f"{long_term} or Kuchenb") == {ids["bake"]}
+            assert await found(f"Stromrechnung -Januar or {long_term} or Angebot") == {ids["offer"]}
+            assert await found(f'"Stromrechnung or Kuchen" {long_term}') == set()
+            assert await found(f"Stromrechnung - or {long_term}") == set()
+            assert await found(f"{long_term} or or Stromrechnung") == set()
+
+        uncertain = "-\u2003" * 41 + "Januar"
+        assert await found(uncertain) == set()
+        assert await found(f"{uncertain} or Kuchenb") == {ids["bake"]}
+        assert not await found("-" * 51)
+        assert ids["bill"] not in await found("Stromrechnung " + "-" * 51 + "Januar")
+
+    _run(scenario)
+
+
+def test_multipart_terms_stay_within_one_search_value(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        fields = {
+            "attachment_body": dict(attachments_json=json.dumps([{"name": "Entwurf AB"}]), body_text="12345 beginnt hier"),
+            "subject_sender": dict(subject="AB", sender="12345"),
+            "sender_body": dict(sender="AB", body_text="12345"),
+            "address_recipient": dict(sender_address="AB", recipients_json=json.dumps(["12345"])),
+            "recipient_entries": dict(recipients_json=json.dumps(["AB", "", "12345"])),
+            "recipient_cc": dict(recipients_json=json.dumps(["AB"]), cc_json=json.dumps(["12345"])),
+            "cc_entries": dict(cc_json=json.dumps(["AB", "12345"])),
+            "attachment_names": dict(attachments_json=json.dumps([{"name": "Entwurf AB"}, {"name": "12345.pdf"}])),
+            "body": dict(body_text="Die Kennung ist AB-12345."),
+            "subject": dict(subject="AB-12345"),
+            "recipient": dict(recipients_json=json.dumps(["Entwurf AB-12345"])),
+            "cc": dict(cc_json=json.dumps(["Entwurf AB-12345"])),
+            "attachment": dict(attachments_json=json.dumps([{"name": "AB-12345.pdf"}])),
+        }
+        ids = {name: (await m.upsert_message(account_id="boundaries", folder="INBOX", provider_uid=name,
+                                           **values)).id for name, values in fields.items()}
+        expected = {ids[name] for name in ("body", "subject", "recipient", "cc", "attachment")}
+        for query in ("AB-12345", '"AB 12345"', '"AB-12345"', '"AB 12345" or Unbekannt'):
+            assert {row.id for row in await m.list_page(query=query)} == expected, query
+        # Separate terms can still match different fields, even in a query with a phrase.
+        assert {row.id for row in await m.list_page(query="AB 12345")} == set(ids.values())
+        assert {row.id for row in await m.list_page(query='"AB 12345" Entwurf')} == {ids["cc"], ids["recipient"]}
+        excluded = {row.id for row in await m.list_page(query='-"AB 12345"')}
+        assert {ids["subject_sender"], ids["sender_body"]} <= excluded
+        assert {row.id for row in await m.list_page(query='-"AB-12345"')} == set(ids.values()) - {ids["body"], ids["subject"]}
+
+        # The German fallback also enforces boundaries when widening is disabled by the term cap.
+        stemmed = (await m.upsert_message(account_id="boundaries", folder="INBOX", provider_uid="stemmed",
+                                          body_text="Rechnungen und Belege")).id
+        await m.upsert_message(account_id="boundaries", folder="INBOX", provider_uid="stemmed-split",
+                               sender="Rechnungen und", body_text="Belege")
+        alternatives = " or ".join([f"unbekannt{i}" for i in range(m.MAX_SEARCH_ITEMS)] + ['"Rechnung und Beleg"'])
+        assert [row.id for row in await m.list_page(query=alternatives)] == [stemmed]
+
+    _run(scenario)
+
+
 def test_search_never_leaves_the_requested_accounts_and_folder(pg_db):
     async def scenario():
         from db.accessors import mail_account, mail_message as m
