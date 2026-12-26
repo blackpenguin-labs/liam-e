@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import random
 import statistics
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from unittest.mock import patch
 SIZE = 1000
 DEPTH = 20
 K = 5
+EXCLUDED = {"outside", "trash", "unverified"}
 
 
 def fuse(*rankings: list[str]) -> list[str]:
@@ -40,14 +42,22 @@ def score(expected: list[str], ranking: list[str]) -> dict:
 def corpus():
     data = json.loads(Path(__file__).with_suffix(".json").read_text())
     rows = data["messages"]
-    for i in range(SIZE - len(rows) - 2):
+    languages = {r["id"]: r["lang"] for r in rows}
+    for q in data["queries"]:
+        if q["kind"] == "meaning":
+            q["same"] = [key for key in q["expected"] if languages[key] == q["lang"]]
+            q["cross"] = [key for key in q["expected"] if languages[key] != q["lang"]]
+    for i in range(SIZE - len(rows) - len(EXCLUDED)):
         subject, body = data["background"][i % len(data["background"])]
         rows.append(dict(id=f"extra-{i}", subject=subject, body=f"{body} #{100000+i}"))
-    rows.extend([dict(rows[0], id="outside", account="other"), dict(rows[0], id="trash", folder="TRASH")])
+    rows.extend([dict(rows[0], id="outside", account="other"), dict(rows[0], id="trash", folder="TRASH"),
+                 dict(rows[0], id="unverified", unverified=True)])
+    random.Random(504).shuffle(rows)
     messages = [
         dict(id=row["id"], provider_uid=row["id"], account_id=row.get("account", "personal"),
              folder=row.get("folder", "INBOX"), subject=row["subject"], body_text=row["body"],
              sender=row.get("sender", ""), sender_address=row.get("address", "news@example.test"),
+             unverified_connector=row.get("unverified", False),
              internal_date=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=i), backfilled=i < 12)
         for i, row in enumerate(rows)
     ]
@@ -70,6 +80,12 @@ def cluster():
             subprocess.run([*ctl, "-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
 
+def scoped(ids):
+    if EXCLUDED.intersection(ids):
+        raise ValueError("Scope violation")
+    return ids
+
+
 async def measure(queries, search, baseline=None):
     """Warm each case once, then time three complete passes including any rewrites."""
     rankings = [await search(q) for q in queries]
@@ -84,19 +100,27 @@ async def measure(queries, search, baseline=None):
     groups = defaultdict(list)
     incomplete = []
     lost = []
+    demoted = []
     for i, (q, ranking) in enumerate(zip(queries, rankings)):
-        if {"outside", "trash"}.intersection(ranking):
-            raise ValueError("Scope violation")
-        metrics = score(q["expected"], ranking)
+        metrics = score(q["expected"], scoped(ranking))
         groups[q["kind"]].append(metrics)
+        if q["kind"] == "meaning":
+            for group in ("same", "cross"):
+                if q[group]:
+                    groups[group].append(score(q[group], ranking))
         if metrics["recall"] < 1:
             incomplete.append(i + 1)
         if baseline is not None and q["kind"] != "meaning":
             if set(q["expected"]).intersection(baseline[i][:K]).difference(ranking[:K]):
                 lost.append(i + 1)
-    summary = {kind: {key: round(statistics.mean(s[key] for s in group), 4) for key in ("recall", "rr")}
+            if baseline[i][:1] == q["expected"] and ranking[:1] != q["expected"]:
+                demoted.append(i + 1)
+    summary = {kind: dict(queries=len(group), first=sum(s["rr"] == 1 for s in group),
+                          recall=round(statistics.mean(s["recall"] for s in group), 4),
+                          rr=round(statistics.mean(s["rr"] for s in group), 4))
                for kind, group in groups.items()}
     return rankings, dict(scores=summary, incomplete_cases=incomplete, lost_exact_cases=lost,
+                          lost_first_cases=demoted,
                           median_ms=round(statistics.median(samples), 2),
                           p95_ms=round(statistics.quantiles(samples, n=100, method="inclusive")[94], 2))
 
@@ -112,10 +136,13 @@ async def benchmark(engine, models):
 
     async def lexical(q):
         results = []
-        for term in [q["query"], *q.get("rewrites", [])]:
+        terms = [q["query"]]
+        for rewrites in q.get("rewrites", {}).values():
+            terms.extend(rewrites)
+        for term in terms:
             found = await mail_message.list_page(query=term, account_ids=["personal"], folder="INBOX",
                                                  chat_only=True, limit=DEPTH)
-            results.append([row.id for row in found])
+            results.append(scoped([row.id for row in found]))
         return fuse(*results)
 
     async with engine.begin() as conn:
@@ -134,6 +161,8 @@ async def benchmark(engine, models):
         storage = await conn.scalar(size) - empty
     with patch.object(mail_message, "get_session_maker", return_value=session):
         baseline, stats = await measure(queries, lexical)
+        if any(len(ids) < 2 for q, ids in zip(queries, baseline) if q["kind"] != "meaning"):
+            raise ValueError("Exact lookups need competing lexical hits")
         print(json.dumps(dict(method="full-text", postgres=version, index_s=round(elapsed, 3),
                               bytes_per_mail=storage / SIZE, **stats)), flush=True)
         for model in models:
@@ -174,7 +203,7 @@ async def hybrid(engine, model, rows, queries, lexical, baseline):
                     WHERE m.account_id = 'personal' AND m.folder = 'INBOX' AND NOT m.unverified_connector
                     ORDER BY v.embedding <=> CAST(:v AS vector), m.id LIMIT :depth
                 """), dict(v=json.dumps(vector), depth=DEPTH))
-            return fuse(words, list(ids))
+            return fuse(words, scoped(list(ids)))
 
         _, stats = await measure(queries, search, baseline)
         print(json.dumps(dict(method=model, pgvector=version, extra_index_s=round(elapsed, 3),

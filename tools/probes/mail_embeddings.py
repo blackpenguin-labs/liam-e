@@ -87,7 +87,7 @@ def endpoint(model):
             def embed(inputs, query=False):
                 nonlocal peak
                 if query and model == QWEN:
-                    inputs = ["Instruct: Given a search query, retrieve relevant emails\nQuery: " + q for q in inputs]
+                    inputs = ["Instruct: Given a search query, retrieve relevant emails\nQuery:" + q for q in inputs]
                 conn = HTTPConnection(LOOPBACK, int(port), timeout=120)
                 try:
                     conn.request("POST", "/v1/embeddings", json.dumps(dict(model=model, input=inputs)),
