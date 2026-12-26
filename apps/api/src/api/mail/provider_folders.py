@@ -85,11 +85,12 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
         by_alias = dict(zip(aliases, ids, strict=True))
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
-        pending = deque([("/me/mailFolders", "")])
+        pending = deque([("/me/mailFolders", "", None)])
         folders = {}
+        parents: dict[str, str | None] = {}
         pages = set()
         while pending:
-            url, prefix = pending.popleft()
+            url, prefix, parent = pending.popleft()
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
             while url:
                 if url in pages or len(pages) >= 500:
@@ -103,6 +104,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
                     path = prefix + item["displayName"]
+                    parents[uid] = parent
                     if all_keys or folder_key_within_limit(PROVIDER_FOLDER + uid):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
@@ -110,13 +112,21 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         # when it stores it.
                         folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if item.get("childFolderCount"):
-                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))
+                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid))
                 url = page.get("@odata.nextLink")
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
         if mutable_only:
-            return [folder for uid, folder in folders.items() if uid not in ids]
+            # Deleting a folder removes the folders below it, so an ancestor of a system folder is
+            # as protected as the system folder itself.
+            protected = {uid for uid in ids if uid}
+            for uid in list(protected):
+                parent = parents.get(uid)
+                while parent is not None and parent not in protected:
+                    protected.add(parent)
+                    parent = parents.get(parent)
+            return [folder for uid, folder in folders.items() if uid not in protected]
         return list(folders.values())
 
 
@@ -203,6 +213,8 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []
+    system = []
+    delimiter = imap_hierarchy_delimiter(listing)
     for line in listing:
         literal = None
         if isinstance(line, tuple):
@@ -216,7 +228,7 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
         raw = literal if literal is not None else match[2]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
-        if not raw or any(c < 32 or c >= 127 for c in raw) or {"\\noselect", "\\nonexistent"}.intersection(flags):
+        if not raw or any(c < 32 or c >= 127 for c in raw):
             continue
         wire = raw.decode("ascii")
         if mutable_only:
@@ -224,8 +236,18 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
             # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
             name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
             if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
+                system.append(wire)
                 continue
+        if {"\\noselect", "\\nonexistent"}.intersection(flags):
+            continue
         parsed.append((flags, wire))
+    if mutable_only and system:
+        # Renaming or deleting a parent also renames or deletes the mailboxes below it, so a
+        # mailbox that contains a system mailbox is as protected as the system mailbox itself.
+        def contains_system(wire: str) -> bool:
+            return any(other.startswith(wire + delimiter) if delimiter else False for other in system)
+
+        parsed = [(flags, wire) for flags, wire in parsed if not contains_system(wire)]
     return parsed
 
 
