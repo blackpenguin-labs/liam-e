@@ -36,9 +36,12 @@ async def release(action_id: str) -> None:
         await session.commit()
 
 
-async def latest_open(message_id: str) -> MailAction | None:
+async def latest_open(message_id: str, *, excluding: frozenset[str] = frozenset()) -> MailAction | None:
     async with get_session_maker()() as session:
-        statement = select(MailAction).where(MailAction.message_id == message_id, MailAction.undone_at.is_(None)).order_by(MailAction.created_at.desc(), MailAction.id.desc()).limit(1)
+        statement = select(MailAction).where(MailAction.message_id == message_id, MailAction.undone_at.is_(None))
+        if excluding:
+            statement = statement.where(MailAction.kind.not_in(excluding))
+        statement = statement.order_by(MailAction.created_at.desc(), MailAction.id.desc()).limit(1)
         return (await session.execute(statement)).scalar_one_or_none()
 
 

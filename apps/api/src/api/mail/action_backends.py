@@ -261,6 +261,14 @@ class LabelBackend:
         desired.difference_update({"INBOX", "TRASH", "SPAM", "UNREAD"})
         if previous["folder"] in ("INBOX", "TRASH", "SPAM"):
             desired.add(previous["folder"])
+        if "is_read" not in previous:
+            # Keep UNREAD out of the provider label changes for a folder inverse.
+            desired.update(current & {"UNREAD"})
+            await self._change(message, current, desired)
+            desired.discard("UNREAD")
+            if not message.is_read:
+                desired.add("UNREAD")
+            return {"labels_json": json.dumps(sorted(desired))}
         if not previous["is_read"]:
             desired.add("UNREAD")
         await self._change(message, current, desired)
@@ -493,7 +501,7 @@ class GraphBackend:
             response.raise_for_status()
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
-        updates = await self._change(message, folder=previous["folder"], is_read=previous["is_read"])
+        updates = await self._change(message, folder=previous["folder"], is_read=previous.get("is_read"))
         # An earlier move's snapshot ID is no longer valid, even for read-only undo.
         return {"provider_uid": message.provider_uid} | updates
 
@@ -895,7 +903,7 @@ class ImapBackend:
         return await self._run(message, folder, is_read, is_flagged)
 
     async def revert(self, message: MailMessage, previous: dict) -> dict:
-        return await self._run(message, previous["folder"], previous["is_read"])
+        return await self._run(message, previous["folder"], previous.get("is_read"))
 
     async def delete_permanently(self, message: MailMessage) -> None:
         """``\\Deleted`` plus ``UID EXPUNGE`` in the trash mailbox; UIDPLUS is required."""
