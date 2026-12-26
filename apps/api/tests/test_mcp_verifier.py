@@ -189,7 +189,7 @@ def test_e2e_real_verifier_binding_with_flagged_route_and_empty_grant(monkeypatc
     monkeypatch.setattr(mail_sync_state, "list_for_accounts", AsyncMock(side_effect=lambda scope: [sync_state] if account_id in scope else []))
     monkeypatch.setattr(mail_message, "list_page", AsyncMock(side_effect=lambda **kw: [row] if account_id in kw["account_ids"] else []))
     monkeypatch.setattr(mail_message, "get_scoped_message", AsyncMock(side_effect=lambda mid, scope, **kw: row if mid == message_id and account_id in scope else None))
-    monkeypatch.setattr(mail_message, "inbox_counts", AsyncMock(side_effect=lambda scope: {account_id: (1, 1)} if account_id in scope else {}))
+    monkeypatch.setattr(mail_message, "inbox_counts", AsyncMock(side_effect=lambda scope, **kw: {account_id: (1, 1)} if account_id in scope else {}))
     monkeypatch.setattr(
         agent_access,
         "state",
