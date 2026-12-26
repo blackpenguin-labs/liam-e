@@ -52,7 +52,7 @@ approval and still deviates is listed in issues #492 to #494; do not copy it.
 9. **Readable and calm:** contrast 4.5:1 for text and 3:1 for borders and focus, in light and
    dark, and reduced motion is respected (§8).
 10. **Texts sound spoken:** address the user as „du“, label buttons with verb and object, and add
-    every text to both the German and the English catalogue (§2).
+    every UI string to both the German and the English catalogue (§2).
 
 Buttons, chips, icon buttons and navigation items are 32, 38 or 44 px tall; no other height is
 added for them. Not meant by this: the 26 px switch track with its 44 px touch target (§6) and the
