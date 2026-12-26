@@ -34,6 +34,8 @@ class ChatMessage(SQLModel, table=True):
     proposal_status: str = ""  # pending, running, done, partial, failed, unknown or cancelled
     stopped: bool = False
     extras_json: str = ""  # mails, suggestions and model
+    # When the claim moved the card to ``running``; a card left running is ended from this time.
+    claimed_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=utc_datetime_column()
     )
