@@ -554,8 +554,10 @@ class FakeStore:
         if action_id in self.actions:
             self.actions[action_id].undone_at = None
 
-    async def action_latest_open(self, message_id):
-        return max((row for row in self.actions.values() if row.message_id == message_id and row.undone_at is None), key=lambda row: (row.created_at, row.id), default=None)
+    async def action_latest_open(self, message_id, *, excluding=frozenset()):
+        return max((row for row in self.actions.values()
+                    if row.message_id == message_id and row.undone_at is None and row.kind not in excluding),
+                   key=lambda row: (row.created_at, row.id), default=None)
 
     async def action_delete_for_account(self, account_id):
         self.actions = {key: row for key, row in self.actions.items() if row.account_id != account_id}
