@@ -153,7 +153,7 @@ async def upsert_message(
             created.add(message.id)
         if drop_insight and message.id:
             removed = await _drop_insight(session, message.id)
-            if (removed or reverified) and not message.is_read and invalidated_insights is not None:
+            if (removed or reverified) and not message.backfilled and not message.is_read and invalidated_insights is not None:
                 invalidated_insights.append(message.id)
         return message
 
@@ -162,7 +162,7 @@ async def search_messages(
     *, query: str = "", account_id: str = "", limit: int = 50
 ) -> list[MailMessage]:
     """Case-insensitive substring search over subject, sender, and body across accounts."""
-    stmt = select(MailMessage).where(MailMessage.folder != "SPAM")
+    stmt = select(MailMessage).where(MailMessage.folder.not_in(("SPAM", "SENT")))
     if account_id:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if query:
@@ -743,6 +743,8 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
 
 
 async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None) -> dict[str, int]:
+    if folder == "SENT":
+        return {}
     async with get_session_maker()() as session:
         query = select(MailMessage.account_id, func.count()).where(_listed_folder(folder), MailMessage.is_read.is_(False))
         if folder == "INBOX" and not chat_only:
@@ -875,7 +877,7 @@ async def unread_without_insight(*, since: datetime, limit: int, exclude_account
     delivery time, and a late delivery carries an old date or none at all.
     """
     candidate = MailMessage.important_candidate_at.is_not(None)
-    stmt = select(MailMessage).where(MailMessage.folder != "SPAM", MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
+    stmt = select(MailMessage).where(MailMessage.backfilled.is_(False), MailMessage.folder.not_in(("SPAM", "SENT")), MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
     if account_id is not None:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if verified_ids is not None:
@@ -894,8 +896,11 @@ async def writing():
         yield session
 
 
-async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None) -> dict[str, str]:
+async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None,
+                     candidates: Collection[str] | None = None) -> dict[str, str]:
     query = select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.folder == folder)
+    if candidates is not None:
+        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(candidates), type_=ARRAY(String))))
     if verified_only:
         query = query.where(MailMessage.unverified_connector.is_(False))
     async with (nullcontext(session) if session is not None else get_session_maker()()) as session:
@@ -1408,6 +1413,7 @@ async def mark_important_candidates(
         result = await session.execute(
             update(MailMessage).where(
                 MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False),
+                MailMessage.backfilled.is_(False), MailMessage.folder != "SENT",
                 MailMessage.important_notified_at.is_(None), or_(MailMessage.rfc_message_id == "", ~held))
             .values(important_candidate_at=delivered_at, important_batch=batch, important_waiting_since=None)
             .execution_options(synchronize_session=False))
@@ -1495,3 +1501,34 @@ async def important_candidate_accounts() -> list[str]:
     stmt = select(MailMessage.account_id).where(MailMessage.important_candidate_at.is_not(None)).distinct()
     async with get_session_maker()() as session:
         return sorted((await session.execute(stmt)).scalars().all())
+
+
+async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int) -> None:
+    """Fill holes only. Live sync and owner actions own changes to existing rows.
+
+    The caller holds the account lock. Gmail and Graph IDs span folders. IMAP IDs are
+    mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
+    """
+    if not rows:
+        return
+    existing = await session.scalars(select(MailMessage).options(load_only(
+        MailMessage.folder, MailMessage.provider_uid, MailMessage.unverified_connector)).where(
+        MailMessage.account_id == account_id, MailMessage.provider_uid.in_([row["provider_uid"] for row in rows])
+    ).with_for_update())
+    known = {}
+    for message in existing:
+        identity = (message.folder if imap else None, message.provider_uid)
+        known.setdefault(identity, []).append(message)
+    for row in rows:
+        identity = (row["folder"] if imap else None, row["provider_uid"])
+        if copies := known.get(identity):
+            # Before SENT was a folder, Gmail messages to oneself could already be
+            # indexed under INBOX or ARCHIVE. Keep their local ID and owner metadata.
+            if (not imap and row["folder"] == "SENT" and "SENT" in json.loads(row["labels_json"]) and len(copies) == 1
+                    and copies[0].folder in ("INBOX", "ARCHIVE") and not copies[0].unverified_connector):
+                copies[0].folder = "SENT"
+                copies[0].labels_json = row["labels_json"]
+            continue
+        message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
+        message.backfilled = True
+        known[identity] = [message]

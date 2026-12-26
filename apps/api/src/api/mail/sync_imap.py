@@ -16,7 +16,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, body_text, html_body, common
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -29,6 +29,8 @@ def _open_inbox(connection, email_address: str, password: str) -> None:
         # character of the password, so answer like a rejected login without chaining it.
         raise service.CredentialError("IMAP login rejected") from None
     except imaplib.IMAP4.error as error:
+        if any(reason in str(error).upper() for reason in ("OVERQUOTA", "RATE LIMIT", "THROTTL", "TOO MANY", "[LIMIT]")):
+            raise RuntimeError("IMAP temporarily refused login") from None
         raise service.CredentialError("IMAP login rejected") from error
     status, _ = connection.select('"INBOX"', readonly=True)
     if status != "OK":
@@ -88,7 +90,27 @@ def _internal_date(data) -> datetime | None:
     return None
 
 
-def _fetch(host: str, port: int, email_address: str, password: str, cursor: str, known: dict[str, str], hidden: dict[str, str], limit: int, max_body_chars: int) -> SyncChanges:
+def _message_part(data) -> tuple[bytes, bytes] | None:
+    """FETCH attributes may follow the literal. Never search the mail itself for flags or UID."""
+    for index, entry in enumerate(data or []):
+        if isinstance(entry, tuple) and entry[1]:
+            suffix = data[index + 1] if index + 1 < len(data) else None
+            metadata = entry[0] + b" " + suffix if isinstance(suffix, bytes) else entry[0]
+            return metadata, entry[1]
+    return None
+
+
+def _flag_window(numeric: list[int], poll: int) -> list[int]:
+    """Always check recent flags and rotate through history without scanning a whole mailbox."""
+    size = 200
+    if len(numeric) <= 2 * size:
+        return numeric
+    ordered = sorted(numeric, reverse=True)
+    start = size + (poll % ((len(ordered) - 1) // size)) * size
+    return ordered[:size] + ordered[start:start + size]
+
+
+def _fetch(host: str, port: int, email_address: str, password: str, cursor: str, known: dict[str, str], hidden: dict[str, str], limit: int, max_body_chars: int, poll: int = 0) -> SyncChanges:
     connection = transport.open_imap(host, port)
     try:
         _open_inbox(connection, email_address, password)
@@ -125,7 +147,13 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         numeric = [int(uid) for uid in known.keys() | pending.keys() if uid.isdigit()]
         recheck = []
         if numeric:
-            flags_by_uid = _inbox_flags(connection, f"{min(numeric)}:{max(numeric)}")
+            window = _flag_window(numeric, poll)
+            checked = {str(uid) for uid in window}
+            uid_set = f"{min(window)}:{max(window)}" if max(window) - min(window) < 500 else ",".join(map(str, window))
+            flags_by_uid = _inbox_flags(connection, uid_set)
+            # Absence means expunged only inside the range we actually requested.
+            known = {uid: known[uid] for uid in checked & known.keys()}
+            current_hidden = {uid: current_hidden[uid] for uid in checked & current_hidden.keys()}
             present = {uid for uid, flags in flags_by_uid.items() if b"\\deleted" not in flags}
             for uid in known.keys() & present:
                 changes.read_updates[uid] = b"\\seen" in flags_by_uid[uid]
@@ -143,7 +171,7 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
             status, data = connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])")
             if status != "OK":
                 raise RuntimeError("IMAP message fetch failed")
-            part = next((entry for entry in data or [] if isinstance(entry, tuple) and entry[1]), None)
+            part = _message_part(data)
             if part is None:
                 raise RuntimeError("IMAP message missing from fetch")
             if delivered_at := _internal_date(data):
@@ -208,7 +236,7 @@ def _fetch_bodies(host: str, port: int, email_address: str, password: str, wante
         _logout(connection)
 
 
-async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
+async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int, poll: int = 0) -> SyncChanges:
     credentials = await service.load_credentials(account)
     host = credentials["imap_host"]
     await transport.check_mail_host(host)
@@ -216,7 +244,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     known = await message_access.known_uids(account.id, "INBOX") if cursor else {}
     hidden = await message_access.known_uids(account.id, "IMAP_DELETED")
     return await asyncio.to_thread(_fetch, host, int(credentials.get("imap_port", 993)), account.email_address, password,
-                                   cursor, known, hidden, limit, max_body_chars)
+                                   cursor, known, hidden, limit, max_body_chars, poll)
 
 
 async def confirm_inbox(account: MailAccount, uids, cursor: str) -> set[str]:
@@ -319,3 +347,107 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
             'is_flagged': False, 'labels_json': '[]'}
+
+
+def _imap_date(date: datetime) -> str:
+    return f"{date.day:02}-{_MONTHS[date.month - 1].title()}-{date.year}"
+
+
+_HISTORY_UID_RANGE = 4096
+
+
+def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: str,
+             known_inbox: frozenset[int] = frozenset()) -> HistoryPage:
+    from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
+
+    listing = _ok(connection.list('""', '"*"')) if request.folder != "INBOX" else []
+    try:
+        mailbox = _folder(request.folder, listing)
+    except ActionUnsupportedError:
+        return HistoryPage()
+    counts = _ok(connection.select(_quoted(mailbox), readonly=True))
+    validity = _uidvalidity(connection)
+    if request.folder == "INBOX":
+        live, _, last = inbox_cursor.partition(":")
+        if live != validity:
+            raise RuntimeError("IMAP inbox generation changed")
+        # Never consume a delivery that live sync has yet to see.
+        high = int(last.partition(":")[0])
+    else:
+        _, values = connection.response("UIDNEXT")
+        if values and values[0] and values[0].isdigit():
+            high = int(values[0]) - 1
+        elif counts and counts[0] == b"0":
+            high = 0
+        else:
+            # UIDNEXT is optional. Ask for the last message number only.
+            last_uid = _ok(connection.uid("fetch", "*", "(UID)"))
+            match = re.search(rb"\bUID\s+(\d+)", b" ".join(line for line in last_uid if isinstance(line, bytes)), re.I)
+            if not match:
+                raise RuntimeError("Missing IMAP high UID")
+            high = int(match[1])
+    generation, _, position = request.cursor.partition(":")
+    if generation == validity:
+        high = int(position)
+    previous, _, first = watermark.partition(":")
+    floor = int(first) if previous == validity else 1
+    low = max(floor, high - _HISTORY_UID_RANGE + 1)
+    page = HistoryPage(watermark=f"{validity}:{high + 1}")
+    if high < low:
+        return page
+    # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
+    # below. UIDNEXT bounds the other end, including arrivals since the round started.
+    since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
+    result = _ok(connection.uid("search", None, "UID", f"{low}:{high}", "UNDELETED", "SINCE", _imap_date(since)))
+    found = {int(uid) for line in result if line for uid in line.split() if low <= int(uid) <= high}
+    uids = sorted(found - known_inbox, reverse=True)
+    selected = uids[:request.limit]
+    upper = selected[-1] - 1 if len(uids) > len(selected) else low - 1
+    if upper >= floor:
+        page.cursor = f"{validity}:{upper}"
+    for uid in selected:
+        data = _ok(connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE BODY.PEEK[])"))
+        part = _message_part(data)
+        if part is None:
+            continue  # expunged after SEARCH
+        if not re.search(rb"\bUID\s+" + str(uid).encode() + rb"\b", part[0], re.I):
+            raise ValueError("Unexpected IMAP history UID")
+        delivered = _internal_date(data)
+        flags_match = re.search(rb"\bFLAGS\s*\(([^)]*)\)", part[0], re.I)
+        flags = flags_match[1].lower().split() if flags_match else []
+        if delivered is None:
+            raise ValueError("Missing IMAP history delivery time")
+        if b"\\deleted" in flags or delivered.timestamp() < request.since:
+            continue
+        row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
+        row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
+                   imap_uidvalidity=validity, internal_date=row["internal_date"] or delivered,
+                   is_read=b"\\seen" in flags, is_flagged=b"\\flagged" in flags)
+        page.rows.append(row)
+    return page
+
+
+async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cursor: str, watermark: str) -> HistoryPage:
+    credentials = await service.load_credentials(account)
+    host = credentials["imap_host"]
+    await transport.check_mail_host(host)
+    password = await service.imap_password(credentials)
+
+    # The live poll already indexed the latest inbox page. Skip those bodies, including
+    # non-contiguous UIDs, without assuming that every older UID is present.
+    known_inbox = frozenset()
+    if request.folder == "INBOX":
+        high = int((request.cursor or inbox_cursor).split(":")[1])
+        candidates = [str(uid) for uid in range(high, max(0, high - _HISTORY_UID_RANGE), -1)]
+        known = await message_access.known_uids(account.id, "INBOX", candidates=candidates)
+        known_inbox = frozenset(map(int, known))
+
+    def read():
+        connection = transport.open_imap(host, int(credentials.get("imap_port", 993)))
+        try:
+            connection.login(account.email_address, password)
+            return _history(connection, request, inbox_cursor, watermark, known_inbox)
+        finally:
+            _logout(connection)
+
+    return await asyncio.to_thread(read)

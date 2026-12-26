@@ -60,6 +60,7 @@ async def save_state(
         if cursor is not None:
             if not cursor and state.cursor:
                 state.rules_initial_import = ""
+                state.backfill_cursor = ""
             state.cursor = cursor
         state.status = status
         state.last_error = last_error
@@ -241,3 +242,41 @@ async def retry_connector_writes(account_id: str) -> bool:
             suffix = ":noflag" if state.flags_refused() else ""
             state.connector_write_evidence = f"{evidence[0]}:{uuid4().hex}:ready{suffix}"
         return True
+
+
+async def claim_backfill(account_id: str, now: datetime, lease_until: datetime) -> MailSyncState | None:
+    """Lease one page after a successful inbox poll, without holding locks over provider I/O."""
+    async with get_session_maker().begin() as session:
+        state = await session.scalar(select(MailSyncState).join(MailAccount, MailAccount.id == MailSyncState.account_id).where(
+            MailSyncState.account_id == account_id, MailSyncState.status == "ok",
+            MailAccount.is_active.is_(True), MailSyncState.cursor != "", MailSyncState.sign_in_expired.is_(False),
+            MailSyncState.last_error != AUTH_EXPIRED,
+            or_(MailAccount.auth_type != "mistral_connector", MailSyncState.connector_verified.is_(True)),
+            or_(MailSyncState.backfill_after.is_(None), MailSyncState.backfill_after <= now),
+        ).with_for_update(of=MailSyncState, skip_locked=True))
+        if state is None:
+            return None
+        state.backfill_after = lease_until
+        return state
+
+
+async def defer_backfill(previous: MailSyncState, until: datetime) -> None:
+    """A refusal or stale page changes only its own due time, never the sign-in or live cursor."""
+    async with get_session_maker().begin() as session:
+        await session.execute(update(MailSyncState).where(
+            MailSyncState.id == previous.id, MailSyncState.backfill_after == previous.backfill_after,
+        ).values(backfill_after=until))
+
+
+@asynccontextmanager
+async def backfill_transaction(account: MailAccount, previous: MailSyncState):
+    """Fence the lease as well as a concurrent poll, sign-in, folder action or account removal."""
+    connector = account.auth_type == "mistral_connector"
+    async with sync_transaction(account.id, previous, verified=connector, connector=connector) as (session, state):
+        current = await session.get(MailAccount, account.id)
+        if (state.id != previous.id or state.backfill_after != previous.backfill_after
+                or state.status != "ok" or (connector and not state.connector_verified)
+                or current is None or not current.is_active or current.provider != account.provider
+                or current.auth_type != account.auth_type or current.email_address != account.email_address):
+            raise StaleMailSync
+        yield session, state

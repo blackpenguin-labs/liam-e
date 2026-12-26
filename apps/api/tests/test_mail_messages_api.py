@@ -174,7 +174,7 @@ def test_unverified_connector_mail_is_no_chat_reference(client, access):
 
 
 @pytest.mark.parametrize("folder,category", [
-    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("TRASH", "trash"), ("SPAM", "spam"),
+    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("SENT", "sent"), ("TRASH", "trash"), ("SPAM", "spam"),
     ("IMAP_DELETED", "inbox"), ("IMAP_RETIRED", "archive"), ("PROVIDER:child", "named"),
 ])
 def test_message_detail_returns_folder_category_not_the_raw_key(client, access, folder, category):
@@ -203,3 +203,14 @@ def test_missing_message_and_invalid_limits(client, access):
     assert client.get("/api/v1/mail/messages/missing").status_code == 404
     for limit in (0, 101):
         assert client.get("/api/v1/mail/messages", params={"limit": limit}).status_code == 422
+
+
+def test_sent_search_is_explicit_and_never_offers_unsubscribe(client, access):
+    row = message(folder="SENT", sender_address="owner@example.test", list_unsubscribe="<https://example.test/unsubscribe>")
+    access.page.return_value = [row]
+    response = client.get("/api/v1/mail/messages", params={"folder": "SENT", "q": "receipt"})
+    assert response.status_code == 200 and response.json()["items"][0]["folder"] == "SENT"
+    assert access.page.await_args.kwargs["folder"] == "SENT"
+    access.get.return_value = row
+    assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
+    access.sender.assert_not_awaited()

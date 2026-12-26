@@ -223,7 +223,7 @@ async def apply_provider_labels(
     from api.mail.action_backends import LabelBackend
 
     account = await account_access.get_account(message.account_id)
-    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
+    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
         raise ActionUnsupportedError()
     # A move alone no longer implies that this account can write Gmail labels.
     await action_capabilities.require_action(account, "label")
@@ -364,7 +364,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
 
     message_id = message.id
     await action_capabilities.require_action(account, kind)
-    if message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
+    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
         raise ActionUnsupportedError()
     retry_partial_trash = (kind == "trash" and gmail_studio(account) and message.folder == "TRASH"
                            and {"INBOX", "TRASH"} <= set(json.loads(message.labels_json)))

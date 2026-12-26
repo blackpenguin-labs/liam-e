@@ -1,0 +1,191 @@
+"""Contract for the history lease, publication and separation from new deliveries."""
+
+import asyncio
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from api.mail import agent_tools, backfill, service
+from db import engine
+from db.accessors import mail_account, mail_message, mail_rule, mail_sync_state, notification_settings
+from db.models.mail_job import MailJob
+from db.models.notification import Notification
+
+pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
+
+
+def test_gmail_resumes_beyond_first_hundred_without_delivery_effects(pg_db, monkeypatch):
+    now = datetime.now(UTC)
+    date = int((now - timedelta(hours=1)).timestamp())
+    owner = "owner@example.test"
+    listings = []
+
+    def respond(request):
+        uid = request.url.path.split("/")[-1]
+        if uid == "messages":
+            query = request.url.params["q"]
+            listings.append(query)
+            if query.startswith("in:inbox"):
+                start = int(request.url.params.get("pageToken", 0))
+                end = start + int(request.url.params["maxResults"])
+                page = {"messages": [{"id": str(i)} for i in range(start, min(end, 105))]}
+                if end < 105:
+                    page["nextPageToken"] = str(end)
+                return httpx.Response(200, json=page)
+            return httpx.Response(200, json={"messages": [{"id": "sent" if query.startswith("in:sent") else "archived"}]})
+        labels = ["SENT"] if uid == "sent" else [] if uid == "archived" else ["INBOX"]
+        return httpx.Response(200, json={
+            "id": uid, "internalDate": date * 1000, "labelIds": [*labels, "UNREAD", "STARRED"],
+            "payload": {"headers": [{"name": "Subject", "value": "Receipt " + uid},
+                                    {"name": "From", "value": owner if uid == "sent" else "sender@example.test"},
+                                    {"name": "List-Unsubscribe", "value": "<https://example.test/unsubscribe>"}]},
+        })
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    monkeypatch.setattr(backfill.mail_env, "mail_sync_page_size", 100)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address=owner)
+        account.created_at = now - timedelta(days=2)
+        await mail_account.touch_account(account)
+        await notification_settings.update(1, important_mail=True, now=account.created_at)
+        await mail_rule.create(name="Read", account_id=account.id, mark_read=True)
+        await mail_sync_state.save_state(account_id=account.id, cursor="live")
+        async with mail_message.writing() as session:
+            for uid in range(100):
+                await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid=str(uid),
+                                                  subject="Existing", is_read=True, session=session)
+        await backfill.run_page(account)
+        state = await mail_sync_state.get_state(account.id)
+        assert json.loads(state.backfill_cursor)["pages"]["INBOX"] == "25"
+        await engine.dispose_engine()
+        for _ in range(6):
+            await backfill.run_page(account)
+        state = await mail_sync_state.get_state(account.id)
+        assert state.cursor == "live" and not json.loads(state.backfill_cursor)["pages"]
+        assert len(set(q for q in listings if q.startswith("in:inbox"))) == 1
+        assert len(await mail_message.known_uids(account.id, "INBOX")) == 105
+        assert len(await mail_message.list_page(query="Receipt")) == 5
+        assert await mail_message.count_unread() == {account.id: 5}
+        assert not await mail_message.count_unread(folder="SENT")
+        assert not await mail_message.newsletter_senders(sender_address=owner)
+        assert not await mail_message.unread_without_insight(since=account.created_at, limit=20)
+        assert all(m.backfilled and not m.important_candidate_at for m in await mail_message.list_page(unread_only=True))
+        assert len(await mail_message.list_page(folder="ARCHIVE")) == 1
+        sent, = await mail_message.list_page(folder="SENT", query="receipt")
+        assert not await mail_message.get_scoped_message(sent.id, [account.id], folder="INBOX")
+        ctx = agent_tools.TurnContext("chat", None, now.date(), account_ids=[account.id])
+        result = await agent_tools.execute_tool("search_messages", {"folder": "SENT", "query": "receipt"}, ctx)
+        assert json.loads(result.content)["untrusted_mails"][0]["id"] == sent.id
+        assert sent.id in (await agent_tools.execute_tool("get_message", {"message_id": sent.id}, ctx)).content
+        ctx.account_ids = []
+        denied = await agent_tools.execute_tool("get_message", {"message_id": sent.id}, ctx)
+        assert json.loads(denied.content)["error"] == "message_not_found"
+        async with engine.get_session_maker()() as session:
+            assert not await session.scalar(select(MailJob))
+            assert not await session.scalar(select(Notification))
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_page_lease_rollback_restart_and_live_poll_fence(pg_db):
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.test")
+        now = datetime.now(UTC)
+        lease = timedelta(minutes=3)
+        await mail_sync_state.save_state(account_id=account.id, cursor="7:100")
+        first = await mail_sync_state.claim_backfill(account.id, now, now + lease)
+        assert not await mail_sync_state.claim_backfill(account.id, now, now + lease)
+        second = await mail_sync_state.claim_backfill(account.id, now + lease, now + 2 * lease)
+        with pytest.raises(mail_sync_state.StaleMailSync):
+            async with mail_sync_state.backfill_transaction(account, first):
+                pytest.fail("Expired lease published")
+        row = dict(folder="INBOX", provider_uid="1", imap_uidvalidity="7")
+        with pytest.raises(RuntimeError):
+            async with mail_sync_state.backfill_transaction(account, second) as (session, state):
+                await mail_message.insert_history(session, account.id, [row], imap=True, body_version=1)
+                state.backfill_cursor = "lost"
+                await session.flush()
+                raise RuntimeError("interrupted")
+        assert not await mail_message.list_page()
+        assert not (await mail_sync_state.get_state(account.id)).backfill_cursor
+        async with mail_sync_state.backfill_transaction(account, second) as (session, state):
+            rows = [row, dict(row, folder="SENT", provider_uid="7:1"), dict(row, folder="ARCHIVE", provider_uid="7:1")]
+            await mail_message.insert_history(session, account.id, rows * 2, imap=True, body_version=1)
+            state.backfill_cursor = "saved"
+            state.backfill_after = now
+        assert len(await mail_message.list_page(folder="SENT")) == 1
+        assert len(await mail_message.list_page(folder="ARCHIVE")) == 1
+        third = await mail_sync_state.claim_backfill(account.id, now, now + lease)
+        await mail_sync_state.save_state(account_id=account.id, cursor=None, status="syncing", claim_poll=True)
+        with pytest.raises(mail_sync_state.StaleMailSync):
+            async with mail_sync_state.backfill_transaction(account, third):
+                pytest.fail("Published across a live poll")
+        assert (await mail_sync_state.get_state(account.id)).backfill_cursor == "saved"
+        assert len(await mail_message.list_page()) == 1
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch):
+    from api.mail import providers, sync, sync_graph
+    from api.mail.sync_types import SyncChanges
+
+    now = datetime.now(UTC)
+    date = now - timedelta(hours=2)
+    link = providers.GRAPH_API + "/me/mailFolders/sentitems/messages?$skip=2"
+    calls = []
+
+    def respond(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            return httpx.Response(200, json={"value": [], "@odata.nextLink": link})
+        if len(calls) == 2:
+            return httpx.Response(404)  # No archive folder.
+        if len(calls) == 3:
+            return httpx.Response(429, headers={"Retry-After": "600"})
+        return httpx.Response(200, json={"value": [{"id": "sent", "sentDateTime": date.isoformat()}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    monkeypatch.setattr(sync_graph, "fetch_changes", AsyncMock(return_value=SyncChanges(
+        full_rebuild=True, cursor="delta", upserts=[{"folder": "INBOX", "provider_uid": "old", "internal_date": date, "html_version": 1}])))
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        assert (await sync.sync_account(account.id)).status == "ok"
+        assert (await mail_message.list_page())[0].backfilled
+        for _ in range(3):
+            await backfill.run_page(account)
+        await engine.dispose_engine()
+        state = await mail_sync_state.get_state(account.id)
+        assert not state.sign_in_expired and state.status == "ok" and state.cursor == "delta"
+        assert state.backfill_after >= now + timedelta(seconds=600)
+        assert json.loads(state.backfill_cursor)["pages"] == {"SENT": link}
+        await backfill.run_page(account)
+        assert len(calls) == 3
+        await mail_sync_state.defer_backfill(state, now)
+        await backfill.run_page(account)
+        assert calls[2:] == [link, link]
+        assert len(await mail_message.list_page(folder="SENT")) == 1
+        async with engine.get_session_maker()() as session:
+            assert not await session.scalar(select(MailJob))
+        await engine.dispose_engine()
+
+    asyncio.run(run())

@@ -30,7 +30,7 @@ from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActi
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
+BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "SENT", "TRASH"})
 
 
 def valid_folder(folder: str) -> bool:
@@ -45,7 +45,7 @@ def valid_folder(folder: str) -> bool:
 
 # The message detail reduces the indexed folder to a category: a raw PROVIDER: key is a private
 # per-account name and is never returned to any caller (agent callers included).
-FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
+FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", "SENT": "sent", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
 
 
 def folder_category(folder: str) -> FolderCategory:
@@ -87,7 +87,7 @@ def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight
     )
 
 
-@router.get("", operation_id="mail_messages_list", summary="List the synced inbox")
+@router.get("", operation_id="mail_messages_list", summary="List indexed messages by folder")
 async def list_messages(
     request: Request,
     cursor: str = "",
@@ -103,7 +103,7 @@ async def list_messages(
 ) -> MessagePageOut:
     """List messages with filters and an opaque cursor for the next page.
 
-    ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+    ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
     exactly one ``account_id`` because folder keys are only unique per account. Named folder
     keys are private per-account names, so that filter stays browser-only: agent callers keep

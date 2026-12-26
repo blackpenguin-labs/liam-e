@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
@@ -15,7 +15,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = _InboxCheck()
+        if pending is not None:
+            changes.initial_history_uids.update(row["provider_uid"] for row in changes.upserts
+                                                if row.get("internal_date") and row["internal_date"] < account.created_at)
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
         if pending is not None and not changes.initial_pending:
@@ -293,3 +296,45 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'}
+
+
+async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
+    """The inbox already has a paged delta. Read the other two well-known folders by date."""
+    folder = {"SENT": "sentitems", "ARCHIVE": "archive"}[request.folder]
+    url = f"/me/mailFolders/{folder}/messages"
+    date_field = "sentDateTime" if request.folder == "SENT" else "receivedDateTime"
+
+    def stamp(seconds: int) -> str:
+        return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    params = {
+        "$top": str(request.limit), "$orderby": f"{date_field} desc",
+        "$filter": f"{date_field} ge {stamp(request.since)} and {date_field} lt {stamp(request.until)}",
+        "$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
+        "$expand": "attachments($select=id,name,size,contentType)",
+    }
+    if request.cursor and not _safe_delta_url(request.cursor):
+        raise ValueError("Invalid Graph history link")
+    token = await service.valid_access_token(account, await service.load_credentials(account))
+    async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
+        with request.listing():
+            response = await client.get(request.cursor or url, params=None if request.cursor else params,
+                                        headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
+            if response.status_code == 404 and not request.cursor:
+                return HistoryPage()  # A mailbox can have no archive.
+            response.raise_for_status()
+        listing = response.json()
+        if len(listing["value"]) > request.limit:
+            raise ValueError("Oversized Graph history page")
+        page = HistoryPage(cursor=listing.get("@odata.nextLink", ""))
+        if page.cursor and not _safe_delta_url(page.cursor):
+            raise ValueError("Invalid Graph history link")
+        for item in listing["value"]:
+            if item.get("isDraft") or "@removed" in item:
+                continue
+            if request.folder == "SENT" and item.get("sentDateTime"):
+                item["receivedDateTime"] = item["sentDateTime"]
+            row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
+            if request.contains(row["internal_date"]):
+                page.rows.append(row)
+        return page

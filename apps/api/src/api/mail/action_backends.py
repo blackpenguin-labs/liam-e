@@ -515,6 +515,7 @@ def _ok(result):
 # "Entw&APw-rfe" is "Entwürfe" in IMAP's modified UTF-7 mailbox encoding.
 _FOLDER_NAME_FALLBACKS = {
     "ARCHIVE": ("Archive", "Archiv"),
+    "SENT": ("Sent", "Sent Items", "Sent Messages", "Sent Mail", "Gesendet", "Gesendete Elemente", "INBOX.Sent"),
     "TRASH": ("Trash", "Papierkorb", "Deleted Items"),
     "SPAM": ("Junk", "Spam", "Junk E-Mail", "Junk-E-Mail", "Bulk", "Bulk Mail"),
     "DRAFTS": ("Drafts", "Entw&APw-rfe", "Draft", "INBOX.Drafts"),
@@ -530,7 +531,7 @@ def _folder(folder: str, listing: list) -> str:
         if any(name == wire for _, name in parsed):
             return wire
         raise ActionUnsupportedError()
-    special = {"ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
+    special = {"SENT": "\\sent", "ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
     if special is None:
         raise ActionUnsupportedError()
     for flags, name in parsed:

@@ -6,7 +6,7 @@ from fastapi import FastAPI
 
 
 async def shutdown(app: FastAPI) -> None:
-    workers = [worker for name in ("mail_worker", "routine_worker") if (worker := getattr(app.state, name, None)) is not None]
+    workers = [worker for name in ("mail_worker", "routine_worker", "backfill_worker") if (worker := getattr(app.state, name, None)) is not None]
     for stop, _ in workers:
         stop.set()
     for _, task in workers:

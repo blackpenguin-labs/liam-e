@@ -217,6 +217,8 @@ class MailMessage(SQLModel, table=True):
     connector_alias_ids: list[str] = Field(default_factory=list, sa_column=Column(
         ARRAY(String), nullable=False, server_default=text("'{}'")))
     body_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    # Never select historical imports for automatic summaries, even in later jobs.
+    backfilled: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     internal_date: datetime | None = Field(
         default=None, sa_column=utc_datetime_column(nullable=True)
     )

@@ -3166,9 +3166,9 @@ export type MessageDetailOut = {
     /**
      * Folder
      *
-     * Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
+     * Folder category of the message: inbox, archive, sent, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
      */
-    folder: 'inbox' | 'archive' | 'trash' | 'spam' | 'named';
+    folder: 'inbox' | 'archive' | 'sent' | 'trash' | 'spam' | 'named';
     /**
      * Has Attachments
      */
