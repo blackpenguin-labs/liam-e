@@ -295,9 +295,41 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'}
 
 
+_HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
+
+
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded archive or sent mails Graph no longer has in that folder.
+
+    One ``$select=id`` read per mail, four at a time. Graph renumbers a mail that moves, so a
+    ``404`` in the folder means deleted or moved away. An id Graph cannot read (``400``) proves
+    nothing and keeps its row. Any other error fails the whole check, which is then retried.
+    """
+    token = await service.valid_access_token(account, await service.load_credentials(account))
+    gone: set[str] = set()
+    limit = asyncio.Semaphore(_INBOX_CHECK_CONCURRENCY)
+    async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API, headers={"Authorization": f"Bearer {token}"}) as client:
+        async def check(uid: str) -> None:
+            async with limit:
+                response = await client.get(f"/me/mailFolders/{_HISTORY_FOLDERS[folder]}/messages/{quote(uid, safe='')}",
+                                            params={"$select": "id"}, follow_redirects=False)
+            if response.status_code == 404:
+                gone.add(uid)
+            elif response.status_code != 400:
+                response.raise_for_status()
+                if response.json().get("id") != uid:
+                    raise ValueError("Unexpected Graph message")
+
+        # Let every request finish before the client closes, then report the first failure.
+        for result in await asyncio.gather(*(check(uid) for uid in uids), return_exceptions=True):
+            if isinstance(result, BaseException):
+                raise result
+    return gone
+
+
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
     """The inbox already has a paged delta. Read the other two well-known folders by date."""
-    folder = {"SENT": "sentitems", "ARCHIVE": "archive"}[request.folder]
+    folder = _HISTORY_FOLDERS[request.folder]
     url = f"/me/mailFolders/{folder}/messages"
     date_field = "sentDateTime" if request.folder == "SENT" else "receivedDateTime"
 

@@ -168,6 +168,8 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
     monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    # The refused page may run again as soon as the account's pause ends.
+    monkeypatch.setattr(backfill, "RETRY_DELAY", timedelta())
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     monkeypatch.setattr(sync_graph, "fetch_changes", AsyncMock(return_value=SyncChanges(
         full_rebuild=True, cursor="delta", upserts=[{"folder": "INBOX", "provider_uid": "old", "internal_date": date, "html_version": 1}])))
@@ -255,6 +257,8 @@ def test_failed_folder_yields_to_other_pages_across_restart(pg_db, monkeypatch, 
 
     monkeypatch.setattr(backfill, "_fetch", fetch)
     monkeypatch.setattr(backfill, "PAGE_TIMEOUT", 0.02)
+    # Without a wait of its own the failed folder takes its next turn behind the other one.
+    monkeypatch.setattr(backfill, "RETRY_DELAY", timedelta())
 
     async def run():
         account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
@@ -430,6 +434,266 @@ def test_account_choice_fences_old_pages_and_extends_without_duplicates(pg_db, m
         monkeypatch.setattr(backfill.env, "mail_backfill_days", 0)
         await backfill.run_page(current)
         assert len(calls) == 5
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["imap", "microsoft"])
+def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider):
+    async def run():
+        imap = provider == "imap"
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+        date = datetime(2026, 11, 2, 9, tzinfo=UTC)
+        common = dict(sender_address="sender@example.test", subject="Invoice", internal_date=date)
+        long_text = "x" * 1500
+
+        async def stored(number, **fields):
+            # An archive row without the mail's ID in the archive: a live removal or an old action left it.
+            folder, uid = (IMAP_RETIRED, f"inbox:4:{number}") if imap else ("ARCHIVE", f"before-{number}")
+            return await mail_message.upsert_message(account_id=account.id, folder=folder, provider_uid=uid,
+                                                     **{**common, "body_version": 1, **fields})
+
+        def copy(number, **fields):
+            return {**common, "folder": "ARCHIVE", "provider_uid": f"7:{number}" if imap else f"after-{number}", **fields}
+
+        kept = [
+            await stored(1, rfc_message_id="<old@example.test>", body_text="Text of an older extraction", body_version=0),
+            await stored(2, subject="Reminder", body_text="No Message-ID"),
+            await stored(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
+        ]
+        same = [
+            copy(1, rfc_message_id="<old@example.test>", body_text="The same mail, read by the current extraction"),
+            copy(2, subject="Reminder", body_text="No Message-ID"),
+            # Stored under a smaller MAIL_SYNC_MAX_BODY_CHARS.
+            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text + "y" * 500),
+        ]
+        different = [
+            # The same subject, sender and date as a stored mail, but another mail each time.
+            copy(4, rfc_message_id="<other@example.test>", body_text="Text of an older extraction"),
+            copy(5, subject="Reminder", body_text="Another mail without Message-ID"),
+            copy(6, rfc_message_id="<old@example.test>", body_text="Reused Message-ID", internal_date=date + timedelta(seconds=1)),
+            copy(7, rfc_message_id="<cut@example.test>", subject="Long", body_text="Short and different"),
+        ]
+        for _ in range(2):
+            async with mail_message.writing() as session:
+                await mail_message.insert_history(session, account.id, same + different, imap=imap, body_version=1)
+        archived = await mail_message.list_page(folder="ARCHIVE")
+        assert {m.id for m in archived if not m.backfilled} == {m.id for m in kept}
+        assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(row["provider_uid"] for row in different)
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["imap", "microsoft"])
+def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone(pg_db, provider):
+    from api.mail import sync
+    from api.mail.sync_types import SyncChanges
+
+    async def run():
+        imap = provider == "imap"
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+
+        async def both(number, subject):
+            mail = dict(rfc_message_id=f"<{number}@example.test>", sender_address="sender@example.test",
+                        subject=subject, body_text="Signed copy attached")
+            inbox = await mail_message.upsert_message(
+                account_id=account.id, folder="INBOX", provider_uid=str(number) if imap else f"before-{number}",
+                imap_uidvalidity="4" if imap else None, body_version=1, **mail)
+            row = dict(mail, folder="ARCHIVE", provider_uid=f"7:{number}" if imap else f"after-{number}")
+            for _ in range(2):
+                async with mail_message.writing() as session:
+                    await mail_message.insert_history(session, account.id, [row], imap=imap, body_version=1)
+            return inbox
+
+        moved, deleted = await both(12, "Contract"), await both(13, "Receipt")
+        # The archive copy is in the index while the other copy still exists.
+        assert all((await mail_message.list_page(folder="ARCHIVE", query=word))[0].backfilled for word in ("Contract", "Receipt"))
+        # The inbox copy leaves the provider's inbox: the live poll turns its row into the archive row.
+        changes = SyncChanges(cursor="4:13" if imap else "delta", moved_out=[moved.provider_uid])
+        async with mail_message.writing() as session:
+            await sync._apply_changes(account, changes, session, False, {})
+        assert [m.id for m in await mail_message.list_page(folder="ARCHIVE", query="Contract")] == [moved.id]
+        # The inbox row is deleted for good: the loaded archive copy stays.
+        assert await mail_message.delete_message(deleted.id)
+        found = await mail_message.list_page(folder="ARCHIVE", query="Receipt")
+        assert len(found) == 1 and found[0].backfilled
+        assert not await mail_message.list_page(folder="INBOX")
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_check_removes_loaded_mail_the_provider_no_longer_has(pg_db, monkeypatch):
+    from api.mail import sync_graph
+
+    asked = []
+
+    async def gone_from(account, folder, uids):
+        asked.append((folder, sorted(uids)))
+        return {uid for uid in uids if uid.endswith("deleted")}
+
+    monkeypatch.setattr(sync_graph, "gone_from", gone_from)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="delta")
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, [
+                dict(folder=folder, provider_uid=f"{folder}-{name}", subject=f"Offer {name}")
+                for folder in ("SENT", "ARCHIVE") for name in ("kept", "deleted")
+            ], imap=False, body_version=1)
+        # A row the live poll archived carries the old inbox ID, which proves nothing about the archive.
+        await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="inbox-deleted", subject="Offer legacy")
+        now = datetime.now(UTC)
+        progress = backfill.Progress.resume("", account, now)
+        progress.pages.clear()
+        progress.checks = dict.fromkeys(backfill.CHECK_FOLDERS, "")
+        state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
+        async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
+            locked.backfill_cursor = progress.encode()
+            locked.backfill_after = now
+        for _ in range(2):
+            await backfill.run_page(account)
+            state = await mail_sync_state.get_state(account.id)
+            await mail_sync_state.defer_backfill(state, now)
+        assert asked == [("SENT", ["SENT-deleted", "SENT-kept"]), ("ARCHIVE", ["ARCHIVE-deleted", "ARCHIVE-kept"])]
+        assert [m.subject for m in await mail_message.list_page(folder="SENT", query="Offer")] == ["Offer kept"]
+        assert {m.subject for m in await mail_message.list_page(folder="ARCHIVE", query="Offer")} == {"Offer kept", "Offer legacy"}
+        state = await mail_sync_state.get_state(account.id)
+        assert not json.loads(state.backfill_cursor)["checks"] and state.status == "ok"
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_gmail_history_removes_deleted_and_trashed_loaded_mail(pg_db):
+    from api.mail import sync
+    from api.mail.sync_types import SyncChanges
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, [
+                *(dict(folder="SENT", provider_uid=uid, subject="Plan", labels_json='["SENT"]') for uid in ("kept", "deleted", "trashed")),
+                dict(folder="ARCHIVE", provider_uid="archived", subject="Plan", labels_json="[]"),
+            ], imap=False, body_version=1)
+        changes = SyncChanges(cursor="later", moved_out=["deleted", "archived", "trashed"],
+                              deleted={"deleted", "archived"}, trashed={"trashed"})
+        async with mail_message.writing() as session:
+            await sync._apply_changes(account, changes, session, False, {})
+        assert set(await mail_message.known_uids(account.id, "SENT")) == {"kept"}
+        assert not await mail_message.known_uids(account.id, "ARCHIVE")
+        assert set(await mail_message.known_uids(account.id, "TRASH")) == {"trashed"}
+        assert len(await mail_message.list_page(folder="SENT", query="Plan")) == 1
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkeypatch):
+    from api.mail.sync_types import HistoryPage
+
+    generation = ["7"]
+    mail = dict(rfc_message_id="<kept@example.test>", sender_address="sender@example.test", subject="Lease", body_text="Signed lease")
+
+    async def fetch(account, state, progress, request):
+        live = generation[0]
+        if request.folder == "SENT":
+            rows = [dict(folder="SENT", provider_uid=f"{live}:{uid}", imap_uidvalidity=live, subject=f"Sent {uid}") for uid in (1, 2)]
+        elif request.folder == "ARCHIVE":
+            rows = [dict(folder="ARCHIVE", provider_uid=f"{live}:1", imap_uidvalidity=live, subject="Old news"),
+                    dict(mail, folder="ARCHIVE", provider_uid=f"{live}:9", imap_uidvalidity=live)]
+        else:
+            return HistoryPage()
+        return HistoryPage(rows=rows, generation=live)
+
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="4:100")
+        # Archived by the owner: the action stored the mail's ID in the archive mailbox.
+        kept = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="7:9",
+                                                 imap_uidvalidity="7", body_version=1, is_flagged=True, **mail)
+
+        async def scan():
+            state = await mail_sync_state.get_state(account.id)
+            await mail_sync_state.defer_backfill(state, datetime.now(UTC) - timedelta(seconds=1))
+            for _ in range(3):
+                await backfill.run_page(account)
+
+        await scan()
+        assert set(await mail_message.known_uids(account.id, "SENT")) == {"7:1", "7:2"}
+        assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"7:1", "7:9"}
+        generation[0] = "8"
+        for _ in range(2):
+            await scan()
+            assert set(await mail_message.known_uids(account.id, "SENT")) == {"8:1", "8:2"}
+            assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"8:1"}
+            archived = await mail_message.list_page(folder="ARCHIVE")
+            # The owner's row keeps its ID and state, and the copy the scan meets is that mail.
+            assert sorted(m.subject for m in archived) == ["Lease", "Old news"]
+            assert [(m.id, m.folder, m.provider_uid) for m in archived if m.is_flagged] == [(kept.id, IMAP_RETIRED, f"retired:{kept.id}")]
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_page_that_keeps_failing_waits_longer_while_the_account_stays_signed_in(pg_db, monkeypatch):
+    from api.mail.state import account_status
+    from api.mail.sync_types import HistoryPage
+
+    calls = []
+
+    async def fetch(account, state, progress, request):
+        calls.append(request.folder)
+        if request.folder == "SENT":
+            raise ValueError
+        return HistoryPage(cursor=f"page-{len(calls)}")
+
+    clock = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+        @classmethod
+        def fromtimestamp(cls, stamp, tz=None):
+            return datetime.fromtimestamp(stamp, tz)
+
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="live")
+        attempts = []
+        while len(attempts) < 4:
+            tried = len(calls)
+            await backfill.run_page(account)
+            state = await mail_sync_state.get_state(account.id)
+            assert len(calls) == tried + 1 and state.backfill_after > clock[0]
+            if calls[-1] == "SENT":
+                attempts.append((clock[0], calls.count("ARCHIVE")))
+                shown = account_status(account, state, None)
+                failing = len(attempts) >= backfill.VISIBLE_FAILURES
+                assert (shown.state, shown.error_code) == (("error", "provider_error") if failing else ("ok", ""))
+            # The account stays signed in and its own fetch is untouched.
+            assert state.status == "ok" and state.cursor == "live" and not state.sign_in_expired and not state.last_error
+            clock[0] = state.backfill_after
+        waits = [(later[0] - earlier[0]).total_seconds() for earlier, later in zip(attempts, attempts[1:])]
+        assert waits[0] >= 300 and waits[1] >= 600 and waits[2] >= 1200
+        # The other folder loaded pages in every wait.
+        assert [later[1] > earlier[1] for earlier, later in zip(attempts, attempts[1:])] == [True] * 3
         await engine.dispose_engine()
 
     asyncio.run(run())

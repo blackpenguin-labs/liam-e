@@ -101,14 +101,33 @@ def _message_part(data) -> tuple[bytes, bytes] | None:
     return None
 
 
-def _flag_window(numeric: list[int], poll: int) -> list[int]:
-    """Always check recent flags and rotate through history without scanning a whole mailbox."""
-    size = 200
-    if len(numeric) <= 2 * size:
-        return numeric
+_FLAG_RECENT = 200
+# Older indexed inbox mail checked per poll, and the polls after which all of it has been checked.
+_FLAG_OLDER = 2_000
+FLAG_ROTATION_POLLS = 6
+
+
+def _flag_windows(numeric: list[int], poll: int) -> list[list[int]]:
+    """The UIDs whose flags and presence this poll checks: the newest ones, and a slice of the older ones.
+
+    An inbox of up to ``_FLAG_RECENT + _FLAG_OLDER`` indexed mails is checked completely on every
+    poll. A larger one is checked in slices that grow with it, so reading, moving or deleting an
+    older mail elsewhere reaches the index within ``FLAG_ROTATION_POLLS`` polls, whatever the size.
+    """
+    if len(numeric) <= 2 * _FLAG_RECENT:
+        return [numeric]
     ordered = sorted(numeric, reverse=True)
-    start = size + (poll % ((len(ordered) - 1) // size)) * size
-    return ordered[:size] + ordered[start:start + size]
+    older = ordered[_FLAG_RECENT:]
+    size = max(_FLAG_OLDER, -(-len(older) // FLAG_ROTATION_POLLS))
+    start = (poll % -(-len(older) // size)) * size
+    return [ordered[:_FLAG_RECENT], older[start:start + size]]
+
+
+def _uid_set(window: list[int]) -> str:
+    # A long list of single UIDs can exceed a server's command length; a range has no such limit.
+    if max(window) - min(window) < 500 or len(window) > 2 * _FLAG_RECENT:
+        return f"{min(window)}:{max(window)}"
+    return ",".join(map(str, window))
 
 
 def _fetch(host: str, port: int, email_address: str, password: str, cursor: str, known: dict[str, str], hidden: dict[str, str], limit: int, max_body_chars: int, poll: int = 0) -> SyncChanges:
@@ -148,10 +167,11 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         numeric = [int(uid) for uid in known.keys() | pending.keys() if uid.isdigit()]
         recheck = []
         if numeric:
-            window = _flag_window(numeric, poll)
-            checked = {str(uid) for uid in window}
-            uid_set = f"{min(window)}:{max(window)}" if max(window) - min(window) < 500 else ",".join(map(str, window))
-            flags_by_uid = _inbox_flags(connection, uid_set)
+            checked: set[str] = set()
+            flags_by_uid: dict[str, list[bytes]] = {}
+            for window in _flag_windows(numeric, poll):
+                checked.update(map(str, window))
+                flags_by_uid.update(_inbox_flags(connection, _uid_set(window)))
             # Absence means expunged only inside the range we actually requested.
             known = {uid: known[uid] for uid in checked & known.keys()}
             current_hidden = {uid: current_hidden[uid] for uid in checked & current_hidden.keys()}
@@ -400,7 +420,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     previous, _, first = watermark.partition(":")
     floor = int(first) if previous == validity else 1
     low = max(floor, high - _HISTORY_UID_RANGE + 1)
-    page = HistoryPage(watermark=f"{validity}:{high + 1}")
+    page = HistoryPage(watermark=f"{validity}:{high + 1}", generation="" if request.folder == "INBOX" else validity)
     if high < low:
         return page
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
@@ -472,3 +492,40 @@ async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cur
         return await asyncio.to_thread(read)
     finally:
         cancelled.set()
+
+
+def _gone(connection, folder: str, uids: list[str]) -> set[str]:
+    from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
+
+    try:
+        mailbox = _folder(folder, _ok(connection.list('""', '"*"')))
+    except ActionUnsupportedError:
+        return set()  # Without a recognized mailbox nothing is proven.
+    _ok(connection.select(_quoted(mailbox), readonly=True))
+    prefix = _uidvalidity(connection) + ":"
+    # A row of another generation is retired by the scan, with the page that proves the change.
+    wanted = sorted(int(uid.removeprefix(prefix)) for uid in uids
+                    if uid.startswith(prefix) and uid.removeprefix(prefix).isdigit())
+    if not wanted:
+        return set()
+    present = _inbox_flags(connection, f"{wanted[0]}:{wanted[-1]}")
+    # A mail flagged \Deleted still exists and can be restored. Only an expunged UID is gone.
+    return {f"{prefix}{uid}" for uid in wanted if str(uid) not in present}
+
+
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded archive or sent UIDs the mailbox no longer holds, from one FLAGS range read."""
+    credentials = await service.load_credentials(account)
+    host = credentials["imap_host"]
+    await transport.check_mail_host(host)
+    password = await service.imap_password(credentials)
+
+    def read():
+        connection = transport.open_imap(host, int(credentials.get("imap_port", 993)))
+        try:
+            connection.login(account.email_address, password)
+            return _gone(connection, folder, uids)
+        finally:
+            _logout(connection)
+
+    return await asyncio.to_thread(read)

@@ -12,7 +12,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
 
 from api.mail import backfill, connector_mailbox, connectors, providers, service, sync, sync_gmail, sync_graph, sync_imap
-from api.mail.sync_types import HistoryRequest
+from api.mail.sync_types import HistoryPage, HistoryRequest
 from support.fake_imap import FakeIMAP
 
 pytestmark = pytest.mark.anyio
@@ -203,7 +203,9 @@ async def test_connector_requires_both_proofs_and_exact_member_labels(monkeypatc
     assert connectors.mailbox_credential.get() is None
 
 
-async def test_imap_flag_checks_stay_bounded_and_do_not_retire_unchecked_history(monkeypatch):
+async def test_imap_checks_older_inbox_mail_within_the_documented_polls(monkeypatch):
+    gone: set[int] = set()
+
     class Server(FakeIMAP):
         def uid(self, command, *args):
             if command == "search":
@@ -213,18 +215,251 @@ async def test_imap_flag_checks_stay_bounded_and_do_not_retire_unchecked_history
                 low, high = map(int, args[0].split(":"))
                 ids = range(low, high + 1)
             else:
-                ids = args[0].split(",")
-            assert len(ids) <= 400
-            return "OK", [f"1 (UID {uid} FLAGS ())".encode() for uid in ids]
+                ids = [int(uid) for uid in args[0].split(",")]
+                assert len(ids) <= 400
+            return "OK", [f"1 (UID {uid} FLAGS ())".encode() for uid in ids if uid not in gone]
 
     monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: Server([]))
-    known = {str(uid): str(uid) for uid in range(1, 1201)}
-    seen = set()
-    for poll in range(5):
-        changes = sync_imap._fetch("mail.example", 993, "owner@example.test", "", "7:1200", known, {}, 100, 100, poll)
-        assert not changes.moved_out and "1200" in changes.read_updates
+
+    def poll(count, number):
+        known = {str(uid): str(uid) for uid in range(1, count + 1)}
+        return sync_imap._fetch("mail.example", 993, "owner@example.test", "", f"7:{count}", known, {}, 100, 100, number)
+
+    # Up to 2,200 indexed inbox mails: the next poll sees an old mail deleted elsewhere.
+    gone.add(3)
+    for number in range(3):
+        changes = poll(2200, number)
+        assert changes.moved_out == ["3"] and len(changes.read_updates) == 2199
+    # A larger inbox: the newest mail on every poll, all of it within FLAG_ROTATION_POLLS polls.
+    gone.clear()
+    gone.update({7, 19990})
+    seen, found = set(), set()
+    for number in range(sync_imap.FLAG_ROTATION_POLLS):
+        changes = poll(20000, 41 + number)
+        assert "19990" in changes.moved_out and "20000" in changes.read_updates
+        assert len(changes.read_updates) <= 200 + 3300
         seen.update(changes.read_updates)
-    assert seen == known.keys()
+        found.update(changes.moved_out)
+    # Every mail was checked, and none outside the checked ranges was retired.
+    assert seen == {str(uid) for uid in range(1, 20001)} - {"7", "19990"}
+    assert found == {"7", "19990"}
+
+
+class Transaction:
+    """Stands for the publishing transaction: no session, the given sync state."""
+
+    def __init__(self, state):
+        self.state = state
+
+    async def __aenter__(self):
+        return None, self.state
+
+    async def __aexit__(self, *error):
+        return False
+
+
+async def test_imap_page_names_its_generation_and_reports_expunged_loaded_mail():
+    server = Mailbox([1, 2, 4])
+    assert sync_imap._history(server, PAGE, "7:5", "").generation == "7"
+    assert not sync_imap._history(server, replace(PAGE, folder="INBOX"), "7:5", "").generation
+
+    class Folders(FakeIMAP):
+        list = Mailbox.list
+
+    server = Folders([1, 2, 4], flags={2: r"\Deleted"})
+    # Only an expunged UID of the live generation is gone. A flagged one still exists.
+    assert sync_imap._gone(server, "SENT", ["7:1", "7:2", "7:3", "7:4", "6:3", "12", "inbox:7:3"]) == {"7:3"}
+    assert server.commands == [("select", '"Out"'), ("fetch", "1:4", "(FLAGS)")]
+
+    class NoSent(FakeIMAP):
+        def list(self, *args):
+            return "OK", [b'(\\Archive) "/" "Old"']
+
+    assert sync_imap._gone(NoSent([]), "SENT", ["7:1"]) == set()
+
+
+async def test_gmail_and_graph_report_only_proven_deletions_without_reading_content(monkeypatch):
+    requests = []
+
+    def gmail(req):
+        requests.append(req.url)
+        uid = req.url.path.split("/")[-1]
+        assert req.url.params["format"] == "minimal"
+        if uid == "deleted":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"id": uid, "labelIds": {"trashed": ["TRASH", "SENT"], "spam": ["SPAM"]}.get(uid, ["SENT"])})
+
+    with monkeypatch.context() as patch:
+        http(patch, gmail)
+        ids = ["kept", "deleted", "trashed", "spam"]
+        assert await sync_gmail.gone_from(account("google"), "SENT", ids) == {"deleted", "trashed", "spam"}
+        assert len(requests) == 4
+
+    def graph(req):
+        assert req.url.params["$select"] == "id" and "/mailFolders/sentitems/messages/" in req.url.path
+        uid = req.url.path.split("/")[-1]
+        if uid in ("moved", "unreadable"):
+            return httpx.Response(404 if uid == "moved" else 400)
+        return httpx.Response(200, json={"id": uid})
+
+    with monkeypatch.context() as patch:
+        http(patch, graph)
+        assert await sync_graph.gone_from(account("microsoft"), "SENT", ["kept", "moved", "unreadable"]) == {"moved"}
+    # A provider error proves nothing: the whole check fails and is retried.
+    http(monkeypatch, lambda req: httpx.Response(404 if req.url.path.endswith("/a") else 503))
+    with pytest.raises(httpx.HTTPStatusError):
+        await sync_graph.gone_from(account("microsoft"), "ARCHIVE", ["a", "b"])
+    with pytest.raises(httpx.HTTPStatusError):
+        await sync_gmail.gone_from(account("google"), "ARCHIVE", ["b"])
+
+
+async def test_connector_check_needs_a_missing_thread_or_a_trash_label(monkeypatch):
+    from api.mail import sync_connector
+
+    async def call(provider, name, args):
+        assert name == "get_thread" and args["messageFormat"] == "MINIMAL"
+        if args["threadId"] == "gone":
+            raise httpx.HTTPStatusError("", request=httpx.Request("POST", "https://connector.example"), response=httpx.Response(404))
+        if args["threadId"] == "broken":
+            return {"id": "other"}
+        return {"id": "thread", "messages": [{"id": "kept", "labelIds": ["SENT"]}, {"id": "trashed", "labelIds": ["SENT", "TRASH"]},
+                                             {"id": "unlabelled"}]}
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", call)
+    owner = account("gmail", connectors.CONNECTOR)
+    threads = {"thread": {"kept", "trashed", "unlabelled", "unlisted"}, "gone": {"lost"}}
+    assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "lost"}
+    with pytest.raises(ValueError):
+        await sync_connector.gone_from(owner, "SENT", {"broken": {"x"}})
+
+
+async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_account_status(monkeypatch):
+    from api.mail.state import account_status
+
+    owner = account("microsoft")
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="delta")
+    saved = []
+
+    async def defer(previous, until, *, cursor=None):
+        saved.append(until)
+        if cursor is not None:
+            state.backfill_cursor = cursor
+
+    calls = []
+
+    async def fetch(account, state, progress, request):
+        calls.append(request.folder)
+        if request.folder == "SENT":
+            raise httpx.ConnectError("")
+        return HistoryPage(cursor=f"page-{len(calls)}")
+
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", AsyncMock())
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill.mail_env, "mail_sync_interval_minutes", 24 * 60)
+    clock = [STAMP]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    waits, others = [], []
+    while len(waits) < 4:
+        tried = len(calls)
+        await backfill.run_page(owner)
+        if calls[tried] == "ARCHIVE":
+            # Its own page went through; the worker is due again after the page delay.
+            clock[0] = state.backfill_after
+            continue
+        waits.append(json.loads(state.backfill_cursor)["retry"]["SENT"] - int(clock[0].timestamp()))
+        others.append(calls.count("ARCHIVE"))
+        shown = account_status(owner, state, None)
+        assert (shown.state, shown.error_code) == (("error", "unreachable") if len(waits) >= backfill.VISIBLE_FAILURES else ("ok", ""))
+        # The account's import pauses five minutes. The failed page itself waits longer each time.
+        assert saved[-1] == clock[0] + backfill.RETRY_DELAY
+        clock[0] = saved[-1]
+    assert waits == [300, 600, 1200, 2400]
+    # The other folder loaded a page on every turn in between, more of them as the wait grew.
+    assert others[0] == 0 and others[1] >= 1 and others[2] - others[1] >= 10 and others[3] - others[2] >= 30
+    assert state.status == "ok" and not state.sign_in_expired and not state.last_error
+    progress = backfill.Progress.load(state.backfill_cursor)
+    # The wait never grows beyond the limit, and a page that goes through clears the standing error.
+    for _ in range(20):
+        progress.failed("SENT", 0, "unreachable")
+    assert progress.retry["SENT"] == backfill.RETRY_DELAY_MAX.total_seconds()
+    progress.succeeded("SENT")
+    assert not progress.error and "SENT" not in progress.retry
+    # Switching the import off hides its error.
+    owner.backfill_enabled = False
+    assert account_status(owner, state, None).state == "ok"
+
+
+async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_recovers(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    first = backfill.Progress.resume("", owner, STAMP)
+    assert list(first.pages) == ["SENT", "ARCHIVE"] and not first.checks
+    stamp = int(STAMP.timestamp())
+    first.pages = {"SENT": "page"}
+    for _ in range(2):
+        first.failed("SENT", stamp, "provider_error")
+    # Within the round interval the stuck listing only waits.
+    waiting = backfill.Progress.resume(first.encode(), owner, STAMP + timedelta(minutes=1))
+    assert waiting.pages == {"SENT": "page"} and waiting.next_step(stamp + 60) is None
+    assert waiting.wake(stamp + 60) == stamp + 300
+    # Then the next round loads the other folder, and the stuck listing keeps its window and place.
+    later = STAMP + timedelta(minutes=5)
+    second = backfill.Progress.resume(first.encode(), owner, later)
+    assert second.pages == {"ARCHIVE": "", "SENT": "page"} and second.window("SENT") == (first.since, first.until)
+    assert second.window("ARCHIVE") == (first.until - 1, int(later.timestamp())) and second.failures == {"SENT": 2}
+    second.advance("SENT", HistoryPage(), catch_up=True)
+    # Its own window ended at the first round, so it lists the time since then before it is done.
+    assert second.pages["SENT"] == "" and second.window("SENT") == (first.until - 1, second.until)
+    second.advance("SENT", HistoryPage(), catch_up=True)
+    assert "SENT" not in second.pages and not second.windows
+    # A day after the last pass, a round also checks the loaded mail, after its pages.
+    second.pages.clear()
+    third = backfill.Progress.resume(second.encode(), owner, STAMP + backfill.CHECK_INTERVAL)
+    assert third.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE"]
+    third.checked_rows("SENT", [("a", "1", "")], 2)
+    third.checked_rows("ARCHIVE", [("a", "1", ""), ("b", "2", "")], 2)
+    assert third.checks == {"ARCHIVE": "b"}
+    # A stored checkpoint from before these fields still loads.
+    old = json.dumps({"days": 30, "since": 1, "until": 2, "pages": {"SENT": "x"}, "watermarks": {}, "next_watermarks": {}})
+    assert backfill.Progress.resume(old, owner, STAMP).pages == {"SENT": "x"}
+
+
+async def test_check_step_removes_only_what_the_provider_proves_gone(monkeypatch):
+    owner = account("google")
+    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    progress.pages.clear()
+    progress.checks = {"SENT": "", "ARCHIVE": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="live", backfill_cursor=progress.encode())
+    rows = {"SENT": [("m1", "kept", ""), ("m2", "deleted", "")], "ARCHIVE": []}
+    loaded, dropped = [], []
+
+    async def loaded_rows(account_id, folder, *, after, limit):
+        loaded.append((folder, after, limit))
+        return rows[folder]
+
+    async def drop_gone(session, account_id, folders, uids):
+        dropped.append((folders, set(uids)))
+
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "loaded_rows", loaded_rows)
+    monkeypatch.setattr(backfill.mail_message, "drop_gone", drop_gone)
+    monkeypatch.setattr(sync_gmail, "gone_from", AsyncMock(return_value={"deleted"}))
+    await backfill.run_page(owner)
+    await backfill.run_page(owner)
+    assert loaded == [("SENT", "", backfill.CHECK_ROWS), ("ARCHIVE", "", backfill.CHECK_ROWS)]
+    assert dropped == [(["SENT"], {"deleted"}), (["ARCHIVE"], set())]
+    sync_gmail.gone_from.assert_awaited_once_with(owner, "SENT", ["kept", "deleted"])
+    assert not json.loads(state.backfill_cursor)["checks"]
 
 
 async def test_imap_metadata_can_follow_the_literal():

@@ -608,6 +608,33 @@ def parse_message(message: dict[str, Any], *, thread_id: str, folder: str, max_b
             'attachments_json': json.dumps(files), **_label_fields(labels)}
 
 
+async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[str]]) -> set[str]:
+    """Which loaded archive or sent mails, given per thread, the mailbox has deleted or moved to trash or spam.
+
+    Called only inside the pinned, verified mailbox. One ``MINIMAL`` thread read per thread: labels,
+    no content. Proof is a thread the connector answers ``404`` for, or a mail it lists with the
+    TRASH or SPAM label. A mail missing from an otherwise readable thread keeps its row, because
+    nothing shows that such a listing is complete.
+    """
+    gone: set[str] = set()
+    for thread_id, uids in threads.items():
+        try:
+            thread = await connectors.call_read_tool_json(account.provider, "get_thread",
+                                                          {"threadId": thread_id, "messageFormat": "MINIMAL"})
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            gone.update(uids)
+            continue
+        if not isinstance(thread, dict) or thread.get("id") != thread_id or not isinstance(thread.get("messages"), list):
+            raise ValueError("Incomplete connector thread")
+        for item in thread["messages"]:
+            if isinstance(item, dict) and item.get("id") in uids and isinstance(labels := item.get("labelIds"), list):
+                if {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
+                    gone.add(item["id"])
+    return gone
+
+
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
     """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail."""
     args = {"query": request.gmail_query(), "pageSize": min(request.limit, 10)}

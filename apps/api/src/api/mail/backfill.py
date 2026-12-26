@@ -1,9 +1,9 @@
-"""One historical page per account and turn, independent of the live inbox worker."""
+"""One historical page or one check of loaded mail per account and turn, independent of the live inbox worker."""
 
 import asyncio
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -19,9 +19,22 @@ from api.mail.sync_types import BODY_VERSION, HistoryCursorExpired, HistoryPage,
 
 logger = logging.getLogger(__name__)
 PAGE_DELAY = timedelta(seconds=30)
+# After a failure the account's import pauses this long. The failed step itself waits twice as
+# long after each further failure in a row, up to RETRY_DELAY_MAX.
 RETRY_DELAY = timedelta(minutes=5)
+RETRY_DELAY_MAX = timedelta(hours=6)
+# Failures of one step in a row after which the account status shows the import as failing.
+VISIBLE_FAILURES = 3
 PAGE_TIMEOUT = 120
 SPAN_DAYS = {"30d": 30, "90d": 90, "1y": 365, "5y": 1825, "all": None}
+# Loaded archive and sent mail is checked against the provider once per interval, in batches.
+CHECK_INTERVAL = timedelta(hours=24)
+CHECK_FOLDERS = ("SENT", "ARCHIVE")
+CHECK = "check:"
+# Rows per check: IMAP reads one FLAGS range, the others ask once per mail or thread.
+IMAP_CHECK_ROWS = 2_000
+CHECK_ROWS = 50
+CONNECTOR_CHECK_ROWS = 20
 
 
 def supported(account: MailAccount) -> bool:
@@ -51,6 +64,17 @@ def effective_days(account: MailAccount) -> int | None:
     return SPAN_DAYS.get(account.backfill_span, 0)
 
 
+def _round_seconds() -> int:
+    return max(5, mail_env.mail_sync_interval_minutes) * 60
+
+
+def _error_code(error: Exception) -> str:
+    """An account status code for a failing import. Never ``auth_expired``: the live poll owns the sign-in."""
+    if isinstance(error, (OSError, TimeoutError, httpx.TimeoutException, httpx.ConnectError)):
+        return "unreachable"
+    return "provider_error"
+
+
 @dataclass
 class Progress:
     days: int | None
@@ -60,20 +84,45 @@ class Progress:
     pages: dict[str, str]
     watermarks: dict[str, str] = field(default_factory=dict)
     next_watermarks: dict[str, str] = field(default_factory=dict)
+    # The running check of loaded mail: per folder the ID of the last checked row. ``checked``
+    # is when that pass began, in Unix seconds like every time below.
+    checks: dict[str, str] = field(default_factory=dict)
+    checked: int = 0
+    # The own [since, until) of a listing that outlived its round because its page keeps failing.
+    windows: dict[str, list[int | None]] = field(default_factory=dict)
+    # Per step (a folder, or CHECK plus a folder): failures in a row, and the earliest retry.
+    failures: dict[str, int] = field(default_factory=dict)
+    retry: dict[str, int] = field(default_factory=dict)
+    # The account status shows this code while a step has failed VISIBLE_FAILURES times in a row.
+    error: str = ""
+    # When this round began. The next one may begin one round interval later.
+    started: int = 0
+
+    @classmethod
+    def load(cls, saved: str) -> "Progress | None":
+        if not saved:
+            return None
+        known = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in json.loads(saved).items() if key in known})
 
     @classmethod
     def resume(cls, saved: str, account: MailAccount, now: datetime, last_poll: datetime | None = None) -> "Progress":
         days = effective_days(account)
-        previous = cls(**json.loads(saved)) if saved else None
-        upper = int(min(now, last_poll).timestamp()) if last_poll else int(now.timestamp())
+        previous = cls.load(saved)
+        stamp = int(now.timestamp())
+        upper = int(min(now, last_poll).timestamp()) if last_poll else stamp
         if previous and previous.days != days:
             # A different span invalidates page tokens, but Gmail arrivals during
             # the first live poll still belong to its delta, even after re-enabling.
             if account.provider == providers.GOOGLE:
                 upper = min(upper, previous.until)
             previous = None
-        if previous and previous.pages:
-            return previous
+        if previous and previous.steps():
+            # A round ends with its pages. A page that keeps failing, or a long check of loaded
+            # mail, holds the next round back for one round interval only.
+            page_due = any(previous.retry.get(folder, 0) <= stamp for folder in previous.pages)
+            if page_due or stamp < previous.started + _round_seconds():
+                return previous
         if days == 0:
             # Keep only the Gmail poll boundary, with no pending history pages.
             return cls(0, None, upper, {})
@@ -84,21 +133,75 @@ class Progress:
         if not previous and (account.provider == providers.IMAP or gmail_inbox):
             folders.insert(0, "INBOX")
         else:
-            upper = int(now.timestamp())
+            upper = stamp
         if previous and account.provider != providers.IMAP:
             since = max(since, previous.until - 1) if since is not None else previous.until - 1
-        return cls(days, since, upper, dict.fromkeys(folders, ""),
-                   previous.next_watermarks if previous else {})
+        current = cls(days, since, upper, dict.fromkeys(folders, ""),
+                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp)
+        if previous:
+            current.carry(previous, stamp)
+        return current
+
+    def carry(self, previous: "Progress", stamp: int) -> None:
+        """Take over what the previous round left open, and begin a check of loaded mail when one is due."""
+        for folder, cursor in previous.pages.items():
+            # Behind the fresh folders, in its own window and position.
+            self.pages.pop(folder, None)
+            self.pages[folder] = cursor
+            self.windows[folder] = previous.windows.get(folder, [previous.since, previous.until])
+            for kept, old in ((self.watermarks, previous.watermarks), (self.next_watermarks, previous.next_watermarks)):
+                kept.pop(folder, None)
+                if folder in old:
+                    kept[folder] = old[folder]
+        self.checks, self.checked = dict(previous.checks), previous.checked
+        if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
+            self.checks, self.checked = dict.fromkeys(CHECK_FOLDERS, ""), stamp
+        open_steps = set(self.steps())
+        self.failures = {step: count for step, count in previous.failures.items() if step in open_steps}
+        self.retry = {step: after for step, after in previous.retry.items() if step in open_steps}
+        self.error = previous.error if any(count >= VISIBLE_FAILURES for count in self.failures.values()) else ""
 
     def encode(self) -> str:
         return json.dumps(asdict(self))
 
-    def next_folder(self) -> str:
-        folder = next(iter(self.pages))
-        self.pages[folder] = self.pages.pop(folder)
-        return folder
+    def steps(self) -> list[str]:
+        """What is still open: history pages first, then the checks of loaded mail."""
+        return [*self.pages, *(CHECK + folder for folder in self.checks)]
 
-    def advance(self, folder: str, page: HistoryPage) -> None:
+    def next_step(self, stamp: int) -> str | None:
+        """Take the first step that may run now and move it behind the others of its kind."""
+        step = next((step for step in self.steps() if self.retry.get(step, 0) <= stamp), None)
+        if step is not None:
+            queue, folder = (self.checks, step.removeprefix(CHECK)) if step.startswith(CHECK) else (self.pages, step)
+            queue[folder] = queue.pop(folder)
+        return step
+
+    def window(self, folder: str) -> tuple[int | None, int]:
+        since, until = self.windows.get(folder, (self.since, self.until))
+        return since, until
+
+    def wake(self, stamp: int) -> int:
+        """When the worker next has something to do: a step that may run, or the next round."""
+        pause = stamp + int(PAGE_DELAY.total_seconds())
+        if not self.steps():
+            return stamp + _round_seconds()
+        return min(max(self.started + _round_seconds(), pause),
+                   *(max(self.retry.get(step, 0), pause) for step in self.steps()))
+
+    def failed(self, step: str, stamp: int, code: str) -> None:
+        count = self.failures[step] = self.failures.get(step, 0) + 1
+        delay = min(RETRY_DELAY * 2 ** min(count - 1, 16), RETRY_DELAY_MAX)
+        self.retry[step] = stamp + int(delay.total_seconds())
+        if count >= VISIBLE_FAILURES:
+            self.error = code
+
+    def succeeded(self, step: str) -> None:
+        self.failures.pop(step, None)
+        self.retry.pop(step, None)
+        if not any(count >= VISIBLE_FAILURES for count in self.failures.values()):
+            self.error = ""
+
+    def advance(self, folder: str, page: HistoryPage, *, catch_up: bool = False) -> None:
         if page.cursor and page.cursor == self.pages[folder]:
             raise ValueError("Repeated history page")
         if page.watermark and (not self.pages[folder] or
@@ -106,8 +209,20 @@ class Progress:
             self.next_watermarks[folder] = page.watermark
         if page.cursor:
             self.pages[folder] = page.cursor
+            return
+        del self.pages[folder]
+        window = self.windows.pop(folder, None)
+        # A listing that outlived its round ended at an older moment. A provider that lists by
+        # date continues from there, so nothing between the two rounds is skipped.
+        if catch_up and window and folder in CHECK_FOLDERS and window[1] < self.until:
+            self.windows[folder] = [window[1] - 1, self.until]
+            self.pages[folder] = ""
+
+    def checked_rows(self, folder: str, rows: list[tuple[str, str, str]], limit: int) -> None:
+        if len(rows) < limit:
+            del self.checks[folder]
         else:
-            del self.pages[folder]
+            self.checks[folder] = rows[-1][0]
 
 
 async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress, request: HistoryRequest) -> HistoryPage:
@@ -123,6 +238,34 @@ async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress,
     return await provider.fetch_history(account, request)
 
 
+def _check_rows(account: MailAccount) -> int:
+    if gmail_studio(account):
+        return CONNECTOR_CHECK_ROWS
+    return IMAP_CHECK_ROWS if account.provider == providers.IMAP else CHECK_ROWS
+
+
+async def _gone(account: MailAccount, state: MailSyncState, folder: str, rows: list[tuple[str, str, str]]) -> set[str]:
+    """The provider IDs among ``rows`` whose mail the provider proves gone from ``folder``.
+
+    Every provider answers from IDs, flags or labels and reads no mail content. An ID without an
+    answer keeps its row. A provider error fails the whole check, which is then retried.
+    """
+    if not rows:
+        return set()
+    if gmail_studio(account):
+        threads: dict[str, set[str]] = {}
+        for _, uid, thread_id in rows:
+            if thread_id:
+                threads.setdefault(thread_id, set()).add(uid)
+        with connector_throttle.sync(account.id):
+            async with connector_mailbox.bound_mailbox(
+                account, cursor=state.connector_cursor, generation=state.connector_generation, observed=state, check_after=True,
+            ):
+                return await sync_connector.gone_from(account, folder, threads)
+    provider = {providers.IMAP: sync_imap, providers.GOOGLE: sync_gmail}.get(account.provider, sync_graph)
+    return await provider.gone_from(account, folder, [uid for _, uid, _ in rows])
+
+
 async def run_page(account: MailAccount) -> None:
     if not supported(account) or effective_days(account) == 0:
         return
@@ -130,16 +273,34 @@ async def run_page(account: MailAccount) -> None:
     state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
     if state is None:
         return
-    retry_cursor = None
+    retry = step = None
     try:
         if not available(account, state):
             raise mail_sync_state.StaleMailSync
         progress = Progress.resume(state.backfill_cursor, account, now, state.last_sync_at)
-        # Save the original continuation at the back of the queue even if the page
+        step = progress.next_step(int(now.timestamp()))
+        if step is None:
+            # Every open step waits for its retry, and the next round is not due yet.
+            await mail_sync_state.defer_backfill(state, datetime.fromtimestamp(progress.wake(int(now.timestamp())), UTC))
+            return
+        # Save the original continuation at the back of the queue even if the step
         # times out, repeats its cursor or fails during publication.
-        folder = progress.next_folder()
-        retry_cursor = progress.encode()
-        request = HistoryRequest(folder, progress.since, progress.until, max(1, min(25, mail_env.mail_sync_page_size)),
+        retry = Progress.load(progress.encode())
+        if step.startswith(CHECK):
+            folder, limit = step.removeprefix(CHECK), _check_rows(account)
+            rows = await mail_message.loaded_rows(account.id, folder, after=progress.checks[folder], limit=limit)
+            async with asyncio.timeout(PAGE_TIMEOUT):
+                gone = await _gone(account, state, folder, rows)
+            async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
+                await mail_message.drop_gone(session, account.id, [folder], gone)
+                progress.checked_rows(folder, rows, limit)
+                progress.succeeded(step)
+                locked.backfill_cursor = progress.encode()
+                locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
+            return
+        folder = step
+        since, until = progress.window(folder)
+        request = HistoryRequest(folder, since, until, max(1, min(25, mail_env.mail_sync_page_size)),
                                  mail_env.mail_sync_max_body_chars, progress.pages[folder])
         try:
             async with asyncio.timeout(PAGE_TIMEOUT):
@@ -150,12 +311,14 @@ async def run_page(account: MailAccount) -> None:
             page = None
         async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
             if page is not None:
-                progress.advance(folder, page)
+                progress.advance(folder, page, catch_up=account.provider != providers.IMAP)
+                if page.generation:
+                    await mail_message.retire_imap_generation(session, account.id, folder, page.generation)
                 await mail_message.insert_history(session, account.id, page.rows,
                                                   imap=account.provider == providers.IMAP, body_version=BODY_VERSION)
+                progress.succeeded(step)
             locked.backfill_cursor = progress.encode()
-            delay = PAGE_DELAY if progress.pages else timedelta(minutes=max(5, mail_env.mail_sync_interval_minutes))
-            locked.backfill_after = datetime.now(UTC) + delay
+            locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
     except mail_sync_state.StaleMailSync:
         await mail_sync_state.defer_backfill(state, datetime.now(UTC) + PAGE_DELAY)
     except Exception as error:
@@ -164,8 +327,24 @@ async def run_page(account: MailAccount) -> None:
         if isinstance(error, httpx.HTTPStatusError):
             seconds = connector_throttle._retry_after(error.response.headers.get("Retry-After"))
             delay = max(delay, timedelta(seconds=min(seconds, 86400 * 365)))
-        await mail_sync_state.defer_backfill(state, datetime.now(UTC) + delay, cursor=retry_cursor)
-        logger.warning("Mail history page deferred: %s", type(error).__name__)
+        failed_at = datetime.now(UTC)
+        until = failed_at + delay
+        if retry is not None and step is not None:
+            stamp = int(failed_at.timestamp())
+            retry.failed(step, stamp, _error_code(error))
+            # The other steps go on after the pause. With none left, wait for this step's own retry.
+            until = max(until, datetime.fromtimestamp(retry.wake(stamp), UTC))
+        await mail_sync_state.defer_backfill(state, until, cursor=retry.encode() if retry is not None else None)
+        logger.warning("Mail history step deferred: %s", type(error).__name__)
+
+
+def import_error(state: MailSyncState | None) -> str:
+    """The code of a history step that keeps failing, for the account status; empty otherwise."""
+    try:
+        progress = Progress.load(getattr(state, "backfill_cursor", "") or "")
+    except (TypeError, ValueError):
+        return ""
+    return progress.error if progress else ""
 
 
 async def backfill_loop(stop: asyncio.Event) -> None:

@@ -386,6 +386,13 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
 
+        async def no_loaded_copies(session, *args):
+            """This store holds no rows of the historical import."""
+            return 0
+
+        monkeypatch.setattr(mail_message, "absorb_loaded_copies", no_loaded_copies)
+        monkeypatch.setattr(mail_message, "drop_gone", no_loaded_copies)
+
         async def delete_message(message_id):
             """The permanent delete's index removal: row plus its per-message undo and insight rows."""
             if message_id not in self.messages:

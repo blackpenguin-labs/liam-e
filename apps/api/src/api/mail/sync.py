@@ -358,6 +358,9 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     if changes.imap_hidden or changes.imap_retired:
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
+    if changes.deleted:
+        # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
+        await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
     if label_folders:
         changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in moved]
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,
@@ -402,6 +405,7 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         if changes.full_rebuild or label_folders:
             known[parsed["provider_uid"]] = row.id
     known.update(restored_ids)
+    archived: list[str] = []
     for uid in set(changes.read_updates) | set(changes.flag_updates) | moved:
         if uid not in known:
             continue
@@ -420,6 +424,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
             if connector:
                 updates["connector_labels"] = True
             await message_access.set_state(known[uid], **updates, session=session)
+            if "folder" in updates:
+                archived.append(known[uid])
+    for message_id in archived:
+        # The history scan may hold this mail's archive copy as a row of its own.
+        await message_access.absorb_loaded_copies(session, message_id)
     if imap_reset and changes.upserts:
         await mail_rule_run.record_imap_rebuild(session, account_id, imap_validity)
     if initial_import_id:

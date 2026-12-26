@@ -336,3 +336,6 @@ class HistoryPage:
     rows: list[dict[str, Any]] = field(default_factory=list)
     cursor: str = ""
     watermark: str = ""
+    # IMAP archive and sent only: the UIDVALIDITY the page was read in. Rows the index holds
+    # from another generation of that mailbox no longer name a mail.
+    generation: str = ""

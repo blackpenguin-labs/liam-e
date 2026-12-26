@@ -106,6 +106,16 @@ async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str
     return labels
 
 
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded archive or sent mails Gmail has deleted or moved to trash or spam.
+
+    One ``format=minimal`` read per mail: labels only, no content. The history delta reports the
+    same changes sooner; this covers what a history gap lost.
+    """
+    labels = await current_labels(account, set(uids))
+    return {uid for uid in uids if uid not in labels or {"TRASH", "SPAM"}.intersection(labels[uid])}
+
+
 async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max_body_chars: int) -> Reread:
     """Re-read messages by id (format=full does not mark them read); see `Reread` for the result."""
     credentials = await service.load_credentials(account)

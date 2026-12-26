@@ -98,22 +98,89 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
   highest UID. Archive and sent have independent UIDVALIDITY and UIDNEXT values. A mailbox
-  without a recognized special-use role or fallback name is skipped. Large inboxes check
-  recent flags every poll and rotate through older flags in groups of 200.
+  without a recognized special-use role or fallback name is skipped. The live poll reads the
+  flags of indexed inbox mail to see what was read, flagged, moved or deleted elsewhere: of
+  every indexed mail while the inbox holds at most 400; beyond that of the newest 200 on
+  every poll and of one slice of the older ones, which is 2,000 mails or a sixth of them,
+  whichever is more. A change to indexed inbox mail therefore shows on the next poll for up
+  to 2,200 indexed mails and within six polls (`FLAG_ROTATION_POLLS`) for any number. The
+  slice follows the account's poll counter, which a confirmed folder action also advances;
+  such a poll can skip a slice, which then waits one more rotation.
 - A verified Studio Gmail binding already pages the inbox. The other folders use
   `search_threads` and per-message labels, with the same mailbox proof before and after each
   page. Unbound accounts and other Studio connectors have no additional scan.
 
+### One archive row per mail
+
 An IMAP archive action stores the destination UIDVALIDITY and UID when COPYUID supplies them.
-For legacy and external IMAP and Graph moves, the archive scan skips a copy matching the
-account's indexed Message-ID, sender address, subject and body. It never uses this comparison
-to redirect a stored reference or authorize actions on the new provider ID.
+A legacy or external IMAP or Graph move leaves an archive row without the mail's ID in the
+archive. The copy the scan meets there is that mail and gets no second row. `_same_mail` in
+`db/accessors/mail_message.py` decides it: Message-ID (also when both have none), sender
+address and subject must agree, and then either
+
+- the texts agree and the mails share a Message-ID or a date. Texts agree when they are equal
+  or when one only starts the other and is at least 1,000 characters long, which is a text
+  cut at another `MAIL_SYNC_MAX_BODY_CHARS`; or
+- the stored text comes from another extraction version, so the texts cannot be compared,
+  and the mails share a Message-ID and a date.
+
+Two mails that share only subject, sender and date both keep their row. A mail without a
+Message-ID whose stored text comes from another extraction version is not recognized and can
+get a second row: nothing proves it is the same mail. The comparison never redirects a stored
+reference or authorizes actions on the new provider ID.
+
+A mail that is still in the inbox or in another folder does not hold back its archive copy:
+the scan stores the copy beside it, so the copy is found also after the other row is deleted.
+When the live poll later turns that other row into the archive row (the mail left the inbox),
+`absorb_loaded_copies` removes the loaded copy in the same commit. The row that stays keeps
+its ID, filing, labels and summary.
+
+### Loaded mail the provider no longer has
+
+Rows the scan loaded carry the mail's own ID in the archive or sent folder, so the provider
+can say whether that mail is still there. Once every 24 hours (`CHECK_INTERVAL`) the worker
+goes through the loaded sent and archive rows of an account in batches, one batch per turn
+like a page, and removes the rows whose mail the provider proves gone. It reads IDs, flags
+or labels, never content. A mail without an answer keeps its row; a provider error fails the
+batch, which is retried like a page.
+
+- IMAP reads the flags of one UID range, up to 2,000 rows per batch. A UID missing from the
+  answer is expunged. A mail that only carries `\Deleted` still exists and keeps its row.
+  A page read in a new UIDVALIDITY of the archive or sent mailbox removes the rows the scan
+  loaded in the old one, and the scan loads the mailbox again, so one row per mail remains.
+  An archive row from an owner action keeps its ID, filing and summary as a row without
+  provider ID, and the copy the scan meets is recognized as that mail. Loaded rows lose
+  filing, labels and summary with their row, and loaded mail older than the current span is
+  not loaded again.
+- Gmail asks for each mail's labels (`format=minimal`), 50 per batch: `404`, `TRASH` or
+  `SPAM` removes the row. The live poll's history reports the same sooner: a deleted mail
+  leaves the index, and a trashed sent mail moves to the trash like a trashed archive mail.
+- Microsoft Graph asks for each ID in its folder (`$select=id`), 50 per batch. Only `404`
+  removes the row.
+- The Studio Gmail connector reads each thread without content, 20 rows per batch. A missing
+  thread removes its rows, and so does a `TRASH` or `SPAM` label on a listed message. A
+  message missing from a thread that still exists keeps its row: the connector does not prove
+  that deletion (not verified live).
+
+An archive row without a provider ID (see above) is never checked: the old inbox ID proves
+nothing about the archive.
+
+### Leases and failures
 
 The worker leases a page for three minutes in `mail_sync_state.backfill_after`. It holds no
 database locks during provider reads. The lease and live sync generation must still match
 when the page and `backfill_cursor` commit together. A failed page keeps its continuation
-behind the other folders. An expired continuation restarts just that folder. Other errors
-pause the account's scan for at least five minutes, respecting Retry-After. A quota refusal
+behind the other folders. An expired continuation restarts just that folder. Any other error
+pauses the account's scan for five minutes, or longer when Retry-After says so. The failed
+step itself, one folder's page or one folder's check, waits five minutes after its first
+failure and twice as long after each further failure in a row, up to six hours. The other
+folders keep loading meanwhile, and a new round starts on time: the failing listing keeps
+its own window and position, and a provider that lists by date then lists from the end of
+that window, so nothing between the two rounds is skipped. After three failures in a row
+the checkpoint holds an error code, `unreachable` or `provider_error` and never
+`auth_expired`. `state.account_status` shows it as the account's error while the account's
+own fetch works and the import is switched on; the first success of that step clears it.
+The account stays signed in and its inbox keeps syncing. A quota refusal
 never expires a sign-in. On timeout the IMAP thread stops after the outstanding command.
 Only the independent history worker marks rows as backfilled. Its imports receive no rule job,
 notification marker or automatic insight job.
