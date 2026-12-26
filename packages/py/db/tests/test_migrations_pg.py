@@ -499,12 +499,14 @@ def test_audio_settings_migration_creates_an_empty_all_off_table_and_reverts(scr
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM audio_settings")) == 0
 
 
-SEARCH_REVISION, SEARCH_PARENT = "33762550dbbe", "1a3bc6146d60"
+SEARCH_REVISION, SEARCH_PARENT = "4e689517385f", "1a3bc6146d60"
 
 
 def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tuple[Config, str]) -> None:
-    """Mail indexed before the search columns existed is searchable right after the upgrade, also a
-    row whose JSON columns hold no JSON, and the downgrade returns to the former column."""
+    """Mail indexed before the search columns existed is searchable right after the upgrade. That
+    includes rows whose JSON columns hold no JSON, and rows whose JSON is valid but does not convert
+    to jsonb: a generated column that raised on one of them would abort the upgrade. The former
+    column stays as it is, and the downgrade returns to it alone."""
     import json
 
     from sqlalchemy import MetaData, Table
@@ -527,6 +529,16 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
         MailMessage(id="broken", account_id="old-account", provider_uid="broken", subject="Wartungsfenster",
                     recipients_json="{not json", cc_json="", attachments_json="null", body_text="Der Dienst pausiert."),
     ]
+    # Valid JSON that jsonb refuses: what a sync stored for a NUL byte in an attachment name and
+    # for an undecodable header, a number beyond numeric and nesting beyond the server's stack.
+    refused = {
+        "nul": dict(subject="Bericht", attachments_json=json.dumps([{"name": "Entwurf\x00Fassung.pdf", "size": 3}])),
+        "lone": dict(subject="Einladung", recipients_json=json.dumps(["Erika \udc80 Beispiel <erika@kunde.example>"])),
+        "number": dict(subject="Vertrag", attachments_json='[{"name": "Anlage.pdf", "size": 1e999999}]'),
+        "nested": dict(subject="Schachtel", cc_json="[" * 30_000 + '"tief@kunde.example"' + "]" * 30_000),
+    }
+    assert "\\u0000" in refused["nul"]["attachments_json"] and "\\udc80" in refused["lone"]["recipients_json"]
+    rows += [MailMessage(id=name, account_id="old-account", provider_uid=name, **fields) for name, fields in refused.items()]
 
     async def insert_on_previous_schema():
         engine = create_async_engine(url)
@@ -548,9 +560,21 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
         finally:
             await db_engine.dispose_engine()
 
-    content = "SELECT md5(string_agg(id || subject || body_text || recipients_json, '|' ORDER BY id)) FROM mail_message"
+    async def written(name, **fields):
+        await db_engine.dispose_engine()
+        try:
+            return (await mail_message.upsert_message(account_id="new-account", folder="INBOX", provider_uid=name, **fields)).id
+        finally:
+            await db_engine.dispose_engine()
+
+    old_rows = "FROM mail_message WHERE account_id = 'old-account'"
+    content = f"SELECT md5(string_agg(id || subject || body_text || recipients_json, '|' ORDER BY id)) {old_rows}"
+    former_index = f"SELECT md5(string_agg(id || search_tsv::text, '|' ORDER BY id)) {old_rows}"
+    excluding = "SELECT array_agg(id) FROM mail_message WHERE search_tsv @@ websearch_to_tsquery('german', 'Stromrechnung -Jörg')"
     asyncio.run(insert_on_previous_schema())
-    before = asyncio.run(_scalar(url, content))
+    before, indexed_before = asyncio.run(_scalar(url, content)), asyncio.run(_scalar(url, former_index))
+    # Jörg stands only in Cc, which the search did not read before: the exclusion left the mail in.
+    assert asyncio.run(_scalar(url, excluding)) == ["bill"]
     command.upgrade(config, "heads")
 
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")) == 1
@@ -560,14 +584,25 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
     assert asyncio.run(_scalar(url, """
         SELECT array_agg(indexname::text ORDER BY indexname) FROM pg_indexes
         WHERE tablename = 'mail_message' AND indexname LIKE 'ix_mail_message_search%'
-    """)) == ["ix_mail_message_search_parts", "ix_mail_message_search_terms", "ix_mail_message_search_words"]
+    """)) == ["ix_mail_message_search_parts", "ix_mail_message_search_terms", "ix_mail_message_search_tsv",
+              "ix_mail_message_search_words"]
+    assert asyncio.run(_scalar(url, former_index)) == indexed_before
     for query in ("max.mueller", "firma.example", "Strom", "Rechn", "12345", "anna.schmidt@kunde.example", "Jörg",
                   "Zählerstand_2026.pdf", "Stromrechnung", '"Kundennummer lautet"'):
         assert asyncio.run(found(query)) == ["bill"], query
     assert asyncio.run(found("Wartung")) == ["broken"]
     assert len(asyncio.run(found("Rundbr"))) == 300
     assert asyncio.run(found("Rundbrief -Ausgabe")) == []
+    assert asyncio.run(found("Stromrechnung -Jörg")) == asyncio.run(found("Stromrech -Jörg")) == ["bill"]
+    # The rows jsonb refuses came through the upgrade and are found by everything else they hold.
+    found_by = {"Fassung": "nul", "Entwurf": "nul", "erika@kunde.example": "lone", "Anlage": "number", "Schachtel": "nested"}
+    for query, name in found_by.items():
+        assert asyncio.run(found(query)) == [name], query
     assert asyncio.run(_scalar(url, content)) == before
+    # A new row with the same values is written and found as well.
+    new = {name: asyncio.run(written(name, **fields)) for name, fields in refused.items()}
+    for query, name in found_by.items():
+        assert sorted(asyncio.run(found(query))) == sorted([name, new[name]]), query
     command.check(config)
 
     command.downgrade(config, SEARCH_PARENT)
@@ -578,7 +613,7 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
         SELECT array_agg(column_name::text) FROM information_schema.columns
         WHERE table_name = 'mail_message' AND column_name LIKE 'search%'
     """)) == ["search_tsv"]
-    assert asyncio.run(_scalar(url, content)) == before
+    assert asyncio.run(_scalar(url, content)) == before and asyncio.run(_scalar(url, former_index)) == indexed_before
     # The extension stays, and a repeated upgrade takes it as it is.
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")) == 1
     command.upgrade(config, "heads")

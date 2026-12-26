@@ -1,9 +1,11 @@
-"""Live Postgres contracts for the mail text search: what a query finds, what it never returns and
-how a bulk search card previewed with the former matcher is confirmed."""
+"""Live Postgres contracts for the mail text search: what a query finds, what it never returns,
+that everything found before the wider matching is still found, and that neither a query nor a
+stored value can make the server fail."""
 
 import asyncio
 import json
 import os
+import random
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -50,6 +52,19 @@ async def _fixture() -> dict[str, str]:
                                                    "internal_date": NOW - timedelta(hours=index), **fields})
         ids[name] = row.id
     return {**ids, "first": first.id, "second": second.id}
+
+
+# The search before the wider matching, computed from the columns: what every query must still find.
+FORMER = """SELECT id FROM mail_message WHERE to_tsvector('german', coalesce(subject,'') || ' ' || coalesce(sender,'')
+            || ' ' || coalesce(body_text,'')) @@ websearch_to_tsquery('german', :query)"""
+
+
+async def _former(query: str) -> set[str]:
+    from db.engine import get_session_maker
+    from sqlalchemy import text
+
+    async with get_session_maker()() as session:
+        return set(await session.scalars(text(FORMER), {"query": query}))
 
 
 def _run(scenario):
@@ -107,21 +122,24 @@ def test_search_keeps_whole_word_matches_phrases_and_exclusions(pg_db):
         ids = await _fixture()
         names = {value: key for key, value in ids.items()}
 
-        async def found(query, matcher=m.SEARCH_MATCHER):
+        async def found(query):
             async with get_session_maker()() as session:
-                rows = await session.scalars(select(MailMessage.id).where(await m._text_matches(query, matcher)))
+                rows = await session.scalars(select(MailMessage.id).where(await m._text_matches(query)))
                 return {names[row] for row in rows}
 
+        async def former(query):
+            return {names[row] for row in await _former(query)}
+
         # Whatever the former matcher found is still found.
-        former = {
+        before = {
             "Stromrechnung": {"bill", "archived", "other"}, "Rechnungen": {"bake"}, "rechnung strom": {"bake"},
             '"Abrechnung liegt"': {"bill"}, '"liegt Abrechnung"': set(), "Stromrechnung -Januar": {"archived", "other"},
             'Kuchen -"Abrechnung liegt"': {"bake"}, "Januar or Samstag": {"bill", "bake"}, "die Rechnung": {"bake"},
             "max.mueller@firma.example": {"offer", "archived", "other"}, '"AB-12345-XY"': {"bill", "archived", "other"},
             "die": set(), "Unbekanntes": set(),
         }
-        for query, expected in former.items():
-            assert await found(query, matcher=1) == expected, query
+        for query, expected in before.items():
+            assert await former(query) == expected, query
             assert await found(query) >= expected, query
         # A quoted phrase stays exact and an excluded term stays excluded, also for the wider matching.
         assert await found('"Abrechnung liegt"') == {"bill"}
@@ -135,7 +153,7 @@ def test_search_keeps_whole_word_matches_phrases_and_exclusions(pg_db):
         assert await found("Strom - Januar") == {"bake", "archived", "other"}
         assert await found("Zähler or Kuchenb") == {"bill", "other", "bake"}
         # A query of exclusions only keeps its former meaning: everything without the term.
-        assert await found("-Januar") == await found("-Januar", matcher=1) == {"offer", "bake", "archived", "other"}
+        assert await found("-Januar") == await former("-Januar") == {"offer", "bake", "archived", "other"}
         # A stop word beside other terms is ignored, as before; alone it matches by its letters.
         assert await found("die Stromrech") == {"bill", "archived", "other"}
         assert await found("der Kuchenb") == {"bake"}
@@ -151,6 +169,10 @@ def test_search_keeps_whole_word_matches_phrases_and_exclusions(pg_db):
     "²", "①②", "ｆｕｌｌ", "🙂", "\u200b", "\t\n", "Ä", "ß", "x" * 5000, "strom " * 200, " ".join(f"t{i}" for i in range(40)),
     '"' * 31, "-" * 50 + "strom", "a" * 3000 + "@example.org", ".".join(["ab"] * 400), "-".join(f"p{i}" for i in range(300)),
     '"' + " ".join(f"w{i}" for i in range(300)) + '"',
+    # More exclusion signs than the server's parser holds, wherever it reads them as such.
+    "-" * 33 + "strom", "- " * 40 + "strom", "-!" * 40 + "strom", "-(" * 40 + "strom", "strom " + "-" * 40, "strom" + "-" * 60 + "x",
+    "a or b " + "-" * 31 + "strom", '"a b"' + "-" * 40 + "strom", "-" * 40 + '"a b"', "x!" + "-!" * 40 + "y", "-\u2003" * 40 + "strom",
+    "-\u00a0" * 40 + "strom", "-\t-\n" * 30 + "strom", ("-" * 40 + "strom ") * 8, "-" * 40, "- " * 40, '"' + "-" * 40 + 'strom"',
 ])
 def test_search_never_fails_on_operators_quotes_or_unusual_input(pg_db, query):
     async def scenario():
@@ -158,12 +180,11 @@ def test_search_never_fails_on_operators_quotes_or_unusual_input(pg_db, query):
 
         ids = await _fixture()
         mine = {ids[name] for name in ("bill", "offer", "bake")}
-        for matcher in (1, m.SEARCH_MATCHER):
-            filters = m.ProposalSearchFilters(account_ids=[ids["first"]], folder="INBOX", query=query, sender_address=None,
-                                              include_retired=False, matcher=matcher)
-            count, sample = await m.proposal_search_preview(filters, limit=10)
-            assert count == len(sample) and {row.id for row in sample} <= mine
-            assert set(await m.proposal_search_ids(filters)) <= mine
+        filters = m.ProposalSearchFilters(account_ids=[ids["first"]], folder="INBOX", query=query, sender_address=None,
+                                          include_retired=False)
+        count, sample = await m.proposal_search_preview(filters, limit=10)
+        assert count == len(sample) and {row.id for row in sample} <= mine
+        assert set(await m.proposal_search_ids(filters)) <= mine
         assert {row.id for row in await m.list_page(account_ids=[ids["first"]], query=query)} <= mine
 
     _run(scenario)
@@ -196,7 +217,11 @@ def test_search_only_reads_also_when_the_server_refuses_the_query(pg_db, monkeyp
         from sqlalchemy.orm import Session
 
         ids = await _fixture()
-        refused = "-" * 50 + "strom"  # "tsquery is too complex"
+        # Never sent: more exclusion signs than are passed on, between spaces only the server knows.
+        beyond = "-\u2003" * 40 + "strom"
+        # Sent as typed below: "tsquery stack too small" or "tsquery is too complex", by release.
+        refused = "-" * 50 + "strom"
+        assert m._server_query(beyond) is None and m._server_query(refused) == "--strom"
         statements = []
 
         def record(conn, cursor, statement, parameters, context, executemany):
@@ -211,20 +236,29 @@ def test_search_only_reads_also_when_the_server_refuses_the_query(pg_db, monkeyp
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(Session, "flush", lambda *args, **kwargs: pytest.fail("a search flushed"))
-                for query in ("Strom", "max.mueller", refused):
+                for query in ("Strom", "max.mueller", refused, beyond):
                     await m.list_page(account_ids=[ids["first"]], query=query)
                     await m.proposal_search_preview(filters(query), limit=10)
                     await m.proposal_search_ids(filters(query))
+                assert await m.list_page(query=beyond) == []
+                assert await m.proposal_search_preview(filters(beyond), limit=10) == (0, [])
+                async with get_session_maker()() as session:
+                    assert await m.proposal_search_ids(filters(beyond), session=session) == []
+                # The server's own refusal is a second line of defence: without the shortening
+                # above the query reaches the server, which refuses it, and the search finds nothing.
+                patch.setattr(m, "_server_query", lambda query: query)
                 assert await m.list_page(query=refused) == []
                 assert await m.proposal_search_preview(filters(refused), limit=10) == (0, [])
-            assert statements and set(statements) == {"SELECT"}
-            # A refusal ended no transaction: the next search on the same pool answers.
-            assert len(await m.list_page(account_ids=[ids["first"]], query="Strom")) == 2
-            # A caller that holds its own transaction gets the refusal as an error, never a wrong match.
-            async with get_session_maker()() as session:
-                with pytest.raises(DBAPIError):
-                    await m.proposal_search_ids(filters(refused), session=session)
-                await session.rollback()
+                assert await m.proposal_search_ids(filters(refused)) == []
+                # A refusal ended no transaction: the next search on the same pool answers.
+                assert len(await m.list_page(account_ids=[ids["first"]], query="Strom")) == 2
+                # A caller that holds its own transaction gets the refusal as an error, never a wrong match.
+                async with get_session_maker()() as session:
+                    with pytest.raises(DBAPIError):
+                        await m.proposal_search_ids(filters(refused), session=session)
+                    await session.rollback()
+            assert statements and set(statements) <= {"SELECT", "ROLLBACK"}
+            assert [row.id for row in await m.list_page(account_ids=[ids["first"]], query=refused)] == [ids["bake"]]
         finally:
             event.remove(engine, "before_cursor_execute", record)
 
@@ -278,35 +312,113 @@ def test_search_never_leaves_the_requested_accounts_and_folder(pg_db):
     _run(scenario)
 
 
-def test_a_search_card_previewed_with_the_former_matcher_acts_only_on_what_it_showed(pg_db):
+def test_a_search_card_previews_counts_and_rechecks_the_same_matches(pg_db):
+    """A card of today's matcher finds more than one stored before it could show, which is why
+    such an older card asks for a new preview (apps/api/tests/test_chat_proposals.py)."""
+    async def scenario():
+        from db.accessors import mail_message as m
+        from db.engine import get_session_maker
+
+        ids = await _fixture()
+        inbox = {ids[name] for name in ("bill", "offer", "bake")}
+
+        def filters(query):
+            return m.ProposalSearchFilters(account_ids=[ids["first"]], folder="INBOX", query=query, sender_address=None,
+                                           include_retired=False)
+
+        count, sample = await m.proposal_search_preview(filters("Strom"), limit=10)
+        assert (count, {row.id for row in sample}) == (2, {ids["bill"], ids["bake"]})
+        assert await m.proposal_search_ids(filters("Strom")) == sorted([ids["bill"], ids["bake"]])
+        assert await _former("Strom") & inbox == {ids["bake"]}
+        for query in ("Stromrech", "12345", "max.mueller", "firma.example", "anna.schmidt@kunde.example", "Zählerstand_2026.pdf",
+                      "Zählerstand", "buchhaltung@kunde.example"):
+            assert not await _former(query) & inbox, query
+            found = await m.proposal_search_ids(filters(query))
+            count, sample = await m.proposal_search_preview(filters(query), limit=10)
+            assert len(found) == count == 1 and [row.id for row in sample] == found, query
+        # The batch recheck of a running card applies the same matching to exactly the given mail.
+        everything = sorted(inbox)
+        assert await m.proposal_search_ids(filters("Strom"), ids=everything) == sorted([ids["bill"], ids["bake"]])
+        assert await m.proposal_search_ids(filters("Strom"), ids=[ids["offer"], ids["bake"]]) == [ids["bake"]]
+        async with get_session_maker().begin() as session:
+            assert await m.proposal_search_ids(filters("Strom"), ids=everything, session=session) == sorted([ids["bill"], ids["bake"]])
+
+    _run(scenario)
+
+
+def test_an_excluded_term_only_excludes_what_it_excluded_before(pg_db):
+    """``-term`` looks at subject, sender and body, as it always did. A name that stands only in
+    Cc, in the recipients or in an attachment name does not hide mail a query found before."""
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        account = "exclusion-account"
+        rows = {
+            "cc": dict(subject="Stromrechnung März", cc_json=json.dumps(["Jörg Beispiel <joerg@kunde.example>"])),
+            "to": dict(subject="Stromrechnung April", recipients_json=json.dumps(["Jörg Beispiel <joerg@kunde.example>"])),
+            "file": dict(subject="Stromrechnung Mai", attachments_json=json.dumps([{"name": "Jörg Notizen.pdf", "size": 1}])),
+            "body": dict(subject="Stromrechnung Juni", body_text="Viele Grüße, Jörg"),
+            "sender": dict(subject="Stromrechnung Juli", sender="Jörg Beispiel <joerg@kunde.example>", sender_address="joerg@kunde.example"),
+            "plain": dict(subject="Stromrechnung August"),
+        }
+        ids = {}
+        for index, (name, fields) in enumerate(rows.items()):
+            ids[name] = (await m.upsert_message(account_id=account, folder="INBOX", provider_uid=str(index),
+                                                internal_date=NOW - timedelta(hours=index), **fields)).id
+        names = {value: key for key, value in ids.items()}
+
+        async def found(query):
+            return {names[row.id] for row in await m.list_page(account_ids=[account], query=query)}
+
+        kept = {"cc", "to", "file", "plain"}
+        for query in ("Stromrechnung -Jörg", "Stromrechnung -jörg", 'Stromrechnung -"Jörg"', "-Jörg Stromrechnung", "-Jörg"):
+            assert {names[row] for row in await _former(query)} == kept, query
+            assert await found(query) == kept, query
+        # The wider matching excludes the same way, so a part of a word and a whole word agree.
+        for query in ("Stromrech -Jörg", "rechnung -Jörg", "Strom -Jörg -Juni"):
+            assert await found(query) == kept, query
+        assert await found("Stromrechnung -Beispiel") == {"cc", "to", "file", "body", "plain"}
+        # The fields themselves are searched: the name finds every mail that holds it anywhere.
+        assert await found("Jörg") == {"cc", "to", "file", "body", "sender"}
+        assert await found("Stromrechnung Jörg") == {"cc", "to", "file", "body", "sender"}
+
+    _run(scenario)
+
+
+def test_exclusion_signs_in_a_row_keep_their_meaning_at_any_length(pg_db):
+    """The server's parser holds 32 waiting operators. A run of exclusion signs is cut down to what
+    it means before the query is sent, so a long run finds what a short one of the same kind finds."""
     async def scenario():
         from db.accessors import mail_message as m
 
         ids = await _fixture()
+        names = {value: key for key, value in ids.items()}
 
-        def filters(query, **extra):
-            return m.ProposalSearchFilters(account_ids=[ids["first"]], folder="INBOX", query=query, sender_address=None,
-                                           include_retired=False, **extra)
+        async def found(query):
+            return {names[row.id] for row in await m.list_page(account_ids=[ids["first"]], query=query)}
 
-        # A new card shows and freezes the wider result.
-        count, sample = await m.proposal_search_preview(filters("Strom"), limit=10)
-        assert (count, {row.id for row in sample}) == (2, {ids["bill"], ids["bake"]})
-        assert await m.proposal_search_ids(filters("Strom")) == sorted([ids["bill"], ids["bake"]])
-        # The former matcher knew whole words in subject, sender and body only.
-        assert await m.proposal_search_ids(filters("Strom", matcher=1)) == [ids["bake"]]
-        assert await m.proposal_search_ids(filters("Stromrechnung", matcher=1)) == [ids["bill"]]
-        for query in ("Stromrech", "12345", "max.mueller", "firma.example", "anna.schmidt@kunde.example", "Zählerstand_2026.pdf",
-                      "Zählerstand", "buchhaltung@kunde.example"):
-            assert await m.proposal_search_ids(filters(query, matcher=1)) == [], query
-            assert await m.proposal_search_preview(filters(query, matcher=1), limit=10) == (0, []), query
-            assert len(await m.proposal_search_ids(filters(query))) == 1, query
-        # The batch recheck of a running card keeps the matcher of its preview.
-        everything = [ids["bill"], ids["offer"], ids["bake"]]
-        assert await m.proposal_search_ids(filters("Strom", matcher=1), ids=everything) == [ids["bake"]]
-        assert await m.proposal_search_ids(filters("Strom"), ids=everything) == sorted([ids["bill"], ids["bake"]])
-        from db.engine import get_session_maker
-        async with get_session_maker().begin() as session:
-            assert await m.proposal_search_ids(filters("Strom", matcher=1), ids=everything, session=session) == [ids["bake"]]
+        excluded, wanted = await found("Stromrechnung -Januar"), await found("Stromrechnung Januar")
+        assert (excluded, wanted) == (set(), {"bill"})
+        assert await found("Kuchen -Januar") == {"bake"} and await found("-Januar") == {"offer", "bake"}
+        for count in (1, 2, 3, 4, 15, 16, 29, 30, 31, 32, 33, 34, 51, 64, 200, 201):
+            odd = count % 2 == 1
+            for run in ("-" * count, "- " * count, "-!" * count, " -\t(" * count):
+                assert await found(f"Stromrechnung {run}Januar") == (excluded if odd else wanted), (count, run)
+                assert await found(f"Kuchen {run}Januar") == ({"bake"} if odd else set()), (count, run)
+                assert await found(f"{run}Januar") == ({"offer", "bake"} if odd else {"bill"}), (count, run)
+                assert await found(f'Kuchen {run}"Abrechnung liegt"') == ({"bake"} if odd else set()), (count, run)
+            # Up to the parser's limit the server itself says the same about the query as typed.
+            if count <= 29:
+                for query in (f"Stromrechnung {'-' * count}Januar", f"{'- ' * count}Januar", f"Kuchen or Angebot {'-' * count}Januar"):
+                    assert await found(query) >= {names[row] for row in await _former(query) if names[row] in ("bill", "offer", "bake")}, query
+                    assert m._server_query(query).count("-") <= 2
+        # Signs inside quotes and inside a word are text, never operators, and stay as typed.
+        for query in ('"AB-12345-XY"', "AB-12345-XY", "AB--12345", '"Kundennummer - lautet"', "max.mueller@firma.example", "e-mail -- x"):
+            assert m._server_query(query) == query
+        assert m._server_query("a " + "-" * 7 + "b - c --d") == "a -b - c --d"
+        assert m._server_query('"a ---- b" ----c "' + "-" * 40) == '"a ---- b" --c "' + "-" * 40
+        assert m._server_query("x" + "-" * 60 + "y") == "x" + "-" * 60 + "y"
+        assert m._server_query("-\u2003" * 16 + "x") == "-\u2003" * 16 + "x" and m._server_query("-\u2003" * 17 + "x") is None
 
     _run(scenario)
 
@@ -343,6 +455,83 @@ def test_the_search_index_follows_every_write_and_is_never_loaded(pg_db):
         loaded = await m.get_message(ids["offer"], include_html=True)
         for row in (*listed, loaded, refreshed):
             assert not {"search_words", "search_parts", "search_terms"} & set(row.__dict__)
+
+    _run(scenario)
+
+
+def test_stored_json_that_jsonb_refuses_never_fails_a_write(pg_db):
+    """``IS JSON`` holds for values that do not convert to jsonb: ``\\u0000``, a lone surrogate, a
+    number beyond numeric, deep nesting. A generated column that raised on one of them would fail
+    the write of its row, and with it a sync. Each such row is written and found by the rest."""
+    async def scenario():
+        from db.accessors import mail_message as m
+        from db.engine import get_session_maker
+        from db.models.mail_message import SEARCH_JSON_CHARS, MailMessage
+        from sqlalchemy import func, select, text
+
+        account = "json-account"
+
+        async def write(uid, **fields):
+            return (await m.upsert_message(account_id=account, folder="INBOX", provider_uid=uid, internal_date=NOW, **fields)).id
+
+        async def found(query):
+            return {row.id for row in await m.list_page(account_ids=[account], query=query, limit=200)}
+
+        # What a sync stores for an attachment name with a NUL byte and for an undecodable header.
+        nul_name = json.dumps([{"name": "Entwurf\x00Fassung.pdf", "size": 3, "content_type": "application/pdf"}])
+        lone_low, lone_high = json.dumps(["Erika \udc80 Beispiel <erika@kunde.example>"]), json.dumps(["\ud83d Jörg <joerg@kunde.example>"])
+        assert "\\u0000" in nul_name and "\\udc80" in lone_low and "\\ud83d" in lone_high
+        nul = await write("nul", subject="Bericht", attachments_json=nul_name)
+        lone = await write("lone", subject="Einladung", recipients_json=lone_low, cc_json=lone_high)
+        pair = await write("pair", subject="Gruß", recipients_json=json.dumps(["Anna \U0001F600 Muster <anna@kunde.example>"]))
+        number = await write("number", subject="Vertrag", attachments_json='[{"name": "Anlage.pdf", "size": 1e999999}]',
+                             cc_json='[1e999999, "kopie@kunde.example"]')
+        nested = await write("nested", subject="Schachtel", cc_json='[[["tief@kunde.example"]]]',
+                             recipients_json="[" * 30_000 + '"innen@kunde.example"' + "]" * 30_000)
+        # A literal backslash in a name, followed by text that only looks like an escape.
+        escaped = await write("escaped", subject="Pfad", attachments_json=json.dumps([{"name": 'C:\\u0000\\Ordner "neu".txt'}]))
+        many = [f"person{index}@kunde.example" for index in range(5_000)]
+        assert len(json.dumps(many)) > 5 * SEARCH_JSON_CHARS
+        crowd = await write("crowd", subject="Verteiler", recipients_json=json.dumps(many))
+
+        expected = {
+            "Entwurf": {nul}, "Fassung": {nul}, "Bericht": {nul}, "erika@kunde.example": {lone}, "joerg@kunde.example": {lone},
+            "Jörg": {lone}, "Erika Beispiel": {lone}, "anna@kunde.example": {pair}, "Muster": {pair}, "Anlage": {number},
+            "kopie@kunde.example": {number}, "Vertrag": {number}, "tief@kunde.example": {nested}, "Schachtel": {nested},
+            "Ordner": {escaped}, "neu.txt": {escaped}, "person0@kunde.example": {crowd}, "person500@kunde.example": {crowd},
+            "Verteiler": {crowd},
+            # Beyond the first SEARCH_JSON_CHARS characters of a column nothing is indexed.
+            "innen@kunde.example": set(), "person4999@kunde.example": set(),
+            # Keys and other values of an attachment are not names.
+            "application": set(), "content_type": set(), "size": set(),
+        }
+        for query, ids in expected.items():
+            assert await found(query) == ids, query
+        # The same values in an update of a stored row.
+        async with get_session_maker().begin() as session:
+            await session.execute(text("UPDATE mail_message SET recipients_json = :lone, cc_json = :nested, attachments_json = :nul WHERE id = :id"),
+                                  {"lone": lone_low, "nested": "[" * 30_000, "nul": nul_name, "id": pair})
+        assert await found("Fassung") == {nul, pair} and await found("erika@kunde.example") == {lone, pair}
+
+        # Arbitrary text in the three columns: fragments of JSON, escapes cut short, quotes that never close.
+        rng = random.Random(360)
+        pieces = ['"', "\\", "u", "0", "00", "d8", "DC", "e", "{", "}", "[", "]", ",", ":", " ", "a", "name", '"name"', "1e999999",
+                  "\\u0000", "\\ud83d", "\\ude00", "\\\\", '\\"', "\n", "ä", "\U0001F600", "-", ".", "@", "null", "\\n", "\\x", "\\u00e4",
+                  "\x7f", "\t", "%", "'"]
+        values = ["".join(rng.choice(pieces) for _ in range(rng.randrange(60))) for _ in range(1_500)]
+        letters = ["a", "ä", "\x00", "\ud83d", "\ude00", "\U0001F600", '"', "\\", "name", " ", ".", "\n", "u0000", "\\u0000", ":", ","]
+        for _ in range(500):
+            names = ["".join(rng.choice(letters) for _ in range(rng.randrange(12))) for _ in range(rng.randrange(5))]
+            values.append(json.dumps(names))
+            values.append(json.dumps([{"name": name, "size": 10 ** rng.randrange(400)} for name in names]))
+        async with get_session_maker().begin() as session:
+            session.add_all(MailMessage(account_id="fuzz", provider_uid=str(index), recipients_json=value, cc_json=values[-1 - index],
+                                        attachments_json=values[index * 7 % len(values)]) for index, value in enumerate(values))
+        async with get_session_maker()() as session:
+            indexed = await session.scalar(select(func.count()).where(
+                MailMessage.account_id == "fuzz", MailMessage.search_words.is_not(None), MailMessage.search_parts.is_not(None),
+                MailMessage.search_terms.is_not(None)))
+        assert indexed == len(values) == 2_500
 
     _run(scenario)
 

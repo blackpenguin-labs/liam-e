@@ -213,15 +213,14 @@ class ProposalSearch(BaseModel):
     provider_folder: str | None = None
     accounts: dict[str, str] = Field(min_length=1)
     match_count: int = Field(ge=0)
-    # How the preview matched the query (mail_access.SEARCH_MATCHER then); confirmation matches the
-    # same way, so the card never acts on mail that only a later matcher finds. A card stored
-    # before the field existed was previewed with matcher 1. Stored on the card and of no use to
-    # a client, so it stays out of the API schema.
-    matcher: SkipJsonSchema[int] = Field(default=1, ge=1, le=mail_access.SEARCH_MATCHER)
+    # How the preview matched the query (mail_access.SEARCH_MATCHER then). A card stored before the
+    # field existed was previewed with matcher 1. Confirmation runs only while this is still the
+    # current matcher (_confirm_search): any other card would act on mail its preview never
+    # counted. Stored on the card and of no use to a client, so it stays out of the API schema.
+    matcher: SkipJsonSchema[int] = Field(default=1, ge=1)
 
     def filters(self, kind: str) -> mail_access.ProposalSearchFilters:
         return mail_access.ProposalSearchFilters(
-            matcher=self.matcher,
             account_ids=[account_id for account_id in self.accounts if not is_seed_account(account_id)],
             folder=self.folder,
             query=self.query,
@@ -1517,8 +1516,14 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     # out of the source cannot shift the next page, and arrivals during execution are left alone.
     progress = SearchProgress(total=0)
     result = proposal.result = ProposalResult(search_progress=progress)
+    # A card previewed with another matcher would act on today's matches, which are not the ones it
+    # counted and sampled. It ends as failed without a search; asking again previews the search as
+    # it works now.
+    current = search.matcher == mail_access.SEARCH_MATCHER
+    if not current:
+        result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
     try:
-        ids = await mail_access.proposal_search_ids(filters)
+        ids = await mail_access.proposal_search_ids(filters) if current else []
         progress.total = len(ids)
         if ids:
             await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),

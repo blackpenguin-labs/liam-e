@@ -192,16 +192,17 @@ In the Studio probe on 13.11.2026 the same process was still running at the end 
    [Migrations at startup](../packages/py/cli/src/cli/commands/migrations.py),
    [Health](../apps/api/src/api/routers/api/internal/health.py).
 
-**Upgrading to the mail search columns.** The migration `33762550dbbe` needs PostgreSQL 16 or
+**Upgrading to the mail search columns.** The migration `4e689517385f` needs PostgreSQL 16 or
 later and creates the `pg_trgm` extension (`CREATE EXTENSION IF NOT EXISTS pg_trgm`). `pg_trgm` is
 a trusted extension that ships with PostgreSQL, so the database owner may create it without being
 a superuser; a managed service may still restrict it. If the database refuses the extension or is
 older, the migration fails without changing anything and the API does not start: create the
-extension as an administrator, then start again. This has been checked on PostgreSQL 16, the
-version of the self-hosted stack and of CI; it has not yet been checked on Studio's managed
-Postgres. The upgrade rewrites `mail_message` once and builds three indexes: on 60,000 synthetic
-mails it took about two minutes and the table with its indexes grew from 473 MB to 1,022 MB. The
-app is not reachable during that step, so take a backup first and expect a longer first start.
+extension as an administrator, then start again. This has been checked on PostgreSQL 16.4 and
+16.16, the major version of the self-hosted stack and of CI; it has not yet been checked on
+Studio's managed Postgres. The upgrade rewrites `mail_message` once and builds three indexes: on
+60,000 synthetic mails it took about a minute and a half and the table with its indexes grew from
+487 MB to 1,055 MB. The app is not reachable during that step, so take a backup first and expect
+a longer first start.
 
 **Rolling back past the Graph inbox check.** While a Microsoft account works through the inbox
 check that follows a Graph delta reset, its sync cursor starts with `inbox-check:`. Releases
