@@ -48,6 +48,7 @@ def test_model_cannot_bypass_durability_and_quote_gate(case):
 @pytest.mark.parametrize('patch', [
     {'durable': False}, {'durable': 1}, {'durable': 'true'},
     {'key': 'signature', 'scope': 'global'}, {'evidence': 'invented'},
+    {'evidence': 'Ich möchte künftig kurze Antworten.'},
     {'origin': 'explicit'}, {'value': ' '},
 ])
 def test_schema_requires_an_own_durable_wish(patch):
