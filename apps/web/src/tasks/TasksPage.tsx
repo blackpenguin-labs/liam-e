@@ -16,7 +16,7 @@ import { TaskForm } from './TaskForm'
 import { TaskSelect } from './TaskSelect'
 import { localToday, taskWindow, weekEnd } from './window'
 import { reconcileTask } from './reconcile'
-import { formatTaskDue } from './format'
+import { formatTaskDueRange } from './format'
 import { firstPerSeries, TaskRow } from './TaskRow'
 import type { TaskSearch } from './filters'
 import './tasks.css'
@@ -115,7 +115,7 @@ export function TasksPage() {
       close={() => setExportBinding(undefined)} />
   </main>
   if (creating) return <main className="le-tasks"><div className="le-tasks-controls"><Button variant="ghost" onClick={() => setCreating(false)}>{t.back}</Button></div><TaskForm save={body => { void save(body) }} busy={busy} error={error} /></main>
-  const from = formatTaskDue(window.due_from, locale), to = formatTaskDue(window.due_to, locale)
+  const [from, to] = formatTaskDueRange(window.due_from, window.due_to, locale)
   const visible = rows.filter(row => status !== 'archived' || row.archived)
   const seriesById = new Map(visible.map(row => [row.id, row]))
   const joined = entries.flatMap(item => { const row = seriesById.get(item.series_id); return row ? [{ row, item }] : [] })
@@ -142,7 +142,7 @@ export function TasksPage() {
     {loading && <><p role="status">{t.loading}</p>{[0, 1, 2].map(i => <div key={i} className="le-prompt-placeholder" aria-hidden="true" />)}</>}
     {failed && <Notice tone="danger" action={{ label: t.retry, onClick: () => { void series.refetch(); void occurrences.refetch(); if (skippedActive) void skipped.refetch() } }}>{t.error}</Notice>}
     {actionError && <Notice tone="danger" action={conflict ? { label: t.refresh, onClick: reload } : undefined}>{actionError}</Notice>}
-    {(reconciling || incomplete) && <p role="status">{t.incomplete} {formatTaskDue(window.due_from, locale)} – {formatTaskDue(window.due_to, locale)}</p>}
+    {(reconciling || incomplete) && <p role="status">{t.incomplete} {from} – {to}</p>}
     {reconcileError && <Notice tone="danger" action={{ label: t.retry, onClick: () => { seen.current.clear(); setReconcileError(false); setRetryReconcile(value => value + 1) } }}>{t.error}</Notice>}
     {!loading && !failed && status !== 'archived' && !joined.length && !hasMore && !reconciling && !incomplete && <p>{status === 'completed' ? t.emptyCompleted(from, to) : t.empty(from, to)}</p>}
     {status === 'archived' ? <ul className="le-task-list">{visible.map(entry => row({ row: entry, further: 0 }))}</ul>
