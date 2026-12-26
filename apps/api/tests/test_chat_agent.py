@@ -235,6 +235,15 @@ async def test_an_answer_closed_by_follow_up_steps_ends_without_another_model_ca
     assert [(r.role, r.content) for r in store.rows if r.role == 'assistant'][-1] == ('assistant', 'Antwort')
 
 
+@pytest.mark.parametrize('signals', [(True, False), (False, True), (True, True)])
+async def test_multiple_follow_up_completion_signals_must_all_agree(store, monkeypatch, signals):
+    calls = [chunk('suggest_followups', {'steps': STEPS, 'answer_complete': signal}, f'call{i}', i)
+             for i, signal in enumerate(signals)]
+    events, fake = await run(store, monkeypatch, [['Antwort', *calls], ['Nachsatz']])
+    assert len(fake.requests) == (1 if all(signals) else 2)
+    assert events[-1].event == 'done'
+
+
 @pytest.mark.parametrize('round_', [
     [chunk(*FOLLOW_UP)],
     ['Moment.', chunk('search_messages', {}), chunk(*FOLLOW_UP, 'call2', 1)],
