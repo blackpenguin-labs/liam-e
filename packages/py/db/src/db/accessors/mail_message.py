@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import batched
 
 from sqlalchemy import (
-    String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, literal_column, not_, or_, select,
+    String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
     tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSQUERY, insert
@@ -26,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_VALUES, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -362,8 +362,8 @@ class _SearchItem:
 
     @property
     def parts(self) -> list[str]:
-        """The letter and digit runs of the term. ``search_parts`` splits indexed text the same
-        way: at ASCII punctuation in its expression, at everything else in the text search parser."""
+        """The letter and digit runs used to build the wider query. PostgreSQL applies its own
+        tokenizer to those runs when building a tsquery."""
         return "".join(char if char.isalnum() else " " for char in self.text).split()
 
 
@@ -435,7 +435,8 @@ async def _safe_alternatives(query: str, session: AsyncSession | None) -> list[s
 
     Scan the websearch token boundaries, including a pending ``-`` and punctuation such as the
     colon that ends a word. Only an ``or`` after an operand can start an alternative. In particular,
-    skipping an unsafe run must not turn a following literal ``or`` into an operator.
+    skipping an unsafe run must not turn a following literal ``or`` into an operator. PostgreSQL
+    skips ``_WEB_OPERATORS`` without changing whether it's waiting for an operand or an operator.
     """
     if "or" not in query.lower():
         return []
@@ -493,14 +494,17 @@ def _same_search_value(query, *, config: str, all_fields: bool):
             value = func.regexp_replace(value, SEARCH_PUNCTUATION, " ", "g")
         return func.to_tsvector(config, value).bool_op("@@")(query)
 
-    fields = [MailMessage.subject, MailMessage.sender, MailMessage.body_text]
+    body = MailMessage.search_body_parts if config == "simple" else MailMessage.search_body_words
+    in_body = body.bool_op("@@")(query)
+    headers = [MailMessage.subject, MailMessage.sender]
     if not all_fields:
-        return or_(*(matches(field) for field in fields))
+        return or_(in_body, *(matches(field) for field in headers))
     # Keep the JSON quoting and escapes the generated columns index. Extract each string from the
     # same flat, sanitized array used at index time, so older or malformed rows are safe to read.
-    value = func.jsonb_array_elements(literal_column(SEARCH_JSON_VALUES)).column_valued("search_value")
+    value = func.jsonb_array_elements(MailMessage.search_json_values).column_valued("search_value")
     json_match = exists(select(1).where(matches(cast(value, String))))
-    return or_(*(matches(field) for field in (*fields, MailMessage.sender_address)), json_match)
+    in_scalar_field = or_(in_body, *(matches(field) for field in (*headers, MailMessage.sender_address)))
+    return case((in_scalar_field, True), else_=json_match)
 
 
 # The server's canonical tsquery output quotes every lexeme, doubles quotes and escapes backslashes.
@@ -552,30 +556,28 @@ def _german_match(normalized: str):
     return or_(*matches)
 
 
-def _whole_words(normalized: str, *, multipart: bool):
+def _whole_words(normalized: str):
     query = cast(normalized, TSQUERY)
     indexed = or_(MailMessage.search_tsv.bool_op("@@")(query), MailMessage.search_words.bool_op("@@")(query))
-    if multipart:
+    if "<" in normalized:
         return and_(indexed, _same_search_value(query, config="german", all_fields=True))
     return indexed
 
 
-def _simple_match(query, *, multipart: bool):
+def _simple_match(query):
     indexed = MailMessage.search_parts.bool_op("@@")(query)
-    if multipart:
-        return and_(indexed, _same_search_value(query, config="simple", all_fields=True))
-    return indexed
+    # PostgreSQL may split even a single Python letter/digit run (for example ax²by).
+    return and_(indexed, or_(func.numnode(query) == 1, _same_search_value(query, config="simple", all_fields=True)))
 
 
 def _wider_match(item: _SearchItem, *, whole: str):
     """One wanted term: as a part of a word (from three characters, which covers its beginning), as
     the beginning of a word, as an address or code given by its parts, or as whole words. None if
-    nothing can match it. The whole words come last: they cost the most to check row by row."""
+    nothing can match it."""
     ways = []
     parts = item.parts
-    multipart = len(parts) > 1
     if parts and item.phrase:
-        ways.append(_simple_match(func.phraseto_tsquery("simple", " ".join(parts)), multipart=multipart))
+        ways.append(_simple_match(func.phraseto_tsquery("simple", " ".join(parts))))
     elif len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
         # search_terms holds lowercase words, so the server lowercases the term the same way and
         # compares with LIKE: ILIKE would lowercase the whole column value for every row it checks.
@@ -583,9 +585,10 @@ def _wider_match(item: _SearchItem, *, whole: str):
     elif parts:
         # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
         prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
-        ways.append(_simple_match(func.to_tsquery("simple", prefix), multipart=multipart))
+        ways.append(_simple_match(func.to_tsquery("simple", prefix)))
     if whole:
-        ways.append(_whole_words(whole, multipart=multipart))
+        # Try an indexed single word first so an exact email address skips the positional check.
+        ways.insert(len(ways) if "<" in whole else 0, _whole_words(whole))
     return or_(*ways) if ways else None
 
 
@@ -1191,7 +1194,10 @@ async def commit_trash_move(
                 raise LookupError("Connector message identity changed during move")
             # A native full rebuild can remove this row between dispatch and success.
             # Carry its public ID and undo history into the confirmed destination.
-            keep = MailMessage(**message.model_dump(exclude={"search_tsv", "search_words", "search_parts", "search_terms"}))
+            keep = MailMessage(**message.model_dump(exclude={
+                "search_tsv", "search_words", "search_parts", "search_terms",
+                "search_body_words", "search_body_parts", "search_json_values",
+            }))
             # HTML is deferred on the dispatched row; reread it after an inbox restore.
             keep.body_html, keep.html_status, keep.html_version = None, "pending", 0
         if account.provider == "imap" and updates["folder"] == "INBOX" and updates.get("imap_uidvalidity"):

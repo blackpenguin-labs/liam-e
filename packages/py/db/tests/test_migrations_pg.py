@@ -580,6 +580,7 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")) == 1
     assert asyncio.run(_scalar(url, """
         SELECT count(*) FROM mail_message WHERE search_words IS NULL OR search_parts IS NULL OR search_terms IS NULL
+            OR search_body_words IS NULL OR search_body_parts IS NULL OR search_json_values IS NULL
     """)) == 0
     assert asyncio.run(_scalar(url, """
         SELECT array_agg(indexname::text ORDER BY indexname) FROM pg_indexes
@@ -604,6 +605,15 @@ def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tupl
     for query, name in found_by.items():
         assert sorted(asyncio.run(found(query))) == sorted([name, new[name]]), query
     command.check(config)
+
+    command.downgrade(config, SEARCH_REVISION)
+    assert asyncio.run(_scalar(url, """
+        SELECT array_agg(column_name::text ORDER BY column_name) FROM information_schema.columns
+        WHERE table_name = 'mail_message' AND column_name LIKE 'search%'
+    """)) == ["search_parts", "search_terms", "search_tsv", "search_words"]
+    assert asyncio.run(_scalar(url, content)) == before and asyncio.run(_scalar(url, former_index)) == indexed_before
+    command.upgrade(config, "heads")
+    assert asyncio.run(found('"Kundennummer lautet"')) == ["bill"]
 
     command.downgrade(config, SEARCH_PARENT)
     assert asyncio.run(_scalar(url, """

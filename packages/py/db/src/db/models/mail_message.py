@@ -9,13 +9,15 @@ are JSON arrays of strings.
 an IMAP poll observes its flag cleared or the delivery expunged.
 ``IMAP_RETIRED`` is a local archive reference without a known physical provider folder.
 
-Search reads ``search_tsv`` (subject, sender and body in the German configuration: what a query
+The search indexes use ``search_tsv`` (subject, sender and body in the German configuration: what a query
 has always matched as whole words, and what ``-term`` excludes) and three more generated columns.
 ``search_words`` holds sender address, recipients, Cc and attachment names in the German
 configuration. ``search_parts`` holds all seven fields in the ``simple`` configuration with ASCII
 punctuation replaced by spaces, so an address or a hyphenated code is indexed part by part.
 ``search_terms`` holds the distinct words of ``search_parts`` as text, for the ``pg_trgm`` index
 that finds a term inside a longer word.
+The body-only vectors let queries verify a positional match on the body using stored positions.
+``search_json_values`` keeps the sanitized list entries for the same check on each string.
 
 A generated expression that raises fails the write of its row, which stops a sync and an upgrade.
 So these expressions never hand a stored value to a conversion that can refuse it
@@ -26,7 +28,7 @@ existing generated column, so a changed expression needs a new column.
 from datetime import datetime
 
 from sqlalchemy import Column, Computed, Index, String, UniqueConstraint, text
-from sqlalchemy.dialects.postgresql import ARRAY, TSVECTOR
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
 from sqlalchemy.orm import deferred
 from sqlmodel import Field, SQLModel
 
@@ -110,8 +112,8 @@ def _json_strings(column: str, *, key: str = "", as_array: bool = False) -> str:
 
 _SEARCH_JSON_FIELDS = {"recipients": ("recipients_json", ""), "cc": ("cc_json", ""),
                        "attachments": ("attachments_json", "name")}
-SEARCH_JSON_VALUES = " || ".join(f"({_json_strings(column, key=key, as_array=True)})"
-                                 for column, key in _SEARCH_JSON_FIELDS.values())
+_SEARCH_JSON_VALUES = " || ".join(f"({_json_strings(column, key=key, as_array=True)})"
+                                  for column, key in _SEARCH_JSON_FIELDS.values())
 _SEARCH_FIELDS = {
     "subject": "coalesce(subject,'')",
     "sender": "coalesce(sender,'')",
@@ -139,13 +141,22 @@ _body_html_column = Column("body_html", String(200_000), nullable=True)
 _search_words_column = Column("search_words", TSVECTOR, Computed(_SEARCH_WORDS, persisted=True))
 _search_parts_column = Column("search_parts", TSVECTOR, Computed(_SEARCH_PARTS, persisted=True))
 _search_terms_column = Column("search_terms", String, Computed(f"strip({_SEARCH_PARTS})::text", persisted=True))
+_search_body_words_column = Column("search_body_words", TSVECTOR, Computed(
+    "to_tsvector('german', coalesce(body_text,''))", persisted=True))
+_search_body_parts_column = Column("search_body_parts", TSVECTOR, Computed(
+    f"to_tsvector('simple', regexp_replace(coalesce(body_text,''), '{SEARCH_PUNCTUATION}', ' ', 'g'))", persisted=True))
+# The ORM must omit the unset field on INSERT so PostgreSQL computes it.
+_search_json_values_column = Column("search_json_values", JSONB(none_as_null=True), Computed(_SEARCH_JSON_VALUES, persisted=True))
 
 
 class MailMessage(SQLModel, table=True):
     __tablename__ = "mail_message"
     # The added search columns are only ever matched in SQL; no read loads them.
     __mapper_args__ = {"properties": {"body_html": deferred(_body_html_column), "search_words": deferred(_search_words_column),
-                                      "search_parts": deferred(_search_parts_column), "search_terms": deferred(_search_terms_column)}}
+                                      "search_parts": deferred(_search_parts_column), "search_terms": deferred(_search_terms_column),
+                                      "search_body_words": deferred(_search_body_words_column),
+                                      "search_body_parts": deferred(_search_body_parts_column),
+                                      "search_json_values": deferred(_search_json_values_column)}}
     __table_args__ = (
         UniqueConstraint(
             "account_id",
@@ -189,6 +200,9 @@ class MailMessage(SQLModel, table=True):
     search_words: str | None = Field(default=None, sa_column=_search_words_column)
     search_parts: str | None = Field(default=None, sa_column=_search_parts_column)
     search_terms: str | None = Field(default=None, sa_column=_search_terms_column)
+    search_body_words: str | None = Field(default=None, sa_column=_search_body_words_column)
+    search_body_parts: str | None = Field(default=None, sa_column=_search_body_parts_column)
+    search_json_values: list[str] | None = Field(default=None, sa_column=_search_json_values_column)
     recipients_json: str = "[]"
     snippet: str = ""
     body_text: str = ""

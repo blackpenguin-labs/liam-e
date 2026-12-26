@@ -290,6 +290,17 @@ def test_an_oversized_exclusion_run_only_discards_its_own_alternative(pg_db):
             assert await found(f"Stromrechnung - or {long_term}") == set()
             assert await found(f"{long_term} or or Stromrechnung") == set()
 
+        # PostgreSQL keeps waiting for an operator through punctuation after an operand.
+        # With a pending exclusion it instead reads "or" as the operand of the exclusion.
+        unsafe = f"ABC:{'-' * 41}XYZ"
+        for punctuation in ("!", "&", "|", "(", ")", "<"):
+            disjunction = f"Stromrechnung {punctuation} or -Januar"
+            conjunction = f"Stromrechnung - {punctuation} or -Januar"
+            assert ids["bill"] in await _former(disjunction)
+            assert ids["bill"] not in await _former(conjunction)
+            assert await found(f"{disjunction} {unsafe}") == {ids["bill"]}
+            assert await found(f"{conjunction} {unsafe}") == set()
+
         uncertain = "-\u2003" * 41 + "Januar"
         assert await found(uncertain) == set()
         assert await found(f"{uncertain} or Kuchenb") == {ids["bake"]}
@@ -337,6 +348,25 @@ def test_multipart_terms_stay_within_one_search_value(pg_db):
                                sender="Rechnungen und", body_text="Belege")
         alternatives = " or ".join([f"unbekannt{i}" for i in range(m.MAX_SEARCH_ITEMS)] + ['"Rechnung und Beleg"'])
         assert [row.id for row in await m.list_page(query=alternatives)] == [stemmed]
+
+    _run(scenario)
+
+
+def test_postgres_can_split_a_term_python_treats_as_one_word(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        assert "ax²by".isalnum()
+        fields = {
+            "split-fields": dict(subject="ax", sender="by"),
+            "split-recipients": dict(recipients_json=json.dumps(["ax", "by"])),
+            "one-subject": dict(subject="ax²by"),
+            "one-recipient": dict(recipients_json=json.dumps(["ax²by"])),
+        }
+        ids = {name: (await m.upsert_message(account_id="unicode", folder="INBOX", provider_uid=name,
+                                           **values)).id for name, values in fields.items()}
+        for query in ("ax²by", '"ax²by"'):
+            assert {row.id for row in await m.list_page(query=query)} == {ids["one-subject"], ids["one-recipient"]}
 
     _run(scenario)
 
@@ -507,8 +537,11 @@ def test_the_search_index_follows_every_write_and_is_never_loaded(pg_db):
 
         ids = await _fixture()
         assert [row.id for row in await m.list_page(query="Kuchenb")] == [ids["bake"]]
+        assert [row.id for row in await m.list_page(query='"Kuchen mitbringen"')] == [ids["bake"]]
         await m.set_body(ids["bake"], body_version=1, body_text="Der Waffeltag fällt aus", snippet="Waffeltag")
         assert await m.list_page(query="mitbringen") == []
+        assert await m.list_page(query='"Kuchen mitbringen"') == []
+        assert [row.id for row in await m.list_page(query='"Waffeltag fällt aus"')] == [ids["bake"]]
         assert [row.id for row in await m.list_page(query="Waffel")] == [ids["bake"]]
         refreshed = await m.upsert_message(
             account_id=ids["first"], folder="INBOX", provider_uid="1", subject="Angebot", sender="Erika Beispiel <erika@firma.example>",
@@ -517,7 +550,7 @@ def test_the_search_index_follows_every_write_and_is_never_loaded(pg_db):
             body_text="Neuer Text", internal_date=NOW)
         assert refreshed.id == ids["offer"]
         assert await m.list_page(query="max.mueller", account_ids=[ids["first"]]) == []
-        for query in ("erika", "Müller", "müll", "joerg@example.net", "Übersicht", "übersicht q4", "xlsx", "Q4.xlsx"):
+        for query in ("erika", "Müller", "müll", "joerg@example.net", "joerg.examp", "Übersicht", "übersicht q4", "xlsx", "Q4.xlsx"):
             assert [row.id for row in await m.list_page(query=query)] == [ids["offer"]], query
         assert await m.list_page(query="loose") == []
         # A value that is not JSON is skipped instead of failing the write; the row stays searchable.
@@ -526,11 +559,13 @@ def test_the_search_index_follows_every_write_and_is_never_loaded(pg_db):
                                   {"id": ids["offer"]})
         assert [row.id for row in await m.list_page(query="erika")] == [ids["offer"]]
         assert await m.list_page(query="joerg") == []
+        assert await m.list_page(query="joerg.examp") == []
         # No read loads the generated columns.
         listed = await m.list_page(query="erika")
         loaded = await m.get_message(ids["offer"], include_html=True)
+        deferred_columns = {"search_words", "search_parts", "search_terms", "search_body_words", "search_body_parts", "search_json_values"}
         for row in (*listed, loaded, refreshed):
-            assert not {"search_words", "search_parts", "search_terms"} & set(row.__dict__)
+            assert deferred_columns.isdisjoint(row.__dict__)
 
     _run(scenario)
 

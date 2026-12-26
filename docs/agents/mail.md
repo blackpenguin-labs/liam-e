@@ -302,7 +302,8 @@ date; there is no relevance ranking.
   stemming in the wider search. Every term of an alternative must match.
 - **Field boundaries.** Each phrase or multi-part term must match in one field, recipient, Cc
   entry or attachment name. The existing indexes supply candidates. The query checks positions
-  inside each value before accepting a candidate. Separate terms can match in different fields.
+  inside each value before accepting a positional match. The PostgreSQL query determines whether
+  a term has multiple parts. Separate terms can match in different fields.
 - **Exclusion.** `-term` applies the whole German word or phrase search to subject, sender and
   body. A query such as `Stromrechnung -Jörg` keeps finding a mail that names Jörg only in Cc.
 - **Stop words.** A term the German dictionary drops (`der`, `und`) is ignored beside other terms
@@ -326,7 +327,25 @@ date; there is no relevance ranking.
   number acts on the hits at the moment of confirmation, as the card says.
 - **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
   most mail, which includes most terms of one or two characters, is checked row by row within the
-  account and folder scope. Each multipart candidate also needs a check on its individual values.
+  account and folder scope. Positional candidates use the stored vectors for the body. The query
+  checks the body and scalar headers before checking entries in the stored, sanitized list of
+  recipients, Cc and attachment names. An exact email address found as a whole lexeme can skip
+  the positional check.
+
+  On PostgreSQL 16.16, a synthetic inbox of 60,000 mails with 2,166 body characters on average
+  produced 48,000 matches per query. Search timings are medians of three warm calls. The list
+  returned 50 rows, the preview counted all matches and sampled 10, and the ID query returned all
+  matching IDs.
+
+  | Query | List | Preview | Matching IDs |
+  | --- | ---: | ---: | ---: |
+  | Body phrase | 6.70 s → 242 ms | 7.33 s → 258 ms | 6.64 s → 283 ms |
+  | Exact recipient address | 8.03 s → 243 ms | 8.16 s → 250 ms | 8.23 s → 313 ms |
+  | Recipient address prefix after the upgrade | 1.15 s | 1.13 s | 1.15 s |
+
+  The generated migration upgraded the populated table in 41.3 s and downgraded it in 1.2 s.
+  The table including TOAST grew from 196.6 to 322.4 MiB. Including indexes, it grew from 241.0
+  to 366.8 MiB.
 - **Parsing before the search.** The server prepares the German version of the query and each
   term in a plain `SELECT`. Recovering alternatives from an oversized run can also ask how the
   server tokenizes non-ASCII characters. Read-only callers such as the agent read facade use a
