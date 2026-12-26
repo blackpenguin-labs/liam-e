@@ -190,7 +190,7 @@ model never holds up a mail job. `routine_run` rows are the queue. Each tick:
    (`routine_run.finish(settle_clock=)`, `_settle_after_planning`): if the routine has a planned
    time at or before that read, the settlement is refused (`routine_run.PlanDue`) and the lane
    plans again first, at most `SETTLE_PLANS` (3) times. A planned time that is queued behind a run
-   is therefore later than the run's `finished_at`. A run that is given back (access pause,
+   is therefore later than the run's `finished_at`. A run that is requeued (access pause,
    shutdown) stays open, so the next tick skips the same way.
 2. **Sweep** (every minute). A run that is `running` for longer than `STALE_AFTER` lost its
    worker; it fails as `interrupted` and is not run again.
@@ -211,8 +211,10 @@ scheduled run claimed just before the pause still ends `skipped` (`routine_pause
 **Model access errors.** HTTP 401, 402 or 403 from the model (`model_access`,
 `model_server_access`) pause the lane like insight jobs: five minutes, doubling per consecutive
 access error, at most an hour, remembered in the process. The run drops the conversation of that
-attempt and goes back into the queue without being settled; it runs once access is back. A
-finished run clears the pause. A run the shutdown interrupts is given back the same way.
+attempt and goes back into the queue; it runs once access is back. If the routine is paused when
+a scheduled run is deferred, the run is settled as `skipped` (`routine_paused`) under the same
+routine lock as pausing. A finished run clears the access pause. A run the shutdown interrupts
+is given back the same way.
 
 The same holds for a model call inside a tool. `get_insights` computes a missing summary with the
 insight model; in the owner's own turn a refused call is a tool result (`unavailable`) the answer
@@ -291,7 +293,8 @@ has ended, the conversation list of the sidebar is read again too, because the r
 conversation (`useRoutineActions`, in the list and in the editor). That covers a run the page saw
 open and a run it queued itself: the second is followed by the id „Jetzt ausführen“ answers, so
 one that had already ended at the next read is not missed, and a read from before the run existed
-counts it neither as open nor as ended. A resume that meets a newer version puts the editor into
+counts it neither as open nor as ended. The page cancels any in-flight list read before showing
+the queued run, then refreshes the list. A resume that meets a newer version puts the editor into
 the same state as a refused save: the notice offers „Aktuelle Fassung laden“ and the actions wait
 for it, because the editor would send its stale version again. The editor takes a
 name, the prompt, a schedule (daily, weekdays, weekly, monthly or every N hours; a stored rule it
@@ -343,8 +346,9 @@ mail text and tool results never count. And that message holds one of these (`ro
   “evenings”) and the interval „alle … Stunden“ (or „Tage“, „Wochen“, „Monate“);
 - for a change, pause, resume or deletion: the whole name of the saved routine the card is about,
   as words of its own and for a routine the turn may see, together with an action word from a
-  fixed list (`_ACTION_WORD`: „pausiere“, „anhalten“, „lösche“, “rename”, “delete” …). A name of
-  any length counts, because the editor accepts it.
+  fixed list (`_ACTION_WORD`: „pausiere“, „anhalten“, „lösche“, “rename”, “delete” …). Separated
+  forms like „mach … weiter“ and „führe … weiter“ count when both parts are in the same
+  sentence. A name of any length counts, because the editor accepts it.
 
 The server reads no sentence and does not decide what the message asks for. A message that only
 happens to hold a weekday, or asks which routines exist, passes the gate; whether to call the tool

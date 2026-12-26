@@ -94,7 +94,8 @@ function windowPriority(client: WindowClientLike): number {
  * (`useOpenTarget.ts`). Navigating an open window or falling back to `clients.openWindow` could
  * replace that window and drop what the owner entered in it — for example while a page is slow to
  * wake up or `focus()` fails. Only when no app window exists does the worker open the target
- * directly.
+ * directly. Posting does not confirm that a page received the target: a page without the
+ * listener, such as the offline fallback, only comes to the front if focusing succeeds.
  */
 async function openTarget(scope: WorkerScopeLike, target: string): Promise<void> {
   const windows = (await scope.clients.matchAll({ type: 'window', includeUncontrolled: true }))

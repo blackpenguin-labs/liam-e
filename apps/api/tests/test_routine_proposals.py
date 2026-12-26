@@ -283,6 +283,9 @@ NO_GATE_WORD = [
     "What happened today?",
     "Leg eine Regel für Newsletter an",
     "Ja, mach das",
+    "Mach das. Wie geht es weiter?",
+    "Was steht weiter unten?",
+    "Führe die Gründe an",
     "Bis zum Ende des Monats, ich sende das",
     "Send me the offer once I know",
     "Ich höre dir zu",
@@ -321,7 +324,7 @@ async def test_a_message_with_a_routine_or_recurrence_word_gets_the_card_of_ever
     assert answer["status"] == "pending" and stored[-1][0].routine.action == action
 
 
-@pytest.mark.parametrize("text", NO_GATE_WORD + ["Bitte anhalten", "Delete it"])
+@pytest.mark.parametrize("text", NO_GATE_WORD + ["Bitte anhalten", "Delete it", "Mach bitte weiter"])
 @pytest.mark.parametrize("action", routine_chat.ACTIONS)
 async def test_a_turn_whose_message_holds_none_of_the_words_stores_no_card(routines, stored, text, action):
     """An action word alone is not enough either: it needs the name of the saved routine beside it."""
@@ -344,6 +347,7 @@ async def test_the_name_of_the_saved_routine_with_an_action_word_gets_the_card_o
 @pytest.mark.parametrize("action,text", [
     ("delete", "Beende die Morgenlage"), ("pause", "Höre mit der Morgenlage auf"), ("pause", "Morgenlage aufhören"),
     ("resume", "Führe die Morgenlage fort"), ("resume", "Morgenlage weitermachen"), ("resume", "Morgenlage wiederaufnehmen"),
+    ("resume", "Mach mit der Morgenlage weiter"), ("resume", "Führe die Morgenlage bitte weiter"),
     ("delete", "End the Morgenlage"), ("resume", "Continue the Morgenlage"), ("pause", "Ending the Morgenlage for now"),
 ])
 async def test_ending_and_continuing_a_routine_by_its_name_gets_the_card(routines, stored, action, text):
@@ -370,6 +374,7 @@ async def test_a_name_passes_the_gate_only_whole_with_an_action_word_and_for_the
         (CREATE, "Bitte die Lage im Büro anhalten"),  # a new routine has no saved name to go by
         # A routine this turn may not see says nothing, not even that its name was used.
         (pause(foreign), "Bitte die Nachtlage anhalten"),
+        (change_of(foreign, "update"), "Mach mit der Nachtlage weiter"),
         ({**pause(row), "routine_id": "unknown"}, "Bitte die Lage im Büro anhalten"),
         ({**pause(row), "routine_id": None}, "Bitte die Lage im Büro anhalten"),
     ):

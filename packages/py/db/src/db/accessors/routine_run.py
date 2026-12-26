@@ -99,11 +99,18 @@ async def finish(run_id: str, attempt: int, *, status: str, error_code: str = ""
 
 
 async def defer(run_id: str, attempt: int) -> bool:
-    """Put the claimed run back into the queue, without the conversation of the attempt that is given up."""
-    statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
-                 .values(status="queued", locked_at=None, started_at=None, conversation_id=None)
-                 .returning(RoutineRun.id))
+    """Give up the attempt and requeue the run, or skip a scheduled run if its routine is paused."""
     async with get_session_maker().begin() as session:
+        # Take the same routine lock as pause before updating the run. Whichever writes first,
+        # either the pause settles the queued run or the deferral sees the pause and skips it.
+        active = (await session.execute(
+            select(Routine.is_active).join(RoutineRun, RoutineRun.routine_id == Routine.id)
+            .where(*_claimed(run_id, attempt), RoutineRun.origin == "schedule")
+            .with_for_update(of=Routine))).scalar_one_or_none()
+        values = {"status": "queued", "locked_at": None, "started_at": None, "conversation_id": None}
+        if active is False:
+            values.update(status="skipped", error_code="routine_paused", finished_at=utcnow())
+        statement = update(RoutineRun).where(*_claimed(run_id, attempt)).values(**values).returning(RoutineRun.id)
         return (await session.execute(statement)).scalar_one_or_none() is not None
 
 

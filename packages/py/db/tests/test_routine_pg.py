@@ -197,8 +197,20 @@ def test_pausing_settles_queued_scheduled_runs_but_leaves_manual_and_claimed_one
                                         planned_at=T0 + timedelta(days=4), next_run_at=T0 + timedelta(days=5))
         claimed = await routine_run.claim_next(T0 + timedelta(days=4))
         assert claimed.id == second.id
-        await routine.pause(row.id)
+        assert await routine_run.defer(claimed.id, claimed.attempts)
+        assert (await routine_run.get(second.id)).status == 'queued'
+        claimed = await routine_run.claim_next(T0 + timedelta(days=4))
+        assert claimed.id == second.id
+        paused = await routine.pause(row.id)
         assert (await routine_run.get(second.id)).status == 'running'
+        assert not await routine_run.defer(claimed.id, claimed.attempts - 1)
+        assert await routine_run.set_conversation(claimed.id, claimed.attempts, 'conversation')
+        assert await routine_run.defer(claimed.id, claimed.attempts)
+        settled = await routine_run.get(second.id)
+        assert (settled.status, settled.error_code, settled.locked_at, settled.conversation_id) == ('skipped', 'routine_paused', None, None)
+        assert settled.finished_at is not None
+        await routine.resume(row.id, paused.version, next_run_at=T0 + timedelta(days=5))
+        assert await routine_run.claim_next(T0 + timedelta(days=4)) is None
 
     asyncio.run(run())
 
