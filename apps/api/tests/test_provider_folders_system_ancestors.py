@@ -93,6 +93,48 @@ async def test_imap_confirm_uses_the_role_aware_listing_when_plain_list_omits_ro
     assert {"Mail", "Mail/Sent"} <= server.boxes
 
 
+async def test_imap_final_rename_and_delete_checks_use_the_role_aware_listing(store, fake_store, monkeypatch):
+    server = FilingImapServer()
+    server.capabilities = (b"IMAP4rev1", b"UIDPLUS", b"SPECIAL-USE")
+    server.boxes.update({"Mail", "Mail/Sent"})
+    server.role_flags["Mail/Sent"] = r"\Sent"  # only the role-aware LIST reports it
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    backend = action_backends.ImapBackend(row)
+    with pytest.raises(LookupError):
+        await backend.rename_mailbox("Mail", "Neu")
+    with pytest.raises(LookupError):
+        await backend.delete_mailbox("Mail", deletes_mail=True)
+    assert not server.renamed and not server.deleted
+
+
+async def test_graph_hidden_well_known_folder_still_protects_its_ancestors(monkeypatch):
+    tree = {
+        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1},
+                            {"id": "other", "displayName": "Other", "childFolderCount": 0}],
+        "/me/mailFolders/top/childFolders": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0}],
+    }
+    aliases = {"inbox": "inbox", "sentitems": "sent"}
+
+    def handle(request):
+        path = request.url.path.split("/v1.0", 1)[-1]
+        if path in tree:
+            hidden = request.url.params.get("includeHiddenFolders") == "true"
+            # The hidden well-known folder is only listed when hidden folders are asked for.
+            return httpx.Response(200, json={"value": [
+                item for item in tree[path] if hidden or item["id"] != "sent"]})
+        alias = path.rsplit("/", 1)[-1]
+        if alias in aliases:
+            return httpx.Response(200, json={"id": aliases[alias]})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(provider_folders.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(provider_folders.providers, "GRAPH_API", "https://graph.example/v1.0")
+    assert [folder.name for folder in await graph_folders({}, mutable_only=True)] == ["Other"]
+
+
 @pytest.fixture
 def graph_nested_http(monkeypatch):
     calls = GraphFake()

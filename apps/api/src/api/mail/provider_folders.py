@@ -92,6 +92,10 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         while pending:
             url, prefix, parent = pending.popleft()
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
+            if mutable_only:
+                # Graph leaves hidden folders out by default, yet a well-known folder can be
+                # hidden: without it the walk never reaches the system folder's ancestors.
+                params["includeHiddenFolders"] = "true"
             while url:
                 if url in pages or len(pages) >= 500:
                     raise ValueError("Invalid Graph folder traversal")
