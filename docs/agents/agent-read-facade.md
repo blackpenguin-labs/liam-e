@@ -150,7 +150,13 @@ hides the notice on `/settings/access`), while workspace-key callers can already
   from `mcp_settings.effective_account_ids()` (503 `mcp_grant_unavailable` on DB failure).
 - **Grant (`mcp_settings`):** installation-wide account list managed under "Mailkonten für MCP" on `/settings/access`
   (`GET`/`PATCH /api/v1/settings/mcp`, browser-only GET and mutating PATCH), intersected with
-  active accounts and cleaned up in the same transaction when `mail_account.delete_account` runs.
+  chat-eligible accounts and cleaned up in the same transaction when `mail_account.delete_account` runs.
+- **Chat rule for agent reads (owner decision 2026-12-26):** agent reads follow the chat rule for an
+  unverified Studio connector mailbox ([mail.md](mail.md), "Studio mail connector binding"). The grant
+  accepts and returns only accounts `chat_settings.eligibility` calls `eligible` (active, and for a
+  connector verified and not inbox-only), and the settings list offers only those. `liam_mail_search`,
+  `liam_mail_read` and `liam_mail_summary` leave out rows with `unverified_connector`; reading one
+  by ID answers `404 message_not_found` like a missing mail.
 - **Guards:** `apps/api/tests/test_mcp_transport.py` verifies the closed non-OpenAPI route/mount
   inventory, both protocol eras, access/security rejections, side-effect spies, and log privacy;
   `apps/api/tests/test_mcp_verifier.py` drives the real `StudioMcpReadVerifier` binding and the

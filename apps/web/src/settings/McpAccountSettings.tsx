@@ -28,7 +28,7 @@ function McpAccountSettingsForm() {
   const [edit, setEdit] = useState<McpSettingsOut>()
   const [status, setStatus] = useState<'saving' | 'saved' | 'conflict' | 'invalid' | 'error'>()
   const saving = useRef(false)
-  const choices = accounts.data?.filter(account => account.is_active) ?? []
+  const choices = accounts.data?.filter(account => account.is_active && account.chat_eligibility === 'eligible') ?? []
   const activeIds = new Set(choices.map(account => account.id))
   const shown = edit ?? settings.data
   const hasChange = Boolean(
