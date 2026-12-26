@@ -1330,6 +1330,7 @@ export const de = {
     delete_unsupported: 'Endgültiges Löschen ist für dieses Konto nicht verfügbar.',
     item_changed: 'Der Absender hat seinen Abmeldeweg geändert. Lass dir einen neuen Vorschlag machen.',
     send_failed: 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.',
+    interrupted: 'Die Aktion wurde unterbrochen. Prüf, ob sie angekommen ist, bevor du sie erneut anstößt.',
     send_unconfirmed: 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.',
     draft_save_failed: 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.',
     draft_save_unconfirmed: 'Der Anbieter hat das Speichern nicht bestätigt. Schau im Entwurfsordner nach, bevor du den Entwurf erneut speicherst.',

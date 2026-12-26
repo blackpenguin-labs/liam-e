@@ -108,6 +108,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
+    case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
     case 'draft_save_failed': return texts.proposalErrors.draft_save_failed
     case 'draft_save_unconfirmed': return texts.proposalErrors.draft_save_unconfirmed

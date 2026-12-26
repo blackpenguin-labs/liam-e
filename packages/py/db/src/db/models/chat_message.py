@@ -36,6 +36,8 @@ class ChatMessage(SQLModel, table=True):
     extras_json: str = ""  # mails, suggestions and model
     # When the claim moved the card to ``running``; a card left running is ended from this time.
     claimed_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
+    # What the claim was for when it is not the card's main action (``draft_save``).
+    claim_kind: str | None = None
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=utc_datetime_column()
     )

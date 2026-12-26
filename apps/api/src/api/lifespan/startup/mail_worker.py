@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 from db.accessors import chat_message
+from db.models._common import utcnow
 from env.mail import env as mail_env
 from env.mail_backfill_days import env as backfill_env
 from fastapi import FastAPI
@@ -19,7 +20,8 @@ logger = logging.getLogger(__name__)
 async def startup(app: FastAPI) -> None:
     register_worker()
     try:
-        await chat_message.end_interrupted_proposals()
+        # Only claims from an earlier process: nothing of this one has started yet.
+        await chat_message.end_interrupted_proposals(claimed_before=utcnow())
     except Exception as error:  # a failed recovery must never keep the app from starting
         logger.warning("proposal_recovery_failed %s", type(error).__name__)
     if mail_env.mail_worker_enabled:

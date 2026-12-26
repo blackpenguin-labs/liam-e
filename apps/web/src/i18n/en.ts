@@ -1336,6 +1336,7 @@ export const en = {
     delete_unsupported: 'Permanent deletion is unavailable for this account.',
     item_changed: 'The sender changed how to unsubscribe. Ask for a new proposal.',
     send_failed: 'The provider didn’t accept the email. Try sending it again in a moment.',
+    interrupted: 'The action was interrupted. Check whether it went through before you try again.',
     send_unconfirmed: 'The provider didn’t confirm the send. Check Sent before sending the email again.',
     draft_save_failed: 'The provider didn’t save the draft. Try again in a moment.',
     draft_save_unconfirmed: 'The provider didn’t confirm the save. Check your drafts folder before saving the draft again.',

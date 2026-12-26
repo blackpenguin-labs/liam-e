@@ -4,7 +4,7 @@ Proposals are confirmed via ``POST /api/v1/chat/proposals/{proposal_id}/confirm`
 """
 
 from collections.abc import Collection
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 
 from sqlalchemy import func, select, update
@@ -56,9 +56,10 @@ async def add_message(
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
                          mail_ids: Collection[str] = (), label_write: str | None = None,
-                         standing_kind: str | None = None) -> ChatMessage | None:
+                         standing_kind: str | None = None, claim_kind: str | None = None) -> ChatMessage | None:
     async with get_session_maker()() as session:
-        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind)
+        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind,
+                                                  claim_kind=claim_kind)
         if message is not None and (required_accounts or mail_ids):
             context = await session.get(ChatContext, message.context_id)
             permitted = set(json.loads(context.account_scope_json)['account_ids'])
@@ -104,7 +105,8 @@ async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, accoun
 
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
                                     standing_kind: str | None = None,
-                                    manual_result: str | None = None) -> ChatMessage | None:
+                                    manual_result: str | None = None,
+                                    claim_kind: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
     The caller must keep claim, domain mutation and finish in one transaction.
@@ -151,31 +153,29 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running", claimed_at=utcnow(), **marker).returning(ChatMessage)
+        ).values(proposal_status="running", claimed_at=utcnow(), claim_kind=claim_kind, **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
 
 
-# A claim runs at most one request; every provider call is bounded to a minute, so a card
-# still running after this long was left by a process that stopped before it stored the result.
-RUNNING_LIMIT = timedelta(minutes=15)
 # These kinds settle through their own recheck or progress record (#458, #439 stay out of scope).
 _OWN_RECOVERY_KINDS = frozenset({"calendar", "google_task", "unsubscribe"})
 
 
-async def end_interrupted_proposals(*, now: datetime | None = None) -> int:
-    """Mark cards left ``running`` past ``RUNNING_LIMIT`` as failed; return how many.
+async def end_interrupted_proposals(*, claimed_before: datetime) -> int:
+    """Mark cards claimed before ``claimed_before`` and still ``running`` as failed; return how many.
 
-    The failure code is ``interrupted``, or ``send_unconfirmed`` for a send card because the
-    message may have left. A card a live request still executes is younger than the limit and is
-    not touched. Search cards (progress record) and the kinds in ``_OWN_RECOVERY_KINDS`` are left.
+    Call it once at start-up with the process start time: a claim older than that was made by a
+    process that is gone, so a live confirmation (however long it runs) is never touched. The
+    failure code is ``interrupted``; ``send_unconfirmed`` for a send claim and
+    ``draft_save_unconfirmed`` for a Save Draft claim, because the provider may hold the result.
+    Search cards (stored ``search`` field) and the kinds in ``_OWN_RECOVERY_KINDS`` are left.
     """
-    cutoff = (now or utcnow()) - RUNNING_LIMIT
     ended = 0
     async with get_session_maker().begin() as session:
         rows = (await session.execute(select(ChatMessage).where(
             ChatMessage.role == "proposal", ChatMessage.proposal_status == "running",
-            func.coalesce(ChatMessage.claimed_at, ChatMessage.created_at) < cutoff,
+            func.coalesce(ChatMessage.claimed_at, ChatMessage.created_at) < claimed_before,
         ).with_for_update(skip_locked=True))).scalars().all()
         for row in rows:
             try:
@@ -186,11 +186,16 @@ async def end_interrupted_proposals(*, now: datetime | None = None) -> int:
                 stored = {}
             result = stored.get("result")
             result = result if isinstance(result, dict) else {}
-            if stored.get("kind") in _OWN_RECOVERY_KINDS or result.get("search_progress"):
+            if stored.get("kind") in _OWN_RECOVERY_KINDS or stored.get("search") or result.get("search_progress"):
                 continue
-            is_send = stored.get("kind") == "send"
-            failed = [item for item in result.get("failed") or [] if isinstance(item, dict)]
-            failed.append({"id": "draft" if is_send else "card", "code": "send_unconfirmed" if is_send else "interrupted"})
+            if row.claim_kind == "draft_save":
+                item = {"id": "draft", "code": "draft_save_unconfirmed"}
+            elif stored.get("kind") == "send":
+                item = {"id": "draft", "code": "send_unconfirmed"}
+            else:
+                item = {"id": "card", "code": "interrupted"}
+            failed = [entry for entry in result.get("failed") or [] if isinstance(entry, dict)]
+            failed.append(item)
             stored["result"] = {**result, "failed": failed}
             row.proposal_json = json.dumps(stored, ensure_ascii=False)
             row.proposal_status = "failed"
@@ -317,8 +322,7 @@ async def get_message(message_id: str) -> ChatMessage | None:
 
 
 async def list_messages(conversation_id: str) -> list[ChatMessage]:
-    """The history in order; a card left running past ``RUNNING_LIMIT`` is ended first."""
-    await end_interrupted_proposals()
+    """The history in order."""
     async with get_session_maker()() as session:
         result = await session.execute(
             select(ChatMessage)
