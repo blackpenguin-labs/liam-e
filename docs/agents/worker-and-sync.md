@@ -38,6 +38,16 @@ Routine runs (#304) do not go through `mail_job`. They have their own queue (`ro
 their own loop beside this worker, so a model call that takes minutes never holds up a sync
 ([routines.md](routines.md#the-lane)).
 
+One mail never costs the page it came with. Every provider parser returns its row through
+`sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
+half a surrogate pair), caps subject and sender at 2,000 characters and stores a sender address
+above 320 characters as none; the provider's own ids stay as they are. `upsert_message` writes
+each row inside a savepoint. A row the database still refuses (SQLSTATE class 22 or 54000, or a
+value the driver cannot encode) raises `UnstorableMessage`: the live poll and the history import
+leave that mail out, log the reason code and nothing of the mail, store the rest of the page and
+move the cursor on. A stored row whose refresh is refused keeps its old values. Every other
+database error still fails the page.
+
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider
 (without marking them read) and overwrites text and snippet in the same row; its summary is

@@ -354,7 +354,10 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         if uid in imap_moves:
             changes.imap_hidden[uid] = imap_moves[uid]
         else:
-            await message_access.upsert_message(account_id=account_id, **row, body_version=BODY_VERSION, session=session)
+            try:
+                await message_access.upsert_message(account_id=account_id, **row, body_version=BODY_VERSION, session=session)
+            except message_access.UnstorableMessage as error:
+                _log_skipped(error)
     if changes.imap_hidden or changes.imap_retired:
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
@@ -376,6 +379,9 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     # Rows this run inserted. A row it only refreshed is mail the index already held, also when
     # it was outside the inbox until now: a label provider moves the stored row back in.
     created: set[str] = set()
+    # Mail the database refused even after the parser's clean-up. The page is stored without it and
+    # the cursor moves on, so one such mail never holds up the rest; a stored row keeps its old values.
+    skipped: set[str] = set()
     for parsed in changes.upserts:
         uid = parsed["provider_uid"]
         if uid not in known and (local_id := changes.imap_undeleted.get(uid)):
@@ -387,8 +393,13 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
             if uid in changes.flag_updates:
                 parsed["is_flagged"] = changes.flag_updates[uid]
         outdated = uid in old_texts and insight_outdated(old_texts[uid], parsed.get("body_text", ""))
-        row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
-                                                  unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
+        try:
+            row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
+                                                      unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
+        except message_access.UnstorableMessage as error:
+            _log_skipped(error)
+            skipped.add(uid)
+            continue
         if uid not in known and not imap_reset and not getattr(row, "backfilled", False):
             new_ids.append(row.id)
             if not suppress_import_page and uid not in changes.initial_history_uids:
@@ -401,6 +412,8 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
                 deliveries[row.id] = changes.imap_delivered_at.get(uid) if imap else parsed.get("internal_date")
         if changes.full_rebuild or label_folders:
             known[parsed["provider_uid"]] = row.id
+    if skipped:
+        changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in skipped]
     known.update(restored_ids)
     for uid in set(changes.read_updates) | set(changes.flag_updates) | moved:
         if uid not in known:
@@ -431,6 +444,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     # mail the account already holds under another row (a provider that renumbers on a move).
     await message_access.mark_important_candidates(session, deliveries, not_before=account.created_at)
     return new_ids, invalidated
+
+
+def _log_skipped(error: message_access.UnstorableMessage) -> None:
+    # Only the SQLSTATE: the database's own message can quote the value it refused.
+    logger.warning("Mail skipped: the index cannot hold it (%s)", error.reason)
 
 
 def insight_outdated(old_text: str, new_text: str) -> bool:

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
+from asyncpg.exceptions import DataError as ClientDataError
 from sqlalchemy import (
     String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
     tuple_, update,
@@ -60,6 +61,36 @@ def _connector_labels(stored: str, *, folder: str | None = None, is_read: bool |
 _HTML_UNSET = object()
 
 
+class UnstorableMessage(Exception):
+    """The database refused the values of one mail; the caller's transaction goes on without it.
+
+    ``reason`` is the SQLSTATE, or ``client`` when the driver could not encode a value. It never
+    holds a value, and neither does the exception: the cause is dropped, because a driver error
+    quotes the value it refused.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _refused_values(error: DBAPIError) -> str | None:
+    """Why the database could not take one row's values, or None for every other failure.
+
+    Class 22 is a data exception (a character outside the encoding, a value too long for its
+    column) and 54000 a program limit (an index entry or a search vector above its maximum size).
+    A value the driver cannot encode never reaches the server and has no SQLSTATE. Locks,
+    conflicts, constraint violations and connection errors say nothing about the mail and are
+    raised unchanged.
+    """
+    state = str(getattr(error.orig, "sqlstate", "") or "")
+    if state.startswith("22") or state == "54000":
+        return state
+    if isinstance(getattr(error.orig, "__cause__", None), ClientDataError):
+        return "client"
+    return None
+
+
 async def upsert_message(
     *,
     account_id: str,
@@ -98,57 +129,72 @@ async def upsert_message(
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
     removes its insight in the same transaction (the summarized text changed). `created` collects
     the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
-    folder it was before."""
+    folder it was before.
+
+    The row is written inside a savepoint. When the database refuses its values, only the
+    savepoint is rolled back and ``UnstorableMessage`` is raised: nothing of this mail is stored
+    or changed, and the caller's transaction, with every other row of the page, is intact.
+    """
     async with _writer(session) as session:
-        result = await session.execute(
-            select(MailMessage).where(
-                MailMessage.account_id == account_id,
-                MailMessage.folder == folder,
-                MailMessage.provider_uid == provider_uid,
-            ).with_for_update()
-        )
-        message = result.scalar_one_or_none()
-        new = message is None
-        if message is None:
-            message = MailMessage(
-                account_id=account_id, folder=folder, provider_uid=provider_uid
-            )
-        reverified = message.unverified_connector and not unverified_connector
-        drop_insight = drop_insight or reverified
-        message.unverified_connector = unverified_connector
-        if imap_uidvalidity is not None:
-            message.imap_uidvalidity = imap_uidvalidity
-        message.thread_id = thread_id
-        message.subject = subject
-        message.sender = sender
-        message.sender_address = sender_address.lower()
-        message.list_unsubscribe = list_unsubscribe
-        message.list_unsubscribe_post = list_unsubscribe_post
-        message.rfc_message_id = rfc_message_id
-        message.references = references
-        message.cc_json = cc_json
-        message.reply_to_json = reply_to_json
-        message.attachments_json = attachments_json
-        # A connector can prove inbox membership without returning its flags. Preserve
-        # trusted flags on an existing row, and never carry unverified labels into chat.
-        if is_flagged is not None or new or reverified:
-            message.is_flagged = is_flagged if is_flagged is not None else False
-        message.recipients_json = recipients_json
-        message.snippet = snippet
-        message.body_text = body_text
-        message.body_version = body_version
-        if html_version is None:
-            message.body_html, message.html_status, message.html_version = None, "pending", 0
-        elif html_version is not _HTML_UNSET:
-            message.body_html, message.html_status, message.html_version = body_html, html_status, html_version
-        message.internal_date = internal_date
-        message.has_attachments = has_attachments
-        if is_read is not None or new or reverified:
-            message.is_read = is_read if is_read is not None else True
-        message.labels_json = (labels_json if labels_json is not None else
-            _connector_labels("[]" if new or reverified else message.labels_json,
-                              folder=folder, is_read=is_read, is_flagged=is_flagged))
-        session.add(message)
+        # What is pending so far belongs to earlier rows: a failure there is not this mail's.
+        await session.flush()
+        try:
+            async with session.begin_nested():
+                result = await session.execute(
+                    select(MailMessage).where(
+                        MailMessage.account_id == account_id,
+                        MailMessage.folder == folder,
+                        MailMessage.provider_uid == provider_uid,
+                    ).with_for_update()
+                )
+                message = result.scalar_one_or_none()
+                new = message is None
+                if message is None:
+                    message = MailMessage(
+                        account_id=account_id, folder=folder, provider_uid=provider_uid
+                    )
+                reverified = message.unverified_connector and not unverified_connector
+                drop_insight = drop_insight or reverified
+                message.unverified_connector = unverified_connector
+                if imap_uidvalidity is not None:
+                    message.imap_uidvalidity = imap_uidvalidity
+                message.thread_id = thread_id
+                message.subject = subject
+                message.sender = sender
+                message.sender_address = sender_address.lower()
+                message.list_unsubscribe = list_unsubscribe
+                message.list_unsubscribe_post = list_unsubscribe_post
+                message.rfc_message_id = rfc_message_id
+                message.references = references
+                message.cc_json = cc_json
+                message.reply_to_json = reply_to_json
+                message.attachments_json = attachments_json
+                # A connector can prove inbox membership without returning its flags. Preserve
+                # trusted flags on an existing row, and never carry unverified labels into chat.
+                if is_flagged is not None or new or reverified:
+                    message.is_flagged = is_flagged if is_flagged is not None else False
+                message.recipients_json = recipients_json
+                message.snippet = snippet
+                message.body_text = body_text
+                message.body_version = body_version
+                if html_version is None:
+                    message.body_html, message.html_status, message.html_version = None, "pending", 0
+                elif html_version is not _HTML_UNSET:
+                    message.body_html, message.html_status, message.html_version = body_html, html_status, html_version
+                message.internal_date = internal_date
+                message.has_attachments = has_attachments
+                if is_read is not None or new or reverified:
+                    message.is_read = is_read if is_read is not None else True
+                message.labels_json = (labels_json if labels_json is not None else
+                    _connector_labels("[]" if new or reverified else message.labels_json,
+                                      folder=folder, is_read=is_read, is_flagged=is_flagged))
+                session.add(message)
+                await session.flush()
+        except DBAPIError as error:
+            reason = _refused_values(error)
+            if reason is None:
+                raise
+            raise UnstorableMessage(reason) from None
         if new and created is not None:
             created.add(message.id)
         if drop_insight and message.id:
@@ -1504,14 +1550,18 @@ async def important_candidate_accounts() -> list[str]:
         return sorted((await session.execute(stmt)).scalars().all())
 
 
-async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int) -> None:
+async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int) -> list[str]:
     """Fill holes only. Live sync and owner actions own changes to existing rows.
 
     The caller holds the account lock. Graph can renumber on a move. IMAP IDs are
     mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
+
+    A row the database refuses is left out and the page goes on. Returns the reason of each
+    such row (``UnstorableMessage.reason``).
     """
+    refused: list[str] = []
     if not rows:
-        return
+        return refused
     # An external move can reach the archive before or after the live removal.
     # Older IMAP archives also still carry their inbox UID. Suppress matching
     # copies without ever rebinding a stored reference or granting write access
@@ -1549,6 +1599,11 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             row.get("rfc_message_id"), row.get("sender_address", "").lower(), row.get("subject", ""), row.get("body_text", "")
         ) in archived:
             continue
-        message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
+        try:
+            message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
+        except UnstorableMessage as error:
+            refused.append(error.reason)
+            continue
         message.backfilled = True
         known[identity] = [message]
+    return refused
