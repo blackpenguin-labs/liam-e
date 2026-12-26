@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -298,6 +299,18 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
 _HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
 
 
+def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
+    """The text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+
+    Version 0 kept a text body as it was and replaced every tag of an HTML body by a space.
+    """
+    body = message.get('body') or {}
+    text = body.get('content') or ''
+    if body.get('contentType', '').lower() == 'html':
+        text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()
+    return {0: text[:max_body_chars]}
+
+
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
     """Which of these loaded archive or sent mails Graph no longer has in that folder.
 
@@ -366,5 +379,8 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
                 item["receivedDateTime"] = item["sentDateTime"]
             row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
             if request.contains(row["internal_date"]):
+                if request.folder == "ARCHIVE":
+                    # Only an archive copy is compared with a stored row.
+                    row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
                 page.rows.append(row)
         return page

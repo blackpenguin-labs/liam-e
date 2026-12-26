@@ -93,7 +93,11 @@ class Progress:
     # Per step (a folder, or CHECK plus a folder): failures in a row, and the earliest retry.
     failures: dict[str, int] = field(default_factory=dict)
     retry: dict[str, int] = field(default_factory=dict)
-    # The account status shows this code while a step has failed VISIBLE_FAILURES times in a row.
+    # Per folder: how often the provider refused the continuation of its listing since that
+    # listing last reached its end. The pages a restarted listing reads again do not clear it.
+    expired: dict[str, int] = field(default_factory=dict)
+    # The account status shows this code while a step has failed VISIBLE_FAILURES times in a row,
+    # or a listing has expired that often.
     error: str = ""
     # When this round began. The next one may begin one round interval later.
     started: int = 0
@@ -159,7 +163,8 @@ class Progress:
         open_steps = set(self.steps())
         self.failures = {step: count for step, count in previous.failures.items() if step in open_steps}
         self.retry = {step: after for step, after in previous.retry.items() if step in open_steps}
-        self.error = previous.error if any(count >= VISIBLE_FAILURES for count in self.failures.values()) else ""
+        self.expired = {folder: count for folder, count in previous.expired.items() if folder in previous.pages}
+        self.error = previous.error if self._standing() else ""
 
     def encode(self) -> str:
         return json.dumps(asdict(self))
@@ -188,17 +193,34 @@ class Progress:
         return min(max(self.started + _round_seconds(), pause),
                    *(max(self.retry.get(step, 0), pause) for step in self.steps()))
 
-    def failed(self, step: str, stamp: int, code: str) -> None:
-        count = self.failures[step] = self.failures.get(step, 0) + 1
+    def _standing(self) -> bool:
+        return any(count >= VISIBLE_FAILURES for count in (*self.failures.values(), *self.expired.values()))
+
+    def _wait(self, step: str, stamp: int, count: int, code: str) -> None:
         delay = min(RETRY_DELAY * 2 ** min(count - 1, 16), RETRY_DELAY_MAX)
         self.retry[step] = stamp + int(delay.total_seconds())
         if count >= VISIBLE_FAILURES:
             self.error = code
 
+    def failed(self, step: str, stamp: int, code: str) -> None:
+        count = self.failures[step] = self.failures.get(step, 0) + 1
+        self._wait(step, stamp, count, code)
+
+    def restart(self, folder: str, stamp: int) -> None:
+        """The provider refused the continuation: the listing starts again in its window.
+
+        A listing that expires again and again would otherwise start over without end. Each
+        restart waits like a failed step, longer each time, and the account status shows it
+        from the third one on. Only the end of the listing clears the count.
+        """
+        self.pages[folder] = ""
+        count = self.expired[folder] = self.expired.get(folder, 0) + 1
+        self._wait(folder, stamp, count, "provider_error")
+
     def succeeded(self, step: str) -> None:
         self.failures.pop(step, None)
         self.retry.pop(step, None)
-        if not any(count >= VISIBLE_FAILURES for count in self.failures.values()):
+        if not self._standing():
             self.error = ""
 
     def advance(self, folder: str, page: HistoryPage, *, catch_up: bool = False) -> None:
@@ -211,6 +233,7 @@ class Progress:
             self.pages[folder] = page.cursor
             return
         del self.pages[folder]
+        self.expired.pop(folder, None)
         window = self.windows.pop(folder, None)
         # A listing that outlived its round ended at an older moment. A provider that lists by
         # date continues from there, so nothing between the two rounds is skipped.
@@ -307,7 +330,7 @@ async def run_page(account: MailAccount) -> None:
                 page = await _fetch(account, state, progress, request)
         except HistoryCursorExpired:
             # A provider may expire a continuation. Restart just that listing in its original window.
-            progress.pages[folder] = ""
+            progress.restart(folder, int(datetime.now(UTC).timestamp()))
             page = None
         async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
             if page is not None:

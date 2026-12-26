@@ -313,24 +313,30 @@ async def test_gmail_and_graph_report_only_proven_deletions_without_reading_cont
         await sync_gmail.gone_from(account("google"), "ARCHIVE", ["b"])
 
 
-async def test_connector_check_needs_a_missing_thread_or_a_trash_label(monkeypatch):
+async def test_connector_check_needs_a_missing_thread_a_trash_label_or_a_mail_missing_from_its_thread(monkeypatch):
     from api.mail import sync_connector
+
+    answers = {"broken": {"id": "other", "messages": [{"id": "y"}]}, "empty": {"id": "empty", "messages": []},
+               "unlisted": {"id": "unlisted"}, "nameless": {"id": "nameless", "messages": [{"labelIds": ["SENT"]}]}}
 
     async def call(provider, name, args):
         assert name == "get_thread" and args["messageFormat"] == "MINIMAL"
         if args["threadId"] == "gone":
             raise httpx.HTTPStatusError("", request=httpx.Request("POST", "https://connector.example"), response=httpx.Response(404))
-        if args["threadId"] == "broken":
-            return {"id": "other"}
+        if args["threadId"] in answers:
+            return answers[args["threadId"]]
         return {"id": "thread", "messages": [{"id": "kept", "labelIds": ["SENT"]}, {"id": "trashed", "labelIds": ["SENT", "TRASH"]},
                                              {"id": "unlabelled"}]}
 
     monkeypatch.setattr(connectors, "call_read_tool_json", call)
     owner = account("gmail", connectors.CONNECTOR)
-    threads = {"thread": {"kept", "trashed", "unlabelled", "unlisted"}, "gone": {"lost"}}
-    assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "lost"}
-    with pytest.raises(ValueError):
-        await sync_connector.gone_from(owner, "SENT", {"broken": {"x"}})
+    # The thread still exists, and one of its mails was deleted for good: only that one is missing.
+    threads = {"thread": {"kept", "trashed", "unlabelled", "deleted"}, "gone": {"lost"}}
+    assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "lost", "deleted"}
+    # An answer that is no member list of that thread proves nothing: the check fails and is retried.
+    for thread_id in answers:
+        with pytest.raises(ValueError):
+            await sync_connector.gone_from(owner, "SENT", {thread_id: {"x"}})
 
 
 async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_account_status(monkeypatch):
@@ -396,6 +402,156 @@ async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_ac
     # Switching the import off hides its error.
     owner.backfill_enabled = False
     assert account_status(owner, state, None).state == "ok"
+
+
+async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_the_account_status(monkeypatch):
+    from api.mail.state import account_status
+    from api.mail.sync_types import HistoryCursorExpired
+
+    owner = account("microsoft")
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="delta")
+    calls = []
+    healed = []
+
+    async def fetch(account, state, progress, request):
+        calls.append((request.folder, request.cursor))
+        if request.folder == "SENT":
+            if not request.cursor:
+                return HistoryPage(cursor="second")
+            if healed:
+                return HistoryPage()
+            raise HistoryCursorExpired
+        return HistoryPage(cursor=f"page-{len(calls)}")
+
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", AsyncMock())
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", AsyncMock())
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill.mail_env, "mail_sync_interval_minutes", 24 * 60)
+    clock = [STAMP]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+
+    async def until_sent_continues():
+        """Run turns until the sent listing asks for its second page; the other folder's pages in between."""
+        others = 0
+        while True:
+            tried = len(calls)
+            await backfill.run_page(owner)
+            if calls[tried] == ("SENT", "second"):
+                return others
+            others += calls[tried][0] == "ARCHIVE"
+            clock[0] = state.backfill_after
+
+    waits, others = [], []
+    for expiry in range(1, 5):
+        others.append(await until_sent_continues())
+        saved = json.loads(state.backfill_cursor)
+        # The listing starts again in its window, later after each expiry.
+        assert saved["pages"]["SENT"] == "" and saved["expired"] == {"SENT": expiry}
+        waits.append(saved["retry"]["SENT"] - int(clock[0].timestamp()))
+        shown = account_status(owner, state, None)
+        assert (shown.state, shown.error_code) == (("error", "provider_error") if expiry >= backfill.VISIBLE_FAILURES else ("ok", ""))
+        clock[0] = state.backfill_after
+    assert waits == [300, 600, 1200, 2400]
+    # The first page of the restarted listing went through each time and cleared neither count nor error.
+    assert calls.count(("SENT", "")) == 4
+    # The other folder kept loading while the restart waited, more pages as the wait grew.
+    assert others[1] >= 5 and others[2] > others[1] and others[3] > others[2]
+    assert state.status == "ok" and not state.sign_in_expired and not state.last_error
+    # Once the listing reaches its end, the count and the standing error are gone.
+    healed.append(True)
+    await until_sent_continues()
+    saved = json.loads(state.backfill_cursor)
+    assert "SENT" not in saved["pages"] and not saved["expired"] and not saved["error"]
+    assert account_status(owner, state, None).state == "ok"
+
+
+def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+    from db.models.mail_message import IMAP_RETIRED, MailMessage
+
+    article = "The annual report is attached. " * 40
+    raw = ("From: Sender <sender@example.test>\r\nSubject: Report\r\nMessage-ID: <report@example.test>\r\n"
+           "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=part\r\n\r\n"
+           "--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOpen this mail in your browser.\r\n"
+           f"--part\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<style>p {{ margin: 0 }}</style><p>{article}</p>\r\n"
+           "--part--\r\n").encode()
+    copy = sync_imap.parse_rfc822(raw, max_body_chars=5000)
+    copy.update(folder="ARCHIVE", provider_uid="7:91", internal_date=STAMP)
+    earlier = sync_imap.earlier_texts(raw, max_body_chars=5000)
+    # The current extraction reads the HTML part; the one before it stored the text part only.
+    assert copy["body_text"].startswith("The annual report") and earlier == {0: "Open this mail in your browser."}
+
+    def stored(**fields):
+        mail = dict(rfc_message_id="<report@example.test>", sender_address="sender@example.test", subject="Report",
+                    internal_date=STAMP, body_text=earlier[0], body_version=0)
+        return MailMessage(account_id="account", folder=IMAP_RETIRED, provider_uid="inbox:4:12", **{**mail, **fields})
+
+    seen = {**copy, EARLIER_TEXTS: earlier}
+    assert _same_mail(stored(), seen, 1)
+    # Also without a Message-ID, by the date.
+    assert _same_mail(stored(rfc_message_id=""), {**seen, "rfc_message_id": ""}, 1)
+    assert not _same_mail(stored(rfc_message_id="", internal_date=STAMP - timedelta(seconds=1)), {**seen, "rfc_message_id": ""}, 1)
+    # Message-ID, sender, subject and date agree, the body does not: another mail.
+    assert not _same_mail(stored(body_text="Please pay the attached invoice."), seen, 1)
+    # Without the text of the stored extraction nothing proves the mail is the same.
+    assert not _same_mail(stored(), copy, 1)
+    assert not _same_mail(stored(body_version=2), seen, 1)
+    # An extraction that kept no text says nothing about the body.
+    assert not _same_mail(stored(body_text=""), {**seen, EARLIER_TEXTS: {0: ""}}, 1)
+    # The same extraction compares the stored texts themselves.
+    assert _same_mail(stored(body_text=copy["body_text"], body_version=1), copy, 1)
+    assert not _same_mail(stored(body_version=1), seen, 1)
+
+    html = {"body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
+    assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
+    assert sync_graph.earlier_texts({"body": {"contentType": "text", "content": " Plain "}}, max_body_chars=3) == {0: " Pl"}
+
+
+async def test_only_archive_pages_carry_the_earlier_texts(monkeypatch):
+    from db.accessors.mail_message import EARLIER_TEXTS
+
+    for folder in ("ARCHIVE", "SENT", "INBOX"):
+        page = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder), "7:5", "")
+        assert [EARLIER_TEXTS in row for row in page.rows] == [folder == "ARCHIVE"]
+
+    def respond(req):
+        field = "sentDateTime" if "sentitems" in req.url.path else "receivedDateTime"
+        return httpx.Response(200, json={"value": [{"id": "a", field: STAMP.isoformat(),
+                                                    "body": {"contentType": "html", "content": "<b>Hello</b>"}}]})
+
+    http(monkeypatch, respond)
+    for folder in ("ARCHIVE", "SENT"):
+        page = await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder))
+        assert [row.get(EARLIER_TEXTS) for row in page.rows] == [{0: "Hello"} if folder == "ARCHIVE" else None]
+
+
+async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action(monkeypatch):
+    from db.accessors import mail_message
+    from db.models.mail_message import MailMessage
+
+    from api.mail import action_capabilities, actions
+    from api.mail.action_backends import ActionUnsupportedError
+    from api.mail.provider_folders import ProviderFolder
+
+    owner = account("microsoft")
+    monkeypatch.setattr(action_capabilities, "require_action", AsyncMock())
+    monkeypatch.setattr(actions.account_access, "get_account", AsyncMock(return_value=owner))
+    row = MailMessage(account_id=owner.id, folder="ARCHIVE", provider_uid=mail_message.SEEN_IN_ARCHIVE + "after")
+    for kind in ("trash", "restore", "mark_read", "flag"):
+        with pytest.raises(ActionUnsupportedError):
+            await actions._apply_action(row, owner, kind)
+    with pytest.raises(ActionUnsupportedError):
+        await actions.apply_provider_move(row, owner, ProviderFolder(id="folder", name="Bills"))
+    with pytest.raises(ActionUnsupportedError):
+        await actions.apply_provider_labels(row, "label", add={"Label_1"}, remove=set())
 
 
 async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_recovers(monkeypatch):

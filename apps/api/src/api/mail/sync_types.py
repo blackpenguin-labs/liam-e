@@ -94,6 +94,11 @@ def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
 
 
 # Bump whenever body extraction changes: sync re-reads indexed bodies stored with an older version.
+# An archive row without a provider ID is never re-read and keeps its old text. The history scan
+# recognizes its mail only by comparing texts of one extraction, so a history row of IMAP or Graph
+# also carries its text as each earlier version stored it (`mail_message.EARLIER_TEXTS`, by
+# version; `earlier_texts` in sync_imap and sync_graph). Keep the extraction a bump replaces
+# available there; without it such a mail gets a second archive row.
 BODY_VERSION = 1
 # Independent HTML extraction revision; text search and insight versions remain unchanged.
 HTML_VERSION = 1
@@ -333,6 +338,7 @@ class HistoryRequest:
 
 @dataclass
 class HistoryPage:
+    # Columns of the mail. An IMAP or Graph archive row also has `mail_message.EARLIER_TEXTS`, which is no column.
     rows: list[dict[str, Any]] = field(default_factory=list)
     cursor: str = ""
     watermark: str = ""

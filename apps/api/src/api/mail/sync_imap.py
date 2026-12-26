@@ -370,6 +370,25 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             'is_flagged': False, 'labels_json': '[]'}
 
 
+def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
+    """The text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+
+    Version 0 joined the text/plain parts as they were, skipped a part in an unknown charset
+    and ignored HTML.
+    """
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    parts = []
+    for part in msg.walk():
+        try:
+            if part.get_filename() or part.get_content_disposition() == "attachment":
+                continue
+            if part.get_content_type() == "text/plain" and isinstance(content := part.get_content(), str):
+                parts.append(content)
+        except Exception:
+            pass
+    return {0: "\n".join(parts)[:max_body_chars]}
+
+
 def _imap_date(date: datetime) -> str:
     return f"{date.day:02}-{_MONTHS[date.month - 1].title()}-{date.year}"
 
@@ -456,6 +475,9 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
                    imap_uidvalidity=validity, internal_date=row["internal_date"] or delivered,
                    is_read=b"\\seen" in flags, is_flagged=b"\\flagged" in flags)
+        if request.folder == "ARCHIVE":
+            # Only an archive copy is compared with a stored row.
+            row[message_access.EARLIER_TEXTS] = earlier_texts(part[1], max_body_chars=request.max_body_chars)
         page.rows.append(row)
     return page
 

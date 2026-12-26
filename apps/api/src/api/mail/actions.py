@@ -198,6 +198,13 @@ def move_source(folder: str) -> bool:
     return folder in {"INBOX", "ARCHIVE", "TRASH"} or folder.startswith(PROVIDER_FOLDER)
 
 
+def _unaddressable(message: MailMessage) -> bool:
+    """Rows no provider action can address. An archive row that only remembers where the history
+    scan saw its copy is one of them: that reference was matched by content and is no provider ID."""
+    return (message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}
+            or message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE))
+
+
 async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
     """Keep the original row and bind Undo to the confirmed destination."""
     from api.mail.action_backends import folder_backend
@@ -208,7 +215,7 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         raise refuse(422, "folder_key_too_long", "Dieser Ordnername ist zu lang zum Speichern.")
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
-            or message.folder == folder.key):
+            or _unaddressable(message) or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
@@ -223,7 +230,7 @@ async def apply_provider_labels(
     from api.mail.action_backends import LabelBackend
 
     account = await account_access.get_account(message.account_id)
-    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+    if account is None or message.unverified_connector or _unaddressable(message):
         raise ActionUnsupportedError()
     # A move alone no longer implies that this account can write Gmail labels.
     await action_capabilities.require_action(account, "label")
@@ -364,7 +371,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
 
     message_id = message.id
     await action_capabilities.require_action(account, kind)
-    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+    if _unaddressable(message):
         raise ActionUnsupportedError()
     retry_partial_trash = (kind == "trash" and gmail_studio(account) and message.folder == "TRASH"
                            and {"INBOX", "TRASH"} <= set(json.loads(message.labels_json)))
