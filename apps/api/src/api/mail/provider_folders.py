@@ -213,19 +213,21 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals."""
     parsed = []
-    system = []
-    delimiter = imap_hierarchy_delimiter(listing)
+    system: list[tuple[str, str | None]] = []
     for line in listing:
         literal = None
         if isinstance(line, tuple):
             line, literal = line
         if not isinstance(line, bytes):
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        match = re.fullmatch(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()
-        raw = literal if literal is not None else match[2]
+        entry_delimiter = None
+        if match[2] != b"NIL":
+            entry_delimiter = re.sub(rb"\\(.)", rb"\1", match[2][1:-1]).decode("ascii", "replace") or None
+        raw = literal if literal is not None else match[3]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
         if not raw or any(c < 32 or c >= 127 for c in raw):
@@ -236,7 +238,7 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
             # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
             name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
             if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
-                system.append(wire)
+                system.append((wire, entry_delimiter))
                 continue
         if {"\\noselect", "\\nonexistent"}.intersection(flags):
             continue
@@ -245,7 +247,8 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
         # Renaming or deleting a parent also renames or deletes the mailboxes below it, so a
         # mailbox that contains a system mailbox is as protected as the system mailbox itself.
         def contains_system(wire: str) -> bool:
-            return any(other.startswith(wire + delimiter) if delimiter else False for other in system)
+            # Each system mailbox is judged by the delimiter of its own namespace.
+            return any(delim is not None and other.startswith(wire + delim) for other, delim in system)
 
         parsed = [(flags, wire) for flags, wire in parsed if not contains_system(wire)]
     return parsed
