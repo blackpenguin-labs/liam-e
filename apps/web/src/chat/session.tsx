@@ -1,3 +1,4 @@
+import { googleTasksQuery } from '../tasks/googleTasksApi'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
@@ -264,12 +265,13 @@ export function useTaskScope(id?: string, focus?: string | null) {
   const history = useQuery({ ...historyQuery(id ?? ''), enabled: !!id })
   const defaults = useQuery({ ...chatTaskSettingsQuery(), enabled: !id })
   const summary = useQuery({ ...summaryQuery(true), enabled: !id })
+  const google = useQuery({ ...googleTasksQuery(), enabled: !id && !!defaults.data?.google_tasks_enabled })
   const live = id && session.state.conversationId === id ? session.state.request : undefined
   if (id) return { scope: live ? requestTaskScope(live) : savedTaskScope(history.data), ready: live !== undefined || history.isSuccess }
   return {
-    scope: defaultTaskScope(defaults.data, focus, summary.data?.accounts),
+    scope: defaultTaskScope(defaults.data && { ...defaults.data, google_tasks_enabled: defaults.data.google_tasks_enabled && google.isSuccess && !google.isError && !!google.data?.binding_id && !google.data.needs_reconnect }, focus, summary.data?.accounts),
     // An account default needs the chat's account list before it can count.
-    ready: !defaults.isPending && (defaults.data?.task_source !== 'account' || !summary.isPending),
+    ready: !defaults.isPending && (!defaults.data?.google_tasks_enabled || !google.isPending) && (defaults.data?.task_source !== 'account' || !summary.isPending),
   }
 }
 

@@ -179,7 +179,7 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     if ctx.google_tasks_scope:
         lines.append('Google Aufgaben: Freigegeben. Der folgende Aufgabenstatus betrifft nur lokale Aufgaben.')
     else:
-        lines.append('Google Aufgaben: Zugriff ausgeschaltet.')
+        lines.append('Google Aufgaben: Nicht freigegeben oder nicht verbunden. Stelle keinen Zugriff auf Google Aufgaben als vorhanden dar.')
     if ctx.task_scope.get('source') == 'none':
         lines.append('Aufgabenstatus: Ausgeschlossen (Keine Aufgaben ausgewählt; Aufgaben wurden nicht geprüft und dürfen nicht als leer dargestellt werden).')
     else:

@@ -244,6 +244,7 @@ export const de = {
     focusHint: 'Gilt eine Unterhaltung nur für ein Mailkonto, meint „Alle Aufgaben“ die Aufgaben dieses Kontos und persönliche Aufgaben ohne Konto- und Mailbezug. Passt die Auswahl nicht zu diesem Konto, startet die Unterhaltung ohne Aufgaben.',
     unavailableNotice: 'Der Chat darf das gespeicherte Konto nicht mehr verwenden. Neue Unterhaltungen starten ohne Aufgaben, bis du eine andere Auswahl speicherst.',
     google: 'Google Aufgaben im Chat',
+    googleUnavailable: 'Google Aufgaben ist nicht verbunden oder muss erneut verbunden werden. Verbinde das Konto unten unter „Google Aufgaben“.',
     googleDescription: 'Der Chat darf in neuen Unterhaltungen den gespeicherten Stand der ausgewählten Google-Listen lesen und Änderungen vorschlagen.',
     conflict: 'Die Auswahl wurde auf einem anderen Gerät geändert. Lade die aktuelle Auswahl.',
     invalid: 'Der Chat darf dieses Konto nicht verwenden. Lade die Auswahl erneut und wähle ein anderes Konto.',

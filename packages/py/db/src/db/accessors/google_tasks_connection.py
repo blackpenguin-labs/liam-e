@@ -30,4 +30,6 @@ async def summary(session: AsyncSession) -> GoogleTasksConnection:
 
 def chat_scope(row: GoogleTasksConnection) -> dict:
     """Pin the selected lists and binding without copying provider text or credentials."""
+    if not row.binding_id or row.needs_reconnect:
+        return {}
     return {"binding_id": row.binding_id, "revision": row.revision, "list_ids": sorted(row.import_list_ids)}
