@@ -293,30 +293,32 @@ date; there is no relevance ranking.
 
 - **Fields.** Subject, sender, sender address, recipients, Cc, attachment names and `body_text`.
   Reply-To, labels and stored HTML are not searched.
-- **Whole words.** A query always finds mail that matches it as whole German words in subject,
-  sender and body (`websearch_to_tsquery` on `search_tsv`: quoted phrases, `-term`, `or`). This is
-  the former behaviour, on the column and index it always used.
+- **Whole words.** The German search uses `websearch_to_tsquery` on `search_tsv` for subject,
+  sender and body. It supports quoted phrases, `-term` and `or`.
 - **Wider matching.** In addition, each wanted term matches as a whole word in the other fields,
   as the beginning of a word, as a part of a word from three characters (`pg_trgm`), or as an
   address or code given by its parts (`max.mueller`, `firma.example`, `AB-12345`: the parts in
   this order, the last one as a beginning). A quoted phrase matches its words in order, without
-  stemming. Every term of an alternative must match.
-- **Exclusion.** `-term` excludes the mail it always excluded: mail with that whole word in
-  subject, sender or body. It does not look at recipients, Cc or attachment names, so a query such
-  as `Stromrechnung -Jörg` keeps finding a mail that names Jörg only in Cc.
+  stemming in the wider search. Every term of an alternative must match.
+- **Field boundaries.** Each phrase or multi-part term must match in one field, recipient, Cc
+  entry or attachment name. The existing indexes supply candidates. The query checks positions
+  inside each value before accepting a positional match. The PostgreSQL query determines whether
+  a term has multiple parts. Separate terms can match in different fields.
+- **Exclusion.** `-term` applies the whole German word or phrase search to subject, sender and
+  body. A query such as `Stromrechnung -Jörg` keeps finding a mail that names Jörg only in Cc.
 - **Stop words.** A term the German dictionary drops (`der`, `und`) is ignored beside other terms
   and alone matches by its letters.
-- **Input is text, never syntax.** Only letter and digit runs, each quoted, reach `to_tsquery`;
-  everything else goes through `websearch_to_tsquery`, `phraseto_tsquery` or a `LIKE` parameter
-  built on the server. `%` and `_` cannot reach the pattern. A query with more than
-  `MAX_SEARCH_ITEMS` terms matches by whole words only.
+- **Query input.** `to_tsquery` receives quoted letter and digit runs. The other paths pass text to
+  `websearch_to_tsquery` or `phraseto_tsquery`, or build a `LIKE` pattern from letters and digits.
+  The German field checks bind the canonical `tsquery` returned by PostgreSQL. A query with more
+  than `MAX_SEARCH_ITEMS` terms matches by whole words only.
 - **Exclusion signs in a row.** `websearch_to_tsquery` keeps at most 32 operators waiting and
   fails beyond that, with an internal error on PostgreSQL 16.4 and "too complex" on later
   releases. Only `-` piles up, so `_server_query` shortens a run of them to one or two (an odd
-  count excludes, an even one does not) before the server sees it, and a query with more than
-  `MAX_EXCLUSION_RUN` signs that it cannot read with certainty finds nothing. Should the server
-  still refuse a query as beyond its limits or with an internal error, the search finds nothing
-  instead of failing.
+  count excludes, an even one does not) before the server sees it. A possible run with more than
+  `MAX_EXCLUSION_RUN` signs that it cannot read with certainty drops the affected `or` alternative.
+  Should the server still refuse a query as beyond its limits or with an internal error, a list
+  search finds nothing instead of failing.
 - **Bulk search cards.** A card stores the number of the matching it was previewed with
   (`ProposalSearch.matcher`, `SEARCH_MATCHER`); a card stored before the field existed counts as 1.
   Confirming a card whose number is not the current one runs no search and changes no mail: the
@@ -325,12 +327,29 @@ date; there is no relevance ranking.
   number acts on the hits at the moment of confirmation, as the card says.
 - **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
   most mail, which includes most terms of one or two characters, is checked row by row within the
-  account and folder scope. On 60,000 synthetic mails a selective term or address took under
-  50 ms; a part of a word that the trigram index narrows only to a third of the mail, or a term
-  found in almost every mail, took about half a second.
-- **One read before the search.** `_indexed_texts` asks the server what the German configuration
-  keeps of the query and of each term. It is a plain `SELECT` in a short session of its own, never a
-  savepoint: read-only callers such as the agent read facade send nothing but `SELECT`.
+  account and folder scope. Positional candidates use the stored vectors for the body. The query
+  checks the body and scalar headers before checking entries in the stored, sanitized list of
+  recipients, Cc and attachment names. An exact email address found as a whole lexeme can skip
+  the positional check.
+
+  On PostgreSQL 16.16, a synthetic inbox of 60,000 mails with 2,166 body characters on average
+  produced 48,000 matches per query. Search timings are medians of three warm calls. The list
+  returned 50 rows, the preview counted all matches and sampled 10, and the ID query returned all
+  matching IDs.
+
+  | Query | List | Preview | Matching IDs |
+  | --- | ---: | ---: | ---: |
+  | Body phrase | 6.70 s → 242 ms | 7.33 s → 258 ms | 6.64 s → 283 ms |
+  | Exact recipient address | 8.03 s → 243 ms | 8.16 s → 250 ms | 8.23 s → 313 ms |
+  | Recipient address prefix after the upgrade | 1.15 s | 1.13 s | 1.15 s |
+
+  The generated migration upgraded the populated table in 41.3 s and downgraded it in 1.2 s.
+  The table including TOAST grew from 196.6 to 322.4 MiB. Including indexes, it grew from 241.0
+  to 366.8 MiB.
+- **Parsing before the search.** The server prepares the German version of the query and each
+  term in a plain `SELECT`. Recovering alternatives from an oversized run can also ask how the
+  server tokenizes non-ASCII characters. Read-only callers such as the agent read facade use a
+  short session with only `SELECT` statements.
 - **Changing the indexed text.** The search columns are stored generated columns
   ([data-model.md](data-model.md)). Autogenerate does not compare the expression of an existing
   generated column, so a changed expression needs a new column name. An expression must never
