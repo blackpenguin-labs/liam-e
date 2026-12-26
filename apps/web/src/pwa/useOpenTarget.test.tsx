@@ -88,6 +88,34 @@ async function workerSays(data: unknown): Promise<void> {
 
 const click = (target: string) => workerSays({ type: OPEN_TARGET_MESSAGE, target })
 
+/**
+ * The `--le-z-*` layer tokens as an element can see them: only those declared on `:root` count.
+ * A token declared on another selector is invisible to elements outside it, so its `var()` is invalid there.
+ */
+function visibleLayers(css: string) {
+  const layers = new Map<string, number>()
+  // Only top-level rules count: a `:root` block inside `@media` and other at-rules applies conditionally.
+  const stack: string[] = []
+  let buffer = ''
+  for (const char of css.replace(/\/\*[\s\S]*?\*\//gu, '')) {
+    if (char === '{') { stack.push(buffer.trim()); buffer = '' }
+    else if (char === '}') {
+      const selector = stack.pop()
+      if (selector === ':root' && stack.length === 0) for (const [, name = '', number = ''] of buffer.matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)) layers.set(name, Number(number))
+      buffer = ''
+    } else buffer += char
+  }
+  return layers
+}
+
+test('a layer token counts only where it is declared on :root', () => {
+  expect([...visibleLayers(':root { --le-z-top: 80; --le-z-bar: 5; }')]).toEqual([['--le-z-top', 80], ['--le-z-bar', 5]])
+  expect([...visibleLayers('.le-panel { --le-z-top: 80; }')]).toEqual([])
+  expect([...visibleLayers('/* :root { --le-z-top: 80; } */ .x { --le-z-top: 80; }')]).toEqual([])
+  expect([...visibleLayers('@media (min-width: 640px) { :root { --le-z-top: 80; } }')]).toEqual([])
+  expect([...visibleLayers('@media print { :root { --le-z-top: 80; } } :root { --le-z-bar: 5; }')]).toEqual([['--le-z-bar', 5]])
+})
+
 afterEach(() => {
   cleanup()
   delete (navigator as { serviceWorker?: unknown }).serviceWorker
@@ -306,7 +334,7 @@ test('over the running voice dialog the question lies on top, and staying keeps 
   for (const layer of layers) expect(layer.parentElement).toBe(document.body)
   // jsdom does not resolve `var()`, so the level is read as the style sheets state it and the
   // `--le-z-*` variable is looked up in ds.css.
-  const variables = new Map([...readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8').matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)].map(([, name = '', number = '']) => [name, Number(number)]))
+  const variables = visibleLayers(readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8'))
   const rules = [...readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/([^{}]+)\{([^{}]*)\}/gu)]
   const levelOf = (layer: HTMLElement) => {
     // The computed value if jsdom keeps it, otherwise the last matching rule of the style sheet.
@@ -362,7 +390,7 @@ test('the question’s level is above every other level of the app', async () =>
   const root = new URL('..', import.meta.url).pathname
   const levels: { file: string; selector: string; level: number }[] = []
   // Levels are literals or `--le-z-*` variables defined once in ds.css; resolve both to numbers.
-  const variables = new Map([...readFileSync(`${root}styles/ds.css`, 'utf8').matchAll(/(--le-z-[\w-]+)\s*:\s*(\d+)\s*;/gu)].map(([, name = '', number = ''] ) => [name, Number(number)]))
+  const variables = visibleLayers(readFileSync(`${root}styles/ds.css`, 'utf8'))
   expect([...variables.keys()].length).toBeGreaterThan(0)
   for await (const file of new Bun.Glob('**/*.{css,ts,tsx}').scan({ cwd: root })) {
     if (file.includes('.test.')) continue
