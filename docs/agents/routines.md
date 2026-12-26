@@ -211,10 +211,10 @@ scheduled run claimed just before the pause still ends `skipped` (`routine_pause
 **Model access errors.** HTTP 401, 402 or 403 from the model (`model_access`,
 `model_server_access`) pause the lane like insight jobs: five minutes, doubling per consecutive
 access error, at most an hour, remembered in the process. The run drops the conversation of that
-attempt and goes back into the queue; it runs once access is back. If the routine is paused when
-a scheduled run is deferred, the run is settled as `skipped` (`routine_paused`) under the same
-routine lock as pausing. A finished run clears the access pause. A run the shutdown interrupts
-is given back the same way.
+attempt and goes back into the queue; it runs once access is back. Pausing marks an open scheduled
+claim so a later deferral settles it as `skipped` (`routine_paused`), even if the routine has since
+resumed. Deferral and pause use the same routine lock. A finished run clears the access pause.
+A run the shutdown interrupts is given back the same way.
 
 The same holds for a model call inside a tool. `get_insights` computes a missing summary with the
 insight model; in the owner's own turn a refused call is a tool result (`unavailable`) the answer

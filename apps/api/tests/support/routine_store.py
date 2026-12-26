@@ -78,10 +78,12 @@ class RoutineStore:
         if expected_version is not None and row.version != expected_version:
             raise routine.VersionConflict
         row.is_active, row.next_run_at, row.version = False, None, row.version + 1
-        # Queued scheduled runs are settled with the pause; manual ones are the owner's own request.
+        # Settle queued scheduled runs and mark running ones in case they are deferred.
         for run in self.runs.values():
-            if run.routine_id == routine_id and run.status == "queued" and run.origin == "schedule":
-                run.status, run.error_code, run.finished_at = "skipped", "routine_paused", datetime.now(UTC)
+            if run.routine_id == routine_id and run.status in OPEN and run.origin == "schedule":
+                run.error_code = "routine_paused"
+                if run.status == "queued":
+                    run.status, run.finished_at = "skipped", datetime.now(UTC)
         return row
 
     async def resume(self, routine_id, expected_version, *, next_run_at):
@@ -164,7 +166,7 @@ class RoutineStore:
         if run is not None:
             run.status, run.locked_at, run.started_at, run.conversation_id = "queued", None, None, None
             row = self.routines.get(run.routine_id)
-            if run.origin == "schedule" and row is not None and not row.is_active:
+            if run.origin == "schedule" and (run.error_code == "routine_paused" or (row is not None and not row.is_active)):
                 run.status, run.error_code, run.finished_at = "skipped", "routine_paused", datetime.now(UTC)
         return run is not None
 
@@ -180,7 +182,8 @@ class RoutineStore:
 
     async def list_for_routine(self, routine_id, *, limit):
         rows = [run for run in self.runs.values() if run.routine_id == routine_id]
-        return sorted(rows, key=lambda run: (run.created_at, run.id), reverse=True)[:limit]
+        latest = sorted(rows, key=lambda run: (run.created_at, run.id), reverse=True)[:limit]
+        return [routine_run._reported_run(row) for row in latest]
 
     async def latest_by_routine(self, routine_ids):
         """The open run of each routine, else the one that ended last (``routine_run.latest_by_routine``)."""
@@ -188,7 +191,8 @@ class RoutineStore:
         for routine_id in routine_ids:
             rows = [run for run in self.runs.values() if run.routine_id == routine_id]
             if rows:
-                latest[routine_id] = max(rows, key=lambda run: (run.status in OPEN, run.finished_at or run.created_at, run.created_at, run.id))
+                row = max(rows, key=lambda run: (run.status in OPEN, run.finished_at or run.created_at, run.created_at, run.id))
+                latest[routine_id] = routine_run._reported_run(row)
         return latest
 
     async def cleanup(self, before):
