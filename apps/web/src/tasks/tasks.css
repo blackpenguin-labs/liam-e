@@ -15,7 +15,7 @@
 .le-task-link:focus-visible { outline: none; }
 .le-task-tags { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .le-task-further { font-size: var(--font-size-caption); color: var(--ink-muted); }
-.le-task-done, .le-task-mail { position: relative; z-index: 1; flex-shrink: 0; }
+.le-task-done, .le-task-mail { position: relative; z-index: var(--le-z-raised); flex-shrink: 0; }
 .le-task-done { border: 2px solid var(--line-strong); color: var(--line-strong); }
 .le-task-done:hover { border-color: var(--accent); }
 .le-task-header > .le-link { display: inline-flex; }
