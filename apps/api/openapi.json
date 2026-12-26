@@ -665,6 +665,29 @@
         "title": "AudioSwitchDisable",
         "type": "object"
       },
+      "AudioSwitchDisabled": {
+        "properties": {
+          "feature": {
+            "enum": [
+              "voice_mode",
+              "dictation",
+              "read_aloud"
+            ],
+            "title": "Feature",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "feature",
+          "revision"
+        ],
+        "title": "AudioSwitchDisabled",
+        "type": "object"
+      },
       "AudioSwitchEnable": {
         "additionalProperties": false,
         "description": "Turning one switch on; the owner scope and identity are not part of the contract.",
@@ -20153,7 +20176,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AudioSettingsOut"
+                  "$ref": "#/components/schemas/AudioSwitchDisabled"
                 }
               }
             },

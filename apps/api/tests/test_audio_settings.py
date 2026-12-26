@@ -169,9 +169,9 @@ def test_turning_off_needs_no_identity_revision_binding_or_check(client, store, 
     second = client.post(PATH + "/disable", headers=headers, json={"feature": feature})
     assert not users_api.calls
     assert first.status_code == second.status_code == 200
-    assert (first.json()[feature]["enabled"], first.json()["revision"]) == (False, 5)
-    assert first.json()["changed_at"] is not None
-    assert (second.json()["revision"], second.json()["changed_at"]) == (6, first.json()["changed_at"])
+    assert first.json() == {"feature": feature, "revision": 5}
+    assert second.json() == {"feature": feature, "revision": 6}
+    assert getattr(store.row, feature) is False
     assert first.headers["cache-control"] == "no-store"
     others = [name for name in FEATURES if name != feature]
     assert all(getattr(store.row, name) for name in others)
@@ -189,7 +189,8 @@ def test_turning_off_works_while_the_users_api_is_down(client, store, who):
 def test_turning_off_without_a_row_stays_off_and_advances_past_the_default(client, store):
     response = client.post(PATH + "/disable", headers=HEADERS, json={"feature": "dictation"})
     assert response.status_code == 200
-    assert (response.json()["dictation"]["enabled"], response.json()["revision"], response.json()["changed_at"]) == (False, 2, None)
+    assert response.json() == {"feature": "dictation", "revision": 2}
+    assert store.row.dictation is False
 
 
 def test_voice_mode_turns_on_without_any_window_and_ignores_old_variables(client, store, who, monkeypatch):

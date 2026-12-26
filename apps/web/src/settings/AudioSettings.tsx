@@ -146,11 +146,13 @@ export function AudioSettings() {
 
   const label = (feature: AudioFeature) => t[COPY[feature]].label
   const disable = (feature: AudioFeature) => run(feature, async () => {
-    await settle(await disableAudioFeature(feature))
+    try { await disableAudioFeature(feature) } finally { await query.refetch() }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
-    for (const feature of AUDIO_FEATURES) await settle(await disableAudioFeature(feature))
+    try {
+      for (const feature of AUDIO_FEATURES) await disableAudioFeature(feature)
+    } finally { await query.refetch() }
     return t.turnedOffAll
   })
   const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {

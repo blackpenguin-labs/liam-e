@@ -1,7 +1,7 @@
 // i18n-exempt: API query keys and error codes.
 import { queryOptions } from '@tanstack/react-query'
 import { audioSettingsDisable, audioSettingsEnable, audioSettingsGet } from '../api/generated/sdk.gen'
-import type { AudioSettingsOut, AudioSwitchEnable } from '../api/generated/types.gen'
+import type { AudioSettingsOut, AudioSwitchDisabled, AudioSwitchEnable } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
 
 export type { AudioSettingsOut }
@@ -33,7 +33,7 @@ export const audioSettingsQuery = () => queryOptions({
   queryFn: ({ signal }) => callSettings(audioSettingsGet({ signal })),
 })
 
-export const disableAudioFeature = (feature: AudioFeature): Promise<AudioSettingsOut> =>
+export const disableAudioFeature = (feature: AudioFeature): Promise<AudioSwitchDisabled> =>
   callSettings(audioSettingsDisable({ body: { feature } }))
 
 export const enableAudioFeature = (feature: AudioFeature, expectedRevision: number): Promise<AudioSettingsOut> =>
