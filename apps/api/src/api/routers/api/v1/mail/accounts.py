@@ -526,17 +526,12 @@ async def delete_account(account_id: str) -> None:
     """Delete a mail account together with its credentials, synced messages and sync state.
 
     ``account_id`` selects the account; the data cannot be restored. Answers 204 on success and
-    404 for an unknown account.
+    404 for an unknown account. All rows go in one transaction, so a failed delete changes
+    nothing and can be repeated.
     """
     deleted = await account_access.delete_account(account_id)
     if not deleted:
         raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
-    await insight_access.delete_for_account(account_id)
-    await message_access.delete_for_account(account_id)
-    await action_access.delete_for_account(account_id)
-    await job_access.delete_for_account(account_id)
-    await credential_access.delete_for_account(account_id)
-    await sync_state_access.delete_for_account(account_id)
 
 
 @router.post(

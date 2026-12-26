@@ -4,7 +4,6 @@ import asyncio
 import httpx
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
-from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
 from unittest.mock import AsyncMock, Mock
 
 from api.mail import action_backends, connectors, crypto, providers, transport
@@ -110,18 +109,14 @@ def test_patch_display_name(client, fake_store):
 
 def test_delete_removes_local_data_only(client, fake_store, monkeypatch):
     row = account(fake_store)
-    calls = []
-    for module in (mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state):
-        async def delete(account_id, name=module.__name__):
-            calls.append(name.rsplit('.', 1)[-1])
-        monkeypatch.setattr(module, 'delete_for_account', delete)
     async def forbidden(*args, **kwargs):
         raise AssertionError('external call')
     monkeypatch.setattr(connectors, 'list_connectors', forbidden)
     monkeypatch.setattr(providers, 'fetch_account_email', forbidden)
     monkeypatch.setattr(transport, 'check_mail_host', forbidden)
     assert client.delete(f'{BASE}/{row.id}').status_code == 204
-    assert calls == ['mail_insight', 'mail_message', 'mail_action', 'mail_job', 'mail_credential', 'mail_sync_state']
+    assert row.id not in fake_store.accounts
+    assert client.delete(f'{BASE}/{row.id}').status_code == 404
 
 
 def test_options_hide_google_oauth_when_gmail_connector_exists(client, fake_store, monkeypatch):

@@ -1,6 +1,7 @@
 """Accessor for ``mail_account`` rows: the only place that reads or writes them."""
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import cast, delete, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.engine import get_session_maker
@@ -92,6 +93,15 @@ async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -
 
 async def delete_account(account_id: str) -> bool:
     from db.accessors import chat_settings, mcp_settings, user_preference
+    from db.models.mail_action import MailAction
+    from db.models.mail_credential import MailCredential
+    from db.models.mail_filing import MailFiling
+    from db.models.mail_insight import MailInsight
+    from db.models.mail_job import MailJob
+    from db.models.mail_label_assignment import MailLabelAssignment
+    from db.models.mail_message import MailMessage
+    from db.models.mail_oauth_intent import MailOAuthIntent
+    from db.models.mail_sync_state import MailSyncState
     from db.models.mail_rule import MailRule
     from db.models.mail_rule_action import MailRuleAction
     from db.models.mail_rule_run import MailRuleRun
@@ -110,6 +120,19 @@ async def delete_account(account_id: str) -> bool:
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
         await session.refresh(account, with_for_update=True)
         await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
+        await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
+        # Everything below belongs to the account too. It goes in this one transaction, so a failure
+        # leaves the account and all its rows in place and the delete can simply be repeated.
+        message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(message_ids)))
+        await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(message_ids)))
+        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(message_ids)))
+        await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
+        await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
+        await session.execute(delete(MailJob).where(cast(MailJob.payload_json, JSONB)["account_id"].astext == account_id))
+        await session.execute(delete(MailCredential).where(MailCredential.account_id == account_id))
+        await session.execute(delete(MailSyncState).where(MailSyncState.account_id == account_id))
+        await session.execute(delete(MailOAuthIntent).where(MailOAuthIntent.account_id == account_id))
         await session.delete(account)
         await session.commit()
         return True
