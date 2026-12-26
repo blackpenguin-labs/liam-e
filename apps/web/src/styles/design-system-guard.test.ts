@@ -5,13 +5,13 @@ import { parse, type Root } from 'postcss'
 import * as ts from 'typescript'
 
 // DESIGN.md: every colour, size and space comes from tokens.css, every control from `ds/`.
-// This guard scans all of `apps/web/src` for the four ways around that: hex colours, literal font
+// This guard scans all of `apps/web/src` for the ways around that: hex colours, literal z-index values, literal font
 // sizes and spacing, Tailwind size classes, and own controls outside `ds/`. Style sheets are read
 // with postcss and code with the TypeScript compiler API, so comments and regex literals are never
 // scanned and a string is only ever read as a string.
 const root = new URL('..', import.meta.url).pathname
 
-type Kind = 'hex' | 'font-size' | 'spacing' | 'tailwind' | 'control'
+type Kind = 'hex' | 'font-size' | 'spacing' | 'z-index' | 'tailwind' | 'control'
 type Violation = { kind: Kind; text: string }
 
 /**
@@ -108,6 +108,7 @@ function calcLiterals(value: string) {
 /** The font size and spacing violations of one declaration; a literal length next to a token inside calc() counts as spacing in any property. */
 function declaration(prop: string, value: string): Violation[] {
   const name = prop.toLowerCase()
+  if (name === 'z-index' && /^[+-]?\d+$/u.test(value.trim())) return [{ kind: 'z-index', text: value.trim() }]
   if (fontProperty.test(name)) return literal(value).map(text => ({ kind: 'font-size', text }))
   if (spacingProperty.test(name)) return literal(value).map(text => ({ kind: 'spacing', text }))
   return calcLiterals(value).map(text => ({ kind: 'spacing', text }))
@@ -187,7 +188,13 @@ function code(file: string, source: string): Violation[] {
   const visit = (node: ts.Node) => {
     if (isText(node)) strings(node, [node.text])
     else if (ts.isTemplateExpression(node)) strings(node, [node.head.text, ...node.templateSpans.map(span => span.literal.text)])
-    else if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || isText(node.name)) && styleKey.test(node.name.text)) {
+    else if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || isText(node.name)) && node.name.text === 'zIndex') {
+      const value = unwrap(node.initializer)
+      if (ts.isNumericLiteral(value) || (ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand)) || (isText(value) && /^[+-]?\d+$/u.test(value.text.trim()))) {
+        found.push({ kind: 'z-index', text: value.getText(tree) })
+        if (isText(value)) read.add(value)
+      }
+    } else if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || isText(node.name)) && styleKey.test(node.name.text)) {
       const name = node.name.text
       const kind = /^fontsize$/iu.test(name) ? 'font-size' : 'spacing'
       const value = unwrap(node.initializer)
@@ -258,6 +265,9 @@ test.each([
   ['a short hex colour in code', 'x.tsx', "const c = '#fff'", ['hex']],
   ['a hex colour after a // inside a string', 'x.ts', "const a = 'a // b'; const c = '#fff'", ['hex']],
   ['a hex colour in a template literal', 'x.ts', 'const c = `color: #fff ${a}`', ['hex']],
+  ['a literal z-index', 'x.css', '.a { z-index: 1; }', ['z-index']],
+  ['a literal z-index in a style object', 'x.tsx', '<p style={{ zIndex: 0 }} />', ['z-index']],
+  ['a literal z-index in a CSS string', 'x.ts', "const a = 'z-index: -1'", ['z-index']],
   ['a literal font size', 'x.css', '.a { font-size: 15px; }', ['font-size']],
   ['a literal font size with an upper case property', 'x.css', '.a { FONT-SIZE: 15px; }', ['font-size']],
   ['a literal font size in a font shorthand', 'x.css', '.a { font: 600 15px sans-serif; }', ['font-size']],
@@ -304,6 +314,8 @@ test.each([
 })
 
 test.each([
+  ['layer variable definitions', () => kinds('x.css', ':root { --le-z-raised: 1; } .a { z-index: var(--le-z-raised); }')],
+  ['a z-index in a comment', () => kinds('x.css', '/* z-index: 1; */ .a { z-index: auto; }')],
   ['a token definition file', () => skipped('styles/tokens.css')],
   ['a test file', () => skipped('mail/mail.test.tsx')],
   ['generated code', () => skipped('api/generated/types.gen.ts')],

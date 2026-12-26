@@ -22,7 +22,7 @@
 .le-rule-link::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
 .le-rule-link:focus-visible { outline: none; }
 .le-rule-row:has(.le-rule-link:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-.le-rule-more, .le-rule-runs { position: relative; z-index: 1; }
+.le-rule-more, .le-rule-runs { position: relative; z-index: var(--le-z-raised); }
 .le-rule-condition, .le-rule-switches { display: grid; gap: var(--space-2); min-width: 0; }
 .le-filing-summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); flex-basis: 100%; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .le-prompt-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink-muted); }

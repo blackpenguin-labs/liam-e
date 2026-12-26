@@ -588,7 +588,7 @@ test('paused rules show why manual application is disabled', async () => {
   // The row's link covers the row, and „Weitere Aktionen“ stays above it.
   const css = await Bun.file(new URL('../prompts/prompts.css', import.meta.url)).text()
   expect(css).toMatch(/\.le-rule-link::after\s*\{[^}]*position:\s*absolute;\s*inset:\s*0/u)
-  expect(css).toMatch(/\.le-rule-more, \.le-rule-runs\s*\{[^}]*z-index:\s*1/u)
+  expect(css).toMatch(/\.le-rule-more, \.le-rule-runs\s*\{[^}]*z-index:\s*var\(--le-z-raised\)/u)
   expect(css).toMatch(/\.le-rule-row:has\(\.le-rule-link:focus-visible\)\s*\{[^}]*outline:/u)
 })
 
