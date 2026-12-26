@@ -861,7 +861,7 @@ async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat
         MailMessage.account_id == account_id,
         MailMessage.sender_address == sender_address.lower(),
         MailMessage.folder == "INBOX",
-    ).order_by(date_key.desc(), MailMessage.id.desc())
+    ).order_by(date_key.desc(), MailMessage.id.desc()).limit(1)
     if chat_only:
         stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
