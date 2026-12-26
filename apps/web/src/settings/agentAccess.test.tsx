@@ -23,6 +23,7 @@ const defaultState = (over: Partial<AgentAccessOut> = {}): AgentAccessOut => ({
   changed_at: null,
   verifier_configured: false,
   owner_bound: true,
+  selfhosted: false,
   ...over,
 })
 
@@ -129,6 +130,17 @@ test('shows the switch off by default with explanation, state line and limits, a
   expect(screen.queryByRole('button', { name: de.agentAccess.turnOff })).toBeNull()
   expect(screen.queryByText(de.agentAccess.noConnection)).toBeNull()
   expect(screen.queryByText(de.settingsUi.unsaved)).toBeNull()
+})
+
+test('a self-hosted installation shows one sentence and no switch or description', async () => {
+  for (const [locale, texts] of [['de', de], ['en', en]] as const) {
+    cleanup()
+    setup({ initial: defaultState({ selfhosted: true }), locale })
+    expect(await screen.findByText(texts.agentAccess.selfhosted)).toBeTruthy()
+    expect(screen.queryByRole('switch')).toBeNull()
+    expect(screen.queryByText(texts.agentAccess.description)).toBeNull()
+    expect(screen.queryByText(texts.agentAccess.limits)).toBeNull()
+  }
 })
 
 test('query refetches on mount and polls while visible so another device turning access on is shown', async () => {

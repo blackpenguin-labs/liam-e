@@ -141,9 +141,19 @@ def test_get_reports_off_by_default_without_creating_a_row(client, store, monkey
     assert response.status_code == 200
     assert response.json() == {
         "enabled": False, "revision": 1, "changed_at": None, "verifier_configured": False, "owner_bound": False,
+        "selfhosted": False,
     }
     assert response.headers["cache-control"] == "no-store"
     assert store.row is None
+
+
+def test_get_reports_the_selfhosted_profile(client, store, monkeypatch):
+    from env.deployment import env as deployment_env
+
+    monkeypatch.setattr(deployment_env, "deployment_profile", "selfhosted")
+    response = client.get(PATH, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["selfhosted"] is True
 
 
 def test_get_reports_binding_and_verifier_presence_but_no_values(client, store):

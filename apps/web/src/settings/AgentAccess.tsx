@@ -54,7 +54,9 @@ function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts
 
 /** „Zugriff von außen“: the switch first, then the mail accounts an MCP client may read (#219). */
 export function AccessSettings() {
-  return <><AgentAccess /><McpAccountSettings /></>
+  const query = useQuery(agentAccessQuery())
+  // Self-hosted installations have no outside access, so the account list is as moot as the switch.
+  return <><AgentAccess />{!query.data?.selfhosted && <McpAccountSettings />}</>
 }
 
 /**
@@ -114,6 +116,11 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
   }
 
   const state = query.data
+  if (state.selfhosted) {
+    return <section className="le-access" aria-label={t.title}>
+      <Notice tone="info" live={false}>{t.selfhosted}</Notice>
+    </section>
+  }
   const statusText = formatStatus(state, texts, locale)
 
   const enable = async () => {
