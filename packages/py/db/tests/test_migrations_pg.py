@@ -497,3 +497,160 @@ def test_audio_settings_migration_creates_an_empty_all_off_table_and_reverts(scr
     assert asyncio.run(_scalar(url, "SELECT to_regclass('public.audio_settings')")) is None
     command.upgrade(config, "heads")
     assert asyncio.run(_scalar(url, "SELECT count(*) FROM audio_settings")) == 0
+
+
+SEARCH_REVISION, SEARCH_PARENT = "4e689517385f", "1a3bc6146d60"
+
+
+def test_search_upgrade_indexes_a_populated_mail_table_and_reverts(scratch: tuple[Config, str]) -> None:
+    """Mail indexed before the search columns existed is searchable right after the upgrade. That
+    includes rows whose JSON columns hold no JSON, and rows whose JSON is valid but does not convert
+    to jsonb: a generated column that raised on one of them would abort the upgrade. The former
+    column stays as it is, and the downgrade returns to it alone."""
+    import json
+
+    from sqlalchemy import MetaData, Table
+
+    from db import engine as db_engine
+    from db.accessors import mail_message
+    from db.models.mail_message import MailMessage
+
+    config, url = scratch
+    command.upgrade(config, SEARCH_PARENT)
+    rows = [MailMessage(id=f"filler-{index}", account_id="old-account", provider_uid=f"filler-{index}",
+                        subject=f"Rundbrief {index}", sender="Verein <rundbrief@verein.example>",
+                        sender_address="rundbrief@verein.example", body_text=f"Ausgabe {index} mit Terminen") for index in range(300)]
+    rows += [
+        MailMessage(id="bill", account_id="old-account", provider_uid="bill", subject="Stromrechnung Januar",
+                    sender="Max Mueller <max.mueller@firma.example>", sender_address="max.mueller@firma.example",
+                    recipients_json=json.dumps(["anna.schmidt@kunde.example"]), cc_json=json.dumps(["Jörg <joerg@kunde.example>"]),
+                    attachments_json=json.dumps([{"name": "Zählerstand_2026.pdf", "size": 1}]),
+                    body_text="Ihre Kundennummer lautet AB-12345-XY."),
+        MailMessage(id="broken", account_id="old-account", provider_uid="broken", subject="Wartungsfenster",
+                    recipients_json="{not json", cc_json="", attachments_json="null", body_text="Der Dienst pausiert."),
+    ]
+    # Valid JSON that jsonb refuses: what a sync stored for a NUL byte in an attachment name and
+    # for an undecodable header, a number beyond numeric and nesting beyond the server's stack.
+    refused = {
+        "nul": dict(subject="Bericht", attachments_json=json.dumps([{"name": "Entwurf\x00Fassung.pdf", "size": 3}])),
+        "lone": dict(subject="Einladung", recipients_json=json.dumps(["Erika \udc80 Beispiel <erika@kunde.example>"])),
+        "number": dict(subject="Vertrag", attachments_json='[{"name": "Anlage.pdf", "size": 1e999999}]'),
+        "nested": dict(subject="Schachtel", cc_json="[" * 30_000 + '"tief@kunde.example"' + "]" * 30_000),
+    }
+    assert "\\u0000" in refused["nul"]["attachments_json"] and "\\udc80" in refused["lone"]["recipients_json"]
+    rows += [MailMessage(id=name, account_id="old-account", provider_uid=name, **fields) for name, fields in refused.items()]
+
+    async def insert_on_previous_schema():
+        engine = create_async_engine(url)
+        try:
+            async with engine.begin() as connection:
+                def insert(conn):
+                    table = Table("mail_message", MetaData(), autoload_with=conn)
+                    assert "search_tsv" in table.c and "search_words" not in table.c
+                    conn.execute(table.insert(), [
+                        {col.name: getattr(row, col.name) for col in table.c if col.computed is None} for row in rows])
+                await connection.run_sync(insert)
+        finally:
+            await engine.dispose()
+
+    async def found(query):
+        await db_engine.dispose_engine()
+        try:
+            return [row.id for row in await mail_message.list_page(query=query, limit=500)]
+        finally:
+            await db_engine.dispose_engine()
+
+    async def written(name, **fields):
+        await db_engine.dispose_engine()
+        try:
+            return (await mail_message.upsert_message(account_id="new-account", folder="INBOX", provider_uid=name, **fields)).id
+        finally:
+            await db_engine.dispose_engine()
+
+    old_rows = "FROM mail_message WHERE account_id = 'old-account'"
+    content = f"SELECT md5(string_agg(id || subject || body_text || recipients_json, '|' ORDER BY id)) {old_rows}"
+    former_index = f"SELECT md5(string_agg(id || search_tsv::text, '|' ORDER BY id)) {old_rows}"
+    excluding = "SELECT array_agg(id) FROM mail_message WHERE search_tsv @@ websearch_to_tsquery('german', 'Stromrechnung -Jörg')"
+    asyncio.run(insert_on_previous_schema())
+    before, indexed_before = asyncio.run(_scalar(url, content)), asyncio.run(_scalar(url, former_index))
+    # Jörg stands only in Cc, which the search did not read before: the exclusion left the mail in.
+    assert asyncio.run(_scalar(url, excluding)) == ["bill"]
+    command.upgrade(config, "heads")
+
+    assert asyncio.run(_scalar(url, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")) == 1
+    assert asyncio.run(_scalar(url, """
+        SELECT count(*) FROM mail_message WHERE search_words IS NULL OR search_parts IS NULL OR search_terms IS NULL
+    """)) == 0
+    assert asyncio.run(_scalar(url, """
+        SELECT array_agg(indexname::text ORDER BY indexname) FROM pg_indexes
+        WHERE tablename = 'mail_message' AND indexname LIKE 'ix_mail_message_search%'
+    """)) == ["ix_mail_message_search_parts", "ix_mail_message_search_terms", "ix_mail_message_search_tsv",
+              "ix_mail_message_search_words"]
+    assert asyncio.run(_scalar(url, former_index)) == indexed_before
+    for query in ("max.mueller", "firma.example", "Strom", "Rechn", "12345", "anna.schmidt@kunde.example", "Jörg",
+                  "Zählerstand_2026.pdf", "Stromrechnung", '"Kundennummer lautet"'):
+        assert asyncio.run(found(query)) == ["bill"], query
+    assert asyncio.run(found("Wartung")) == ["broken"]
+    assert len(asyncio.run(found("Rundbr"))) == 300
+    assert asyncio.run(found("Rundbrief -Ausgabe")) == []
+    assert asyncio.run(found("Stromrechnung -Jörg")) == asyncio.run(found("Stromrech -Jörg")) == ["bill"]
+    # The rows jsonb refuses came through the upgrade and are found by everything else they hold.
+    found_by = {"Fassung": "nul", "Entwurf": "nul", "erika@kunde.example": "lone", "Anlage": "number", "Schachtel": "nested"}
+    for query, name in found_by.items():
+        assert asyncio.run(found(query)) == [name], query
+    assert asyncio.run(_scalar(url, content)) == before
+    # A new row with the same values is written and found as well.
+    new = {name: asyncio.run(written(name, **fields)) for name, fields in refused.items()}
+    for query, name in found_by.items():
+        assert sorted(asyncio.run(found(query))) == sorted([name, new[name]]), query
+    command.check(config)
+
+    command.downgrade(config, SEARCH_PARENT)
+    assert asyncio.run(_scalar(url, """
+        SELECT array_agg(id) FROM mail_message WHERE search_tsv @@ websearch_to_tsquery('german', 'Stromrechnung')
+    """)) == ["bill"]
+    assert asyncio.run(_scalar(url, """
+        SELECT array_agg(column_name::text) FROM information_schema.columns
+        WHERE table_name = 'mail_message' AND column_name LIKE 'search%'
+    """)) == ["search_tsv"]
+    assert asyncio.run(_scalar(url, content)) == before and asyncio.run(_scalar(url, former_index)) == indexed_before
+    # The extension stays, and a repeated upgrade takes it as it is.
+    assert asyncio.run(_scalar(url, "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'")) == 1
+    command.upgrade(config, "heads")
+    assert asyncio.run(found("Rechn")) == ["bill"]
+    command.check(config)
+
+
+def test_autogenerate_reproduces_the_search_revision(scratch: tuple[Config, str], tmp_path: Path) -> None:
+    """The shipped revision is what autogenerate writes for the model, the extension included."""
+    import ast
+
+    from alembic.script import ScriptDirectory
+
+    config, url = scratch
+    history = ScriptDirectory.from_config(config)
+    shipped = history.get_revision(SEARCH_REVISION)
+    assert shipped.down_revision == SEARCH_PARENT
+    command.upgrade(config, "heads")
+    # Keep later, unrelated schema changes in the database while only this revision is taken back.
+    files = {Path(item.path).name for item in history.walk_revisions(head=SEARCH_REVISION)}
+    scripts = shutil.copytree(config.get_main_option("script_location"), tmp_path / "migrations",
+                              ignore=shutil.ignore_patterns("__pycache__"))
+    for file in (scripts / "versions").glob("*.py"):
+        if file.name not in files:
+            file.unlink()
+    config.set_main_option("script_location", str(scripts))
+    command.stamp(config, SEARCH_REVISION, purge=True)
+    command.downgrade(config, SEARCH_PARENT)
+    assert asyncio.run(_scalar(url, "SELECT version_num FROM alembic_version")) == SEARCH_PARENT
+    (scripts / "versions" / Path(shipped.path).name).unlink()
+    generated = command.revision(config, message="search mail", rev_id=SEARCH_REVISION, autogenerate=True)
+    assert (generated.revision, generated.down_revision) == (SEARCH_REVISION, SEARCH_PARENT)
+
+    def operations(script):
+        return {f.name: ast.dump(f) for f in ast.parse(Path(script.path).read_text()).body if isinstance(f, ast.FunctionDef)}
+
+    assert operations(generated) == operations(shipped)
+    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in Path(generated.path).read_text()
+    command.upgrade(config, SEARCH_REVISION)
+    command.check(config)

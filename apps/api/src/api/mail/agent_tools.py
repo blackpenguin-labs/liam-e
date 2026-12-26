@@ -594,7 +594,7 @@ async def _propose_search(arguments, ctx, *, filing: proposals.FilingCommand | N
         return _unavailable_action_result(accounts, unavailable) if unavailable else result({'error': 'no_valid_items'})
     search = proposals.ProposalSearch(query=target.query, sender_address=target.sender_address,
         folder=folder, provider_folder=target.provider_folder, accounts={id: a.email_address for id, a in eligible.items()},
-        match_count=0)
+        match_count=0, matcher=mail_message.SEARCH_MATCHER)
     count, sample = await mail_message.proposal_search_preview(search.filters(kind), limit=proposals.SEARCH_SAMPLE_SIZE)
     if not count:
         return result({'error': 'no_valid_items'})

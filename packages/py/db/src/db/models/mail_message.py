@@ -8,6 +8,19 @@ are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
 an IMAP poll observes its flag cleared or the delivery expunged.
 ``IMAP_RETIRED`` is a local archive reference without a known physical provider folder.
+
+Search reads ``search_tsv`` (subject, sender and body in the German configuration: what a query
+has always matched as whole words, and what ``-term`` excludes) and three more generated columns.
+``search_words`` holds sender address, recipients, Cc and attachment names in the German
+configuration. ``search_parts`` holds all seven fields in the ``simple`` configuration with ASCII
+punctuation replaced by spaces, so an address or a hyphenated code is indexed part by part.
+``search_terms`` holds the distinct words of ``search_parts`` as text, for the ``pg_trgm`` index
+that finds a term inside a longer word.
+
+A generated expression that raises fails the write of its row, which stops a sync and an upgrade.
+So these expressions never hand a stored value to a conversion that can refuse it
+(``_json_strings``). They must stay immutable. Autogenerate does not compare the expression of an
+existing generated column, so a changed expression needs a new column.
 """
 
 from datetime import datetime
@@ -48,12 +61,87 @@ MAX_PROVIDER_DESTINATION_NAME_CHARS = 2048
 def stored_provider_destination_name(name: str) -> str:
     """The display name a rule stores for a provider destination: shortened to the shared bound."""
     return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS]
+
+
+# How much of each JSON column is searched. A mail to thousands of recipients keeps its row within
+# what a tsvector can hold, and its addresses within the word positions a tsvector counts.
+SEARCH_JSON_CHARS = 20_000
+# One JSON string, read the way the JSON lexer reads it: a backslash always takes the next character.
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+# Escapes that are valid JSON but that jsonb refuses to store: \u0000 and a surrogate without its
+# partner. The first group is what stays: an escaped backslash, so that what follows it is never
+# read as an escape, and a complete surrogate pair. No pattern here may hold a colon followed by a
+# letter or digit: SQLAlchemy would read that as a bind parameter of the column expression.
+_JSON_UNSTORABLE = (r'(\\\\|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})'
+                    r'|\\u(?:[dD][89a-fA-F][0-9a-fA-F]{2}|0000)')
+
+
+def _sql_literal(value: str) -> str:
+    """An SQL string constant that means the same whatever ``standard_conforming_strings`` is."""
+    return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def _json_strings(column: str, *, key: str = "") -> str:
+    r"""SQL for the strings in a JSON column as text, or for the string values of one key only.
+
+    ``IS JSON`` does not promise that a value converts to jsonb: ``\u0000``, a lone surrogate, a
+    number beyond numeric and deep nesting are all valid JSON that the cast refuses. So the stored
+    value is never cast. Its first ``SEARCH_JSON_CHARS`` characters are read as text: the
+    unstorable escapes become a space, the wanted strings are copied into a new flat array of
+    strings and everything else is dropped. Only that array is cast, which decodes the escapes the
+    stored JSON uses for non-ASCII letters. It holds no number and no nesting, no escape jsonb
+    refuses, and a string cut off by the length limit is not part of it. Text that is no JSON at
+    all yields an array that is no JSON either and contributes nothing.
+
+    The cast still needs a UTF-8 database: in another encoding jsonb refuses the escape of a
+    character that encoding lacks.
+    """
+    wanted = rf'"{key}"\s*:\s*({_JSON_STRING})|{_JSON_STRING}' if key else f"({_JSON_STRING})"
+    storable = (f"regexp_replace(left(coalesce({column},''), {SEARCH_JSON_CHARS}), "
+                f"{_sql_literal(_JSON_UNSTORABLE)}, {_sql_literal(r'\1 ')}, 'g')")
+    # Every character is consumed: a wanted string is kept behind a comma, everything else leaves
+    # only the comma. The last alternative takes the quote of a string that never closes.
+    strings = f"regexp_replace({storable}, {_sql_literal(wanted + '|[^\"]+|\"')}, {_sql_literal(r',\1')}, 'g')"
+    array = f"regexp_replace('[\"\"' || {strings} || ',\"\"]', ',+', ',', 'g')"
+    return f"CASE WHEN {array} IS JSON THEN ({array})::jsonb::text ELSE '' END"
+
+
+_SEARCH_FIELDS = {
+    "subject": "coalesce(subject,'')",
+    "sender": "coalesce(sender,'')",
+    "sender_address": "coalesce(sender_address,'')",
+    "recipients": _json_strings("recipients_json"),
+    "cc": _json_strings("cc_json"),
+    "attachments": _json_strings("attachments_json", key="name"),
+    "body": "coalesce(body_text,'')",
+}
+
+
+def _search_text(*fields: str) -> str:
+    return " || ' ' || ".join(_SEARCH_FIELDS[field] for field in fields)
+
+
+# The fields search_tsv does not hold, in its configuration.
+_SEARCH_WORDS = f"to_tsvector('german', {_search_text('sender_address', 'recipients', 'cc', 'attachments')})"
+# Every ASCII punctuation character, written as ranges so the pattern needs no quote and no
+# backslash. db.accessors.mail_message splits a search term at the same characters.
+_SEARCH_PUNCTUATION = "[!-/:-@[-`{-~]+"
+# The short fields come first: word positions end at 16383, and an address must keep its parts next
+# to each other however long the body is.
+_SEARCH_PARTS = ("to_tsvector('simple', regexp_replace("
+                 f"{_search_text('subject', 'sender', 'sender_address', 'recipients', 'cc', 'attachments', 'body')}, "
+                 f"'{_SEARCH_PUNCTUATION}', ' ', 'g'))")
 _body_html_column = Column("body_html", String(200_000), nullable=True)
+_search_words_column = Column("search_words", TSVECTOR, Computed(_SEARCH_WORDS, persisted=True))
+_search_parts_column = Column("search_parts", TSVECTOR, Computed(_SEARCH_PARTS, persisted=True))
+_search_terms_column = Column("search_terms", String, Computed(f"strip({_SEARCH_PARTS})::text", persisted=True))
 
 
 class MailMessage(SQLModel, table=True):
     __tablename__ = "mail_message"
-    __mapper_args__ = {"properties": {"body_html": deferred(_body_html_column)}}
+    # The added search columns are only ever matched in SQL; no read loads them.
+    __mapper_args__ = {"properties": {"body_html": deferred(_body_html_column), "search_words": deferred(_search_words_column),
+                                      "search_parts": deferred(_search_parts_column), "search_terms": deferred(_search_terms_column)}}
     __table_args__ = (
         UniqueConstraint(
             "account_id",
@@ -64,6 +152,10 @@ class MailMessage(SQLModel, table=True):
         Index("ix_mail_message_account_date", "account_id", "internal_date"),
         Index("ix_mail_message_folder_date", "folder", "internal_date", "id"),
         Index("ix_mail_message_search_tsv", "search_tsv", postgresql_using="gin"),
+        Index("ix_mail_message_search_words", "search_words", postgresql_using="gin"),
+        Index("ix_mail_message_search_parts", "search_parts", postgresql_using="gin"),
+        Index("ix_mail_message_search_terms", "search_terms", postgresql_using="gin",
+              postgresql_ops={"search_terms": "gin_trgm_ops"}),
         Index("ix_mail_message_connector_alias_ids", "connector_alias_ids", postgresql_using="gin",
               postgresql_where=text("cardinality(connector_alias_ids) > 0")),
         Index("ix_mail_message_important_candidate", "account_id",
@@ -90,6 +182,9 @@ class MailMessage(SQLModel, table=True):
     attachments_json: str = "[]"
     is_flagged: bool = False
     search_tsv: str | None = Field(default=None, sa_column=Column(TSVECTOR, Computed("to_tsvector('german', coalesce(subject,'') || ' ' || coalesce(sender,'') || ' ' || coalesce(body_text,''))", persisted=True)))
+    search_words: str | None = Field(default=None, sa_column=_search_words_column)
+    search_parts: str | None = Field(default=None, sa_column=_search_parts_column)
+    search_terms: str | None = Field(default=None, sa_column=_search_terms_column)
     recipients_json: str = "[]"
     snippet: str = ""
     body_text: str = ""

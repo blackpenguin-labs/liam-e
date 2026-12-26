@@ -1,14 +1,16 @@
 """Accessor for ``mail_message`` rows: upsert during sync, search for the chat agent."""
 
 import json
-from collections.abc import Callable, Collection, Mapping
+import re
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
-from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, func, or_, select, tuple_, update
+from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -310,8 +312,211 @@ def _important():
     return or_(MailMessage.is_flagged.is_(True), exists(insight))
 
 
-def _text_matches(query: str):
-    return MailMessage.search_tsv.op("@@")(func.websearch_to_tsquery("german", query))
+# The number of the matching below. A bulk search card stores the number it was previewed with and
+# is confirmed only while that is still this one (api.mail.proposals): a card previewed with
+# another matching, or stored before the number existed, asks for a new preview instead of acting
+# on mail its preview never counted. A change that lets a query find other mail needs a new number.
+#   1: subject, sender and body in the German configuration, whole words only.
+#   2: every search field, plus word beginnings, parts of addresses and codes, and parts of words.
+SEARCH_MATCHER = 2
+# A query with more terms than this is matched by whole words only, which bounds the statement.
+MAX_SEARCH_ITEMS = 12
+# pg_trgm needs three characters to narrow a search inside words.
+MIN_SUBSTRING_CHARS = 3
+# websearch_to_tsquery keeps at most 32 operators waiting and fails beyond that: with the internal
+# error "tsquery stack too small" on PostgreSQL 16.4, with "tsquery is too complex" on 16.16. Only
+# exclusion signs pile up, because each "-" waits for the term it excludes; every other operator is
+# settled by the term before it. A run the server certainly reads as exclusion signs (after a
+# space or one of the characters it skips) is shortened by its meaning, a run that only may be one
+# is counted, and a query above this many finds nothing.
+MAX_EXCLUSION_RUN = 16
+_QUOTED = re.compile(r'("[^"]*"?)')
+_SKIPPED = r' \t\n\r\f\v!&|()'
+_CERTAIN_EXCLUSION_RUN = re.compile(rf'(?:^|(?<=[{_SKIPPED}]))-(?:[{_SKIPPED}]*-)+')
+_POSSIBLE_EXCLUSION_RUN = re.compile(r'(?:^|(?<=[^\w\-]))-(?:[^\w\-]*-)*')
+# A "-" behind a space character that not every server takes for one: it excludes the next term or
+# belongs to a word, depending on the server.
+_UNCLEAR_EXCLUSION = re.compile(r'[^\S \t\n\r\f\v][\s!&|()]*-')
+# A quoted phrase or a word. The server ends a word at the characters it skips, too.
+_QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()]+)')
+_OR_EDGES = ' \t\n\r\f\v"'
+
+
+@dataclass(frozen=True)
+class _SearchItem:
+    text: str
+    phrase: bool = False
+    negated: bool = False
+
+    @property
+    def websearch(self) -> str:
+        """The item alone in websearch syntax. A word holds no quote, no space and no leading
+        ``-``, and a phrase no quote, so neither can add an operator of its own."""
+        return f'"{self.text}"' if self.phrase else self.text
+
+    @property
+    def parts(self) -> list[str]:
+        """The letter and digit runs of the term. ``search_parts`` splits indexed text the same
+        way: at ASCII punctuation in its expression, at everything else in the text search parser."""
+        return "".join(char if char.isalnum() else " " for char in self.text).split()
+
+
+def _parse_search(query: str) -> list[list[_SearchItem]]:
+    """Read a query the way ``websearch_to_tsquery`` does: quoted phrases, ``-`` exclusion and
+    ``or`` between alternatives. Returns the alternatives, each a list of terms that must all hold.
+
+    This reading only ever adds matches to the former whole-word match, so where it cannot be sure
+    it adds nothing: every term the server would exclude is excluded here too, and the wider
+    matching never returns mail an exclusion rules out. An alternative with a doubled exclusion
+    sign, which the server reads as no exclusion, is left out. A query with an exclusion sign whose
+    meaning depends on the server (``_UNCLEAR_EXCLUSION``) has no alternatives at all. ``or`` only
+    separates alternatives where every server reads it so: between spaces or quotes, with a term
+    on either side.
+    """
+    if any(_UNCLEAR_EXCLUSION.search(part) for part in _QUOTED.split(query)[::2]):
+        return []
+    groups: list[list[_SearchItem]] = [[]]
+    doubled = [False]
+    dashes = 0
+    for match in _QUERY_TOKEN.finditer(query):
+        phrase, word = match.group(1), match.group(2)
+        if word is not None:
+            text = word.lstrip("-")
+            dashes += len(word) - len(text)
+            if not text:
+                continue
+            before, after = query[max(match.start() - 1, 0):match.start()], query[match.end():match.end() + 1]
+            if (word.lower() == "or" and not dashes and groups[-1] and before and before in _OR_EDGES
+                    and after and after in _OR_EDGES):
+                groups.append([])
+                doubled.append(False)
+                continue
+            groups[-1].append(_SearchItem(text, negated=bool(dashes)))
+        elif phrase.strip():
+            groups[-1].append(_SearchItem(phrase, phrase=True, negated=bool(dashes)))
+        doubled[-1] = doubled[-1] or dashes > 1
+        dashes = 0
+    if len(groups) > 1 and not groups[-1]:
+        # Nothing follows the last "or", so the server reads it as a word.
+        groups.pop()
+        doubled.pop()
+        groups[-1].append(_SearchItem("or"))
+    return [group for group, unclear in zip(groups, doubled, strict=True) if group and not unclear]
+
+
+def _server_query(query: str) -> str | None:
+    """The query as the server gets it, or None if it could exhaust the server's parser.
+
+    Outside quotes, several exclusion signs in a row mean what one or two of them mean (an odd
+    number excludes, an even number does not), so a certain run is cut down to that. Nothing else
+    changes: a query without such a run reaches the server as typed.
+    """
+    parts = _QUOTED.split(query)
+    for index in range(0, len(parts), 2):
+        part = _CERTAIN_EXCLUSION_RUN.sub(lambda run: "-" * (2 - run.group().count("-") % 2), parts[index])
+        if any(run.group().count("-") > MAX_EXCLUSION_RUN for run in _POSSIBLE_EXCLUSION_RUN.finditer(part)):
+            return None
+        parts[index] = part
+    return "".join(parts)
+
+
+def _former_match(websearch: str):
+    """What a query found before the wider matching and still finds: whole German words in
+    subject, sender and body. An excluded term is looked up here too, so ``-term`` excludes exactly
+    the mail it always excluded."""
+    return MailMessage.search_tsv.bool_op("@@")(func.websearch_to_tsquery("german", websearch))
+
+
+def _whole_words(websearch: str):
+    """Whole German words in subject, sender and body, or in the other search fields."""
+    query = func.websearch_to_tsquery("german", websearch)
+    return or_(MailMessage.search_tsv.bool_op("@@")(query), MailMessage.search_words.bool_op("@@")(query))
+
+
+def _wider_match(item: _SearchItem, *, whole: bool):
+    """One wanted term: as a part of a word (from three characters, which covers its beginning), as
+    the beginning of a word, as an address or code given by its parts, or as whole words. None if
+    nothing can match it. The whole words come last: they cost the most to check row by row."""
+    ways = []
+    parts = item.parts
+    if parts and item.phrase:
+        ways.append(MailMessage.search_parts.bool_op("@@")(func.phraseto_tsquery("simple", " ".join(parts))))
+    elif len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
+        # search_terms holds lowercase words, so the server lowercases the term the same way and
+        # compares with LIKE: ILIKE would lowercase the whole column value for every row it checks.
+        ways.append(MailMessage.search_terms.like(literal("%") + func.lower(parts[0]) + "%"))
+    elif parts:
+        # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
+        prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
+        ways.append(MailMessage.search_parts.bool_op("@@")(func.to_tsquery("simple", prefix)))
+    if whole:
+        ways.append(_whole_words(item.websearch))
+    return or_(*ways) if ways else None
+
+
+async def _indexed_texts(texts: Sequence[str], session: AsyncSession | None) -> list[bool] | None:
+    """Whether the German configuration keeps anything of each text, or None if the server refuses
+    one: as beyond its limits (SQLSTATE class 54) or with an internal error (XX000), which is how
+    some releases report an exhausted parser. The statement reads no table, so neither can come
+    from anything but the texts.
+
+    A plain read in a session of its own, so a refusal ends no caller's transaction and read-only
+    callers still send nothing but SELECT. A caller that passes its session holds a transaction and
+    a lock, so the read stays on its connection and a refusal is raised: it acts on a stored card,
+    whose query the server accepted when the card was previewed.
+    """
+    statement = select(*(func.numnode(func.websearch_to_tsquery("german", text)) for text in texts))
+    try:
+        async with (nullcontext(session) if session is not None else get_session_maker()()) as reader:
+            return [count > 0 for count in (await reader.execute(statement)).one()]
+    except DBAPIError as error:
+        state = str(getattr(error.orig, "sqlstate", ""))
+        if session is not None or not (state.startswith("54") or state == "XX000"):
+            raise
+        return None
+
+
+async def _text_matches(query: str, *, session: AsyncSession | None = None):
+    """The condition for a text query. It always holds for mail the query found before the wider
+    matching: whole German words in subject, sender and body (``websearch_to_tsquery``: quoted
+    phrases, ``-`` exclusion, ``or``). In addition it holds, per alternative, for mail in which
+    every wanted term matches in one of the wider ways and no excluded term occurs as a whole word
+    in subject, sender or body.
+
+    One short read first asks the server what it makes of the query and of each term
+    (``_indexed_texts``). A term its German dictionary drops (a stop word) is ignored beside other
+    terms, as before, and alone matches by its letters. A query that could exhaust the server's
+    parser (``_server_query``), or that the server refuses, finds nothing instead of failing.
+    """
+    query = _server_query(query.replace("\x00", ""))
+    if query is None:
+        return false()
+    groups = _parse_search(query)
+    items = [item for group in groups for item in group]
+    if len(items) > MAX_SEARCH_ITEMS:
+        groups, items = [], []
+    kept = await _indexed_texts((query, *(item.websearch for item in items)), session)
+    if kept is None:
+        return false()
+    whole_query, *indexed = kept
+    # A single wanted term is the whole query: its own whole-word match below covers the former one.
+    alone = len(items) == 1 and not items[0].negated and items[0].websearch == query.strip()
+    matches = []
+    position = 0
+    for group in groups:
+        known = list(zip(group, indexed[position:position + len(group)], strict=True))
+        position += len(group)
+        wanted = [(item, whole) for item, whole in known if not item.negated]
+        # Stop words beside other terms are ignored; alone they can only match by their letters.
+        required = [pair for pair in wanted if pair[1]] or wanted
+        ways = [_wider_match(item, whole=whole) for item, whole in required]
+        if not ways or any(way is None for way in ways):
+            continue
+        excluded = [not_(_former_match(item.websearch)) for item, whole in known if item.negated and whole]
+        matches.append(and_(*ways, *excluded))
+    if whole_query and not alone:
+        matches.append(_former_match(query))
+    return or_(*matches) if matches else false()
 
 
 @dataclass(frozen=True)
@@ -324,15 +529,21 @@ class ProposalSearchFilters:
     is_read: bool | None = None
     is_flagged: bool | None = None
 
-    def conditions(self):
+    async def conditions(self, session: AsyncSession | None = None) -> list:
+        """Every condition of the search. Resolving the text query takes one read (``_text_matches``),
+        on the given session or else on a short one of its own."""
+        found = list(self._conditions())
+        if self.query:
+            found.append(await _text_matches(self.query, session=session))
+        return found
+
+    def _conditions(self):
         yield _listed_folder(self.folder)
         yield MailMessage.account_id.in_(self.account_ids)
         yield MailMessage.unverified_connector.is_(False)
         yield exists(select(MailAccount.id).where(MailAccount.id == MailMessage.account_id, MailAccount.is_active.is_(True)))
         if not self.include_retired:
             yield MailMessage.folder != IMAP_RETIRED
-        if self.query:
-            yield _text_matches(self.query)
         if self.sender_address is not None:
             yield func.lower(MailMessage.sender_address) == self.sender_address.lower()
         if self.is_read is not None:
@@ -345,7 +556,7 @@ async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int)
     """Count and sample the same index snapshot."""
     statement = (select(MailMessage, func.count().over())
                  .options(load_only(MailMessage.id, MailMessage.account_id, MailMessage.subject, MailMessage.sender))
-                 .where(*filters.conditions())
+                 .where(*await filters.conditions())
                  .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc()).limit(limit))
     async with get_session_maker()() as session:
         rows = (await session.execute(statement)).all()
@@ -355,13 +566,13 @@ async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int)
 async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection[str] | None = None,
                               session: AsyncSession | None = None) -> list[str]:
     """Freeze the candidates at confirmation, or recheck exact IDs before acting on them."""
-    statement = select(MailMessage.id).where(*filters.conditions()).order_by(MailMessage.id)
+    statement = select(MailMessage.id).where(*await filters.conditions(session)).order_by(MailMessage.id)
     if ids is not None:
         statement = statement.where(MailMessage.id.in_(ids))
     if session is not None:
         return list((await session.scalars(statement.with_for_update())).all())
-    async with get_session_maker()() as owned:
-        return list((await owned.scalars(statement)).all())
+    async with get_session_maker()() as session:
+        return list((await session.scalars(statement)).all())
 
 
 async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
@@ -387,10 +598,10 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
         stmt = stmt.where(_important())
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
-    if query:
-        stmt = stmt.where(_text_matches(query))
     if before is not None:
         stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or datetime(1970, 1, 1, tzinfo=UTC), before[1]))
+    if query:
+        stmt = stmt.where(await _text_matches(query))
     stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
@@ -848,7 +1059,7 @@ async def commit_trash_move(
                 raise LookupError("Connector message identity changed during move")
             # A native full rebuild can remove this row between dispatch and success.
             # Carry its public ID and undo history into the confirmed destination.
-            keep = MailMessage(**message.model_dump(exclude={"search_tsv"}))
+            keep = MailMessage(**message.model_dump(exclude={"search_tsv", "search_words", "search_parts", "search_terms"}))
             # HTML is deferred on the dispatched row; reread it after an inbox restore.
             keep.body_html, keep.html_status, keep.html_version = None, "pending", 0
         if account.provider == "imap" and updates["folder"] == "INBOX" and updates.get("imap_uidvalidity"):

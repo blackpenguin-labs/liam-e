@@ -211,7 +211,14 @@ def archive_google_export_attempts(context, revision, operation):
 
 @mail_downgrade.rewrites(ops.CreateIndexOp)
 def restore_google_export_attempts(context, revision, operation):
-    """Restore archived write IDs before recreating the attempt constraint."""
+    """Restore archived write IDs before recreating the attempt constraint.
+
+    A trigram index gets its extension first: autogenerate cannot see extensions. ``pg_trgm`` is a
+    trusted contrib module, so the database owner may create it. Where it is missing or refused,
+    the statement fails and the whole revision rolls back. A downgrade leaves the extension in place.
+    """
+    if "gin_trgm_ops" in (operation.kw.get("postgresql_ops") or {}).values():
+        return [ops.ExecuteSQLOp("CREATE EXTENSION IF NOT EXISTS pg_trgm"), operation]
     if operation.index_name != "uq_google_task_export_attempt":
         return operation
     return [
