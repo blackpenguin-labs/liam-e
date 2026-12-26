@@ -445,6 +445,10 @@
             "title": "Revision",
             "type": "integer"
           },
+          "selfhosted": {
+            "title": "Selfhosted",
+            "type": "boolean"
+          },
           "verifier_configured": {
             "title": "Verifier Configured",
             "type": "boolean"
@@ -455,7 +459,8 @@
           "revision",
           "changed_at",
           "verifier_configured",
-          "owner_bound"
+          "owner_bound",
+          "selfhosted"
         ],
         "title": "AgentAccessOut",
         "type": "object"

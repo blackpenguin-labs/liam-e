@@ -768,6 +768,7 @@ export const en = {
   },
   agentAccess: {
     title: 'Outside access',
+    selfhosted: 'Outside access is not available in a self-hosted installation.',
     description: 'Choose whether assistants outside liam-e may read your data in liam-e: email, conversations, events and tasks. They can never change or send your mail.',
     loading: 'Loading outside access …',
     statusOff: 'Off',

@@ -762,6 +762,7 @@ export const de = {
   },
   agentAccess: {
     title: 'Zugriff von außen',
+    selfhosted: 'Zugriff von außen gibt es bei dieser selbst betriebenen Installation nicht.',
     description: 'Hier legst du fest, ob Assistenten außerhalb von liam-e deine Daten lesen dürfen: Mails, Unterhaltungen, Termine und Aufgaben. Deine Mails ändern oder senden können sie nie.',
     loading: 'Zugriff von außen wird geladen …',
     statusOff: 'Aus',
