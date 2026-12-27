@@ -25,7 +25,14 @@ export function AccountBackfill({ account }: { account: AccountOut }) {
   })
 
   const choice = account.backfill
-  if (!choice) return <div className="le-account-history small le-muted">{texts.errors.backfill_unavailable}</div>
+  if (!choice) {
+    // Chat access and import use the same Gmail connector verification.
+    const awaitingVerification = account.chat_eligibility === 'awaiting_verification'
+      && (account.provider === 'gmail' || account.provider === 'google_mail') // i18n-exempt
+    return <div className="le-account-history small le-muted">
+      {awaitingVerification ? t.awaitingVerification : texts.errors.backfill_unavailable}
+    </div>
+  }
   if (!choice.default_days) return <div className="le-account-history small le-muted">{t.off}</div>
 
   const title = account.display_name || account.email_address

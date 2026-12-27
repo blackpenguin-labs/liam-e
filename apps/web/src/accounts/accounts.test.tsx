@@ -663,6 +663,29 @@ test('global off and unsupported accounts explain why no import controls are ava
   await settle()
 })
 
+test.each(['gmail', 'google_mail'])('the %s connector gets import controls after verification', async provider => {
+  const gmail: AccountOut = { ...account, provider, connection: 'connector', auth_type: 'mistral_connector',
+    chat_eligibility: 'awaiting_verification', backfill: null }
+  const { client } = setup('row', '/accounts', gmail, [
+    { ...gmail, id: 'a2', display_name: 'Arbeit', chat_eligibility: 'inbox_only' },
+    { ...gmail, id: 'a3', display_name: 'Verein', provider: 'outlook' },
+  ])
+  const hint = 'Das Konto muss bestätigt sein, bevor du ältere Mails abrufen kannst.'
+  const unsupported = 'Für dieses Konto kannst du keine älteren Mails abrufen.'
+  const waiting = (await screen.findByText(hint)).closest('li')!
+  expect(within(waiting).queryByText(unsupported)).toBeNull()
+  expect(screen.getAllByText(unsupported)).toHaveLength(2)
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(screen.queryByRole('button', { name: /Zeitraum/ })).toBeNull()
+
+  act(() => { client.setQueryData<AccountOut[]>(['accounts'], current => current?.map(row => row.id === gmail.id
+    ? { ...row, chat_eligibility: 'eligible', backfill: { enabled: true, span: null, default_days: 42 } }
+    : row)) })
+  expect(await screen.findByRole('switch', { name: 'Ältere Mails für „Privat“ abrufen' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /Zeitraum für „Privat“/ })).toBeTruthy()
+  expect(screen.queryByText(hint)).toBeNull()
+})
+
 test('failed update leaves the last saved choice visible in English', async () => {
   spyOn(sdk, 'mailAccountUpdate').mockRejectedValue(new Error())
   const backfill = { enabled: false, span: null, default_days: 1 }

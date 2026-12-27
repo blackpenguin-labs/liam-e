@@ -694,8 +694,20 @@ Quoted German labels in this section are UI text.
   button beside the menu and leaves it out of the menu; its „Abrufen“ stays disabled with „Erst nach
   einer neuen Anmeldung möglich“. Below 640 px „Weitere Aktionen“ stays top
   right; only a row with that button moves its actions below the content.
-- Provider limits are stated before connecting, not on the account row; a paused permission is an
-  open notice with „Mail-Aktionen erneut erlauben“, because it asks for action.
+- Under the account details, „Ältere Mails abrufen“ switches historical import on or off for that
+  account. The „Zeitraum“ chip opens a single-choice menu showing „Standard (N Tage)“ with the
+  configured number of days, „30 Tage“, „90 Tage“, „1 Jahr“, „5 Jahre“ and „Alles“. The menu marks
+  the current choice and stays available while the switch is off. Each change saves immediately
+  and previously imported mail stays available. Both controls are disabled while saving. On
+  failure, the last saved choice stays visible and an error notice appears below the controls.
+- The same place shows a muted hint in place of both controls when import is off for all accounts,
+  when a Gmail connector account is awaiting verification, or when the account cannot import
+  older mail. A repeated import failure appears in the row's status when the regular fetch has no
+  error of its own.
+- The connect panel explains provider limits before connecting. A row can also show a notice
+  below its account details and import setting if Gmail needs full access for permanent deletion
+  or if provider actions are paused. The paused-permission notice offers „Mail-Aktionen erneut
+  erlauben“.
 
 ### 7.9 Notifications
 
