@@ -781,10 +781,7 @@ def test_archive_copy_is_recognized_only_by_a_text_proven_whole_in_the_stored_ex
 
     headers = "From: Sender <sender@example.test>\r\nSubject: Report\r\nMessage-ID: <report@example.test>\r\n"
     article = "The annual report is attached. " * 40
-    raw = (headers + "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=part\r\n\r\n"
-           "--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOpen this mail in your browser.\r\n"
-           f"--part\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<style>p {{ margin: 0 }}</style><p>{article}</p>\r\n"
-           "--part--\r\n").encode()
+    raw = (headers + f"Content-Type: text/plain; charset=utf-8\r\n\r\n  {article}").encode()
 
     def scanned(mail=raw, *, limit=5000):
         """The mail as the scan reads it from the archive under this ``MAIL_SYNC_MAX_BODY_CHARS``."""
@@ -793,14 +790,14 @@ def test_archive_copy_is_recognized_only_by_a_text_proven_whole_in_the_stored_ex
 
     seen = scanned()
     text, earlier = seen["body_text"], seen[EARLIER_TEXTS]
-    # The current extraction reads the HTML part; the one before it stored the text part only.
-    assert text.startswith("The annual report") and earlier == {0: "Open this mail in your browser."}
+    # The current extraction trims layout whitespace that the earlier one kept.
+    assert text == article.strip() and earlier == {0: "  " + article}
     assert seen["body_complete"] is True
 
     def stored(**fields):
         """A row whose text sync stored whole, and recorded as whole."""
         mail = dict(rfc_message_id="<report@example.test>", sender_address="sender@example.test", subject="Report",
-                    internal_date=STAMP, body_text=earlier[0], body_version=0, body_complete=True)
+                    internal_date=STAMP, body_text=earlier[0], body_version=0, body_complete=True, html_status="absent")
         return MailMessage(account_id="account", folder=IMAP_RETIRED, provider_uid="inbox:4:12", **{**mail, **fields})
 
     def current(body, **fields):
@@ -859,7 +856,7 @@ def test_archive_copy_is_recognized_only_by_a_text_proven_whole_in_the_stored_ex
 
     html = {"id": "a", "body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
     plain = {"id": "b", "body": {"contentType": "text", "content": " Plain "}}
-    assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
+    assert sync_graph.earlier_texts(html, max_body_chars=100) == {}
     assert sync_graph.earlier_texts(plain, max_body_chars=7) == {0: " Plain "} and sync_graph.earlier_texts(plain, max_body_chars=6) == {}
     # Graph: the row says whether the limit cut its text, and an answer without a body proves nothing.
     assert [sync_graph.parse_message(plain, folder="ARCHIVE", max_body_chars=limit)["body_complete"] for limit in (5, 4)] == [True, False]
@@ -891,7 +888,7 @@ def test_a_text_the_cleaning_changed_is_not_proven_whole_and_agrees_with_no_othe
 
     def stored(row):
         """The row sync stored for this mail, left in the archive without the mail's ID there."""
-        compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_text", "body_complete")
+        compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_text", "body_complete", "html_status")
         return MailMessage(account_id="account", folder="ARCHIVE", provider_uid="before", body_version=1,
                            **{key: row[key] for key in compared})
 
@@ -915,6 +912,12 @@ LOSSY_IMAP_MAILS = {
     "undecodable-byte": (UTF8, b"Pay \xff00 now", b"Pay \xfe00 now"),
     "no-charset": (b"Content-Type: text/plain\r\n", b"Pay \xe900 now", b"Pay \xe800 now"),
     "quoted-printable": (QUOTED, b"Pay =FF00 now", b"Pay =FE00 now"),
+    # A bare CR after "=" makes the decoder discard the rest of the line.
+    "quoted-printable-bare-cr": (QUOTED, b"Pay =\rfirst\r\n100 now", b"Pay =\rsecond\r\n100 now"),
+    # The decoder reads only the lines between begin and end.
+    "uuencode-preamble": (UTF8 + b"Content-Transfer-Encoding: x-uuencode\r\n",
+                          b'First\r\nbegin 644 body.txt\r\n+4&%Y(#$P,"!N;W< \r\nend\r\n',
+                          b'Second\r\nbegin 644 body.txt\r\n+4&%Y(#$P,"!N;W< \r\nend\r\n'),
     "html": (b"Content-Type: text/html; charset=utf-8\r\n", b"<p>Pay \xff00 now</p>", b"<p>Pay \xfe00 now</p>"),
     "unknown-charset": (b"Content-Type: text/plain; charset=x-unknown\r\n", b"Pay \xff00 now", b"Pay \xfe00 now"),
     "base64-characters": (BASE64, b"UGF5IDEwMCBub3c=", b"UGF5!IDEwMCBub3c="),
@@ -924,8 +927,8 @@ WHOLE_IMAP_MAILS = {
     "utf-8": (UTF8, "Pay 100 \u20ac now".encode()),
     "latin-1": (b"Content-Type: text/plain; charset=iso-8859-1\r\n", b"Pay \xe900 now"),
     "quoted-printable": (QUOTED, b"Pay =E2=82=AC100 now"),
+    "quoted-printable-soft-break": (QUOTED, b"Pay =\r\n100 now"),
     "base64": (BASE64, b"UGF5IDEwMCBub3c="),
-    "html": (b"Content-Type: text/html; charset=utf-8\r\n", "<p>Pay 100 \u20ac now</p>".encode()),
     # The replacement character itself, sent as the bytes that encode it, is text like any other.
     "U+FFFD-as-sent": (UTF8, "Pay \ufffd00 now".encode()),
 }
@@ -945,7 +948,8 @@ def _stored(row, *, version=1, text=None):
     """The row sync stored for this mail, left in the archive without the mail's ID there."""
     from db.models.mail_message import MailMessage
 
-    compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_complete")
+    compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_complete", "body_html",
+                "html_status", "html_version", "attachments_json")
     return MailMessage(account_id="account", folder="ARCHIVE", provider_uid="before", body_version=version,
                        body_text=row["body_text"] if text is None else text, **{key: row[key] for key in compared})
 
@@ -960,8 +964,7 @@ def test_an_imap_text_that_lost_something_to_decoding_is_not_proven_whole(part, 
     assert all(one[key] == other[key] for key in ("rfc_message_id", "sender_address", "subject", "internal_date"))
     # The mail whose bytes decoding could not keep carries no proof, and no text of the earlier
     # extraction, which read text parts only.
-    assert other["body_complete"] is False and not other[EARLIER_TEXTS].get(0)
-    assert (other[EARLIER_TEXTS] == {}) == (b"text/plain" in part)
+    assert other["body_complete"] is False and other[EARLIER_TEXTS] == {}
     # Whichever of the two the index holds, the other one keeps its own row.
     assert not _same_mail(_stored(one), other, 1) and not _same_mail(_stored(other), one, 1)
     assert not _same_mail(_stored(other), other, 1)
@@ -980,8 +983,7 @@ def test_an_imap_text_decoded_without_loss_is_proven_whole(part, body):
     # The copy the scan meets is the mail of the stored row, for the current extraction and,
     # where the earlier one read the mail too, for that one.
     assert _same_mail(_stored(mail), mail, 1)
-    if b"text/plain" in part:
-        assert mail[EARLIER_TEXTS] == {0: mail["body_text"]} and _same_mail(_stored(mail, version=0), mail, 1)
+    assert mail[EARLIER_TEXTS] == {0: mail["body_text"]} and _same_mail(_stored(mail, version=0), mail, 1)
 
 
 def test_an_imap_text_part_that_cannot_be_read_leaves_the_text_unproven(monkeypatch):
@@ -1015,12 +1017,119 @@ BROKEN_IMAP_MAILS = {
 }
 ALTERNATIVE = b'Content-Type: multipart/alternative; boundary="part"\r\n'
 HTML_PART = b"--part\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+
+
+@pytest.mark.parametrize("kind", ["imap-alternative", "imap-html", "graph-html"])
+def test_html_content_dropped_from_the_index_text_cannot_merge_two_mails(kind):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    plain = "Please open the receipt. " * 12
+
+    def mail(target):
+        if kind == "imap-alternative":
+            # The HTML alternative can contain different visible text as well.
+            html = f"<p>Receipt {target}.</p>"
+            body = PLAIN_PART + plain.encode() + b"\r\n" + HTML_PART + html.encode() + b"\r\n--part--\r\n"
+            return _imap_bytes(ALTERNATIVE, body)
+        html = f'<a href="https://example.test/{target}">{plain}</a>'
+        if kind == "imap-html":
+            return _imap_bytes(b"Content-Type: text/html; charset=utf-8\r\n", html.encode())
+        message = {"id": "copy", "subject": "Invoice", "internetMessageId": "<invoice@example.test>",
+                   "receivedDateTime": STAMP.isoformat(), "from": {"emailAddress": {"address": "sender@example.test"}},
+                   "body": {"contentType": "html", "content": html}}
+        return {**sync_graph.parse_message(message, folder="ARCHIVE", max_body_chars=1000),
+                EARLIER_TEXTS: sync_graph.earlier_texts(message, max_body_chars=1000)}
+
+    one, other = mail("first"), mail("second")
+    assert one["body_text"] == other["body_text"] == plain.strip()
+    assert one["body_html"] != other["body_html"]
+    for row in (one, other):
+        assert row["body_complete"] is (kind != "imap-alternative") and row[EARLIER_TEXTS] == {}
+        assert _same_mail(_stored(row), row, 1) is (kind != "imap-alternative")
+    assert not _same_mail(_stored(one), other, 1)
+    # A row from before the fix may still claim its text is whole. An incoming plain mail
+    # with the same text must not be matched to that row either.
+    plain_mail = _graph_mail(plain) if kind == "graph-html" else _imap_bytes(UTF8, plain.encode())
+    assert plain_mail["body_complete"] is True and plain_mail["body_text"] == other["body_text"]
+    for status in ("available", "too_large", "pending"):
+        legacy = _stored(dict(one, body_complete=True, html_status=status, html_version=1))
+        assert not _same_mail(legacy, one, 1)
+        assert not _same_mail(legacy, plain_mail, 1)
+        assert not _same_mail(_stored(plain_mail), dict(other, body_complete=True, html_status=status), 1)
+    assert not _same_mail(_stored(dict(one, body_complete=True), version=0), other, 1)
+
+
+@pytest.mark.parametrize("kind", [b"plain", b"html", b"calendar"])
+@pytest.mark.parametrize("file_header", [b'; name="details"\r\n',
+                                         b'\r\nContent-Disposition: inline; filename="details"\r\n'])
+def test_named_inline_imap_text_is_not_proven_whole(kind, file_header):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    def mail(content):
+        return _imap_bytes(MIXED, PLAIN_PART + b"Pay now\r\n--part\r\n"
+                           b"Content-Type: text/" + kind + file_header + b"\r\n" + content + b"\r\n--part--\r\n")
+
+    one, other = mail(b"Amount 100"), mail(b"Amount 200")
+    assert one["body_text"] == other["body_text"] == "Pay now"
+    assert one["attachments_json"] == other["attachments_json"]
+    assert one["has_attachments"] and other["has_attachments"]
+    assert one["html_status"] == other["html_status"] == "absent"
+    assert not one["body_complete"] and not other["body_complete"]
+    assert one[EARLIER_TEXTS] == other[EARLIER_TEXTS] == {}
+    assert not _same_mail(_stored(one), other, 1)
+    legacy = _stored(dict(one, body_complete=True, html_version=1))
+    plain = _imap_bytes(UTF8, b"Pay now")
+    assert not _same_mail(legacy, plain, 1)
+
+
+def test_imap_html_alternative_requires_exact_retention_of_the_plain_part():
+    from db.accessors.mail_message import _same_mail
+
+    def mail(plain):
+        return _imap_bytes(ALTERNATIVE, PLAIN_PART + plain + b"\r\n"
+                           + HTML_PART + b"<p>Invoice</p>\r\n--part--\r\n")
+
+    one, other, trimmed = mail(b"Pay 100"), mail(b"Pay 200"), mail(b"Pay 100 ")
+    assert one["body_html"] == other["body_html"] == trimmed["body_html"]
+    assert one["body_text"] == trimmed["body_text"]
+    assert _same_mail(_stored(one), one, 1)
+    assert not _same_mail(_stored(one), other, 1)
+    assert not _same_mail(_stored(one), trimmed, 1)
+    assert not _same_mail(_stored(trimmed), trimmed, 1)
+
+
+@pytest.mark.parametrize(("header", "html"), [
+    (b"", b"<p>Receipt\x00</p>"),
+    (b"", b" " * 200_001 + b"<p>Receipt</p>"),
+    (b"", b"\r\n"),
+    (b"Content-Transfer-Encoding: quoted-printable\r\n", b"<p>Receipt</p>="),
+    (b"Content-Transfer-Encoding: x-unknown\r\n", b"<p>Receipt</p>"),
+])
+def test_imap_html_only_matches_with_exact_decoding_and_storage(header, html):
+    from db.accessors.mail_message import _same_mail
+
+    row = _imap_bytes(b"Content-Type: text/html; charset=utf-8\r\n" + header, html)
+    assert not row["body_complete"]
+    assert not _same_mail(_stored(row), row, 1)
+
+
+@pytest.mark.parametrize("content", ["<a href='\x00'>Receipt</a>", "<a href='\ud800'>Receipt</a>",
+                                     " " * 200_001 + "<p>Receipt</p>", ""])
+def test_graph_html_only_matches_with_exact_storage(content):
+    from db.accessors.mail_message import _same_mail
+
+    row = sync_graph.parse_message({"id": "copy", "internetMessageId": "<invoice@example.test>",
+                                   "body": {"contentType": "html", "content": content}},
+                                   folder="ARCHIVE", max_body_chars=1000)
+    assert not row["body_complete"]
+    assert not _same_mail(_stored(row), row, 1)
+
+
 # Mails of several parts with a structure known to keep everything: multipart containers whose
-# leaves are each a text/plain part, a text/html part or an attachment.
+# leaves are plain-text parts or attachments.
 SOUND_IMAP_MAILS = {
-    "alternative": (ALTERNATIVE, PLAIN_PART + b"Pay 100 now\r\n" + HTML_PART + b"<p>Pay 100 now</p>\r\n--part--\r\n"),
-    "nested": (MIXED, b'--part\r\nContent-Type: multipart/alternative; boundary="inner"\r\n\r\n--inner\r\n' + UTF8
-               + b"\r\nPay 100 now\r\n--inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Pay 100 now</p>\r\n--inner--\r\n"
+    "nested": (MIXED, b'--part\r\nContent-Type: multipart/mixed; boundary="inner"\r\n\r\n--inner\r\n' + UTF8
+               + b"\r\nPay 100 now\r\n--inner--\r\n"
                b'--part\r\nContent-Type: application/pdf; name="invoice.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n'
                b"JVBERi0=\r\n--part--\r\n"),
     # A file is no part of the text: one whose content cannot be decoded, an image the text
@@ -1156,11 +1265,11 @@ def test_a_graph_answer_of_a_shape_not_known_to_keep_everything_is_not_proven_wh
         """The answer for a mail as the scan of the archive reads it."""
         message = {"id": "after", "subject": "Planning", "internetMessageId": "<planning@example.test>",
                    "receivedDateTime": STAMP.isoformat(), "from": {"emailAddress": {"address": "sender@example.test"}},
-                   "body": {"contentType": "html", "content": "<p>Please join.</p>"}, **fields}
+                   "body": {"contentType": "text", "content": "Please join."}, **fields}
         row = sync_graph.parse_message(message, folder="ARCHIVE", max_body_chars=1000)
         return {**row, EARLIER_TEXTS: sync_graph.earlier_texts(message, max_body_chars=1000)}
 
-    # A plain message, whether or not the answer names its type, with a text or an HTML body.
+    # A plain message with a plain-text body, whether or not the answer names its type.
     for known in (scanned(), scanned(**{"@odata.type": "#microsoft.graph.message"}),
                   scanned(body={"contentType": "Text", "content": "Please join."})):
         assert known["body_text"] == "Please join." and known["body_complete"] is True and known[EARLIER_TEXTS]
@@ -1192,7 +1301,7 @@ async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
     def respond(req):
         field = "sentDateTime" if "sentitems" in req.url.path else "receivedDateTime"
         return httpx.Response(200, json={"value": [{"id": "a", field: STAMP.isoformat(),
-                                                    "body": {"contentType": "html", "content": "<b>Hello</b>"}}]})
+                                                    "body": {"contentType": "text", "content": "Hello"}}]})
 
     http(monkeypatch, respond)
     for folder in ("ARCHIVE", "SENT"):
@@ -1678,6 +1787,70 @@ async def test_gmail_history_page_stops_at_a_failure_that_concerns_the_whole_acc
     assert asked == ["first"]
 
 
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_history_commits_after_a_malformed_message_response(monkeypatch, caplog, provider):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return STAMP + timedelta(hours=1)
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    owner = account(provider)
+    progress = backfill.Progress.resume("", owner, Clock.now())
+    progress.pages = {"SENT": ""} if provider == "google" else {}
+    link = f"{providers.GRAPH_API}/me/mailFolders/archive/messages?$skip=2"
+    if provider == "microsoft":
+        progress.sweeps, progress.sweep_window = {"ARCHIVE": ""}, [PAGE.since, PAGE.until]
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="live", backfill_cursor=progress.encode())
+    stored = AsyncMock(return_value=[])
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    defer = AsyncMock()
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    monkeypatch.setattr(backfill.mail_message, "known_uids", AsyncMock(return_value={}))
+    monkeypatch.setattr(backfill.mail_message, "held_uids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(backfill.mail_message, "unproven_archive_uids", AsyncMock(return_value=[]))
+    asked = []
+
+    def respond(req):
+        uid = req.url.path.split("/")[-1]
+        if uid == "messages":
+            listed = [{"id": "broken"}, {"id": "kept"}]
+            if provider == "google":
+                return httpx.Response(200, json={"messages": listed, "nextPageToken": "next"})
+            return httpx.Response(200, json={"value": listed, "@odata.nextLink": link})
+        asked.append(uid)
+        if uid == "broken":
+            return httpx.Response(200, content=b'{"subject":"hidden"')
+        if provider == "google":
+            return httpx.Response(200, json={"id": uid, "labelIds": ["SENT"], "internalDate": int(STAMP.timestamp()) * 1000})
+        return httpx.Response(200, json=GRAPH_MAIL | {"id": uid})
+
+    http(monkeypatch, respond)
+    with caplog.at_level("WARNING"):
+        await backfill.run_page(owner)
+    defer.assert_not_awaited()
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert saved.pages == ({"SENT": "next"} if provider == "google" else {})
+    assert saved.sweeps == ({"ARCHIVE": link} if provider == "microsoft" else {})
+    assert not saved.failures and not saved.retry and not saved.error
+    assert asked == ["broken", "kept"]
+    assert [row["provider_uid"] for row in stored.await_args.args[2]] == ["kept"]
+    assert "mail skipped, it could not be read (JSONDecodeError)" in caplog.text
+    assert "hidden" not in caplog.text
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_malformed_history_listing_still_fails_the_step(monkeypatch, provider):
+    http(monkeypatch, lambda req: httpx.Response(200, content=b'{"broken"'))
+    fetch = sync_gmail.fetch_history if provider == "google" else sync_graph.fetch_history
+    with pytest.raises(json.JSONDecodeError):
+        await fetch(account(provider), PAGE)
+
+
 def _gmail_html_only(monkeypatch, answers):
     """A history page lists two mails whose only text is an HTML part that Gmail returns by
     reference. The reads of that part are answered with ``answers`` in turn, then with the
@@ -1722,13 +1895,17 @@ async def test_gmail_history_page_goes_on_after_an_html_body_gmail_refuses_for_t
     assert asked == ["first", "first/attachments/body", "second", "second/attachments/body"]
 
 
-@pytest.mark.parametrize("answer", [{}, {"data": None}, {"data": 7}, ["hidden"]], ids=["no-data", "null", "number", "list"])
-async def test_gmail_history_page_leaves_out_a_mail_whose_html_body_comes_without_content(monkeypatch, answer):
-    asked = _gmail_html_only(monkeypatch, [httpx.Response(200, json=answer)])
+@pytest.mark.parametrize(("answer", "reason"), [
+    ({}, "ValueError"), ({"data": None}, "ValueError"), ({"data": 7}, "ValueError"), (["hidden"], "ValueError"),
+    (httpx.Response(200, content=b'{"data":'), "JSONDecodeError"),
+], ids=["no-data", "null", "number", "list", "invalid-json"])
+async def test_gmail_history_page_leaves_out_a_mail_whose_html_body_comes_without_content(monkeypatch, answer, reason):
+    response = answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+    asked = _gmail_html_only(monkeypatch, [response])
     page = await sync_gmail.fetch_history(account("google"), PAGE)
     # An answer that holds no content gives the mail no text either: it is left out and reported.
     assert [(row["provider_uid"], row["body_text"]) for row in page.rows] == [("second", "Pay 100 now")]
-    assert page.skipped == ["ValueError"] and asked == ["first", "first/attachments/body", "second", "second/attachments/body"]
+    assert page.skipped == [reason] and asked == ["first", "first/attachments/body", "second", "second/attachments/body"]
 
 
 async def test_gmail_history_step_stores_the_page_without_a_mail_whose_html_body_gmail_refuses(monkeypatch, caplog):
@@ -1859,6 +2036,24 @@ async def test_imap_history_page_goes_on_after_a_mail_the_server_refuses_or_it_c
     assert [cmd[1:] for cmd in server.commands if cmd[0] == "fetch" and "BODY.PEEK" not in cmd[2]] == [("4", "(UID FLAGS)")]
 
 
+async def test_imap_history_skips_invalid_search_tokens_and_continues_below_the_valid_uid():
+    class Server(Mailbox):
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            if command == "search":
+                data = [b"invalid +3 " + data[0]]
+            return status, data
+
+    server = Server([1, 4])
+    request = replace(PAGE, limit=1)
+    first = sync_imap._history(server, request, "7:5", "")
+    assert first.cursor == "7:3" and first.skipped == ["ValueError", "ValueError"]
+    second = sync_imap._history(server, replace(request, cursor=first.cursor), "7:5", "")
+    assert [row["provider_uid"] for row in first.rows + second.rows] == ["7:4", "7:1"]
+    assert not second.cursor
+    assert [cmd[1] for cmd in server.commands if cmd[0] == "fetch"] == ["4", "1"]
+
+
 @pytest.mark.parametrize(("answer", "flags_too"), [
     (b"[UNAVAILABLE] Temporary failure, try again later", False), (b"[SERVERBUG] Internal error occurred", False),
     (b"Too many commands, slow down", False), (PLAIN_NO, True),
@@ -1964,19 +2159,21 @@ async def test_check_keeps_a_mail_whose_question_fails_for_a_reason_of_its_own_a
         asked.append(uid)
         if uid in ("refused", "deleted"):
             return httpx.Response(410 if uid == "refused" else 404)
+        if uid == "broken":
+            return httpx.Response(200, content=b'{"id":"hidden"')
         # "odd" is answered with another mail.
         return httpx.Response(200, json={"id": "other" if uid == "odd" else uid, "labelIds": ["SENT"]})
 
     http(monkeypatch, respond)
-    ids = ["refused", "odd", "deleted", "kept"]
+    ids = ["refused", "odd", "broken", "deleted", "kept"]
     with caplog.at_level("WARNING"):
         # Only the proven deletion is reported. A mail without an answer keeps its row, and the
         # mails after it are still asked about.
         assert await sync_gmail.gone_from(account("google"), "SENT", ids) == {"deleted"}
         assert await sync_graph.gone_from(account("microsoft"), "SENT", ids) == {"deleted"}
     assert sorted(asked) == sorted(ids * 2)
-    assert caplog.text.count("without an answer keeps its row (HTTPStatusError 410, ValueError)") == 2
-    assert "refused" not in caplog.text and "odd" not in caplog.text
+    assert caplog.text.count("without an answer keeps its row (HTTPStatusError 410, JSONDecodeError, ValueError)") == 2
+    assert all(value not in caplog.text for value in ("refused", "odd", "broken", "hidden"))
 
 
 async def test_graph_archive_page_asks_graph_which_stored_ids_are_gone_before_it_is_stored(monkeypatch):

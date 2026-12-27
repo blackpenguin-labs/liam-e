@@ -118,10 +118,11 @@ def storable(row: dict[str, Any]) -> dict[str, Any]:
     A row the database refuses all the same is left out by the write
     (``mail_message.upsert_message``).
 
-    A text that loses characters here is no longer proven whole: two mails whose texts differ
+    A body that loses characters here is no longer proven whole: two mails whose bodies differ
     only in those characters are stored with the same text. Such a row loses ``body_complete``,
     the proof by which two rows are taken for one mail (``mail_message._same_mail``)."""
-    if row.get("body_complete") and unstorable(row.get("body_text")):
+    if row.get("body_complete") and (unstorable(row.get("body_text"))
+                                     or (row.get("html_status") == "available" and unstorable(row.get("body_html")))):
         row["body_complete"] = False
     for key in _STATED_IDS:
         if key in row and unstorable(row[key]):
@@ -156,7 +157,8 @@ def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
 # cuts). Keep the extraction a bump replaces available there; without it such a mail gets a
 # second archive row.
 BODY_VERSION = 1
-# Independent HTML extraction revision; text search and insight versions remain unchanged.
+# Minimum revision for the independent HTML display refresh. Full IMAP and Graph parses
+# record HTML_IDENTITY_VERSION so history can distinguish evidence from a display refresh.
 HTML_VERSION = 1
 HTML_MAX_CHARS = 200_000
 
@@ -406,14 +408,11 @@ _ACCOUNT_STATUSES = frozenset({401, 403, 408, 429})
 # Failures that never belong to one mail or thread, whatever was being read:
 # - a request that got no answer (timeout, lost connection, any other transport failure);
 # - an IMAP command the server rejects as such (BAD) and a connection it closed;
-# - a Studio connector that is rate limited (the pause after a 429 or 503);
-# - an answer that is no JSON where the provider owes JSON. A Studio connector words a missing
-#   permission that way, with HTTP 200 (docs/agents/studio-probes.md), and nothing tells a rate
-#   limit or a tool error in such a text from a failure of the one thread.
-_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited, json.JSONDecodeError)
+# - a Studio connector that is rate limited (the pause after a 429 or 503).
+_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited)
 
 
-def concerns_account(error: Exception) -> bool:
+def concerns_account(error: Exception, *, connector: bool = False) -> bool:
     """Whether a failure while one mail or thread was read says something about the whole account.
 
     This is the one place that decides it, for every provider and for every step of the history
@@ -427,11 +426,14 @@ def concerns_account(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         return not 400 <= status < 500 or status in _ACCOUNT_STATUSES
+    # Studio can report a missing permission as non-JSON text with HTTP 200.
+    if connector and isinstance(error, json.JSONDecodeError):
+        return True
     return isinstance(error, _ACCOUNT_ERRORS)
 
 
 @contextmanager
-def one_mail(skipped: list[str]):
+def one_mail(skipped: list[str], *, connector: bool = False):
     """Everything the history import does for one item of a page, a sweep or a check runs in here.
 
     An item is one mail, one thread of a Studio connector with all its mails, or one entry of an
@@ -445,7 +447,7 @@ def one_mail(skipped: list[str]):
     try:
         yield
     except Exception as error:
-        if concerns_account(error):
+        if concerns_account(error, connector=connector):
             raise
         status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
         skipped.append(type(error).__name__ + status)

@@ -14,11 +14,11 @@ from typing import Any
 
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -315,9 +315,8 @@ def _part_text(part) -> tuple[str, bool]:
 
     The email package replaces every byte the part's charset cannot decode by U+FFFD, so two
     parts with different bytes read the same afterwards. Decoding kept everything only when the
-    same part also decodes with errors refused and the package reports no defect for it (invalid
-    Base64, for example, which it reads past). A part in an unknown charset is decoded as a
-    guess, which proves nothing either.
+    same part also decodes with errors refused and passes the exact transfer encoding and charset
+    checks. A part in an unknown charset is decoded as a guess, which proves nothing either.
     """
     try:
         content = part.get_content()
@@ -328,14 +327,25 @@ def _part_text(part) -> tuple[str, bool]:
     if not isinstance(content, str):
         return "", False
     try:
-        kept = part.get_content(errors="strict") == content and not part.defects
+        kept = part.get_content(errors="strict") == content and _exact_text(part, content)
     except Exception:
         kept = False
     return content, kept
 
 
-# The part types whose content the text extraction reads.
-_TEXT_TYPES = frozenset({"text/plain", "text/html"})
+def _exact_text(part, text: str) -> bool:
+    """Do the transfer encoding and charset preserve this decoded part for comparison?"""
+    encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
+    if encoding == "quoted-printable":
+        # The decoder silently removes malformed soft line breaks and trailing "=".
+        if re.search(r"=(?![0-9a-fA-F]{2}|\r?\n)", part.get_payload()):
+            return False
+    elif encoding not in ("7bit", "8bit", "binary", "base64"):
+        return False
+    try:
+        return text.encode(part.get_content_charset() or "ascii") == part.get_payload(decode=True) and not part.defects
+    except (LookupError, UnicodeError):
+        return False
 
 
 def _attached(part) -> bool:
@@ -343,22 +353,19 @@ def _attached(part) -> bool:
     return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
 
 
-def _lossless(msg) -> bool:
-    """Whether the mail has a structure of which the text extraction is known to lose nothing.
+def _lossless(msg, *, allow_html: bool = False) -> bool:
+    """Whether all MIME leaves contribute body text or are attachments.
 
-    Only these structures are known: a mail that is a single ``text/plain`` or ``text/html``
-    part, and ``multipart/*`` containers, nested to any depth, whose leaves are each such a
-    text part or an attachment (`_attached`). The parser must also report no defect for any
-    part: it reads past a structure it cannot follow, and a multipart without its opening
-    boundary, for example, has no parts at all.
+    Current parses can also compare HTML when it is stored exactly. Older text extractions
+    cannot. Extraction files named text leaves as attachments, but a name alone does not
+    establish that their content belongs outside the body.
 
     Every other structure leaves the proof off, whether or not a loss is known for it, because
     something the mail says may be missing from the text: a part of another type that is no
     attachment (the ``text/calendar`` of an invitation, an image without a file name, a
     signature, a delivery report), an attached mail, whose headers are no part of the text,
-    and a container that is itself marked as an attachment. Two invitations that differ only
-    in their calendar part read the same, for example. What decoding a text part reports comes
-    on top (`_part_text`). A check that fails says nothing, so it leaves the proof off too.
+    and a container that is itself marked as an attachment. Part decoding and the storage
+    limits are checked separately.
     """
     try:
         for part in msg.walk():
@@ -367,7 +374,10 @@ def _lossless(msg) -> bool:
             if part.is_multipart():
                 if part.get_content_maintype() != "multipart" or _attached(part):
                     return False
-            elif not _attached(part) and part.get_content_type() not in _TEXT_TYPES:
+            elif _attached(part):
+                if part.get_content_maintype() == "text" and part.get_content_disposition() != "attachment":
+                    return False
+            elif part.get_content_type() != "text/plain" and (not allow_html or part.get_content_type() != "text/html"):
                 return False
     except Exception:
         return False
@@ -378,8 +388,7 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
     files = []
-    # Whether the text below holds everything the mail says outside its attachments (`body_complete`).
-    kept = _lossless(msg)
+    kept = _lossless(msg, allow_html=True)
     for part in msg.walk():
         try:
             filename = part.get_filename()
@@ -396,6 +405,12 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     whole = body_text(texts["text/plain"], texts["text/html"])
     body = whole[:max_body_chars]
     html, html_status = html_body(texts["text/html"])
+    kept = kept and len(whole) <= max_body_chars
+    if kept and texts["text/html"]:
+        # Joining HTML parts loses their boundaries. An alternative must retain its plain
+        # part exactly too, since the text extractor can trim it or replace it with HTML.
+        kept = html_status == "available" and len(texts["text/html"]) == 1 and texts["text/plain"] in ([], [whole])
+
     def header(key: str) -> str:
         try:
             return str(msg.get(key, ""))
@@ -436,8 +451,8 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
             # Whole only for a structure known to keep everything (`_lossless`), and when nothing
             # was lost on the way: not to decoding, not to the limit.
-            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept and len(whole) <= max_body_chars,
-            'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
+            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept,
+            'body_html': html, 'html_status': html_status, 'html_version': HTML_IDENTITY_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
             'is_flagged': False, 'labels_json': '[]'})
@@ -530,7 +545,15 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         criteria.extend(["SINCE", _imap_date(since)])
     check_cancelled()
     result = _ok(connection.uid("search", None, *criteria))
-    found = {int(uid) for line in result if line for uid in line.split() if low <= int(uid) <= high}
+    found = set()
+    for line in result:
+        for token in (line or b"").split():
+            with one_mail(page.skipped):
+                if not token.isdigit():
+                    raise ValueError("Invalid IMAP search UID")
+                uid = int(token)
+                if low <= uid <= high:
+                    found.add(uid)
     uids = sorted(found - known_inbox, reverse=True)
     selected = uids[:request.limit]
     upper = selected[-1] - 1 if len(uids) > len(selected) else low - 1

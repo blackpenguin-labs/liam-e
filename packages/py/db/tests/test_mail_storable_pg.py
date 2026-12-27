@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select
 
 from api.mail import backfill, sync, sync_connector, sync_gmail, sync_graph, sync_imap
-from api.mail.sync_types import BODY_VERSION, MAX_HEADER_CHARS, HistoryPage, SyncChanges
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, MAX_HEADER_CHARS, HistoryPage, SyncChanges
 from db import engine
 from db.accessors import mail_account, mail_message, mail_sync_state
 from db.models.mail_job import MailJob
@@ -234,6 +234,8 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
     that lookup for the page: its mail is left out like any other the database refuses."""
     imap = provider == "imap"
     unnamed = {"rfc_message_id": ""}
+    # Match the parser output for a whole plain-text mail, including confirmed absence of HTML.
+    whole = dict(body_complete=True, html_status="absent", html_version=HTML_VERSION)
     refused = [
         ("22021", {**unnamed, "subject": f"hidden{NUL}subject"}),
         ("22000", {**unnamed, "subject": f"hidden{HALF}subject"}),
@@ -244,10 +246,10 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
         ("22021", {"provider_uid": f"7:hidden{NUL}"}),
         ("22000", {"provider_uid": f"7:hidden{HALF}"}),
         # An ID the index cannot hold, on a mail that agrees with a stored archive row in all else.
-        ("54000", {"provider_uid": "7:" + long_value(), "body_complete": True}),
+        ("54000", {"provider_uid": "7:" + long_value(), **whole}),
     ]
     # The mails of every page, in this order: the refused ones lie between ordinary ones.
-    mails = [{}, *(fields for _, fields in refused), unnamed, {"body_complete": True}]
+    mails = [{}, *(fields for _, fields in refused), unnamed, whole]
     before, without_id, after = 0, len(mails) - 2, len(mails) - 1
 
     def uid(folder, number):
@@ -276,7 +278,7 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
         # An archive row without the mail's ID in the archive, which the lookups have to find.
         left = await mail_message.upsert_message(
             account_id=account.id, folder="IMAP_RETIRED" if imap else "ARCHIVE", provider_uid="inbox:4:1" if imap else "moved",
-            **{**ORDINARY, "internal_date": DATE, "body_version": BODY_VERSION, "body_complete": True})
+            internal_date=DATE, body_version=BODY_VERSION, **ORDINARY, **whole)
         with caplog.at_level(logging.WARNING):
             for _ in range(3):
                 await backfill.run_page(account)
