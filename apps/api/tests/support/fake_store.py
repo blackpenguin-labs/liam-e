@@ -427,6 +427,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
         monkeypatch.setattr(mail_message, "stored_provider_folders", self.stored_provider_folders)
+        monkeypatch.setattr(mail_action, "provider_move_names", self.provider_move_names)
         async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
@@ -564,6 +565,16 @@ class FakeStore:
 
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
+
+    async def provider_move_names(self, account_id, keys):
+        names = {}
+        for action in sorted(self.actions.values(), key=lambda row: (row.created_at, row.id)):
+            if action.account_id == account_id and action.kind == "move":
+                previous = json.loads(action.previous_json)
+                key, name = previous.get("moved_to"), previous.get("moved_to_name")
+                if key in keys and name:
+                    names[key] = name
+        return names
 
     async def stored_provider_folders(self, account_id, session=None):
         return sorted({row.folder for row in self.messages.values()

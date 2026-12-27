@@ -88,6 +88,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         pending = deque([("/me/mailFolders", "")])
         folders = {}
         pages = set()
+        seen_ids = set()
         while pending:
             url, prefix = pending.popleft()
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
@@ -100,15 +101,17 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                 page = response.json()
                 for item in page["value"]:
                     uid = item["id"]
-                    if not uid or uid in folders or uid in (".", "..") or not item["displayName"]:
+                    if not uid or uid in seen_ids or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
+                    seen_ids.add(uid)
                     path = prefix + item["displayName"]
-                    if all_keys or folder_key_within_limit(PROVIDER_FOLDER + uid):
+                    folder = ProviderFolder(id=uid, name=path, special=special.get(uid))
+                    if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
                         # fit. The display path has no limit here: a rule shortens a longer name
                         # when it stores it.
-                        folders[uid] = ProviderFolder(id=uid, name=path, special=special.get(uid))
+                        folders[uid] = folder
                     if item.get("childFolderCount"):
                         pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))
                 url = page.get("@odata.nextLink")

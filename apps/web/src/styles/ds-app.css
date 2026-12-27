@@ -27,7 +27,7 @@
 .le-tag--warm { background: var(--warm-soft); color: var(--warm); }
 .le-scrim { position: fixed; inset: 0; z-index: var(--le-z-scrim); background: var(--scrim); animation: le-fade var(--le-dur) ease; }
 .le-drawer { display: flex; flex-direction: column; height: 100%; width: min(308px, 100vw - 48px); padding: var(--space-3); box-sizing: border-box; background: var(--surface); border-radius: 0 var(--radius-lg) var(--radius-lg) 0; box-shadow: var(--shadow-overlay); overflow: auto; animation: le-drawer-in var(--le-dur) ease; }
-.le-crumb--center { justify-content: center; text-align: center; }
+.le-crumb--center { display: block; flex-basis: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: center; }
 /* As wide as the icon button it stands in for, so the title stays centred. */
 .le-mobile-header-spacer { flex: none; width: var(--control-height); }
 .le-drawer-brand { padding: 0 0 var(--space-4) var(--space-2); }
