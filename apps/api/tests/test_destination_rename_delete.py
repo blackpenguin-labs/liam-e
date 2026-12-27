@@ -154,7 +154,7 @@ async def test_gmail_destination_gone_at_confirm_is_reported(store, fake_store, 
 @pytest.fixture
 def graph_rw_http(monkeypatch):
     calls = GraphFake()
-    calls.aliases = {"inbox": "inbox"}
+    calls.aliases = {"inbox": "inbox", "msgfolderroot": "root"}
     folders = [
         {"id": "inbox", "displayName": "Posteingang", "childFolderCount": 0, "totalItemCount": 7},
         {"id": "f1", "displayName": "Bestehend", "childFolderCount": 0, "totalItemCount": 0},
@@ -182,7 +182,8 @@ def graph_rw_http(monkeypatch):
                                                   "childFolderCount": folder.get("childFolderCount", 0)})
             if folder_id not in calls.aliases:
                 return httpx.Response(404)
-            return httpx.Response(200, json={"id": calls.aliases[folder_id]})
+            return httpx.Response(200, json={"id": calls.aliases[folder_id], "parentFolderId": calls.aliases["msgfolderroot"],
+                                            "childFolderCount": len(folders)})
         if request.method == "PATCH" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
             body = json.loads(request.content)
@@ -216,8 +217,9 @@ async def test_graph_system_folders_are_excluded_by_live_id_only(store, fake_sto
         "sentitems", "serverfailures", "syncissues",
     )):
         graph_rw_http.aliases[alias] = f"id-{index}"
-        graph_rw_http.folders.append({"id": f"id-{index}", "displayName": f"Folder {index}"})
-    graph_rw_http.folders.append({"id": "custom", "displayName": "Sent Items"})
+        if alias != "msgfolderroot":
+            graph_rw_http.folders.append({"id": f"id-{index}", "displayName": f"Folder {index}", "childFolderCount": 0})
+    graph_rw_http.folders.append({"id": "custom", "displayName": "Sent Items", "childFolderCount": 0})
     assert {folder.id for folder in await provider_destinations.live_destinations(row)} == {"f1", "f2", "custom"}
     for action, args in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
         outcome = await execute_tool(f"propose_provider_destination_{action}",

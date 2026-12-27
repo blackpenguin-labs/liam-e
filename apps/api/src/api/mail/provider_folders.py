@@ -73,31 +73,46 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
 
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
-        async def special_id(alias: str) -> str | None:
-            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": "id"})
-            if response.status_code == 404 and alias != "inbox":
-                return None
+        root_count = None
+
+        async def special_folder(alias: str) -> tuple[str | None, str | None]:
+            nonlocal root_count
+            select = "id,parentFolderId" if mutable_only else "id"
+            if alias == "msgfolderroot":
+                select += ",childFolderCount"
+            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": select})
+            if response.status_code == 404 and alias not in ("inbox", "msgfolderroot"):
+                return None, None
             response.raise_for_status()
-            uid = response.json().get("id")
+            data = response.json()
+            uid = data.get("id")
             if not isinstance(uid, str) or not uid:
                 raise ValueError("Invalid Graph system folder")
-            return uid
+            parent = data.get("parentFolderId")
+            if mutable_only and alias != "msgfolderroot" and (not isinstance(parent, str) or not parent):
+                raise ValueError("Invalid Graph system folder parent")
+            if alias == "msgfolderroot":
+                root_count = data.get("childFolderCount")
+                if type(root_count) is not int or root_count < 0:
+                    raise ValueError("Invalid Graph root folder count")
+            return uid, parent
 
         # Only rename/delete need the extra lookups. A system folder can have user-created children.
         aliases = list(GRAPH_FOLDERS.values())
         if mutable_only:
             aliases.extend(_GRAPH_OTHER_SYSTEM_FOLDERS)
-        ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
-        by_alias = dict(zip(aliases, ids, strict=True))
+        systems = dict(zip(aliases, await asyncio.gather(*(special_folder(alias) for alias in aliases)), strict=True))
+        by_alias = {alias: uid for alias, (uid, _) in systems.items()}
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
-        pending = deque([("/me/mailFolders", "", None, False)])
+        pending = deque([("/me/mailFolders", "", None, False, root_count)])
         folders = {}
         parents: dict[str, str | None] = {}
         hidden = set()
         pages = set()
         seen_ids = set()
         while pending:
-            url, prefix, parent, below_hidden = pending.popleft()
+            url, prefix, parent, below_hidden, expected_count = pending.popleft()
+            count = 0
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
             if mutable_only:
                 # Graph leaves hidden folders out by default, yet a well-known folder can be
@@ -111,7 +126,10 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                 response = await client.get(url, params=params)
                 response.raise_for_status()
                 page = response.json()
-                for item in page["value"]:
+                items = page["value"]
+                if mutable_only and (response.status_code != 200 or not isinstance(items, list)):
+                    raise ValueError("Incomplete Graph folder page")
+                for item in items:
                     uid = item["id"]
                     if not uid or uid in seen_ids or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
@@ -129,16 +147,38 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         # fit. The display path has no limit here: a rule shortens a longer name
                         # when it stores it.
                         folders[uid] = folder
-                    if item.get("childFolderCount"):
-                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid, is_hidden))
+                    children = item.get("childFolderCount")
+                    if mutable_only and (type(children) is not int or children < 0):
+                        raise ValueError("Invalid Graph child folder count")
+                    if children:
+                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid,
+                                        is_hidden, children if mutable_only else None))
+                    count += 1
                 url = page.get("@odata.nextLink")
+                if mutable_only and "@odata.nextLink" in page and (
+                    not isinstance(url, str) or not url or httpx.URL(url).path != response.request.url.path
+                ):
+                    raise ValueError("Invalid Graph folder continuation")
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
+            if expected_count is not None and count != expected_count:
+                raise ValueError("Incomplete Graph child folder listing")
         if mutable_only:
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
-            protected = {uid for uid in ids if uid}
+            root = by_alias["msgfolderroot"]
+            for alias, (uid, parent) in systems.items():
+                if uid is None or alias == "msgfolderroot":
+                    continue
+                if uid in parents:
+                    consistent = (parents[uid] or root) == parent
+                else:
+                    # Some well-known folders live outside the message folder root.
+                    consistent = parent != root and parent not in parents and parent != uid
+                if not consistent:
+                    raise ValueError("Inconsistent Graph system folder parent")
+            protected = {uid for uid in by_alias.values() if uid}
             for uid in list(protected):
                 parent = parents.get(uid)
                 while parent is not None and parent not in protected:
@@ -230,6 +270,28 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     return entries
 
 
+_LIST_QUOTED = rb'"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\["\\])*"'
+_LIST_NAME = re.compile(_LIST_QUOTED + rb'|[^\x00-\x20(){%"*\\\x7f-\xff]+')
+_LIST_EXTENSION_TOKEN = re.compile(_LIST_QUOTED + rb'|[()]| +|[^\x00-\x20(){"\x7f-\xff]+')
+
+
+def _list_extension(raw: bytes) -> bool:
+    """Validate extension framing without interpreting the extension's values."""
+    if not raw.startswith(b" ("):
+        return False
+    depth = 0
+    offset = 1
+    while token := _LIST_EXTENSION_TOKEN.match(raw, offset):
+        offset = token.end()
+        if token[0] == b"(":
+            depth += 1
+        elif token[0] == b")":
+            depth -= 1
+            if depth == 0:
+                return offset == len(raw)
+    return False
+
+
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
@@ -240,23 +302,60 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
     """
     parsed = []
     protected = set()
+    literal_trailer = False
     for line in listing:
+        if mutable_only:
+            if literal_trailer and isinstance(line, bytes) and (not line or line.startswith(b" ")):
+                if line and not _list_extension(line):
+                    return []
+                literal_trailer = False
+                continue
+            literal_trailer = isinstance(line, tuple)
         literal = None
         if isinstance(line, tuple):
+            if mutable_only and (len(line) != 2 or not isinstance(line[1], bytes)):
+                return []
             line, literal = line
         if not isinstance(line, bytes):
+            if mutable_only and listing != [None]:
+                return []
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))\s+(.+)', line)
+        spacing = rb" " if mutable_only else rb"\s+"
+        match = re.fullmatch(rb'\(([^)]*)\)' + spacing + rb'(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))' + spacing + rb'(.+)', line)
         if not match:
+            if mutable_only:
+                return []
             continue
-        flags = match[1].decode("ascii").lower().split()
         raw = literal if literal is not None else match[3]
-        if literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
+        if mutable_only:
+            if match[1] and not all(_FLAG_ATOM.fullmatch(token) for token in match[1].split(b" ")):
+                return []
+            if match[2] is not None and (
+                not re.fullmatch(_LIST_QUOTED, b'"' + match[2] + b'"')
+                or len(re.sub(rb'\\(.)', rb'\1', match[2])) != 1
+            ):
+                return []
+            if literal is not None:
+                marker = re.fullmatch(rb"\{([0-9]+)\}", match[3])
+                if not marker or (marker[1].lstrip(b"0") or b"0") != str(len(literal)).encode():
+                    return []
+            else:
+                name_token = _LIST_NAME.match(match[3])
+                if not name_token:
+                    return []
+                extension = match[3][name_token.end():]
+                if extension and not _list_extension(extension):
+                    return []
+                raw = name_token[0]
+        flags = match[1].decode("ascii").lower().split()
+        if not mutable_only and literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
             # Parenthesized extension data (RFC 5258) may follow the name and is not part of it.
             raw = extended[1]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
         if not raw or any(c < 32 or c >= 127 for c in raw):
+            if mutable_only:
+                return []
             continue
         wire = raw.decode("ascii")
         if mutable_only:
