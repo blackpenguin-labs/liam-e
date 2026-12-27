@@ -107,8 +107,11 @@ def model_settings_unset(monkeypatch):
     a non-default insight token budget.
     """
     monkeypatch.setattr(mail_env, '__pydantic_fields_set__', set(mail_env.model_fields_set) - MODEL_FIELDS)
-    monkeypatch.delenv('MAIL_INSIGHT_MAX_TOKENS', raising=False)
-    monkeypatch.setattr(insights, 'insight_env', InsightEnv(_env_file=None))
+    monkeypatch.setattr(
+        insights,
+        'insight_env',
+        InsightEnv(_env_file=None, mail_insight_max_tokens=InsightEnv.model_fields['mail_insight_max_tokens'].default),
+    )
 
 
 @pytest.fixture

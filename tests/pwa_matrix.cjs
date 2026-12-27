@@ -505,23 +505,24 @@ async function run() {
   const proxy = http.createServer((req, res) => {
     if (req.url === "/api" || req.url.startsWith("/api/")) return apiHandler(req, res);
 
-    const tagThisSw = swTag !== null && req.url === "/service-worker.js";
-    if (tagThisSw && swTag === "v2") v2WorkerRequests++;
+    const reqVersion = version;
+    const reqSwTag = req.url === "/service-worker.js" ? swTag : null;
+    if (reqSwTag === "v2") v2WorkerRequests++;
 
     const assetName = req.url.startsWith("/assets/") ? req.url.slice("/assets/".length) : null;
-    if (version === "v2" && assetName && v2Names.has(assetName)) {
+    if (reqVersion === "v2" && assetName && v2Names.has(assetName)) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("stale v1 chunk gone in v2");
       return;
     }
 
     let upstreamPath = req.url;
-    if (version === "v2" && assetName && v1Names.has(assetName)) {
+    if (reqVersion === "v2" && assetName && v1Names.has(assetName)) {
       upstreamPath = `/assets/${v1Names.get(assetName)}`;
     }
 
     const fwdHeaders = { ...req.headers };
-    if (version === "v2" || tagThisSw) {
+    if (reqVersion === "v2" || reqSwTag !== null) {
       delete fwdHeaders["accept-encoding"];
       delete fwdHeaders["if-none-match"];
       delete fwdHeaders["if-modified-since"];
@@ -531,13 +532,12 @@ async function run() {
       { host: "127.0.0.1", port: webPort, method: req.method, path: upstreamPath, headers: fwdHeaders },
       incoming => {
         const ct = incoming.headers["content-type"] || "";
-        if (tagThisSw) {
-          const tag = swTag;
+        if (reqSwTag !== null) {
           const chunks = [];
           incoming.on("data", c => chunks.push(c));
           incoming.on("end", () => {
             const text = Buffer.concat(chunks).toString("utf8") +
-              `\n/* matrix-${tag} */\nself.addEventListener("message", e => { if (e.data === "matrix-version" && e.ports[0]) e.ports[0].postMessage("${tag}"); });\n`;
+              `\n/* matrix-${reqSwTag} */\nself.addEventListener("message", e => { if (e.data === "matrix-version" && e.ports[0]) e.ports[0].postMessage("${reqSwTag}"); });\n`;
             const headers = { ...incoming.headers, "content-length": String(Buffer.byteLength(text)) };
             delete headers["content-encoding"];
             delete headers["etag"];
@@ -547,7 +547,7 @@ async function run() {
           });
           return;
         }
-        if (version === "v2" && (ct.includes("text/html") || ct.includes("javascript"))) {
+        if (reqVersion === "v2" && (ct.includes("text/html") || ct.includes("javascript"))) {
           const chunks = [];
           incoming.on("data", c => chunks.push(c));
           incoming.on("end", () => {
@@ -638,13 +638,28 @@ async function run() {
 
     // Rendered proof for #282: at 640 px and wider the banner uses its single-row grid, restores
     // the full steps label, and keeps both chips on one row beside the tag and close button.
+    // Wait for the tablet sidebar to mount after the 640 px breakpoint change and capture all four
+    // boxes in one frame so the resize re-render cannot land between separate boundingBox() calls.
     await page.setViewportSize({ width: 640, height: 844 });
-    await full.waitFor({ state: "visible" });
+    await Promise.all([
+      full.waitFor({ state: "visible" }),
+      page.locator(".le-app > .le-side").waitFor({ state: "visible" }),
+    ]);
     assert.equal(await short.isVisible(), false, "compact steps label is hidden at 640 px");
-    const tagWide = await page.locator(".le-composer-active-row > .le-tag").boundingBox();
-    const firstWide = await chips.nth(0).boundingBox();
-    const secondWide = await chips.nth(1).boundingBox();
-    const closeWide = await page.locator(".le-composer-active-close").boundingBox();
+    const { tagWide, firstWide, secondWide, closeWide } = await page.evaluate(() => {
+      const box = el => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      };
+      const rowChips = document.querySelectorAll(".le-composer-active-actions button.le-chip");
+      return {
+        tagWide: box(document.querySelector(".le-composer-active-row > .le-tag")),
+        firstWide: box(rowChips[0]),
+        secondWide: box(rowChips[1]),
+        closeWide: box(document.querySelector(".le-composer-active-close")),
+      };
+    });
     assert.ok(firstWide && secondWide && Math.abs(firstWide.y - secondWide.y) < 1 && firstWide.x + firstWide.width <= secondWide.x + 1,
       "duration and steps chips share a row at 640 px");
     assert.ok(tagWide && closeWide && tagWide.x + tagWide.width <= firstWide.x + 1 && secondWide.x + secondWide.width <= closeWide.x + 1,
