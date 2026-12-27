@@ -166,8 +166,9 @@ def graph_rw_http(monkeypatch):
         calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
         path = "/me/" + request.url.path.split("/me/")[-1]
         if request.method == "GET" and path == "/me/mailFolders":
-            # Graph states isHidden for every folder; only an explicit false may be renamed or deleted.
-            return httpx.Response(200, json={"value": [{"isHidden": False} | folder for folder in folders]})
+            # Graph states isHidden and childFolderCount for every folder; only an explicit false
+            # and a readable count let a folder be renamed or deleted.
+            return httpx.Response(200, json={"value": [{"isHidden": False, "childFolderCount": 0} | folder for folder in folders]})
         if request.method == "GET" and path.endswith("/childFolders"):
             return httpx.Response(200, json={"value": []})
         if request.method == "GET" and path.startswith("/me/mailFolders/"):

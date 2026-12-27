@@ -19,6 +19,8 @@ _GRAPH_OTHER_SYSTEM_FOLDERS = (
     "clutter", "conflicts", "conversationhistory", "drafts", "localfailures", "msgfolderroot",
     "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "sentitems", "serverfailures", "syncissues",
 )
+# How many parents of a well-known folder are read directly before its place counts as unknown.
+_GRAPH_PARENT_CHAIN_LIMIT = 20
 
 _IMAP_SPECIAL_USE = {
     r"\all", r"\archive", r"\drafts", r"\flagged", r"\important", r"\junk", r"\sent", r"\trash",
@@ -67,20 +69,57 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     ``mutable_only`` answers the folders that may be renamed or deleted: no well-known folder,
     no folder that contains one, and no hidden folder or folder below one. Hidden folders are
     walked for this, because a well-known folder can be hidden, but they are never answered.
+    That needs the place of every well-known folder in the hierarchy. When the walk does not
+    establish it, no folder is answered and nothing is guessed: a folder without a readable
+    ``childFolderCount`` may have folders below it that were not walked, and a well-known
+    folder the walk did not reach may lie below any folder, unless its parent chain, read
+    directly, shows that it lies outside the walked tree.
     """
     from api.mail.sync_graph import _safe_delta_url
 
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
+        # The parent Graph states for each well-known folder; read for rename and delete only.
+        stated_parents: dict[str, object] = {}
+
         async def special_id(alias: str) -> str | None:
-            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": "id"})
+            response = await client.get(f"/me/mailFolders/{alias}",
+                                        params={"$select": "id,parentFolderId" if mutable_only else "id"})
             if response.status_code == 404 and alias != "inbox":
                 return None
             response.raise_for_status()
-            uid = response.json().get("id")
+            folder = response.json()
+            uid = folder.get("id")
             if not isinstance(uid, str) or not uid:
                 raise ValueError("Invalid Graph system folder")
+            stated_parents[uid] = folder.get("parentFolderId")
             return uid
+
+        async def lies_outside_the_walk(uid: str) -> bool:
+            """Whether a well-known folder the walk did not reach lies outside the walked tree.
+
+            The walk lists what lies below ``msgfolderroot``. Search folders and recoverable
+            items lie next to it: their parent chain ends at the parent of ``msgfolderroot``
+            without passing ``msgfolderroot`` or a walked folder. A chain that reaches one of
+            those belongs to a folder the walk should have listed, and a chain that cannot be
+            read to its end establishes nothing.
+            """
+            root = by_alias["msgfolderroot"]
+            above_root = stated_parents.get(root)
+            if not isinstance(above_root, str) or not above_root:
+                return False
+            parent = stated_parents.get(uid)
+            for _ in range(_GRAPH_PARENT_CHAIN_LIMIT):
+                if not isinstance(parent, str) or not parent or parent == root or parent in parents:
+                    return False
+                if parent == above_root:
+                    return True
+                response = await client.get(f"/me/mailFolders/{quote(parent, safe='')}", params={"$select": "parentFolderId"})
+                if response.status_code == 404:
+                    return False
+                response.raise_for_status()
+                parent = response.json().get("parentFolderId")
+            return False
 
         # Only rename/delete need the extra lookups. A system folder can have user-created children.
         aliases = list(GRAPH_FOLDERS.values())
@@ -115,6 +154,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     if not uid or uid in seen_ids or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
                     seen_ids.add(uid)
+                    count = item.get("childFolderCount")
+                    if mutable_only and (type(count) is not int or count < 0):
+                        # A missing or unreadable count is not zero: folders may lie below this
+                        # one, and one of them may be a hidden well-known folder.
+                        return []
                     path = prefix + item["displayName"]
                     parents[uid] = parent
                     # Only an explicit false establishes a folder the default listing shows. What
@@ -129,7 +173,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         # fit. The display path has no limit here: a rule shortens a longer name
                         # when it stores it.
                         folders[uid] = folder
-                    if item.get("childFolderCount"):
+                    if count:
                         pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid, is_hidden))
                 url = page.get("@odata.nextLink")
                 if url and not _safe_delta_url(url):
@@ -139,6 +183,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
             protected = {uid for uid in ids if uid}
+            for uid in protected:
+                # The walk gives the parent chain of a folder it reached. A system folder it did
+                # not reach has no known parent, which must not read as "has none".
+                if uid not in parents and not await lies_outside_the_walk(uid):
+                    return []
             for uid in list(protected):
                 parent = parents.get(uid)
                 while parent is not None and parent not in protected:

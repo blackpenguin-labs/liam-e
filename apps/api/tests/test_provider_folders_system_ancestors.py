@@ -1,5 +1,6 @@
 """A folder that contains a system folder is as protected as the system folder itself (#440 follow-up)."""
 
+import json
 from unittest.mock import AsyncMock
 
 import httpx
@@ -305,17 +306,22 @@ async def test_imap_literal_names_from_a_real_connection_are_read_and_protect_th
     assert [folder.name for folder in folders] == ["Plain"]
 
 
+INBOX = {"id": "inbox", "displayName": "Inbox", "childFolderCount": 0, "isHidden": False}
+OTHER = {"id": "other", "displayName": "Other", "childFolderCount": 0, "isHidden": False}
+SENT = {"id": "sent", "displayName": "Sent", "childFolderCount": 0, "isHidden": True}
+
 # Top holds the hidden well-known sent folder and, next to it, a hidden ordinary folder.
 HIDDEN_TREE = {
     "/me/mailFolders": [
         {"id": "top", "displayName": "Top", "childFolderCount": 2, "isHidden": False},
-        {"id": "other", "displayName": "Other", "childFolderCount": 0, "isHidden": False},
+        OTHER,
         {"id": "cache", "displayName": "Cache", "childFolderCount": 1, "isHidden": True},
         # No isHidden in the answer: that does not establish a folder the user sees.
         {"id": "unstated", "displayName": "Unstated", "childFolderCount": 0},
+        INBOX,
     ],
     "/me/mailFolders/top/childFolders": [
-        {"id": "sent", "displayName": "Sent", "childFolderCount": 0, "isHidden": True},
+        SENT,
         {"id": "intern", "displayName": "Intern", "childFolderCount": 0, "isHidden": True},
     ],
     # Not hidden itself, but reached only through a hidden folder.
@@ -325,25 +331,32 @@ HIDDEN_TREE = {
 }
 
 
-@pytest.fixture
-def graph_hidden_http(monkeypatch):
-    """A fake Graph that lists hidden folders only when asked for them and answers only selected properties."""
+def serve_graph(monkeypatch, tree, lookups):
+    """A fake Graph: a folder tree by listing path and single folders by well-known name or id.
+
+    It lists hidden folders only when asked for them, answers only the selected properties and
+    accepts every change, so a test sees each one that gets through.
+    """
     calls = GraphFake()
-    aliases = {"inbox": "inbox", "sentitems": "sent"}
+
+    def selected(request, item):
+        select = request.url.params["$select"].split(",")
+        return {key: value for key, value in item.items() if key in select}
 
     def handle(request):
-        calls.append((request.method, request.url.path, None))
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, body))
         path = "/me/" + request.url.path.split("/me/")[-1]
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]} | body)
         if request.method != "GET":
             return httpx.Response(204)
-        if path in HIDDEN_TREE:
+        if path == "/me/mailFolders" or path.endswith("/childFolders"):
             with_hidden = request.url.params.get("includeHiddenFolders") == "true"
-            select = request.url.params["$select"].split(",")
             return httpx.Response(200, json={"value": [
-                {key: value for key, value in item.items() if key in select}
-                for item in HIDDEN_TREE[path] if with_hidden or not item.get("isHidden")]})
-        alias = path.rsplit("/", 1)[-1]
-        return httpx.Response(200, json={"id": aliases[alias]}) if alias in aliases else httpx.Response(404)
+                selected(request, item) for item in tree.get(path, []) if with_hidden or not item.get("isHidden")]})
+        folder = lookups.get(path.rsplit("/", 1)[-1])
+        return httpx.Response(200, json=selected(request, folder)) if folder else httpx.Response(404)
 
     client = httpx.AsyncClient
     monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
@@ -351,12 +364,17 @@ def graph_hidden_http(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def graph_hidden_http(monkeypatch):
+    return serve_graph(monkeypatch, HIDDEN_TREE, {"inbox": {"id": "inbox"}, "sentitems": {"id": "sent"}})
+
+
 async def test_graph_hidden_folders_protect_their_ancestors_and_are_never_offered(graph_hidden_http):
     # Top contains the hidden sent folder. Intern, Cache and Cache/Below are hidden ordinary
     # folders: they are listed to find such ancestors, never to be renamed or deleted.
     assert [folder.name for folder in await graph_folders({}, mutable_only=True)] == ["Other"]
     # Reading and moving never ask for hidden folders.
-    assert [folder.name for folder in await graph_folders({})] == ["Top", "Other", "Unstated"]
+    assert [folder.name for folder in await graph_folders({})] == ["Top", "Other", "Unstated", "Inbox"]
 
 
 @pytest.mark.parametrize("target,name", [
@@ -388,11 +406,115 @@ async def test_graph_confirm_of_a_visible_folder_next_to_hidden_ones_still_reach
     assert len(changes) == 1 and changes[0][0] == "DELETE" and changes[0][1].endswith("/me/mailFolders/other")
 
 
+def top(**stated):
+    return {"id": "top", "displayName": "Top", "isHidden": False} | stated
+
+
+def unplaced(top_folder, below_top=(), **lookups):
+    """A mailbox whose walk does not place the well-known sent folder, which lies below Top."""
+    tree = {"/me/mailFolders": [top_folder, OTHER, INBOX], "/me/mailFolders/top/childFolders": list(below_top)}
+    return tree, {"inbox": {"id": "inbox"}, "msgfolderroot": {"id": "root", "parentFolderId": "above"},
+                  "sentitems": {"id": "sent", "parentFolderId": "top"}} | lookups
+
+
+# Each mailbox leaves open where the sent folder lies, so its parent Top is not established as safe.
+UNPLACED = {
+    # No count is not a count of zero: the hidden sent folder below Top would never be listed.
+    "missing-count": unplaced(top(), [SENT]),
+    "null-count": unplaced(top(childFolderCount=None), [SENT]),
+    "text-count": unplaced(top(childFolderCount="1"), [SENT]),
+    "negative-count": unplaced(top(childFolderCount=-1), [SENT]),
+    "boolean-count": unplaced(top(childFolderCount=True), [SENT]),
+    # The page below Top leaves out the sent folder, which Graph places below Top.
+    "incomplete-page": unplaced(top(childFolderCount=2), [
+        {"id": "intern", "displayName": "Intern", "childFolderCount": 0, "isHidden": False}]),
+    # The sent folder is nowhere in the walk and Graph does not say what lies above it.
+    "parent-not-stated": unplaced(top(childFolderCount=0), sentitems={"id": "sent"}),
+    "parent-not-found": unplaced(top(childFolderCount=0), sentitems={"id": "sent", "parentFolderId": "ghost"}),
+    "parent-without-an-end": unplaced(top(childFolderCount=0), sentitems={"id": "sent", "parentFolderId": "loop"},
+                                      loop={"id": "loop", "parentFolderId": "loop"}),
+    # Its parent chain leads into the walked tree, through a folder the walk did not list either.
+    "parent-not-listed": unplaced(top(childFolderCount=0), sentitems={"id": "sent", "parentFolderId": "mid"},
+                                  mid={"id": "mid", "parentFolderId": "top"}),
+    "below-the-root-but-not-listed": unplaced(top(childFolderCount=0), sentitems={"id": "sent", "parentFolderId": "root"}),
+    # Without the parent of msgfolderroot no chain can be shown to end outside the walked tree.
+    "root-parent-not-stated": unplaced(top(childFolderCount=0), msgfolderroot={"id": "root"},
+                                       sentitems={"id": "sent", "parentFolderId": "above"}),
+}
+unplaced_mailboxes = pytest.mark.parametrize("mailbox", list(UNPLACED.values()), ids=list(UNPLACED))
+
+
+@unplaced_mailboxes
+async def test_graph_walk_that_does_not_place_every_system_folder_offers_nothing(monkeypatch, mailbox):
+    calls = serve_graph(monkeypatch, *mailbox)
+    assert await graph_folders({}, mutable_only=True) == []
+    # A chain without an end is read a bounded number of times.
+    assert sum(call[1].endswith("/mailFolders/loop") for call in calls) <= provider_folders._GRAPH_PARENT_CHAIN_LIMIT
+    # Reading and moving are unchanged: they still list the folders.
+    assert {"Top", "Other", "Inbox"} <= {folder.name for folder in await graph_folders({})}
+
+
+@unplaced_mailboxes
+@pytest.mark.parametrize("target,name", [("top", "Top"), ("other", "Other")])
+@pytest.mark.parametrize("kind,extra", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
+async def test_graph_confirm_against_a_walk_that_does_not_place_every_system_folder_sends_no_change(
+        store, fake_store, monkeypatch, mailbox, target, name, kind, extra):
+    calls = serve_graph(monkeypatch, *mailbox)
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name=name, kind="folder", id=target, action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert calls and not [call for call in calls if call[0] in ("PATCH", "DELETE")]
+    assert all(call[0] == "GET" for call in calls)
+
+
+# Search folders and recoverable items resolve by their well-known names but lie next to
+# msgfolderroot, so no walk lists them. Their parent chains end at its parent.
+OUTSIDE_THE_WALK = {
+    "inbox": {"id": "inbox", "parentFolderId": "root"},
+    "sentitems": {"id": "sent", "parentFolderId": "top"},
+    "msgfolderroot": {"id": "root", "parentFolderId": "above"},
+    "searchfolders": {"id": "finder", "parentFolderId": "above"},
+    "recoverableitemsdeletions": {"id": "deletions", "parentFolderId": "recoverable"},
+    "recoverable": {"id": "recoverable", "parentFolderId": "above"},
+}
+PLACED_TREE = {"/me/mailFolders": [top(childFolderCount=1), OTHER, INBOX], "/me/mailFolders/top/childFolders": [SENT]}
+
+
+async def test_graph_system_folders_outside_the_walked_tree_leave_other_folders_changeable(monkeypatch):
+    calls = serve_graph(monkeypatch, PLACED_TREE, OUTSIDE_THE_WALK)
+    # Top still contains the hidden sent folder; only Other is safe to change.
+    assert [folder.name for folder in await graph_folders({}, mutable_only=True)] == ["Other"]
+    # Only the folder above the recoverable items is read on top of the walk.
+    assert sum(call[1].endswith("/mailFolders/recoverable") for call in calls) == 1
+    assert not any(call[1].endswith(("/mailFolders/above", "/mailFolders/root")) for call in calls)
+
+
+@pytest.mark.parametrize("kind,extra,method", [
+    ("rename", {"new_name": "Neu"}, "PATCH"), ("delete", {"deletes_mail": True}, "DELETE")])
+async def test_graph_confirm_next_to_system_folders_outside_the_walked_tree_still_reaches_the_provider(
+        store, fake_store, monkeypatch, kind, extra, method):
+    calls = serve_graph(monkeypatch, PLACED_TREE, OUTSIDE_THE_WALK)
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Other", kind="folder", id="other", action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    changes = [call for call in calls if call[0] != "GET"]
+    assert len(changes) == 1 and changes[0][0] == method and changes[0][1].endswith("/me/mailFolders/other")
+
+
 @pytest.fixture
 def graph_nested_http(monkeypatch):
     calls = GraphFake()
     tree = {
-        "": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "totalItemCount": 5, "isHidden": False}],
+        "": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "totalItemCount": 5, "isHidden": False}, INBOX],
         "top": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0, "totalItemCount": 0, "isHidden": False}],
     }
     aliases = {"inbox": "inbox", "sentitems": "sent"}
@@ -433,8 +555,7 @@ async def test_graph_confirm_of_an_ancestor_of_a_well_known_folder_sends_nothing
 
 async def test_graph_ancestor_of_a_well_known_folder_is_not_mutable(monkeypatch):
     tree = {
-        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "isHidden": False},
-                            {"id": "other", "displayName": "Other", "childFolderCount": 0, "isHidden": False}],
+        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "isHidden": False}, OTHER, INBOX],
         "/me/mailFolders/top/childFolders": [
             {"id": "mid", "displayName": "Mid", "childFolderCount": 1, "isHidden": False}],
         "/me/mailFolders/mid/childFolders": [
@@ -457,4 +578,4 @@ async def test_graph_ancestor_of_a_well_known_folder_is_not_mutable(monkeypatch)
     monkeypatch.setattr(provider_folders.providers, "GRAPH_API", "https://graph.example/v1.0")
     names = [folder.name for folder in await graph_folders({}, mutable_only=True)]
     assert names == ["Other"]
-    assert len(await graph_folders({})) == 4
+    assert len(await graph_folders({})) == 5

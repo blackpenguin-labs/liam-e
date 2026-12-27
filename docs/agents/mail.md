@@ -87,7 +87,15 @@ renaming or deleting it also changes the folders below it. On Graph the walk for
 hidden folders as well (`includeHiddenFolders=true`), because a well-known folder can be hidden.
 A hidden folder, and any folder below one, only protects its ancestors and is never offered
 itself: a folder can be renamed or deleted only when Graph answers `isHidden: false` for it and
-for every folder above it. On IMAP that needs every `LIST` line:
+for every folder above it. The walk must also place every well-known folder that resolves by its
+name. When a listed folder states no readable `childFolderCount` (missing, `null`, not a number
+from zero up), or a well-known folder is not among the walked folders, the listing offers
+nothing to rename or delete, and a confirmed card fails without a provider change. The one
+exception is a well-known folder outside the walked tree, such as the search folders or the
+recoverable items: its `parentFolderId` chain, read directly, must end at the parent of
+`msgfolderroot` without passing `msgfolderroot` or a walked folder. A chain that cannot be read
+to that end (no parent stated, a parent Graph does not find, more than 20 steps) establishes
+nothing either. On IMAP the exclusion needs every `LIST` line:
 when one cannot be parsed with certainty (a literal outside the name position, anything other than
 extension data after the name, merged flags, a name that is empty or not ASCII, a hierarchy
 delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quoted name with
