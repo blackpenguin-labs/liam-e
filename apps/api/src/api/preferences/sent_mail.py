@@ -30,11 +30,13 @@ Return null for either field without a clear example."""
 _QUOTE_LINE = re.compile(r"(?m)^[^\S\n]*>.*$")
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
-    r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n]*|[^\n:]+ schrieb|"
-    r"Le [^\n]+ a écrit):[ \t]*$|"
-    # A colon before an explicitly marked quote also identifies localized attributions.
-    r"^[^\n]*[:：](?=[^\S\n]*\n\s*>)"
+    r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n]*|"
+    r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
+    r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
+    r"(?P<marked_colon>^(?![^\S\n]*>)[^\n]*[:：](?=[^\S\n]*\n\s*>))|"
+    r"^[ \t]*[^\n:]+ schrieb:[ \t]*$"
 )
+_ATTRIBUTION_BREAK = re.compile(r"(?m)^[^\S\n]*(?:>.*)?\n")
 _FORWARD_HEADER = re.compile(
     r"(?im)^[ \t]*(?:-{2,}[ \t]*(?:original message|forwarded message|ursprüngliche nachricht|"
     r"weitergeleitete nachricht)[ \t]*-{2,}|(?:begin forwarded message|anfang der weitergeleiteten nachricht|"
@@ -99,7 +101,13 @@ def _authored_parts(text: str) -> list[str]:
     position = 0
     pieces = []
     for header in _REPLY_HEADER.finditer(text):
-        pieces.extend(_QUOTE_LINE.split(text[position:header.start()]))
+        before = text[position:header.start()]
+        if header.lastgroup == "marked_colon":
+            # A colon immediately before a marked quote ends a localized attribution.
+            # Its wrapped lines belong to the same block, up to a blank or quoted line.
+            start = max((line.end() for line in _ATTRIBUTION_BREAK.finditer(before)), default=0)
+            before = before[:start]
+        pieces.extend(_QUOTE_LINE.split(before))
         position = header.end()
         if not text[position:].lstrip().startswith(">"):
             return [part.strip() for part in pieces if part.strip()]
@@ -164,25 +172,34 @@ async def analyse(recipient: str) -> SentMailPreferences:
     accounts = []
     lengths = []
     provider = None
+    timed_out = False
+    for account_id in scope[1]:
+        try:
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                rows = await mail_message.setup_sent_mail(
+                    account_id, limit=MAIL_LIMIT, text_chars=SCAN_CHARS, html_chars=HTML_MAX_CHARS + 1,
+                )
+                samples = [sample for row in rows if (sample := _sample(row)) is not None]
+                suggestions = []
+                if samples:
+                    if provider is None:
+                        candidate = chat_provider()
+                        await candidate.prepare()
+                        provider = candidate
+                    suggestions = await _suggest(provider, app_chat_model(), samples, allowed)
+        except TimeoutError:
+            timed_out = True
+            continue
+        lengths.extend(sample.words for sample in samples)
+        accounts.append(SentAccountPreferences(
+            account_id=account_id, sample="ready" if samples else "unusable" if rows else "empty",
+            suggestions=suggestions,
+        ))
     async with asyncio.timeout(TIMEOUT_SECONDS):
-        for account_id in scope[1]:
-            rows = await mail_message.setup_sent_mail(
-                account_id, limit=MAIL_LIMIT, text_chars=SCAN_CHARS, html_chars=HTML_MAX_CHARS + 1,
-            )
-            samples = [sample for row in rows if (sample := _sample(row)) is not None]
-            suggestions = []
-            if samples:
-                if provider is None:
-                    provider = chat_provider()
-                    await provider.prepare()
-                suggestions = await _suggest(provider, app_chat_model(), samples, allowed)
-                lengths.extend(sample.words for sample in samples)
-            accounts.append(SentAccountPreferences(
-                account_id=account_id, sample="ready" if samples else "unusable" if rows else "empty",
-                suggestions=suggestions,
-            ))
         if not await allowed():
             raise ScopeChanged
+    if timed_out and not lengths:
+        raise TimeoutError  # No account produced a usable analysis.
     length = median(lengths) if lengths else None
     return SentMailPreferences(accounts=accounts, answer_length=(
         None if length is None else "short" if length <= 80 else "long" if length > 200 else "medium"
