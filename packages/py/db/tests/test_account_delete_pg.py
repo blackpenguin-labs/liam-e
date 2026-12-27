@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from db.accessors import mail_account, mail_insight, mail_message
+from db.accessors import mail_account, mail_filing, mail_insight, mail_message, mail_reference_snapshot
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_account import MailAccount
@@ -39,16 +39,23 @@ async def _count(model, *conditions) -> int:
         return result.scalar_one()
 
 
+def _snapshot_id(account_id: str) -> str:
+    """The ID of the account's mail that left the index and is kept only as a reference snapshot."""
+    return f"snapshot-{account_id}"
+
+
 def _of_account(account_id: str, message_id: str) -> dict:
     """Every table that holds rows of one account, with the condition that selects them."""
+    # Filing and labels name only the mail: the indexed one and the one kept only as a snapshot.
+    mail_ids = [message_id, _snapshot_id(account_id)]
     return {
         MailRuleAction: MailRuleAction.message_id == message_id,
         MailRuleRun: MailRuleRun.account_id == account_id,
         MailRule: MailRule.account_id == account_id,
         MailUnsubscribeAttempt: MailUnsubscribeAttempt.account_id == account_id,
         MailInsight: MailInsight.message_id == message_id,
-        MailFiling: MailFiling.message_id == message_id,
-        MailLabelAssignment: MailLabelAssignment.message_id == message_id,
+        MailFiling: MailFiling.message_id.in_(mail_ids),
+        MailLabelAssignment: MailLabelAssignment.message_id.in_(mail_ids),
         MailMessage: MailMessage.account_id == account_id,
         MailAction: MailAction.account_id == account_id,
         MailJob: MailJob.payload_json.contains(account_id),
@@ -60,8 +67,13 @@ def _of_account(account_id: str, message_id: str) -> dict:
     }
 
 
+def _populated() -> dict[str, int]:
+    """The rows ``_populate`` stores per table: one, and two where both mails of the account have one."""
+    return {model.__tablename__: 2 if model in (MailFiling, MailLabelAssignment) else 1 for model in _of_account("", "")}
+
+
 async def _populate(account_id: str) -> str:
-    """Store one row in every table of ``_of_account`` and return the mail's ID."""
+    """Store the rows of ``_populated`` and return the indexed mail's ID."""
     async with get_session_maker().begin() as session:
         message = MailMessage(account_id=account_id, provider_uid="1")
         rule = MailRule(account_id=account_id, name="rule")
@@ -81,7 +93,10 @@ async def _populate(account_id: str) -> str:
             MailSyncState(account_id=account_id),
             MailOAuthIntent(state_digest=f"digest-{account_id}", provider="google", redirect_uri="https://app.example/callback",
                             account_id=account_id, encrypted_verifier="test-only", expires_at=utcnow() + timedelta(minutes=10)),
-            MailReferenceSnapshot(id=f"snapshot-{account_id}", account_id=account_id, content_json="{}"),
+            MailReferenceSnapshot(id=_snapshot_id(account_id), account_id=account_id, content_json="{}"),
+            # The snapshot-only mail has no row in the index and is still filed and labelled.
+            MailFiling(message_id=_snapshot_id(account_id), folder_id=None),
+            MailLabelAssignment(message_id=_snapshot_id(account_id), label_id="label"),
         ])
         return message.id
 
@@ -119,7 +134,7 @@ def test_failed_delete_changes_nothing_and_a_retry_removes_every_row(pg_db):
             )
             message_id = await _populate(account.id)
             before = await _rows(account.id, message_id)
-            assert set(before.values()) == {1}, table
+            assert before == _populated(), table
 
             async with _failing_delete(table):
                 with pytest.raises(DBAPIError, match="injected failure"):
@@ -142,7 +157,7 @@ def test_unknown_account_answers_404_and_changes_nothing(pg_db):
         )
         message_id = await _populate(account.id)
         before = await _rows(account.id, message_id)
-        assert set(before.values()) == {1}
+        assert before == _populated()
 
         with pytest.raises(HTTPException) as refused:
             await routes.delete_account("unknown-account")
@@ -208,5 +223,41 @@ def test_insight_of_mail_an_inbox_rebuild_removed_goes_with_the_account(pg_db):
         assert await _count(MailInsight, MailInsight.message_id.in_([removed.id, indexed.id])) == 0
         # The other account's mail is still in the index and keeps its insight.
         assert await _count(MailInsight, MailInsight.message_id == kept.id) == 1
+
+    asyncio.run(run())
+
+
+def test_assignments_of_snapshot_only_mail_go_with_the_account(pg_db):
+    async def run():
+        from api.routers.api.v1.mail import accounts as routes
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        folder = await mail_filing.create_destination("Folder", "folder")
+        label = await mail_filing.create_destination("Label", "label")
+        mails = {}
+        for owner in (account, other):
+            message = await mail_message.upsert_message(account_id=owner.id, folder="ARCHIVE", provider_uid="1")
+            await mail_filing.assign([message.id], folder_id=folder.id, add_labels=[label.id])
+            # What the IMAP move-identity migration leaves behind: the mail is out of the index and
+            # kept only as a reference snapshot, and its filing and label still name it.
+            async with get_session_maker().begin() as session:
+                row = await session.get(MailMessage, message.id)
+                await mail_reference_snapshot.preserve(session, row)
+                await session.delete(row)
+            mails[owner.id] = message.id
+        assert await _count(MailMessage, MailMessage.id.in_(mails.values())) == 0
+        for model in (MailReferenceSnapshot, MailFiling, MailLabelAssignment):
+            assert await _count(model) == 2
+
+        await routes.delete_account(account.id)
+        assert await _count(MailReferenceSnapshot, MailReferenceSnapshot.id == mails[account.id]) == 0
+        assert await _count(MailFiling, MailFiling.message_id == mails[account.id]) == 0
+        assert await _count(MailLabelAssignment, MailLabelAssignment.message_id == mails[account.id]) == 0
+        # The other account's snapshot-only mail keeps its snapshot, its folder and its label.
+        assert await _count(MailReferenceSnapshot, MailReferenceSnapshot.id == mails[other.id]) == 1
+        assert await _count(MailFiling, MailFiling.message_id == mails[other.id], MailFiling.folder_id == folder.id) == 1
+        assert await _count(MailLabelAssignment, MailLabelAssignment.message_id == mails[other.id],
+                            MailLabelAssignment.label_id == label.id) == 1
 
     asyncio.run(run())

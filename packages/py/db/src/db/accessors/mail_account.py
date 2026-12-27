@@ -101,6 +101,7 @@ async def delete_account(account_id: str) -> bool:
     from db.models.mail_label_assignment import MailLabelAssignment
     from db.models.mail_message import MailMessage
     from db.models.mail_oauth_intent import MailOAuthIntent
+    from db.models.mail_reference_snapshot import MailReferenceSnapshot
     from db.models.mail_sync_state import MailSyncState
     from db.models.mail_rule import MailRule
     from db.models.mail_rule_action import MailRuleAction
@@ -140,8 +141,13 @@ async def delete_account(account_id: str) -> bool:
         # Such a row can no longer be matched to an account, and no insight is stored without its
         # mail, so every insight whose mail is gone is removed here as well.
         await session.execute(delete(MailInsight).where(~exists().where(MailMessage.id == MailInsight.message_id)))
-        await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(message_ids)))
-        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(message_ids)))
+        # A mail kept only as a reference snapshot has left the index and may still hold a filing and
+        # labels. Its snapshot goes with the account row (ON DELETE CASCADE), so its ID is read here.
+        snapshot_ids = select(MailReferenceSnapshot.id).where(MailReferenceSnapshot.account_id == account_id)
+        await session.execute(delete(MailFiling).where(
+            or_(MailFiling.message_id.in_(message_ids), MailFiling.message_id.in_(snapshot_ids))))
+        await session.execute(delete(MailLabelAssignment).where(
+            or_(MailLabelAssignment.message_id.in_(message_ids), MailLabelAssignment.message_id.in_(snapshot_ids))))
         await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
         await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
         await session.execute(delete(MailJob).where(cast(MailJob.payload_json, JSONB)["account_id"].astext == account_id))
