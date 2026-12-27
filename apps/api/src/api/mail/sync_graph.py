@@ -12,11 +12,11 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable
 
 logger = logging.getLogger(__name__)
 
@@ -276,11 +276,9 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
 _PLAIN_MESSAGE = "#microsoft.graph.message"
 
 
-def _lossless(message: dict[str, Any]) -> bool:
-    """Whether the answer is of a shape whose text is known to hold all the mail says.
+def _lossless(message: dict[str, Any], kind: str) -> bool:
+    """Whether Graph returned the requested body kind for an ordinary message.
 
-    Only a plain message with a plain-text body is known. HTML conversion drops content such
-    as link targets. The proof (``body_complete``) also requires the ordinary message type.
     A meeting request, response or cancellation (``eventMessage`` and its kinds) keeps its
     time and place in separate fields, so invitations that differ there can have matching
     bodies. The proof requires a body with content of the expected kind.
@@ -288,8 +286,8 @@ def _lossless(message: dict[str, Any]) -> bool:
     body = message.get('body')
     if not isinstance(body, dict) or message.get('@odata.type', _PLAIN_MESSAGE) != _PLAIN_MESSAGE:
         return False
-    kind = body.get('contentType')
-    return isinstance(body.get('content'), str) and isinstance(kind, str) and kind.lower() == 'text'
+    content_type = body.get('contentType')
+    return isinstance(body.get('content'), str) and isinstance(content_type, str) and content_type.lower() == kind
 
 
 def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) -> dict[str, Any]:
@@ -312,8 +310,9 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
             'sender': sender, 'recipients_json': recipients('toRecipients'), 'cc_json': recipients('ccRecipients'), 'reply_to_json': reply_to,
             'snippet': ' '.join(text.split())[:500], 'body_text': text,
             # Whole only for an answer of a known shape (`_lossless`) whose text the limit did not cut.
-            'body_complete': _lossless(message) and len(whole) <= max_body_chars,
-            'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
+            'body_complete': len(whole) <= max_body_chars and (
+                _lossless(message, 'html') if html_status == 'available' else _lossless(message, 'text')),
+            'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_IDENTITY_VERSION if 'body' in message else None,
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'})
@@ -328,7 +327,7 @@ def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, 
     Version 0 kept a plain-text body as it was. A text the limit would cut is left out, as is
     any body whose shape is not known to hold all the mail says (`_lossless`).
     """
-    if not _lossless(message):
+    if not _lossless(message, 'text'):
         return {}
     text = message['body']['content']
     return {0: text} if len(text) <= max_body_chars else {}

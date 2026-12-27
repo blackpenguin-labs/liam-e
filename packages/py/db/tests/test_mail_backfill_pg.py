@@ -451,6 +451,61 @@ def test_account_choice_fences_old_pages_and_extends_without_duplicates(pg_db, m
 
 
 @pytest.mark.parametrize("provider", ["imap", "microsoft"])
+@pytest.mark.parametrize("already_loaded", [False, True])
+def test_archive_reuses_the_row_with_exact_html(pg_db, provider, already_loaded):
+    from api.mail import sync_graph, sync_imap
+    from api.mail.sync_types import BODY_VERSION
+
+    async def run():
+        imap = provider == "imap"
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+        previous_uid = "unbound-local" if imap else "before"
+
+        def parsed(uid, destination):
+            html = f'<a href="https://example.test/{destination}">Receipt</a>'
+            if imap:
+                raw = ('From: sender@example.test\r\nSubject: Receipt\r\nMessage-ID: <receipt@example.test>\r\n'
+                       'Content-Type: text/html; charset=utf-8\r\n\r\n' + html).encode()
+                row = sync_imap.parse_rfc822(raw, max_body_chars=1000)
+                return dict(row, provider_uid=uid, folder="ARCHIVE")
+            return sync_graph.parse_message({"id": uid, "subject": "Receipt", "internetMessageId": "<receipt@example.test>",
+                                             "from": {"emailAddress": {"address": "sender@example.test"}},
+                                             "body": {"contentType": "html", "content": html}},
+                                            folder="ARCHIVE", max_body_chars=1000)
+
+        async def insert(copies, dead=()):
+            async with engine.get_session_maker().begin() as session:
+                assert await mail_message.insert_history(session, account.id, copies, imap=imap,
+                                                         body_version=BODY_VERSION, dead=dead) == []
+
+        same = parsed("7:1" if imap else "after", "original")
+        different = parsed("7:2" if imap else "different", "other")
+        assert same["body_text"] == different["body_text"]
+        if already_loaded:
+            await insert([different, same])
+        before = await mail_message.upsert_message(account_id=account.id, body_version=BODY_VERSION,
+                                                   **parsed(previous_uid, "original"))
+        if already_loaded:
+            async with engine.get_session_maker().begin() as session:
+                await mail_message.absorb_loaded_copies(session, before.id)
+        else:
+            dead = []
+            if not imap:
+                assert await mail_message.unproven_archive_uids(account.id, [different], body_version=BODY_VERSION) == []
+                dead = await mail_message.unproven_archive_uids(account.id, [different, same], body_version=BODY_VERSION)
+                assert dead == [previous_uid]
+            await insert([different, same], dead=dead)
+        await insert([different, same])
+        indexed = await mail_message.known_uids(account.id, "ARCHIVE")
+        remembered = mail_message.SEEN_IN_ARCHIVE + same["provider_uid"]
+        assert indexed.keys() == {remembered, different["provider_uid"]}
+        assert indexed[remembered] == before.id
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["imap", "microsoft"])
 def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider):
     async def run():
         imap = provider == "imap"

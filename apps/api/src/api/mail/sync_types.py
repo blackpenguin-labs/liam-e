@@ -118,10 +118,11 @@ def storable(row: dict[str, Any]) -> dict[str, Any]:
     A row the database refuses all the same is left out by the write
     (``mail_message.upsert_message``).
 
-    A text that loses characters here is no longer proven whole: two mails whose texts differ
+    A body that loses characters here is no longer proven whole: two mails whose bodies differ
     only in those characters are stored with the same text. Such a row loses ``body_complete``,
     the proof by which two rows are taken for one mail (``mail_message._same_mail``)."""
-    if row.get("body_complete") and unstorable(row.get("body_text")):
+    if row.get("body_complete") and (unstorable(row.get("body_text"))
+                                     or (row.get("html_status") == "available" and unstorable(row.get("body_html")))):
         row["body_complete"] = False
     for key in _STATED_IDS:
         if key in row and unstorable(row[key]):
@@ -156,7 +157,8 @@ def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
 # cuts). Keep the extraction a bump replaces available there; without it such a mail gets a
 # second archive row.
 BODY_VERSION = 1
-# Independent HTML extraction revision; text search and insight versions remain unchanged.
+# Minimum revision for the independent HTML display refresh. Full IMAP and Graph parses
+# record HTML_IDENTITY_VERSION so history can distinguish evidence from a display refresh.
 HTML_VERSION = 1
 HTML_MAX_CHARS = 200_000
 

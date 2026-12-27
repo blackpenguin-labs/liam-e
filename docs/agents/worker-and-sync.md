@@ -207,18 +207,20 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- Both texts are proven whole and exactly equal. A text is whole only when the mail has a
+- Both bodies are proven whole and exactly equal. A body is whole only when the mail has a
   structure of which the extraction is known to lose nothing
   ([below](#structures-known-to-keep-everything)) and the sync that stored it lost nothing
   on the way: it did not cut it at `MAIL_SYNC_MAX_BODY_CHARS`, removed no character from it
   and, for IMAP, replaced no byte while decoding it.
   `mail_message.body_complete` records that: the stored row must carry it, and the scan must
-  know the same of the copy's text. Both rows also need `html_status=absent` because older
-  parsers could mark the text complete even when the mail had HTML. The length of a text
-  proves nothing, because the limit can change.
+  know the same of the copy's body. With `html_status=available`, both rows must also carry
+  the same HTML extraction revision (at least `HTML_IDENTITY_VERSION`) and identical stored
+  HTML. Old HTML and independently refreshed text or HTML carry no joint proof. For a body
+  stored as plain text, old attachment metadata that lists a text file leaves it unclear
+  whether that part was inline. The length of a text proves nothing, because the limit can change.
 - The mails share a Message-ID or a date.
 
-The Message-ID and the date never decide without the text, because a sender sets both: two
+The Message-ID and the date never decide without the body, because a sender sets both: two
 mails that agree in Message-ID, sender, subject and date but not in their text both keep
 their row, and so do two mails that share only subject, sender and date. A common beginning
 is no agreement, however long it is: a longer mail can begin like a shorter one. Two texts
@@ -259,7 +261,7 @@ proves the mail is the same:
 - IMAP decoding lost something (`sync_imap._part_text`). The app decodes an IMAP mail
   itself, and the email package replaces every byte a part's charset cannot decode by
   U+FFFD, so two mails with different bytes read the same afterwards. A mail carries the
-  proof only when every plain-text part also decodes with errors refused and
+  proof only when every body part also decodes with errors refused and
   without a defect the package reports for it (invalid Base64, which it reads past). A part
   in an unknown charset is decoded as a guess, and a part that cannot be read at all is
   missing from the text: both leave the proof off. The text an earlier extraction would
@@ -279,11 +281,11 @@ this app's sync lost nothing of the text: the mail has a structure known to keep
 and the sync did not cut the text, removed no character from it and replaced no byte while
 decoding it. Whether a provider returns a shortened body of its own, or one in which it
 replaced what it could not decode, is not checked: Graph decodes the mail itself and returns
-text. The proof speaks for the text alone: subject, sender address and Message-ID are
+text. The proof covers the stored body. Subject, sender address and Message-ID are
 compared as `storable` left them, the first two cleaned and capped, the last as it came or
-as none. The searchable text can omit an IMAP HTML alternative or content such as link targets
-when it converts HTML. A mail with an HTML body therefore stays outside the comparison,
-even when its plain-text part takes precedence for search.
+as none. HTML comparison includes markup and link targets even when plain text takes precedence
+for search. Whitespace-only, oversized, partially decoded and otherwise unproven HTML leaves
+both rows in the index.
 
 #### Structures known to keep everything
 
@@ -294,11 +296,13 @@ it is added here.
 
 IMAP (`sync_imap._lossless`), all of these:
 
-- The mail is a single `text/plain` part, or `multipart/*` containers,
-  nested to any depth, whose leaves are each a plain-text part or an attachment. An
-  attachment is a part with a file name or the `attachment` disposition, as the extraction
-  files it; its content is no part of the text and is not compared. A mail without a
-  `Content-Type` is `text/plain`.
+- The mail is a single `text/plain` or `text/html` part, or `multipart/*` containers
+  whose leaves are body parts of those types or attachments. A text leaf filed as an attachment
+  needs an explicit `attachment` disposition. A file name suffices for other leaf types.
+  A mail without a `Content-Type` is `text/plain`.
+- HTML comparison requires one HTML part stored whole, plus at most one plain part kept
+  exactly in the searchable text. Both must pass the transfer encoding and charset checks
+  (`_exact_text`). Joining HTML parts would lose their boundaries.
 - The parser reports no defect for any part. The email package reads past a structure it
   cannot follow and reports a defect for the part it belongs to: a multipart without its
   opening boundary, without a boundary parameter or without its closing boundary, a part
@@ -321,8 +325,8 @@ type the parser cannot read as plain text. The text before the first and
 after the last boundary of a multipart is no part of the mail (RFC 2046 has a reader ignore
 it) and is not looked at.
 
-Graph (`sync_graph._lossless`): the answer is a plain message, so it names no type or
-`#microsoft.graph.message`, and its body has content of the kind `text`. A
+Graph (`sync_graph._lossless`): the answer is an ordinary message, so it names no type or
+`#microsoft.graph.message`, and its body has content of the kind `text` or `html`. A
 meeting request, response or cancellation (`eventMessage` and its kinds) keeps its time and
 place in fields of its own and not in the body, so two invitations that differ only there
 read the same; it carries no proof, and neither does a type or a body kind this code does

@@ -3,7 +3,7 @@
 ``provider_uid`` is the provider's own id (Gmail message id, IMAP UID per folder, Graph id), unique
 per (account, folder). Named folders use PROVIDER: followed by the Graph folder ID or IMAP wire name.
 Confirmed IMAP trash and named moves store the destination as UIDVALIDITY:UID. ``body_text`` is capped at ``MAIL_SYNC_MAX_BODY_CHARS`` during sync so one
-huge mail cannot dominate the index; ``body_complete`` records that a stored text was not cut. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
+huge mail cannot dominate the index; ``body_complete`` records that the stored body is complete for comparison. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
 are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
 an IMAP poll observes its flag cleared or the delivery expunged.
@@ -143,6 +143,8 @@ SEARCH_PUNCTUATION = "[!-/:-@[-`{-~]+"
 _SEARCH_PARTS = ("to_tsvector('simple', regexp_replace("
                  f"{_search_text('subject', 'sender', 'sender_address', 'recipients', 'cc', 'attachments', 'body')}, "
                  f"'{SEARCH_PUNCTUATION}', ' ', 'g'))")
+# Full IMAP and Graph parses from this revision can attest to the stored HTML.
+HTML_IDENTITY_VERSION = 2
 _body_html_column = Column("body_html", String(200_000), nullable=True)
 _search_words_column = Column("search_words", TSVECTOR, Computed(_SEARCH_WORDS, persisted=True))
 _search_parts_column = Column("search_parts", TSVECTOR, Computed(_SEARCH_PARTS, persisted=True))
@@ -223,15 +225,10 @@ class MailMessage(SQLModel, table=True):
     connector_alias_ids: list[str] = Field(default_factory=list, sa_column=Column(
         ARRAY(String), nullable=False, server_default=text("'{}'")))
     body_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
-    # True only when the sync that stored body_text knows it is the whole text of that extraction
-    # and lost nothing of it: not one it cut at MAIL_SYNC_MAX_BODY_CHARS, removed a character from
-    # to store it (api.mail.sync_types.storable) or replaced a byte of while decoding it
-    # (api.mail.sync_imap._part_text), and only of a mail whose structure is on the list of those
-    # known to keep everything (_lossless in api.mail.sync_imap and api.mail.sync_graph; an
-    # invitation with its calendar part is not). False also means unknown: every row from before
-    # this column, and every provider whose rows are never compared. Only this proof lets two rows
-    # count as one mail (db.accessors.mail_message._same_mail); the limit can change, so the
-    # length of a text proves nothing.
+    # True when the compared body fields from one extraction preserve the mail's body.
+    # This requires a known structure, lossless decoding and no loss to storage limits or
+    # cleanup. For HTML, _same_mail also requires the extraction revision that attests to
+    # body_html. False includes rows for which completeness is unknown.
     body_complete: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     # Never select historical imports for automatic summaries, even in later jobs.
     backfilled: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})

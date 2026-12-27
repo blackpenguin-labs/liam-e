@@ -939,7 +939,8 @@ def _stored(row, *, version=1, text=None):
     """The row sync stored for this mail, left in the archive without the mail's ID there."""
     from db.models.mail_message import MailMessage
 
-    compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_complete", "html_status")
+    compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_complete", "body_html",
+                "html_status", "html_version", "attachments_json")
     return MailMessage(account_id="account", folder="ARCHIVE", provider_uid="before", body_version=version,
                        body_text=row["body_text"] if text is None else text, **{key: row[key] for key in compared})
 
@@ -1034,17 +1035,84 @@ def test_html_content_dropped_from_the_index_text_cannot_merge_two_mails(kind):
     assert one["body_text"] == other["body_text"] == plain.strip()
     assert one["body_html"] != other["body_html"]
     for row in (one, other):
-        assert row["body_complete"] is False and row[EARLIER_TEXTS] == {}
+        assert row["body_complete"] is (kind != "imap-alternative") and row[EARLIER_TEXTS] == {}
+        assert _same_mail(_stored(row), row, 1) is (kind != "imap-alternative")
+    assert not _same_mail(_stored(one), other, 1)
     # A row from before the fix may still claim its text is whole. An incoming plain mail
     # with the same text must not be matched to that row either.
     plain_mail = _graph_mail(plain) if kind == "graph-html" else _imap_bytes(UTF8, plain.encode())
     assert plain_mail["body_complete"] is True and plain_mail["body_text"] == other["body_text"]
     for status in ("available", "too_large", "pending"):
-        legacy = _stored(dict(one, body_complete=True, html_status=status))
-        assert not _same_mail(legacy, other, 1)
+        legacy = _stored(dict(one, body_complete=True, html_status=status, html_version=1))
+        assert not _same_mail(legacy, one, 1)
         assert not _same_mail(legacy, plain_mail, 1)
         assert not _same_mail(_stored(plain_mail), dict(other, body_complete=True, html_status=status), 1)
     assert not _same_mail(_stored(dict(one, body_complete=True), version=0), other, 1)
+
+
+@pytest.mark.parametrize("kind", [b"plain", b"html", b"calendar"])
+@pytest.mark.parametrize("file_header", [b'; name="details"\r\n',
+                                         b'\r\nContent-Disposition: inline; filename="details"\r\n'])
+def test_named_inline_imap_text_is_not_proven_whole(kind, file_header):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    def mail(content):
+        return _imap_bytes(MIXED, PLAIN_PART + b"Pay now\r\n--part\r\n"
+                           b"Content-Type: text/" + kind + file_header + b"\r\n" + content + b"\r\n--part--\r\n")
+
+    one, other = mail(b"Amount 100"), mail(b"Amount 200")
+    assert one["body_text"] == other["body_text"] == "Pay now"
+    assert one["attachments_json"] == other["attachments_json"]
+    assert one["has_attachments"] and other["has_attachments"]
+    assert one["html_status"] == other["html_status"] == "absent"
+    assert not one["body_complete"] and not other["body_complete"]
+    assert one[EARLIER_TEXTS] == other[EARLIER_TEXTS] == {}
+    assert not _same_mail(_stored(one), other, 1)
+    legacy = _stored(dict(one, body_complete=True, html_version=1))
+    plain = _imap_bytes(UTF8, b"Pay now")
+    assert not _same_mail(legacy, plain, 1)
+
+
+def test_imap_html_alternative_requires_exact_retention_of_the_plain_part():
+    from db.accessors.mail_message import _same_mail
+
+    def mail(plain):
+        return _imap_bytes(ALTERNATIVE, PLAIN_PART + plain + b"\r\n"
+                           + HTML_PART + b"<p>Invoice</p>\r\n--part--\r\n")
+
+    one, other, trimmed = mail(b"Pay 100"), mail(b"Pay 200"), mail(b"Pay 100 ")
+    assert one["body_html"] == other["body_html"] == trimmed["body_html"]
+    assert one["body_text"] == trimmed["body_text"]
+    assert _same_mail(_stored(one), one, 1)
+    assert not _same_mail(_stored(one), other, 1)
+    assert not _same_mail(_stored(one), trimmed, 1)
+
+
+@pytest.mark.parametrize(("header", "html"), [
+    (b"", b"<p>Receipt\x00</p>"),
+    (b"", b" " * 200_001 + b"<p>Receipt</p>"),
+    (b"", b"\r\n"),
+    (b"Content-Transfer-Encoding: quoted-printable\r\n", b"<p>Receipt</p>="),
+    (b"Content-Transfer-Encoding: x-unknown\r\n", b"<p>Receipt</p>"),
+])
+def test_imap_html_only_matches_with_exact_decoding_and_storage(header, html):
+    from db.accessors.mail_message import _same_mail
+
+    row = _imap_bytes(b"Content-Type: text/html; charset=utf-8\r\n" + header, html)
+    assert not row["body_complete"]
+    assert not _same_mail(_stored(row), row, 1)
+
+
+@pytest.mark.parametrize("content", ["<a href='\x00'>Receipt</a>", "<a href='\ud800'>Receipt</a>",
+                                     " " * 200_001 + "<p>Receipt</p>", ""])
+def test_graph_html_only_matches_with_exact_storage(content):
+    from db.accessors.mail_message import _same_mail
+
+    row = sync_graph.parse_message({"id": "copy", "internetMessageId": "<invoice@example.test>",
+                                   "body": {"contentType": "html", "content": content}},
+                                   folder="ARCHIVE", max_body_chars=1000)
+    assert not row["body_complete"]
+    assert not _same_mail(_stored(row), row, 1)
 
 
 # Mails of several parts with a structure known to keep everything: multipart containers whose

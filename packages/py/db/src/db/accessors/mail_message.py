@@ -26,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -125,8 +125,7 @@ async def upsert_message(
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
     removes its insight in the same transaction (the summarized text changed). `created` collects
     the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
-    folder it was before. `body_complete` is stored with the text it describes: pass true only
-    when `body_text` is known to be the whole text of the extraction, not a cut one.
+    folder it was before. `body_complete` attests to the body fields supplied by one extraction.
 
     The row is written inside a savepoint. When the database refuses its values, only the
     savepoint is rolled back and ``UnstorableMessage`` is raised: nothing of this mail is stored
@@ -174,7 +173,8 @@ async def upsert_message(
                 message.snippet = snippet
                 message.body_text = body_text
                 message.body_version = body_version
-                message.body_complete = body_complete
+                message.body_complete = body_complete and (
+                    html_version is not _HTML_UNSET or message.html_status != "available")
                 if html_version is None:
                     message.body_html, message.html_status, message.html_version = None, "pending", 0
                 elif html_version is not _HTML_UNSET:
@@ -1421,6 +1421,9 @@ async def set_html(message_id: str, *, expected_uid: str, expected_message_id: s
         row = (await session.execute(select(MailMessage).where(MailMessage.id == message_id).with_for_update())).scalar_one_or_none()
         if row is None or row.folder != "INBOX" or row.provider_uid != expected_uid or row.rfc_message_id != expected_message_id or row.imap_uidvalidity != expected_uidvalidity or row.html_version >= version:
             return
+        if status != "absent" or row.html_status != "absent":
+            # A separate HTML read does not attest to the stored body as a whole.
+            row.body_complete = False
         row.body_html, row.html_status, row.html_version = html, status, version
 
 
@@ -1444,7 +1447,7 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
         if row is None:
             return
         row.body_version = body_version
-        row.body_complete = body_complete and body_text is not None
+        row.body_complete = body_complete and body_text is not None and row.html_status != "available"
         if body_text is not None:
             row.body_text = body_text
         if snippet is not None:
@@ -1656,13 +1659,26 @@ SEEN_IN_ARCHIVE = "archive:"
 UNBOUND_IN_ARCHIVE = "unbound-"
 
 
+def _may_hide_inline_text(html_version: int, attachments_json: str) -> bool:
+    """Old attachment metadata cannot distinguish named inline text from text files."""
+    if html_version >= HTML_IDENTITY_VERSION:
+        return False
+    try:
+        files = json.loads(attachments_json)
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(files, list) or any(
+        not isinstance(file, dict) or str(file.get("content_type", "")).lower().startswith("text/")
+        for file in files)
+
+
 def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     """Whether a mail the scan met (``other``) is the mail a stored row stands for: an archive copy
     and an archive row without a provider ID, or a mail and the row an earlier generation of its
     IMAP mailbox left behind.
 
     Both must agree in Message-ID (also when both have none), sender address and subject, their
-    texts must be proven whole and equal, and they must share a Message-ID or a date. The
+    bodies must be proven whole and equal, and they must share a Message-ID or a date. The
     Message-ID and the date never decide alone: a sender sets both.
 
     Texts are compared within one extraction version, because another extraction can turn the
@@ -1670,6 +1686,9 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     earlier version, ``other`` carries its text as that version would have stored it
     (``EARLIER_TEXTS``); without one nothing proves the mail is the same, and an empty earlier
     text proves nothing either, since an earlier extraction could drop a whole body.
+
+    Both HTML bodies, when present, must also be exact and from an extraction revision that
+    attests to them. An earlier text extraction alone cannot attest to an HTML body.
 
     Only equal texts agree, and only texts proven whole. Sync cuts a text at
     ``MAIL_SYNC_MAX_BODY_CHARS``, and two mails can differ behind a cut. The proof is
@@ -1691,9 +1710,17 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
         return False
     if stored.sender_address != (other.get("sender_address") or "").lower() or stored.subject != (other.get("subject") or ""):
         return False
-    # Older parsers could mark a text whole even if the body contained HTML. This also covers
-    # oversized HTML and rows whose HTML state is unknown, without loading the deferred HTML.
-    if not stored.body_complete or stored.html_status != "absent" or other.get("html_status") != "absent":
+    if not stored.body_complete or stored.html_status != other.get("html_status"):
+        return False
+    if stored.html_status == "available":
+        if (stored.html_version < HTML_IDENTITY_VERSION or stored.html_version != other.get("html_version")
+                or stored.body_version != version or other.get("body_complete") is not True):
+            return False
+        if other.get("body_html") is None or stored.body_html != other["body_html"]:
+            return False
+    elif (stored.html_status != "absent"
+          or _may_hide_inline_text(stored.html_version, stored.attachments_json)
+          or _may_hide_inline_text(other.get("html_version") or 0, other.get("attachments_json", "[]"))):
         return False
     if stored.body_version == version:
         if other.get("body_complete") is not True:
@@ -1772,7 +1799,7 @@ def _unbound(account_id: str, archive: Collection[Mapping], *, imap: bool):
     without_id = or_(MailMessage.folder == IMAP_RETIRED, and_(
         MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
     )) if imap else and_(MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(False))
-    return select(MailMessage).where(
+    return select(MailMessage).options(undefer(MailMessage.body_html)).where(
         MailMessage.account_id == account_id, without_id, _mail_keys(archive),
         ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
 
@@ -1786,7 +1813,7 @@ def _outlived(account_id: str, rows: Collection[Mapping]):
     """
     copies = [row for row in rows if row["folder"] != "INBOX"]
     mailboxes = sorted({(row["folder"], row["provider_uid"].partition(":")[0]) for row in copies})
-    return select(MailMessage).where(
+    return select(MailMessage).options(undefer(MailMessage.body_html)).where(
         MailMessage.account_id == account_id, MailMessage.backfilled.is_(True),
         MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
         or_(false(), *(and_(MailMessage.folder == folder,
@@ -1914,7 +1941,7 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
     the archive keeps its own row.
     """
     await session.flush()
-    keep = await session.scalar(select(MailMessage).where(MailMessage.id == message_id)
+    keep = await session.scalar(select(MailMessage).options(undefer(MailMessage.body_html)).where(MailMessage.id == message_id)
                                 .execution_options(populate_existing=True).with_for_update())
     if keep is None or keep.folder not in ("ARCHIVE", IMAP_RETIRED) or keep.provider_uid.startswith(SEEN_IN_ARCHIVE):
         return
@@ -1923,13 +1950,14 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
     # mail, and such a row can reach the archive folder without one, through an archive action.
     own_id = (MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID) if keep.folder == IMAP_RETIRED
               else ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
-    copies = await session.scalars(select(MailMessage).where(
+    copies = await session.scalars(select(MailMessage).options(undefer(MailMessage.body_html)).where(
         MailMessage.account_id == keep.account_id, MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(True),
         MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
     for copy in copies.all():
         loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
                   "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete,
-                  "html_status": copy.html_status}
+                  "body_html": copy.body_html, "html_status": copy.html_status, "html_version": copy.html_version,
+                  "attachments_json": copy.attachments_json}
         # Both texts are stored ones: they can be compared only when one extraction produced
         # both, and they agree only when they are equal and both rows prove their text whole.
         if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):

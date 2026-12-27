@@ -14,11 +14,11 @@ from typing import Any
 
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -334,26 +334,39 @@ def _part_text(part) -> tuple[str, bool]:
     return content, kept
 
 
+def _exact_text(part, text: str) -> bool:
+    """Do the transfer encoding and charset preserve this decoded part for comparison?"""
+    encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
+    if encoding == "quoted-printable":
+        # The decoder silently removes malformed soft line breaks and trailing "=".
+        if re.search(r"=(?![0-9a-fA-F]{2}|\r?\n)", part.get_payload()):
+            return False
+    elif encoding not in ("7bit", "8bit", "binary", "base64"):
+        return False
+    try:
+        return text.encode(part.get_content_charset() or "ascii") == part.get_payload(decode=True) and not part.defects
+    except (LookupError, UnicodeError):
+        return False
+
+
 def _attached(part) -> bool:
     """Whether the extraction files this part as an attachment: it has a file name or says so."""
     return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
 
 
-def _lossless(msg) -> bool:
-    """Whether the mail has a structure of which the text extraction is known to lose nothing.
+def _lossless(msg, *, allow_html: bool = False) -> bool:
+    """Whether all MIME leaves contribute body text or are attachments.
 
-    Only plain text parts and attachments (`_attached`) can be leaves, including inside
-    nested ``multipart/*`` containers. HTML can lose link targets when converted to text,
-    or be omitted entirely when a plain alternative is used. The parser must report no
-    defect for any part. A multipart without its opening boundary has no parts at all.
+    Current parses can also compare HTML when it is stored exactly. Older text extractions
+    cannot. Extraction files named text leaves as attachments, but a name alone does not
+    establish that their content belongs outside the body.
 
     Every other structure leaves the proof off, whether or not a loss is known for it, because
     something the mail says may be missing from the text: a part of another type that is no
     attachment (the ``text/calendar`` of an invitation, an image without a file name, a
     signature, a delivery report), an attached mail, whose headers are no part of the text,
-    and a container that is itself marked as an attachment. Two invitations that differ only
-    in their calendar part read the same, for example. What decoding a text part reports comes
-    on top (`_part_text`). A check that fails says nothing, so it leaves the proof off too.
+    and a container that is itself marked as an attachment. Part decoding and the storage
+    limits are checked separately.
     """
     try:
         for part in msg.walk():
@@ -362,7 +375,10 @@ def _lossless(msg) -> bool:
             if part.is_multipart():
                 if part.get_content_maintype() != "multipart" or _attached(part):
                     return False
-            elif not _attached(part) and part.get_content_type() != "text/plain":
+            elif _attached(part):
+                if part.get_content_maintype() == "text" and part.get_content_disposition() != "attachment":
+                    return False
+            elif part.get_content_type() != "text/plain" and (not allow_html or part.get_content_type() != "text/html"):
                 return False
     except Exception:
         return False
@@ -372,9 +388,9 @@ def _lossless(msg) -> bool:
 def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
+    body_parts = []
     files = []
-    # Whether the text below holds everything the mail says outside its attachments (`body_complete`).
-    kept = _lossless(msg)
+    kept = _lossless(msg, allow_html=True)
     for part in msg.walk():
         try:
             filename = part.get_filename()
@@ -384,6 +400,7 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             elif part.get_content_type() in texts:
                 text, whole_part = _part_text(part)
                 texts[part.get_content_type()].append(text)
+                body_parts.append((part, text))
                 kept = kept and whole_part
         except Exception:
             # The part that failed may have been text, which is then missing below.
@@ -391,6 +408,14 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     whole = body_text(texts["text/plain"], texts["text/html"])
     body = whole[:max_body_chars]
     html, html_status = html_body(texts["text/html"])
+    kept = kept and len(whole) <= max_body_chars
+    if kept and texts["text/html"]:
+        # Joining HTML parts loses their boundaries. An alternative must retain its plain
+        # part exactly too, since the text extractor can trim it or replace it with HTML.
+        kept = (html_status == "available" and len(texts["text/html"]) == 1
+                and texts["text/plain"] in ([], [whole])
+                and all(_exact_text(part, text) for part, text in body_parts))
+
     def header(key: str) -> str:
         try:
             return str(msg.get(key, ""))
@@ -431,8 +456,8 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
             # Whole only for a structure known to keep everything (`_lossless`), and when nothing
             # was lost on the way: not to decoding, not to the limit.
-            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept and len(whole) <= max_body_chars,
-            'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
+            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept,
+            'body_html': html, 'html_status': html_status, 'html_version': HTML_IDENTITY_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
             'is_flagged': False, 'labels_json': '[]'})
