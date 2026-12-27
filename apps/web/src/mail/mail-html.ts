@@ -181,13 +181,21 @@ const styleNames = new Set([
   'border-radius', 'border-collapse', 'border-spacing', 'table-layout',
 ])
 
+// Splits off a trailing `!important`. Deliberately without a regular expression: mail is
+// untrusted and a backtracking pattern over long whitespace would freeze the tab.
+function splitPriority(input: string): { value: string; important: string } {
+  const trimmed = input.trim()
+  const bang = trimmed.lastIndexOf('!')
+  if (bang < 0 || trimmed.slice(bang + 1).trim().toLowerCase() !== 'important') return { value: trimmed, important: '' }
+  return { value: trimmed.slice(0, bang).trim(), important: '!important' }
+}
+
 function safeStyle(input: string): string {
   return input.split(';').flatMap(part => {
     const pieces = part.split(':')
     if (pieces.length !== 2) return []
     const property = pieces[0]!.trim().toLowerCase()
-    const important = /\s*!\s*important\s*$/iu.test(pieces[1]!) ? '!important' : ''
-    const value = pieces[1]!.replace(/\s*!\s*important\s*$/iu, '').trim()
+    const { value, important } = splitPriority(pieces[1]!)
     if (!styleNames.has(property) || !value) return []
     if (!(property.startsWith('font') ? /^[#\w\s.,%()\-/'"]+$/u : /^[#\w\s.,%()\-]+$/u).test(value)) return []
     if (/(url|expression|var|image|import)\s*\(|@import/iu.test(value)) return []
@@ -198,9 +206,19 @@ function safeStyle(input: string): string {
 // Mail is mostly laid out about 600 px wide. A fixed width above this shrinks with the view.
 const FLEXIBLE_FROM = 320
 
-const pixels = (value: string | null) => {
-  const match = /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*(?:!important)?\s*$/iu.exec(value ?? '')
+const pixels = (value: string | null | undefined) => {
+  const match = /^(\d+(?:\.\d+)?)\s*(?:px)?$/iu.exec(splitPriority(value ?? '').value)
   return match ? Number(match[1]) : 0
+}
+
+// A gradient would paint over the colour the contrast pass of the dark appearance reads, so it
+// is reduced to its first literal colour.
+function flattenGradient(declarations: Map<string, string>): void {
+  const background = declarations.get('background')
+  if (!background?.toLowerCase().includes('gradient(')) return
+  declarations.delete('background')
+  const colour = /#[0-9a-f]{3,8}|rgba?\([^()]*\)|\b(?:white|black|red|blue|gr[ae]y)\b/iu.exec(background)?.[0]
+  if (colour && !declarations.has('background-color')) declarations.set('background-color', colour)
 }
 
 // Turns legacy colour attributes into inline styles (so dark appearance sees them) and fixed
@@ -218,19 +236,27 @@ function adaptPresentation(node: Element): void {
     if (/^#?[0-9a-f]{6}$/iu.test(value)) declarations.set(property, `#${value.replace('#', '')}`)
     else if (/^(?:#[0-9a-f]{3}|[a-z]+)$/iu.test(value)) declarations.set(property, value)
   }
+  flattenGradient(declarations)
+  // A declared width wins over the attribute, and a tighter cap set by the sender stays.
   const attributeWidth = pixels(node.getAttribute('width'))
-  const styleWidth = pixels(declarations.get('width') ?? null)
-  const width = styleWidth || attributeWidth
-  if (pixels(declarations.get('min-width') ?? null) > FLEXIBLE_FROM) declarations.delete('min-width')
+  const declared = declarations.get('width')
+  const width = declared === undefined ? attributeWidth : pixels(declared)
+  if (pixels(declarations.get('min-width')) > FLEXIBLE_FROM) declarations.delete('min-width')
+  if (attributeWidth > FLEXIBLE_FROM) node.removeAttribute('width')
   if (width > FLEXIBLE_FROM) {
     node.removeAttribute('width')
     declarations.set('width', '100%')
-    declarations.set('max-width', `${width}px`)
+    const cap = declarations.get('max-width')
+    const capPixels = pixels(cap)
+    if (cap === undefined || splitPriority(cap).value === '100%' || capPixels > width) declarations.set('max-width', `${width}px`)
     if (node.nodeName === 'IMG') {
       node.removeAttribute('height')
       declarations.delete('height')
     }
   }
+  // Long unbroken text (a plain URL) may break anywhere, so it cannot widen a table. Other
+  // cells keep their words whole.
+  if ([...node.childNodes].some(child => child.nodeType === 3 && /\S{25}/u.test(child.textContent ?? ''))) declarations.set('overflow-wrap', 'anywhere')
   const style = [...declarations].map(([name, value]) => `${name}:${value}`).join(';')
   if (style) node.setAttribute('style', style)
   else node.removeAttribute('style')
