@@ -11,7 +11,7 @@ from fastapi import HTTPException
 
 from api.mail import action_backends, action_capabilities, actions, agent, agent_tools, proposals, providers, service, transport
 from api.mail.agent_tools import TurnContext, execute_tool
-from api.mail.provider_folders import ProviderFolder
+from api.mail.provider_folders import ProviderFolder, graph_folders
 from test_chat_proposals import store  # noqa: F401
 
 pytestmark = pytest.mark.anyio
@@ -158,7 +158,9 @@ async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake
         assert not fake_store.actions and mail.folder == ("ARCHIVE" if changed == "source" else "INBOX")
         return
     assert result.done == 1 and (mail.folder, mail.provider_uid) == ("PROVIDER:child", "moved")
-    assert fake_store.actions[result.undo_action_ids[0]].inbox_source_uid == "12"
+    action = fake_store.actions[result.undo_action_ids[0]]
+    assert action.inbox_source_uid == "12"
+    assert json.loads(action.previous_json)["moved_to_name"] == "Invoices/April"
     search = AsyncMock(return_value=[])
     monkeypatch.setattr(agent_tools.mail_message, "list_page", search)
     await execute_tool("search_messages", {"account_id": account.id, "provider_folder": "Invoices/April"}, ctx)
@@ -340,6 +342,36 @@ async def test_graph_discovery_traverses_children_of_a_folder_with_an_over_long_
     assert "Too long to index/Child" in names
     assert f"mailFolders/{above}/childFolders" in calls
 
+
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_graph_inventory_validates_actual_keys_and_tracks_skipped_ids(monkeypatch, duplicate):
+    long_id = "ä" * MAX_FOLDER_KEY_BYTES
+    skipped = "ü" * MAX_FOLDER_KEY_BYTES
+    exact = "a" + "ü" * ((MAX_FOLDER_KEY_BYTES - len("PROVIDER:") - 1) // 2)
+    assert len(("PROVIDER:" + exact).encode()) == MAX_FOLDER_KEY_BYTES
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        if path == "mailFolders":
+            entries = [
+                {"id": long_id, "displayName": "Inbox"},
+                {"id": exact, "displayName": "Exact fit"},
+                {"id": skipped, "displayName": "Skipped"},
+            ]
+            return httpx.Response(200, json={"value": entries + ([entries[-1]] if duplicate else [])})
+        if path == "mailFolders/inbox":
+            return httpx.Response(200, json={"id": long_id})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    if duplicate:
+        with pytest.raises(ValueError, match="Invalid Graph folder"):
+            await graph_folders({})
+    else:
+        assert [folder.key for folder in await graph_folders({})] == ["INBOX", "PROVIDER:" + exact]
 
 
 

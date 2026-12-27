@@ -1,5 +1,6 @@
 """Record and atomically consume undoable actions."""
 
+import json
 from datetime import datetime
 
 from sqlalchemy import delete, select, update
@@ -49,3 +50,27 @@ async def delete_for_account(account_id: str) -> None:
     async with get_session_maker()() as session:
         await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
         await session.commit()
+
+
+async def provider_move_names(account_id: str, keys: set[str]) -> dict[str, str]:
+    """Recover the last confirmed name of each requested key from persisted moves."""
+    names: dict[str, str] = {}
+    async with get_session_maker()() as session:
+        rows = await session.stream_scalars(
+            select(MailAction.previous_json)
+            .where(MailAction.account_id == account_id, MailAction.kind == "move")
+            .order_by(MailAction.created_at.desc(), MailAction.id.desc())
+        )
+        async for raw in rows:
+            try:
+                previous = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(previous, dict):
+                continue
+            key, name = previous.get("moved_to"), previous.get("moved_to_name")
+            if isinstance(key, str) and key in keys and key not in names and isinstance(name, str) and name:
+                names[key] = name
+                if len(names) == len(keys):
+                    break
+    return names

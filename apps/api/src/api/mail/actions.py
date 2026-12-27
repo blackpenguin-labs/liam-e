@@ -212,8 +212,11 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
             or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    previous = {"folder": message.folder, "moved_to": folder.key}
+    if account.provider == providers.MICROSOFT:
+        previous["moved_to_name"] = stored_provider_destination_name(folder.name)
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
-                        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}))
+                        previous_json=json.dumps(previous))
     await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
     return action
 
@@ -511,6 +514,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
+        previous.pop("moved_to_name", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
             status = previous.get("flag_status")
