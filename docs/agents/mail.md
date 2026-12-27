@@ -82,40 +82,22 @@ destination by name (exact, then case-insensitive) and need the capability flags
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
 Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
 attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write. When a server lists one mailbox in several rows, a role on any of
-them makes it a system folder. A folder that contains a system folder is excluded too, because
-renaming or deleting it also changes the folders below it. On Graph the walk for that asks for
-hidden folders as well (`includeHiddenFolders=true`), because a well-known folder can be hidden.
-A hidden folder, and any folder below one, only protects its ancestors and is never offered
-itself: a folder can be renamed or deleted only when Graph answers `isHidden: false` for it and
-for every folder above it. The walk must also place every well-known folder that resolves by its
-name. When a listed folder states no readable `childFolderCount` (missing, `null`, not a number
-from zero up), or a well-known folder is not among the walked folders, the listing offers
-nothing to rename or delete, and a confirmed card fails without a provider change. The one
-exception is a well-known folder outside the walked tree, such as the search folders or the
-recoverable items: its `parentFolderId` chain, read directly, must end at the parent of
-`msgfolderroot` without passing `msgfolderroot` or a walked folder. A chain that cannot be read
-to that end (no parent stated, a parent Graph does not find, more than 20 steps) establishes
-nothing either. A well-known folder the walk does reach must lie where the answer for its
-well-known name says. When that answer's `parentFolderId` is not the folder the walk listed it
-under (`msgfolderroot` for a top-level folder), is missing, or differs between two well-known
-names for the same folder, the listing offers nothing either: the walk and the answer then
-disagree about which folder contains the system folder. The same holds when `msgfolderroot`
-does not resolve or the walk lists it. On IMAP the exclusion needs every `LIST` line:
-when one cannot be parsed with certainty (a literal outside the name position, anything other than
-extension data after the name, merged flags, a name that is empty or not ASCII, a hierarchy
-delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quoted name with
-a backslash before anything other than `"` or `\`, such as `"Mail\Sent"`), the listing
-offers nothing to rename or delete, and a confirmed card fails without a provider change.
-`NIL`, in any case, stays a valid delimiter: that mailbox lies in a flat namespace and has no
-parent. A name sent as a literal is valid too, also with extension data after it; only a literal
-inside the extension data is one outside the name position.
-This reading of a `LIST` answer belongs to rename and delete alone and has its own parser
-(`imap_mutable_mailboxes`). Reading, moving, duplicate checks and the trash lookup for permanent
-deletion and empty trash keep their own readers (`imap_mailboxes`, `imap_listing_entries`), so
-none of these rules applies to them: an unrelated row of that kind refuses no deletion.
-`imap_mailboxes` reads `NIL` in any case as well, because the duplicate check and the checks after
-`RENAME` and `DELETE` read with it; the trash lookup is unchanged.
+last `LIST` before the write; these lookups ask for the roles explicitly (`LIST … RETURN
+(SPECIAL-USE)` or `XLIST`), because a plain `LIST` may omit them. A folder that contains a system
+folder is excluded too, because renaming or deleting it also changes the folders below it. On
+IMAP what lies above a system mailbox follows the hierarchy delimiter of that mailbox's own
+`LIST` row (`NIL`, in any case, is a flat namespace without parents). When a server lists one
+mailbox in several rows, a role on any of them makes it a system folder, and an ordinary one is
+offered once. On Graph the walk for rename and delete asks for hidden folders as well
+(`includeHiddenFolders=true`), because a well-known folder can be hidden. A hidden folder, and
+any folder below one, only protects its ancestors and is never offered itself. All of this
+assumes well-formed provider answers; answers that leave a folder's place open (a `LIST` row
+that cannot be read with certainty, a missing Graph `childFolderCount`, a well-known folder the
+walk places elsewhere than its own answer) are not refused yet (#587). These restrictions leave
+reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)
+now reads `NIL` in any case and keeps parenthesized extension data out of a mailbox name, so
+the checks before and after `RENAME` and `DELETE` read the same names. Permanent deletion and
+empty trash keep their own reader (`imap_listing_entries`), which is unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and

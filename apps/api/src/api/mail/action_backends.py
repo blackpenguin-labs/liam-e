@@ -18,7 +18,7 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_mutable_mailboxes, imap_wire_name
+from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -784,7 +784,7 @@ class ImapBackend:
                 special[_folder(key, listing)] = key
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name))
-                   for _, name in (imap_mutable_mailboxes if mutable_only else imap_mailboxes)(listing)]
+                   for _, name in imap_mailboxes(listing, mutable_only=mutable_only)]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. The display name has no
         # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the
@@ -857,7 +857,7 @@ class ImapBackend:
                 raise ActionUnsupportedError()
             if self._mailbox_taken(listing, name, new_wire):
                 raise DestinationExistsError(name)
-            if not any(entry == wire for _, entry in imap_mutable_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             status, _ = connection.rename(_quoted(wire), _quoted(new_wire))
             if status != "OK":
@@ -880,7 +880,7 @@ class ImapBackend:
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
             listing = _listing_with_roles(connection)
-            if not any(entry == wire for _, entry in imap_mutable_mailboxes(listing)):
+            if not any(entry == wire for _, entry in imap_mailboxes(listing, mutable_only=True)):
                 raise LookupError("IMAP mailbox not found")
             if not deletes_mail:
                 # An unknown count refuses too: emptiness must be positively established, not assumed.
