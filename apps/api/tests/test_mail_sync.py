@@ -73,11 +73,11 @@ async def test_imap_incremental_fetches_only_new_uids(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("cursor", ["", "7:120"])
-async def test_imap_poll_stores_valid_mail_amid_invalid_search_uids(monkeypatch, fake_store, cursor):
+async def test_imap_poll_stores_valid_mail_amid_invalid_search_uids(monkeypatch, fake_store, caplog, cursor):
     class Server(FakeIMAP):
         def uid(self, command, *args):
             if command == "search":
-                return "OK", [b"invalid 121 +123 1_24 4294967296 " + b"9" * 5000]
+                return "OK", [b"invalid +123 1_24 4294967296 " + b"9" * 5000, b"121"]
             return super().uid(command, *args)
 
     server = Server([121])
@@ -96,6 +96,52 @@ async def test_imap_poll_stores_valid_mail_amid_invalid_search_uids(monkeypatch,
     upsert.assert_awaited_once()
     assert upsert.await_args.kwargs["provider_uid"] == "121"
     assert [cmd[1] for cmd in server.commands if cmd[0] == "fetch"] == ["121"]
+    assert [record.getMessage() for record in caplog.records if record.name == sync_imap.__name__] == [
+        "IMAP inbox search skipped 5 malformed UID tokens",
+        "IMAP inbox search skipped 5 malformed UID tokens",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cursor", ["", "7:invalid", "6:120"])
+async def test_imap_rebuild_keeps_inbox_when_all_search_uids_are_invalid(monkeypatch, fake_store, caplog, cursor):
+    class Server(FakeIMAP):
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"invalid 0 4294967296"]
+            return super().uid(command, *args)
+
+    owner = account()
+    existing = stored("local-120", "120", validity="6")
+    fake_store.accounts[owner.id] = owner
+    fake_store.messages[existing.id] = existing
+    await sync.sync_state_access.save_state(account_id=owner.id, cursor=cursor, status="ok")
+    server = Server([120])
+    live_imap(monkeypatch, server)
+    monkeypatch.setattr(sync.message_access, "rebuild_imap_uids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(sync.message_access, "imap_inbox_moves_in_generation", AsyncMock(return_value={}))
+    delete_folder = AsyncMock(return_value=0)
+    monkeypatch.setattr(sync.message_access, "delete_folder", delete_folder)
+
+    for _ in range(2):
+        result = await sync.sync_account(owner.id)
+        delete_folder.assert_not_awaited()
+        assert (result.status, result.error_code, result.cursor) == ("error", "provider_error", cursor)
+        assert fake_store.states[owner.id].cursor == cursor
+        assert fake_store.messages[existing.id] == existing
+    assert all(cmd[0] != "fetch" for cmd in server.commands)
+    assert [record.getMessage() for record in caplog.records if record.name == sync_imap.__name__] == [
+        "IMAP inbox search skipped 3 malformed UID tokens",
+        "IMAP inbox search skipped 3 malformed UID tokens",
+    ]
+
+
+@pytest.mark.anyio
+async def test_imap_rebuild_accepts_empty_search_reply(monkeypatch):
+    changes = await imap_run(monkeypatch, FakeIMAP([]), "6:120")
+    assert changes.full_rebuild
+    assert changes.cursor == "7:0"
+    assert changes.upserts == []
 
 
 @pytest.mark.anyio

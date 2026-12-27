@@ -167,13 +167,20 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         if status != "OK":
             raise RuntimeError("IMAP search failed")
         uids = []
-        for token in data[0].split() if data and data[0] else []:
-            # IMAP UIDs are unsigned 32-bit numbers. Skip malformed tokens before FETCH.
-            if not token.isdigit() or len(token) > 10:
-                continue
-            uid = int(token)
-            if last < uid <= 0xFFFFFFFF:
-                uids.append(uid)
+        skipped = 0
+        for line in data or []:
+            for token in (line or b"").split():
+                # IMAP UIDs are nonzero unsigned 32-bit numbers.
+                uid = int(token) if len(token) <= 10 and token.isdigit() else 0
+                if not 0 < uid <= 0xFFFFFFFF:
+                    skipped += 1
+                elif uid > last:
+                    uids.append(uid)
+        if skipped:
+            logger.warning("IMAP inbox search skipped %d malformed UID tokens", skipped)
+            if rebuild and not uids:
+                # Publishing an empty rebuild would delete the indexed inbox.
+                raise RuntimeError("IMAP inbox search returned no valid UIDs")
         uids.sort()
         selected = uids[-limit:] if rebuild else uids[:limit]
         changes = SyncChanges(full_rebuild=rebuild, cursor=f"{validity}:{selected[-1] if selected else last}")
