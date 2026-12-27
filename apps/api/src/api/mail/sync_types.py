@@ -115,6 +115,11 @@ MAX_ADDRESS_CHARS = 320
 # Studio connector reads a mail again by its thread, a reply names its thread), so they are never
 # cleaned: a changed id would name another mail or none.
 _IDENTITY = frozenset({"folder", "provider_uid", "imap_uidvalidity", "thread_id"})
+# The ids a mail states in its own headers: its Message-ID and the Message-IDs it refers to. A
+# stored mail is recognised by them (a copy in another folder, a moved mail) and a reply names
+# them, always by comparing whole values. Without the characters the database refuses, two
+# different values could become the same one, so a value the index cannot hold is stored as none.
+_STATED_IDS = ("rfc_message_id", "references")
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:
@@ -123,7 +128,11 @@ def storable(row: dict[str, Any]) -> dict[str, Any]:
 
     The provider's ids stay as they came. A mail whose id the index cannot hold is left out
     instead: before the page is looked up for a message id (``SyncChanges.drop_unstorable_ids``,
-    ``mail_message.insert_history``), and by the database when it refuses the row for a thread id."""
+    ``mail_message.insert_history``), and by the database when it refuses the row for a thread id.
+    The ids the mail states itself are stored as they came or not at all (``_STATED_IDS``)."""
+    for key in _STATED_IDS:
+        if key in row and not storable_id(row[key]):
+            row[key] = ""
     for key, value in row.items():
         if isinstance(value, str) and key not in _IDENTITY:
             row[key] = _UNSTORABLE.sub("", value)
@@ -389,3 +398,5 @@ class HistoryPage:
     rows: list[dict[str, Any]] = field(default_factory=list)
     cursor: str = ""
     watermark: str = ""
+    # Listed mails left out before they were asked for: no request or query can carry their id.
+    unstorable_ids: int = 0

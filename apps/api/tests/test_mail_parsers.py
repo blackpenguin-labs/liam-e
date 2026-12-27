@@ -543,8 +543,40 @@ def _imap_thread(message_id):
 
 def test_an_imap_mail_is_linked_by_its_message_id_unless_the_index_cannot_hold_it():
     assert _imap_thread("<thread-1@example.org>") == ("<thread-1@example.org>", "<thread-1@example.org>")
-    # No link instead of a changed one; the header itself is stored cleaned, like every other header.
-    assert _imap_thread(f"<thread{NUL}1@example.org>") == ("", "<thread1@example.org>")
+    # No link and no Message-ID instead of changed ones.
+    assert _imap_thread(f"<thread{NUL}1@example.org>") == ("", "")
+
+
+def _stated_ids(provider, message_id, references):
+    """The Message-ID and References headers of a mail, as the provider's parser returns them."""
+    if provider == "imap":
+        raw = f"From: sender@example.org\r\nMessage-ID: {message_id}\r\nReferences: {references}\r\n\r\nBody".encode()
+        row = sync_imap.parse_rfc822(raw, max_body_chars=100)
+    elif provider == "gmail":
+        headers = [{"name": "Message-ID", "value": message_id}, {"name": "References", "value": references}]
+        row = sync_gmail.parse_message({"id": "1", "payload": {"headers": headers}}, max_body_chars=100)
+    else:
+        headers = [{"name": "Message-ID", "value": message_id}, {"name": "References", "value": references}]
+        row = sync_graph.parse_message({"id": "1", "internetMessageHeaders": headers}, folder="INBOX", max_body_chars=100)
+    return row["rfc_message_id"], row["references"]
+
+
+# The connector returns no headers, so its rows state no id of their own.
+@pytest.mark.parametrize("provider", ["imap", "gmail", "graph"])
+def test_an_id_the_mail_states_is_stored_as_it_came_or_not_at_all(provider):
+    ordinary = ("<m1@example.org>", "<m0@example.org> <m00@example.org>")
+    assert _stated_ids(provider, *ordinary) == ordinary
+    # Cleaned, "<m{NUL}1@...>" would read "<m1@...>": the id of another mail.
+    chars = [NUL] if provider == "imap" else [NUL, HALF]
+    for char in chars:
+        assert _stated_ids(provider, f"<m{char}1@example.org>", ordinary[1]) == ("", ordinary[1])
+        assert _stated_ids(provider, ordinary[0], f"<m{char}0@example.org> <m00@example.org>") == (ordinary[0], "")
+
+
+def test_storable_drops_a_stated_id_only_when_the_index_cannot_hold_it():
+    row = sync_types.storable({"rfc_message_id": f"<a{NUL}b@example.org>", "references": "<ab@example.org>", "subject": "Subject"})
+    assert row == {"rfc_message_id": "", "references": "<ab@example.org>", "subject": "Subject"}
+    assert sync_types.storable({"subject": "Subject"}) == {"subject": "Subject"}
 
 
 def test_storable_id_names_what_the_database_takes_as_an_id():

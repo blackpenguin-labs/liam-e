@@ -20,7 +20,7 @@ from db.accessors import mail_job
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
 from db.models.mail_job import MailJob
-from db.models.mail_message import MailMessage
+from db.models.mail_message import MailMessage, storable_id
 
 from api.mail import connectors
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, storable
@@ -141,6 +141,7 @@ def merge_observations(current: SyncChanges, later: SyncChanges) -> None:
     current.read_updates.update(later.read_updates)
     current.flag_updates.update(later.flag_updates)
     current.deferred_threads.extend(later.deferred_threads)
+    current.unstorable_ids += later.unstorable_ids
     for thread, labels in later.restored_members.items():
         current.restored_members.setdefault(thread, {}).update(labels)
 
@@ -333,6 +334,11 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
                 if valid and len(changes.upserts) >= limit and frontier is not None:
                     return False, frontier, latest
                 thread_id = thread["id"]
+                if not storable_id(thread_id):
+                    # Every mail of the thread carries this id and the thread is asked for by it.
+                    # None of them can be stored, so the thread is left out and never waits for a retry.
+                    changes.unstorable_ids += 1
+                    continue
                 messages = await _thread_messages(account.provider, thread_id)
                 if messages is None:
                     changes.deferred_threads.append(thread_id)
@@ -620,6 +626,9 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     page = HistoryPage(cursor=cursor)
     for thread in threads:
         thread_id = thread["id"]
+        if not storable_id(thread_id):
+            page.unstorable_ids += 1  # as in the live poll: no mail of this thread can be stored
+            continue
         messages = await _thread_messages(account.provider, thread_id, history=True)
         if messages is None:
             raise ValueError("Incomplete history thread")

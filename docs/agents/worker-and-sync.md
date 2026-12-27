@@ -61,6 +61,18 @@ import. Lookups by the ids of a provider listing (`known_uids` with candidates,
 `Message-ID` header stands in, and one the index cannot hold is left out, so that mail is stored
 without a thread link.
 
+Where a provider first lists ids and the sync then asks for each mail, the id is part of that
+request, and a request cannot carry such an id either. Gmail (the live poll and the history
+import) and the Studio connector (by thread id) therefore leave it out before the first request,
+again with the reason `id`: `SyncChanges.unstorable_ids` and `HistoryPage.unstorable_ids` count
+them. The rest of the listing is read and the cursor or continuation moves on; such a connector
+thread is not kept for a retry.
+
+The ids a mail states in its own headers (`rfc_message_id`, `references`) are compared as whole
+values: a copy in another folder is recognised by its Message-ID and a reply names it. Removing
+characters could make two different values equal, so `storable` stores one the index cannot hold
+as none instead of cleaning it.
+
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider
 (without marking them read) and overwrites text and snippet in the same row; its summary is
