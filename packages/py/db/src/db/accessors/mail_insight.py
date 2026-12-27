@@ -44,17 +44,7 @@ async def store_if_missing(message_id: str, *, points: list[str], deadline: date
             'points_json': row.points_json, 'deadline': row.deadline, 'needs_reply': row.needs_reply,
             'followups_json': row.followups_json, 'model': row.model, 'locale': locale, 'created_at': row.created_at,
         }, where=MailInsight.locale.is_distinct_from(locale)).returning(MailInsight)
-    from db.accessors import mail_account
-
     async with get_session_maker()() as session:
-        account_id = (await session.execute(select(MailMessage.account_id).where(MailMessage.id == message_id))).scalar_one_or_none()
-        if account_id is None:
-            return None
-        try:
-            # Shared account lock first: an account delete never overlaps this write.
-            await mail_account.lock_for_write(session, account_id)
-        except mail_account.AccountGone:
-            return None
         if summarized is not None:
             current = (await session.execute(select(MailMessage.body_text).where(MailMessage.id == message_id).with_for_update(read=True))).scalar_one_or_none()
             if current != summarized:

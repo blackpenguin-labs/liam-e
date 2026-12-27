@@ -836,6 +836,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return result({'error': 'account_out_of_scope'})
     ids = arguments.get('message_ids', []) + [arguments.get('message_id'), arguments.get('reply_to_message_id')]
     verified_messages = {}
+    verified_senders = {}
     for id in ids:
         if id and id not in verified_messages:
             row = await mail_message.get_message(id)
@@ -845,9 +846,16 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     if arguments.get('sender_ids'):
         # The same verified listing the cards come from: a sender whose one-click route an older
         # signed mail supplies must stay authorized here, too.
-        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True)} if scope else set()
-        if any(id not in allowed for id in arguments['sender_ids']):
-            return result({'error': 'sender_not_found'})
+        # Only the requested senders are verified (one original fetch each); the results are
+        # reused for the card, so a sender is not verified a second time in this call.
+        for id in dict.fromkeys(arguments['sender_ids']):
+            parts = id.split('|', 1) if isinstance(id, str) else []
+            if len(parts) != 2 or not all(parts) or parts[0] not in scope:
+                return result({'error': 'sender_not_found'})
+            sender = await newsletters.sender_by_id(id, chat_only=True)
+            if sender is None:
+                return result({'error': 'sender_not_found'})
+            verified_senders[id] = sender
     if name == 'list_accounts':
         return result(await _account_statuses(scope))
     if name == 'list_provider_folders':
@@ -1119,7 +1127,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})
         items = []
         for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
-            sender = await newsletters.sender_by_id(id, chat_only=True)
+            sender = verified_senders.get(id) or await newsletters.sender_by_id(id, chat_only=True)
             if sender is None or not newsletters.route_usable(sender.method, sender.link):
                 # Without a route confirmation accepts, the card would only archive mail (#342).
                 continue

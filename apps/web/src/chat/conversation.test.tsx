@@ -43,6 +43,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
   // No owner is bound, so open cards offer no standing approval and look as they always did.
   spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: 'binding', needs_reconnect: false } } as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockImplementation((async () => ({ data: taskDefault })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
@@ -90,6 +91,14 @@ test('a new conversation sends the saved task default and Google Tasks switch', 
   expect(requestBody).toMatchObject({ account_id: null, task_source: 'unlinked', google_tasks_enabled: true, expected_mail_scope_version: 4 })
   expect(requestBody.task_source_account_id).toBeUndefined()
   expect(requestBody.conversation_id).toBeUndefined()
+})
+
+test.each([null, 'binding'])('the composer leaves Google Tasks off when unavailable (%s)', async binding => {
+  taskDefault = { ...noTasks, google_tasks_enabled: true }
+  setup()
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: binding, needs_reconnect: !!binding } } as never)
+  await send()
+  expect(requestBody.google_tasks_enabled).toBe(false)
 })
 
 test('a new conversation without a saved default sends no tasks and no Google Tasks', async () => {
@@ -146,6 +155,7 @@ test('negative case: with a mail account in focus a default of personal tasks on
 
 test('a default that cannot be loaded sends no tasks', async () => {
   setup()
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: 'binding', needs_reconnect: false } } as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockRejectedValue({ detail: { code: 'settings_unavailable' } } as never)
   await send()
   expect(requestBody).toMatchObject({ text: 'Meine Frage', task_source: 'none', google_tasks_enabled: false })

@@ -427,6 +427,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
         monkeypatch.setattr(mail_message, "stored_provider_folders", self.stored_provider_folders)
+        monkeypatch.setattr(mail_action, "provider_move_names", self.provider_move_names)
         async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
@@ -554,14 +555,26 @@ class FakeStore:
         if action_id in self.actions:
             self.actions[action_id].undone_at = None
 
-    async def action_latest_open(self, message_id):
-        return max((row for row in self.actions.values() if row.message_id == message_id and row.undone_at is None), key=lambda row: (row.created_at, row.id), default=None)
+    async def action_latest_open(self, message_id, *, excluding=frozenset()):
+        return max((row for row in self.actions.values()
+                    if row.message_id == message_id and row.undone_at is None and row.kind not in excluding),
+                   key=lambda row: (row.created_at, row.id), default=None)
 
     async def action_delete_for_account(self, account_id):
         self.actions = {key: row for key, row in self.actions.items() if row.account_id != account_id}
 
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
+
+    async def provider_move_names(self, account_id, keys):
+        names = {}
+        for action in sorted(self.actions.values(), key=lambda row: (row.created_at, row.id)):
+            if action.account_id == account_id and action.kind == "move":
+                previous = json.loads(action.previous_json)
+                key, name = previous.get("moved_to"), previous.get("moved_to_name")
+                if key in keys and name:
+                    names[key] = name
+        return names
 
     async def stored_provider_folders(self, account_id, session=None):
         return sorted({row.folder for row in self.messages.values()

@@ -235,6 +235,15 @@ async def test_an_answer_closed_by_follow_up_steps_ends_without_another_model_ca
     assert [(r.role, r.content) for r in store.rows if r.role == 'assistant'][-1] == ('assistant', 'Antwort')
 
 
+@pytest.mark.parametrize('signals', [(True, False), (False, True), (True, True)])
+async def test_multiple_follow_up_completion_signals_must_all_agree(store, monkeypatch, signals):
+    calls = [chunk('suggest_followups', {'steps': STEPS, 'answer_complete': signal}, f'call{i}', i)
+             for i, signal in enumerate(signals)]
+    events, fake = await run(store, monkeypatch, [['Antwort', *calls], ['Nachsatz']])
+    assert len(fake.requests) == (1 if all(signals) else 2)
+    assert events[-1].event == 'done'
+
+
 @pytest.mark.parametrize('round_', [
     [chunk(*FOLLOW_UP)],
     ['Moment.', chunk('search_messages', {}), chunk(*FOLLOW_UP, 'call2', 1)],
@@ -482,9 +491,8 @@ async def test_system_prompt_contains_tone_and_safety_rules():
 async def test_unsubscribe_proposal_formats_mail_count(store, monkeypatch, locale, total, expected):
     from api.mail.agent_tools import execute_tool, TurnContext
     sender = NS(address='news@example.org', total=total, display_name='News', unread=0, last_read_at=None, method='one_click', link='https://example.org/u')
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id='s')]))
     monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
-    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': ['s'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|news@example.org'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale=locale))
     from api.mail.proposals import proposal_view
     assert proposal_view(outcome.proposal_message).items[0].subtitle == f'{expected} · news@example.org'
 
@@ -498,9 +506,8 @@ async def test_unsubscribe_proposal_describes_method(store, monkeypatch, method,
     from api.mail.agent_tools import execute_tool, TurnContext
     from api.mail.proposals import proposal_view
     sender = NS(address='news@example.org', total=1, display_name='News', unread=0, last_read_at=None, method=method, link=link)
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id='s')]))
     monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
-    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': ['s'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale='de'))
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|news@example.org'], 'reason': 'Alt'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale='de'))
     assert proposal_view(outcome.proposal_message).items[0].subtitle == expected
     assert proposal_view(outcome.proposal_message).items[0].target == link
 
@@ -1855,28 +1862,21 @@ async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monk
     assert json.loads(outcome.content) == {'error': 'no_valid_items'}
 
 
-async def test_sender_authorization_uses_the_same_verified_listing_as_the_cards(store, monkeypatch):
-    # A sender whose one-click route only an older signed mail supplies is in the verified
-    # listing but not in the unverified one; it must stay authorized for a chat proposal.
+async def test_sender_authorization_uses_the_same_verified_result_as_the_cards(store, monkeypatch):
+    # A sender whose one-click route only an older signed mail supplies is authorized by the
+    # verified lookup of that one sender, and that result is reused for the card.
     from api.mail.agent_tools import execute_tool, TurnContext
     from api.mail.proposals import proposal_view
     sender_id = f'{store.account.id}|n@example.test'
-    verified = [NS(sender_id=sender_id, method='one_click', link='https://n.example.test/u')]
-    calls = []
-
-    async def find_newsletters(**kwargs):
-        calls.append(kwargs.get('verify_one_click'))
-        return verified if kwargs.get('verify_one_click') else []
-
-    monkeypatch.setattr(newsletters, 'find_newsletters', find_newsletters)
-    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=NS(
+    lookup = AsyncMock(return_value=NS(
         sender_id=sender_id, account_id=store.account.id, address='n@example.test', total=1, display_name='N',
-        unread=0, last_read_at=None, method='one_click', link='https://n.example.test/u')))
+        unread=0, last_read_at=None, method='one_click', link='https://n.example.test/u'))
+    monkeypatch.setattr(newsletters, 'sender_by_id', lookup)
     outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'x'},
                                  TurnContext('chat', None, date.today(), account_ids=[store.account.id], locale='de'))
     assert json.loads(outcome.content) != {'error': 'sender_not_found'}
     assert proposal_view(outcome.proposal_message).items[0].id == sender_id
-    assert True in calls  # the sender authorization resolved through the verified listing
+    lookup.assert_awaited_once()  # verified once, reused for the card
 
 
 @pytest.mark.parametrize('days,grace,expected', [(None, 7, False), (7, 7, False), (8, 7, True), (2, 1, True)])

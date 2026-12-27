@@ -11,11 +11,51 @@ from api.errors import refuse
 from api.mail.agent import visible_messages
 from api.mail.chat_schemas import ContextOut, to_message_out
 from api.mcp.exposure import agent_caller, agent_operation_refused
+from api.mail.proposals import MAIL_ACTION_FOLDERS, TRASH_DELETE_KINDS
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
 
 from . import schemas
 
 router = APIRouter()
+
+# Proposal fields an agent caller may read in a card. Every other field is covered by a browser-only
+# read (skill drafts, provider folders, labels and destinations, filing, preferences, rules, routines,
+# Google Tasks) and is reset for an agent caller. A new ``Proposal`` field must be listed in one of the
+# two sets; ``test_chat_history_agent_view`` fails until it is.
+AGENT_READABLE_PROPOSAL_FIELDS = frozenset({
+    "kind", "reason", "items", "draft", "task", "calendar", "excluded_accounts", "irreversible",
+    "standing_approval", "result",
+})
+BROWSER_ONLY_PROPOSAL_FIELDS = frozenset({
+    "search", "google_task", "preference", "filing", "rule", "routine", "skill", "provider_changes",
+    "provider_folders", "provider_destination", "destination_rename", "destination_delete",
+})
+# Kinds whose whole card is browser-only data: the conversation is refused, as for rules and routines.
+BROWSER_ONLY_PROPOSAL_KINDS = frozenset({
+    "rule", "routine", "skill", "preference", "filing", "google_task", "provider_destination",
+    "provider_destination_rename", "provider_destination_delete", "destination_rename", "destination_delete",
+})
+# Kinds whose free-text reason can name provider folders and labels.
+_FREE_TEXT_ACTION_KINDS = frozenset(MAIL_ACTION_FOLDERS) | TRASH_DELETE_KINDS
+# Result and item fields that name browser-only objects or provider folders.
+_BROWSER_ONLY_RESULT_FIELDS = ("google_task", "rule_id", "routine_id", "skill_id")
+
+
+def _agent_proposal(proposal):
+    """The card as an agent caller may read it: browser-only fields reset to their defaults."""
+    if proposal.kind in BROWSER_ONLY_PROPOSAL_KINDS:
+        raise agent_operation_refused()
+    fields = type(proposal).model_fields
+    update = {name: fields[name].get_default(call_default_factory=True) for name in BROWSER_ONLY_PROPOSAL_FIELDS}
+    update["items"] = [item.model_copy(update={"source_folder": None}) for item in proposal.items]
+    if proposal.kind in _FREE_TEXT_ACTION_KINDS:
+        # The model's free-text reason of a mail action can name provider folders and labels.
+        update["reason"] = ""
+    if proposal.result is not None:
+        result_fields = type(proposal.result).model_fields
+        update["result"] = proposal.result.model_copy(
+            update={name: result_fields[name].get_default(call_default_factory=True) for name in _BROWSER_ONLY_RESULT_FIELDS})
+    return proposal.model_copy(update=update)
 
 
 @router.get(
@@ -52,8 +92,11 @@ async def history(
     result = []
     for message in messages:
         output = to_message_out(message)
-        if external and output.proposal and output.proposal.kind in {"rule", "routine"}:
-            raise agent_operation_refused()
+        if external and output.proposal:
+            output.proposal = _agent_proposal(output.proposal)
+            # The stored message text of a mail action card is its reason; it follows the stripped card.
+            if output.proposal.kind in _FREE_TEXT_ACTION_KINDS:
+                output.content = output.proposal.reason
         context = contexts.get(message.context_id)
         if context:
             output.context = ContextOut.model_validate(context, from_attributes=True)

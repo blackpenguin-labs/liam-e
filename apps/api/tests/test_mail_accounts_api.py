@@ -3,6 +3,7 @@ import asyncio
 
 import httpx
 from db.models.mail_account import MailAccount
+from db.models.mail_action import MailAction
 from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 from unittest.mock import AsyncMock, Mock
 
@@ -243,8 +244,8 @@ def test_provider_folders_keep_a_stored_folder_whose_key_exceeds_the_limit(clien
     assert r.status_code == 200
     entries = {entry["key"]: entry["name"] for entry in r.json()}
     # The over-limit key the provider still lists is hidden by discovery, but because it holds
-    # indexed mail it is offered anyway, named by its stored wire name.
-    assert entries == {"PROVIDER:child": "Invoices/April", key: suffix}
+    # indexed mail it is offered anyway with its discovered name.
+    assert entries == {"PROVIDER:child": "Invoices/April", key: "Too long to index"}
 
 
 def test_provider_folders_without_folder_support_show_none(client, fake_store):
@@ -288,6 +289,35 @@ def test_provider_folders_discovery_timeout_still_lists_stored_folders(client, f
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
     assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+
+
+
+def test_outlook_timeout_keeps_discovered_and_confirmed_move_names(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    other = provider_account(fake_store)
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder="PROVIDER:graph-1")
+    fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, provider_uid="2", folder="PROVIDER:graph-2")
+    for action in [
+        MailAction(message_id="m2", account_id=row.id, kind="move",
+                   previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Invoices/May"}'),
+        MailAction(message_id="m3", account_id=other.id, kind="move",
+                   previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Other account"}'),
+    ]:
+        fake_store.actions[action.id] = action
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=[
+        [ProviderFolder(id="graph-1", name="Invoices/April"), ProviderFolder(id="empty", name="Empty")],
+        httpx.ReadTimeout("test-only"),
+    ])
+    monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
+    url = f"{BASE}/{row.id}/provider-folders"
+    assert client.get(url).status_code == 200
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.json() == [
+        {"key": "PROVIDER:graph-1", "name": "Invoices/April"},
+        {"key": "PROVIDER:graph-2", "name": "Invoices/May"},
+    ]
 
 
 def test_provider_folders_discovery_failure_without_stored_folders_is_empty(client, fake_store, monkeypatch):

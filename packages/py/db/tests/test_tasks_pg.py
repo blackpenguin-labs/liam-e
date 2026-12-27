@@ -9,6 +9,39 @@ import pytest
 pytestmark = pytest.mark.skipif(not os.getenv('RUN_PG_CONTRACT'), reason='RUN_PG_CONTRACT is not set')
 
 
+def test_note_update_checks_version_and_preserves_schedule(pg_db):
+    async def run():
+        from datetime import date
+        from api.tasks.create import create
+        from db.accessors import task_schedule_revision, task_series
+        from db.engine import get_session_maker
+
+        async with get_session_maker()() as session:
+            series, _ = await create(session, creation_key='note-update', title='Example',
+                                     start=date(2024, 1, 1), zone='UTC', rule='FREQ=DAILY')
+            series_id = series.id
+            revision = await task_schedule_revision.current(session, series_id)
+            schedule = revision.model_dump()
+            await session.commit()
+        async with get_session_maker()() as session:
+            assert await task_series.update_note(session, 'app', series_id, 1, 'Updated note')
+            await session.commit()
+        async with get_session_maker()() as session:
+            stored = await task_series.get(session, 'app', series_id)
+            assert stored.description == 'Updated note' and stored.version == 2
+            assert stored.title == 'Example'
+            assert (await task_schedule_revision.current(session, series_id)).model_dump() == schedule
+            snapshot = stored.model_dump()
+            assert not await task_series.update_note(session, 'app', series_id, 1, 'Stale note')
+            assert not await task_series.update_note(session, 'other', series_id, 2, 'Wrong scope')
+            await session.commit()
+        async with get_session_maker()() as session:
+            assert (await task_series.get(session, 'app', series_id)).model_dump() == snapshot
+            assert (await task_schedule_revision.current(session, series_id)).model_dump() == schedule
+
+    asyncio.run(run())
+
+
 def test_creation_and_occurrence_retries_are_idempotent(pg_db):
     async def run():
         from db.accessors import task_occurrence, task_series

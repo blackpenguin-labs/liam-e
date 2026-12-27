@@ -287,6 +287,10 @@ export type AgentAccessOut = {
      */
     revision: number;
     /**
+     * Selfhosted
+     */
+    selfhosted: boolean;
+    /**
      * Verifier Configured
      */
     verifier_configured: boolean;
@@ -403,6 +407,20 @@ export type AudioSwitchDisable = {
      * Feature
      */
     feature: 'voice_mode' | 'dictation' | 'read_aloud';
+};
+
+/**
+ * AudioSwitchDisabled
+ */
+export type AudioSwitchDisabled = {
+    /**
+     * Feature
+     */
+    feature: 'voice_mode' | 'dictation' | 'read_aloud';
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -11688,7 +11706,7 @@ export type AudioSettingsDisableResponses = {
     /**
      * Successful Response
      */
-    200: AudioSettingsOut;
+    200: AudioSwitchDisabled;
 };
 
 export type AudioSettingsDisableResponse = AudioSettingsDisableResponses[keyof AudioSettingsDisableResponses];

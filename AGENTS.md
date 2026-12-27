@@ -165,9 +165,9 @@ anything on GitHub (issues, PRs, reviews, comments), therefore already counts as
   `.gitignore` covers it.
 - **Enforcement:** CI job `secrets` (gitleaks over the entire history with `.gitleaks.toml`) and
   `tests/test_public_repo_hygiene.py` (tenant IDs in any tracked file, a `deployment` block in
-  `mistral.json`, private links, home paths, realistic-looking email addresses). The allowlist is empty; an exception requires a
-  reviewed false positive, applies only to the rule, file and specific value, and gives the
-  justification in the entry. CI actions are pinned to commit SHAs.
+  `mistral.json`, private links, home paths, realistic-looking email addresses). The allowlist in
+  `.gitleaks.toml` contains only reviewed false positives; each exception applies only to the rule,
+  file and specific value, and gives the justification in the entry. CI actions are pinned to commit SHAs.
 - What remains before publication is in [docs/publishing.md](docs/publishing.md).
 
 ## Agents and assignment
