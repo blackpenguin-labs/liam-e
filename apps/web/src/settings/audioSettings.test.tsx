@@ -172,6 +172,23 @@ test('turning a switch off needs no revision and no confirmation', async () => {
   expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
 })
 
+test('a confirmed turn-off reads „aus“ even when the follow-up read fails', async () => {
+  let disabled = false
+  setup({
+    initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }),
+    respond: request => {
+      if (request.path.endsWith('/disable')) disabled = true
+      else if (disabled && request.method === 'GET' && request.path.endsWith('/settings/audio')) return Response.json({ detail: 'test-only' }, { status: 500 })
+      return undefined
+    },
+  })
+  const dictation = await toggle('dictation')
+  fireEvent.click(dictation)
+  await waitFor(() => expect(isOn(dictation)).toBe(false))
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+  expect(isOn(await toggle('dictation'))).toBe(false)
+})
+
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
   setup({ initial: checked() })
   const dictation = await toggle('dictation')

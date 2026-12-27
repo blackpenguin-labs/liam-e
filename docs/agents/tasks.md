@@ -156,6 +156,21 @@ changes an existing conversation; the server would refuse it with
 `conversation_scope_change_requires_new` anyway. Paths that name their own scope keep it: the
 mail reader's turns send `none`, and “Aufgabe vorschlagen” sends the mail's account.
 
+Google Tasks follows the connection. `useTaskScope` reads the connection status
+(`googleTasksQuery`) and sends `google_tasks_enabled=false` only when it answered with no binding or
+`needs_reconnect`. A status request that failed leaves the owner's setting as it is, because the
+connection is then unknown, not absent; the server pins `{}` for a connection it cannot use, and
+the turn note tells the model that Google Tasks is not shared or not connected. The settings
+switch cannot be turned on without a usable connection, and shows the loading or error state of the
+status request instead of „not connected“.
+
+A conversation whose turns pinned Google Tasks cannot continue after the connection is gone or
+reconnected (a different binding or revision): the pinned scope no longer equals the live one, so the
+server answers `conversation_scope_change_requires_new`. This is declined as a gap on purpose. The
+scope check does not tell a narrowing from a widening, and keeping one rule for every scope change is
+safer than a special case; the history stays readable and a new conversation starts without
+Google Tasks.
+
 ## Google Tasks in chat
 
 Whether a new conversation may use Google Tasks comes from the same saved default

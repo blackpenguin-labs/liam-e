@@ -56,7 +56,8 @@ function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts
 export function AccessSettings() {
   const query = useQuery(agentAccessQuery())
   // Self-hosted installations have no outside access, so the account list is as moot as the switch.
-  return <><AgentAccess />{!query.data?.selfhosted && <McpAccountSettings />}</>
+  // The panel waits for the profile: until it is known the installation may still turn out self-hosted.
+  return <><AgentAccess />{query.isSuccess && !query.data.selfhosted && <McpAccountSettings />}</>
 }
 
 /**

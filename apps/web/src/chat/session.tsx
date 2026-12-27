@@ -268,8 +268,11 @@ export function useTaskScope(id?: string, focus?: string | null) {
   const google = useQuery({ ...googleTasksQuery(), enabled: !id && !!defaults.data?.google_tasks_enabled })
   const live = id && session.state.conversationId === id ? session.state.request : undefined
   if (id) return { scope: live ? requestTaskScope(live) : savedTaskScope(history.data), ready: live !== undefined || history.isSuccess }
+  // A connection known to be missing or broken turns Google Tasks off. When the status request fails the
+  // connection is unknown, not absent: keep the owner's setting and let the server pin what it can reach.
+  const unconnected = google.isSuccess && (!google.data?.binding_id || google.data.needs_reconnect)
   return {
-    scope: defaultTaskScope(defaults.data && { ...defaults.data, google_tasks_enabled: defaults.data.google_tasks_enabled && google.isSuccess && !google.isError && !!google.data?.binding_id && !google.data.needs_reconnect }, focus, summary.data?.accounts),
+    scope: defaultTaskScope(defaults.data && { ...defaults.data, google_tasks_enabled: defaults.data.google_tasks_enabled && !unconnected }, focus, summary.data?.accounts),
     // An account default needs the chat's account list before it can count.
     ready: !defaults.isPending && (!defaults.data?.google_tasks_enabled || !google.isPending) && (defaults.data?.task_source !== 'account' || !summary.isPending),
   }

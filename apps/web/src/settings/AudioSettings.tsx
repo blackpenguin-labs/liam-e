@@ -18,6 +18,7 @@ import {
   enableAudioFeature,
   type AudioFeature,
   type AudioSettingsOut,
+  type AudioSwitchDisabled,
 } from './audioSettingsApi'
 import './settings.css'
 
@@ -145,13 +146,21 @@ export function AudioSettings() {
   }
 
   const label = (feature: AudioFeature) => t[COPY[feature]].label
+  // A confirmed turn-off shows as off at once, so a follow-up read that fails cannot leave the stale "on".
+  const markOff = async (feature: AudioFeature, done: AudioSwitchDisabled) => {
+    const { queryKey } = audioSettingsQuery()
+    await client.cancelQueries({ queryKey, exact: true })
+    client.setQueryData<AudioSettingsOut>(queryKey, cached => cached && ({
+      ...cached, revision: Math.max(cached.revision, done.revision ?? 0), [feature]: { ...cached[feature], enabled: false },
+    }))
+  }
   const disable = (feature: AudioFeature) => run(feature, async () => {
-    try { await disableAudioFeature(feature) } finally { await query.refetch() }
+    try { await markOff(feature, await disableAudioFeature(feature)) } finally { await query.refetch() }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
     try {
-      for (const feature of AUDIO_FEATURES) await disableAudioFeature(feature)
+      for (const feature of AUDIO_FEATURES) await markOff(feature, await disableAudioFeature(feature))
     } finally { await query.refetch() }
     return t.turnedOffAll
   })
