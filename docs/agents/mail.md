@@ -271,7 +271,9 @@ endpoint or SMTP. The agent cannot save: `create_draft` only creates the card.
   (`drafts.authentication_failed`), never a retry hint; a 403 stays `draft_save_failed`. After
   `draft_save_unsupported` the reopened card has `draft_save_supported` false and stops offering
   the choice. If a newer card took the conversation's open slot meanwhile, the card is cancelled
-  instead (`409 proposal_not_pending`).
+  instead (`409 proposal_not_pending`). Which of the two is looked up before the card's one final
+  write; a reopening the database refuses all the same is logged and leaves the card `running`
+  ([chat.md](chat.md#standing-approvals)).
 - When the provider may hold the draft, the card settles as `failed` with
   `draft_save_unconfirmed`, so a retry cannot store a second copy unseen. That covers a write
   without an answer, a Gmail or Graph creation answered with 408 or any 5xx (a gateway timeout

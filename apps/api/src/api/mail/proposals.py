@@ -681,7 +681,7 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     failure reopens the card unchanged, with its uploads, and raises :class:`DraftSaveError`;
     an account that turned out to have no drafts folder stops offering the choice on that card.
     When the provider may hold the draft, the card settles as failed instead of inviting a
-    second copy.
+    second copy. Whichever way it ends, the card gets at most one final write.
     """
     message = await _get_proposal(proposal_id)
     proposal = proposal_view(message)
@@ -722,15 +722,18 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
             await draft_attachment_access.delete_for_proposal(proposal_id)
             return stored
         # Certainly nothing was stored: the card is open again, unchanged and with its uploads.
-        try:
-            return await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
-        except IntegrityError:
-            # A newer card took the conversation's one open slot while this save ran. The database
-            # refused the reopening, so the card is still running under this save's own claim.
-            slot_taken = True
-            stored = await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="cancelled", expected_statuses=("running",))
+        # If a newer card took the conversation's one open slot while this save ran, it ends as
+        # cancelled instead. Which of the two is decided before the write, so the card gets one
+        # final write. A card that takes the slot between the look and the write makes the
+        # database refuse the reopening: that is logged like every failed final write, and the
+        # card stays running for the hint.
+        slot_taken = await message_access.open_proposal(claimed.conversation_id) is not None
+        stored = await message_access.set_proposal(
+            proposal_id, proposal_json=stored_json, proposal_status="cancelled" if slot_taken else "pending",
+            expected_statuses=("running",))
+        if slot_taken and stored is not None:
             await draft_attachment_access.delete_for_proposal(proposal_id)
-            return stored
+        return stored
 
     async with _Ending(proposal_id, proposal.kind, settle) as ending:
         try:
@@ -1564,6 +1567,28 @@ async def _file_search_batch(proposal_id: str, proposal: Proposal, command: Fili
     return command
 
 
+async def _keep_stored_progress(proposal_id: str, proposal: Proposal) -> None:
+    """Take over the search progress the card has stored when it is ahead of ``proposal``.
+
+    A filing batch commits its mails and the card's count in one transaction
+    (:func:`_file_search_batch`), so the stored card says whether a batch went through whose
+    commit was not heard. A card that cannot be read changes nothing: the batch then counts as
+    not finished, like every mail the search did not reach.
+    """
+    result = proposal.result
+    assert result is not None and result.search_progress is not None
+    try:
+        row = await message_access.get_message(proposal_id)
+        view = proposal_view(row) if row is not None and row.proposal_status == "running" else None
+    except Exception as error:
+        # The stop that led here goes on as it is, whatever becomes of this read.
+        logger.warning("proposal_search_progress_unread %s", type(error).__name__)
+        return
+    stored = view.result if view is not None else None
+    if stored is not None and stored.search_progress is not None and stored.search_progress.processed > result.search_progress.processed:
+        proposal.result = stored
+
+
 async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     search = proposal.search
     assert search is not None
@@ -1627,6 +1652,11 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                 try:
                     command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
                     continue
+                except asyncio.CancelledError:
+                    # Stopped at the batch's commit or right after it: the batch may be stored
+                    # although its answer never arrived here. The final card must keep it.
+                    await _uninterrupted(_keep_stored_progress(proposal_id, proposal))
+                    raise
                 except Exception as error:
                     logger.warning("proposal_search_batch_failed %s", type(error).__name__)
                     code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"

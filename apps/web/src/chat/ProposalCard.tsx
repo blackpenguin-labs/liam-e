@@ -333,10 +333,16 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     {error && <Notice tone="danger">{error}</Notice>}</>
 }
 
+// When the card was last claimed. A row without a time was not claimed since claim times are stored.
+const claimTime = (row: ChatMessageOut) => (row.claimed_at ? Date.parse(row.claimed_at) : NaN)
 // An upload can finish after history has already replaced or claimed the card.
 function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   if (row.id !== result.id) return false
   if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
+  // The card was claimed again after the answer this tab holds, in another tab or by a request whose
+  // answer was lost: the history row wins, whatever it reads, also with the same `done` count.
+  const claimed = claimTime(row), answered = claimTime(result)
+  if (claimed > answered || (!Number.isNaN(claimed) && Number.isNaN(answered))) return false
   // A later click in another tab can have completed another manual step on this same card.
   if (result.proposal?.kind === 'unsubscribe' && (row.proposal?.result?.done ?? 0) > (result.proposal.result?.done ?? 0)) return false
   // 'unknown': the provider may have acted; keep it over a pending or in-flight row, like 'running'.

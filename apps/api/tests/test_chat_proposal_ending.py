@@ -1,23 +1,26 @@
 """A confirmation that commits its claim first ends its own card on every way out.
 
 Covers what the paths share (``proposals._Ending``): an error, a cancellation, a second
-cancellation while the result is stored, a final write the database refuses, and a cancellation
-that arrives while the claim commits. Calendar and Google Tasks cards sit with their own suites
+cancellation while the result is stored, a final write the database refuses, a cancellation
+that arrives while the claim commits, and a search stopped around the commit of a batch.
+Calendar and Google Tasks cards sit with their own suites
 (``test_calendar_proposals.py``, ``test_chat_google_tasks.py``), the draft save with
 ``test_mail_drafts.py``.
 """
 
 import asyncio
 import logging
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from db.models.chat_message import ChatMessage
 from db.models.mail_message import MailMessage
 
 from api.mail import proposals
 from api.mail.agent_tools import TurnContext, execute_tool
+from api.mail.chat_schemas import to_message_out
 from api.mail.connector_mailbox import encode
 from test_chat_proposals import draft, mail_proposal, search_index, store  # noqa: F401
 
@@ -356,6 +359,131 @@ async def test_a_search_stopped_while_it_looks_up_its_matches_ends_as_interrupte
     applied.assert_not_awaited()
 
 
+async def test_a_search_stopped_right_after_a_batch_was_stored_keeps_that_batch(store, fake_store, search_index, monkeypatch):  # noqa: F811
+    row = await search_card(store, fake_store)
+    set_proposal = proposals.message_access.set_proposal
+
+    async def act(message_id, kind):
+        return SimpleNamespace(id=f"undo-{message_id}")
+
+    async def stored_then_stopped(proposal_id, **fields):
+        stored = await set_proposal(proposal_id, **fields)
+        if fields["proposal_status"] == "running" and proposals.proposal_view(stored).result.search_progress.processed == 2:
+            # The first batch's progress is stored. The search itself is stopped, as at shutdown.
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        return stored
+
+    monkeypatch.setattr(proposals.actions, "apply_action", act)
+    monkeypatch.setattr(proposals.message_access, "set_proposal", stored_then_stopped)
+    monkeypatch.setattr(proposals, "SEARCH_BATCH_SIZE", 2)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
+    result = proposals.proposal_view(row).result
+    # The two archived mails keep their undo IDs; only the mail of the batch never started is open.
+    assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (2, ["undo-mail-0", "undo-mail-1"])
+    assert result.search_progress.processed == 2
+    assert [(problem.id, problem.code) for problem in result.failed] == [("mail-2", "interrupted")]
+
+
+@pytest.mark.parametrize(("stopped", "kept"), [("at the commit", 2), ("after the commit", 2), ("before the commit", 0)])
+async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_was_committed(store, fake_store, search_index, monkeypatch, stopped, kept):  # noqa: F811
+    """A filing batch commits its mails together with the card's count.
+
+    The search itself is stopped, as at shutdown, around the commit of its first batch. A batch
+    that was committed stays in the final card, also when the commit's answer never arrived. A
+    batch that was not committed does not appear in it.
+    """
+    from db.accessors import mail_filing
+    from db.models.mail_folder import MailFolder
+
+    ids = [f"receipt-{index}" for index in range(5)]
+    for id in ids:
+        fake_store.messages[id] = MailMessage(id=id, provider_uid=id, account_id=store.id, subject="Receipt")
+    filed = AsyncMock(return_value=MailFolder(name="Receipts", kind="label"))
+    filed_later = AsyncMock()
+    monkeypatch.setattr(mail_filing, "create_and_assign", filed)
+    monkeypatch.setattr(mail_filing, "assign", filed_later)
+    monkeypatch.setattr(mail_filing.user_preference, "lock", AsyncMock())
+    monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
+    turn = TurnContext("chat", store.id, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_filing", {
+        "search": {"query": "receipt"}, "new_destination": {"name": "Receipts", "kind": "label"}, "reason": "File receipts",
+    }, turn)
+    row = outcome.proposal_message
+    assert row is not None and row.proposal_status == "pending", outcome.content
+
+    set_proposal = proposals.message_access.set_proposal
+    uncommitted = []
+
+    async def stop():
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    async def write_in_session(session, proposal_id, **fields):
+        uncommitted.append((proposal_id, fields))
+
+    async def commit():
+        if stopped == "before the commit":
+            await stop()
+        for proposal_id, fields in uncommitted:
+            await set_proposal(proposal_id, **fields)
+        uncommitted.clear()
+        if stopped == "at the commit":
+            # The transaction is stored, and the stop takes the place of its answer.
+            await stop()
+
+    async def close(*error):
+        if stopped == "after the commit" and not any(error):
+            await stop()
+
+    manager = MagicMock()
+    manager.__aenter__.return_value = MagicMock(commit=commit)
+    manager.__aexit__.side_effect = close
+    monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: manager)
+    monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", write_in_session)
+    monkeypatch.setattr(proposals, "SEARCH_BATCH_SIZE", 2)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
+    result = proposals.proposal_view(row).result
+    # The search got no further than its first batch, and the card counts that batch exactly
+    # when its commit went through.
+    filed.assert_awaited_once()
+    filed_later.assert_not_awaited()
+    assert filed.await_args.args[0] == ids[:2]
+    assert row.proposal_status == ("partial" if kept else "failed")
+    assert (result.done, result.search_progress.processed, result.search_progress.total) == (kept, kept, 5)
+    # The mails the search did not finish are unknown or not done, each listed once.
+    assert [(problem.id, problem.code) for problem in result.failed] == [(id, "interrupted") for id in ids[kept:]]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+
+
+async def test_stored_search_progress_is_taken_over_only_from_a_readable_card_that_still_runs(store, monkeypatch, caplog):  # noqa: F811
+    def card(processed):
+        progress = proposals.SearchProgress(total=5, processed=processed)
+        return proposals.Proposal(kind="archive", reason="Example", items=[], result=proposals.ProposalResult(done=processed, search_progress=progress))
+
+    row = await proposals.create_proposal("chat", card(2))
+    held = card(0)
+    # The card is not running under this search: what it stores is not this search's progress.
+    await proposals._keep_stored_progress(row.id, held)
+    assert held.result.search_progress.processed == 0
+    row.proposal_status = "running"
+    with monkeypatch.context() as unreadable, caplog.at_level(logging.WARNING, logger=proposals.logger.name):
+        unreadable.setattr(proposals.message_access, "get_message", AsyncMock(side_effect=OSError("test-only")))
+        await proposals._keep_stored_progress(row.id, held)
+    # Unread, nothing is taken over and no error takes the place of the stop that led here.
+    assert held.result.search_progress.processed == 0
+    assert "proposal_search_progress_unread OSError" in caplog.text and "test-only" not in caplog.text
+    await proposals._keep_stored_progress(row.id, held)
+    assert (held.result.done, held.result.search_progress.processed) == (2, 2)
+    # Progress that is not ahead of what the search holds changes nothing.
+    ahead = card(4)
+    await proposals._keep_stored_progress(row.id, ahead)
+    assert ahead.result.search_progress.processed == 4
+
+
 async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_rest(store, monkeypatch):  # noqa: F811
     archive(monkeypatch)
     apply = proposals._apply
@@ -374,6 +502,18 @@ async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_
     # unknown or not done, so the card reads neither done nor failed as a whole.
     assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (1, ["undo-0"])
     assert [(problem.id, problem.code) for problem in result.failed] == [("1", "interrupted"), ("2", "interrupted")]
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "done", "partial", "failed", "unknown", "cancelled"])
+async def test_a_card_says_when_it_was_last_claimed_whatever_its_status(status):
+    """The web app compares claim times to tell an answer it holds from a later claim of the same card."""
+    claimed = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    row = ChatMessage(conversation_id="chat", role="proposal", proposal_json=mail_proposal().model_dump_json(),
+                      proposal_status=status, claimed_at=claimed)
+    assert to_message_out(row).claimed_at == claimed
+    # A card that was never claimed has no time.
+    row.claimed_at = None
+    assert to_message_out(row).claimed_at is None
 
 
 async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_running_and_is_logged(store, monkeypatch, caplog):  # noqa: F811

@@ -1395,6 +1395,40 @@ test('after a draft save without an answer a card the server never claimed is op
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
 })
 
+test('a card claimed again after the answer this tab holds shows as running, also with the same done count', async () => {
+  const initial = message()
+  initial.proposal!.items = [{ id: 'b', kind: 'sender', title: 'Beta', subtitle: '2 Mails', method: 'link' }]
+  const step = { id: 'b', link: 'https://example.org/leave', attempt_id: 'attempt' }
+  // This tab's confirmation settles the card with a manual step left, and the tab keeps that answer.
+  const settled: ChatMessageOut = { ...initial, proposal_status: 'done', claimed_at: new Date(CLAIMED).toISOString(), proposal: { ...initial.proposal!, result: { done: 0, manual: [step] } } }
+  let stored = initial
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => { stored = settled; return { data: settled } }) as never)
+  const clock = steppedClock(CLAIMED)
+  const client = setup(initial, clock, async () => [stored])
+  const readHistory = () => act(async () => { await client.invalidateQueries({ queryKey: ['history', 'c'] }) })
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl bestätigen' }))
+  expect(await screen.findByRole('link', { name: 'Abmeldeseite öffnen' })).toBeTruthy()
+  // Negative case: a history row of that same claim which still reads running is older than the answer.
+  stored = { ...settled, proposal_status: 'running' }
+  await readHistory()
+  expect(screen.getByRole('link', { name: 'Abmeldeseite öffnen' })).toBeTruthy()
+  expect(screen.queryByText('Wird ausgeführt …')).toBeNull()
+  // Two minutes later another tab reports the manual step: the server claims the card again, and
+  // that request never ends it. The count of finished senders is the one this tab already holds.
+  await clock.advance(2 * MINUTE)
+  stored = { ...settled, proposal_status: 'running', claimed_at: new Date(CLAIMED + 2 * MINUTE).toISOString() }
+  await readHistory()
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(screen.queryByRole('link', { name: 'Abmeldeseite öffnen' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Bestätigen und archivieren' })).toBeNull()
+  // The running card gets the unknown outcome 15 minutes after that newer claim.
+  await clock.advance(15 * MINUTE - 1_000)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(1_000)
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
+})
+
 test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {
   const initial = sendMessage([])
   const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code: 'draft_save_unsupported' } } }) as never)
