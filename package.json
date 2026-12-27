@@ -8,7 +8,7 @@
     ],
     "catalog": {
       "typescript": "^6",
-      "@types/bun": "^1.4.5"
+      "@types/bun": "^1.5.0"
     }
   },
   "type": "module",
@@ -42,14 +42,17 @@
   },
   "packageManager": "bun@1.4.0",
   "dependencies": {
-    "@mistralai-capabilities/backend-fastapi": "0.1.88",
-    "@mistralai-capabilities/base-core": "0.1.88",
-    "@mistralai-capabilities/database-postgres": "0.1.88",
-    "@mistralai-capabilities/deployment-apps": "0.1.88",
-    "@mistralai-capabilities/deployment-apps-fastapi": "0.1.88",
-    "@mistralai-capabilities/feature-fastapi-postgres": "0.1.88",
-    "@mistralai-capabilities/feature-fastapi-tanstack-start": "0.1.88",
-    "@mistralai-capabilities/feature-observability": "0.1.88",
-    "@mistralai-capabilities/frontend-tanstack-start": "0.1.88"
+    "@mistralai-capabilities/backend-fastapi": "0.1.101",
+    "@mistralai-capabilities/base-core": "0.1.101",
+    "@mistralai-capabilities/database-postgres": "0.1.101",
+    "@mistralai-capabilities/deployment-apps": "0.1.101",
+    "@mistralai-capabilities/deployment-apps-fastapi": "0.1.101",
+    "@mistralai-capabilities/feature-fastapi-postgres": "0.1.101",
+    "@mistralai-capabilities/feature-fastapi-tanstack-start": "0.1.101",
+    "@mistralai-capabilities/feature-observability": "0.1.101",
+    "@mistralai-capabilities/frontend-tanstack-start": "0.1.101"
+  },
+  "patchedDependencies": {
+    "jsdom@31.3.0": "patches/jsdom@31.3.0.patch"
   }
 }
