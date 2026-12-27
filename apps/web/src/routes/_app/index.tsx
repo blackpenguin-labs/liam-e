@@ -152,7 +152,7 @@ function Greeting() {
         {dueSources.length > 0 && <QuickAction icon="clock" title={texts.quickActions.dueToday.title} sub={dueSources.join(' · ')} tip={texts.quickActions.dueTodayTip(dueSources.join(' · '), hasDueCaveats, taskScope.source === 'none')} onClick={() => quickSend(texts.quickActions.dueToday.prompt)} />}
       </div>}
       {!about && calendars.isError && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void calendars.refetch() } }}>{texts.calendar.error}</Notice>}
-      {!about && disconnectedCalendars.length > 0 && <Notice tone="danger" action={{ label: texts.calendar.manage, onClick: () => { void navigate({ to: '/accounts' }) } }}>{texts.calendarSettings.unreachable(disconnectedCalendars.map(source => source.name).join(', '))}</Notice>}
+      {!about && disconnectedCalendars.length > 0 && <Notice tone="danger" action={{ label: texts.calendar.manage, onClick: () => { void navigate({ to: '/settings/calendar' }) } }}>{texts.calendarSettings.unreachable(disconnectedCalendars.map(source => source.name).join(', '))}</Notice>}
       {!about && staleAccounts.length > 0 && <Notice tone="info" action={{ label: texts.shell.accounts, onClick: () => { void navigate({ to: '/accounts' }) } }}>{texts.chat.mailStale(staleAccounts.map(accountLabel).join(', '), staleAccounts.length)}</Notice>}
       {!about && calendarProblems.length > 0 && <Notice tone="info" action={{ label: texts.calendar.manage, onClick: () => { void navigate({ to: '/settings/calendar' }) } }}>{calendarProblems.join(' ')}</Notice>}
     </div></div>}
