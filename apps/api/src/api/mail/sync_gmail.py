@@ -93,6 +93,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
 
 
 async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str, list[str]]:
+    if not candidates:
+        return {}
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     labels = {}

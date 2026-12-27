@@ -1659,3 +1659,26 @@ async def test_gmail_return_check_skips_mail_the_history_deleted(monkeypatch):
     changes = sync_types.SyncChanges(moved_out=["gone", "back"], deleted={"gone"})
     await sync._check_native_returns(account("google", "oauth2"), changes)
     assert labels.await_args.args[1] == {"back"}
+
+
+@pytest.mark.anyio
+async def test_gmail_return_check_skips_label_lookup_when_only_deleted_candidates_remain(monkeypatch):
+    monkeypatch.setattr(sync.message_access, "trash_conflicts", AsyncMock(return_value={"gone": ""}))
+    labels = AsyncMock(return_value={})
+    monkeypatch.setattr(sync_gmail, "current_labels", labels)
+    changes = sync_types.SyncChanges(moved_out=["gone"], deleted={"gone"}, trashed={"gone"}, read_updates={"gone": True}, flag_updates={"gone": True})
+    await sync._check_native_returns(account("google", "oauth2"), changes)
+    labels.assert_not_awaited()
+    assert "gone" in changes.moved_out
+    assert "gone" not in changes.confirmed_inbox
+    assert "gone" not in changes.trashed
+    assert "gone" not in changes.read_updates
+    assert "gone" not in changes.flag_updates
+
+
+@pytest.mark.anyio
+async def test_gmail_current_labels_skips_credentials_for_empty_candidates(monkeypatch):
+    load_credentials = AsyncMock(side_effect=AssertionError("credentials must not be loaded"))
+    monkeypatch.setattr(sync_gmail.service, "load_credentials", load_credentials)
+    assert await sync_gmail.current_labels(account("google", "oauth2"), set()) == {}
+    load_credentials.assert_not_awaited()

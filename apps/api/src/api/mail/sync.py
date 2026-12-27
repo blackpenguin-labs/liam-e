@@ -247,7 +247,8 @@ async def _check_native_returns(account, changes):
     if account.provider == providers.GOOGLE:
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
         if candidates:
-            labels = await sync_gmail.current_labels(account, set(candidates) - changes.deleted)
+            remaining = set(candidates) - changes.deleted
+            labels = await sync_gmail.current_labels(account, remaining) if remaining else {}
             rows = {row["provider_uid"]: row for row in changes.upserts}
             for uid in candidates:
                 changes.observe_current_labels(uid, labels.get(uid), rows.get(uid))
