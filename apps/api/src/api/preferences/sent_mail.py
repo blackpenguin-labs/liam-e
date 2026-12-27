@@ -30,7 +30,7 @@ Return null for either field without a clear example."""
 _QUOTE_LINE = re.compile(r"(?m)^[^\S\n]*>.*$")
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
-    r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n]*|"
+    r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n:]*(?:\n(?![^\S\n]*>)[^\n:]*)?|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
     r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*El [^\n]*(?:\n(?![^\S\n]*>)[^\n]*)??escribió[^\S\n]*:(?=[^\S\n]*\n\s*>)|"

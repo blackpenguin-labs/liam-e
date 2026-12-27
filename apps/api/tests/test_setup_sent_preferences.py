@@ -224,6 +224,7 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     ("\n \t\n", "El lunes, Sam Muestra <sam@example.test>\nescribió:", "\n"),
     ("\n", "Il giorno lunedì, Sam Esempio <sam@example.test>\nha scritto:", "\n"),
     ("\n\n", "Montag, <sam@example.test>\nSam Beispiel schrieb:", "\n"),
+    ("\n", "Am Montag schrieb Sam Beispiel\n<sam@example.test>:", "\n"),
     ("\n\n", "月曜日にサムさんが書きました：", "\n\n"),
 ])
 def test_localized_reply_attribution_is_dropped_with_quote(separator, attribution, gap):
