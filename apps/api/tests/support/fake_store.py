@@ -10,7 +10,6 @@ from db.models.notification import Notification
 from db.models.notification_settings import NotificationSettings
 from db.models.push_subscription import PushSubscription
 from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
-from db.models.mail_action import MailAction
 from db.models.mail_draft_attachment import MailDraftAttachment
 from db.models.mail_job import MailJob
 from db.models.mail_account import MailAccount
@@ -367,7 +366,7 @@ class FakeStore:
         async def no_filings(message_ids):
             return {}
         monkeypatch.setattr(mail_filing, "for_messages", no_filings)
-        for name in ("record", "get_many", "mark_undone", "release", "latest_open", "delete_for_account"):
+        for name in ("save", "get_many", "mark_undone", "release", "latest_open", "delete_for_account"):
             monkeypatch.setattr(mail_action, name, getattr(self, "action_" + name))
         monkeypatch.setattr(mail_message, "get_message", self.get_message)
         monkeypatch.setattr(mail_message, "known_uids", self.known_uids)
@@ -560,9 +559,10 @@ class FakeStore:
         return False
 
     async def action_record(self, **kwargs):
-        row = MailAction(**kwargs)
+        return await mail_action.record(**kwargs)
+
+    async def action_save(self, row):
         self.actions[row.id] = row
-        return row
 
     async def action_get_many(self, ids):
         return [row for key, row in self.actions.items() if key in ids]

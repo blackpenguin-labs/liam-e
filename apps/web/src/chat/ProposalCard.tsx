@@ -345,8 +345,16 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   if (claimed > answered || (!Number.isNaN(claimed) && Number.isNaN(answered))) return false
   // A later click in another tab can have completed another manual step on this same card.
   if (result.proposal?.kind === 'unsubscribe' && (row.proposal?.result?.done ?? 0) > (result.proposal.result?.done ?? 0)) return false
-  // 'unknown': the provider may have acted; keep it over a pending or in-flight row, like 'running'.
-  if (result.proposal_status === 'running' || result.proposal_status === 'unknown') return ['pending', 'running', 'unknown'].includes(row.proposal_status)
+  if (result.proposal_status === 'running') {
+    // A refused draft save can reopen the card without changing its last claim time.
+    if (row.proposal_status === 'pending') return Number.isNaN(claimed) || claimed < answered
+    if (row.proposal_status !== 'running') return false
+    if (!Number.isNaN(answered) && (Number.isNaN(claimed) || claimed < answered)) return true
+    // Search checkpoints advance within a claim. Prefer history when it has caught up.
+    return (result.proposal?.result?.search_progress?.processed ?? -1) > (row.proposal?.result?.search_progress?.processed ?? -1)
+  }
+  // 'unknown': the provider may have acted; keep it over a pending or in-flight row.
+  if (result.proposal_status === 'unknown') return ['pending', 'running', 'unknown'].includes(row.proposal_status)
   return true
 }
 

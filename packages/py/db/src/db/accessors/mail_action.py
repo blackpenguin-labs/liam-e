@@ -11,10 +11,14 @@ from db.models.mail_action import MailAction
 
 async def record(*, message_id: str, account_id: str, kind: str, previous_json: str) -> MailAction:
     row = MailAction(message_id=message_id, account_id=account_id, kind=kind, previous_json=previous_json)
+    await save(row)
+    return row
+
+
+async def save(row: MailAction) -> None:
     async with get_session_maker()() as session:
         session.add(row)
         await session.commit()
-        return row
 
 
 async def get_many(ids: list[str]) -> list[MailAction]:

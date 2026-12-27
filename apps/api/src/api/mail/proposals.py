@@ -757,31 +757,32 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     return ending.stored
 
 
-async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
+async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set[str]) -> None:
     account_id, _, address = item.id.partition("|")
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
     outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
-    try:
-        sender = await newsletters.sender_by_id(item.id, chat_only=True)
-        account = await account_access.get_account(sender.account_id) if sender else None
-        if sender and account:
-            # Confirmation must still name the same route and exact verified message.
-            if (sender.method != item.method or sender.link != item.target
-                    or getattr(sender, "message_id", None) != item.message_id
-                    or not newsletters.route_usable(sender.method, sender.link)):
-                outcome.error_code = "item_changed"
-            else:
-                # Each archived mail's undo ID goes to the card at once: an archiving that breaks
-                # off at a later mail keeps the IDs of the mails it had moved.
-                outcome = await newsletters.unsubscribe(sender, account, result.undo_action_ids.append)
-    finally:
-        await attempts.finish(attempt_id, outcome.status)
+    sender = await newsletters.sender_by_id(item.id, chat_only=True)
+    account = await account_access.get_account(sender.account_id) if sender else None
+    if sender and account:
+        # Confirmation must still name the same route and exact verified message.
+        if (sender.method != item.method or sender.link != item.target
+                or getattr(sender, "message_id", None) != item.message_id
+                or not newsletters.route_usable(sender.method, sender.link)):
+            outcome.error_code = "item_changed"
+        else:
+            outcome = await newsletters.unsubscribe(sender, account)
+    await attempts.finish(attempt_id, outcome.status)
     if outcome.status == "failed":
         result.failed.append(ItemProblem(id=item.id, code=outcome.error_code or "unsubscribe_failed"))
-    elif outcome.status == "manual":
+        return
+    if outcome.status == "manual":
         result.manual.append(ManualStep(id=item.id, link=outcome.link, attempt_id=attempt_id))
-    else:
-        result.done += 1
+        return
+    assert sender is not None
+    # Delivery and its receipt are complete. Keep each undo ID as the archive progresses.
+    result.done += 1
+    recorded.add(item.id)
+    await newsletters.archive_sender(sender.account_id, sender.address, result.undo_action_ids.append)
 
 
 async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: str) -> ChatMessage:
@@ -819,14 +820,15 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
 
 
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
-                 label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]]) -> None:
+                 label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]],
+                 *, recorded: set[str]) -> None:
     kind = proposal.kind
     def fail(code: str):
         result.failed.append(ItemProblem(id=item.id, code=code))
 
     try:
         if kind == "unsubscribe":
-            await _unsubscribe(item, result)
+            await _unsubscribe(item, result, recorded)
             return
         mail = await mail_access.get_message(item.id)
         if mail is None:
@@ -894,6 +896,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail(error.code)
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
+    except actions.ActionUndoUnconfirmedError:
+        fail("interrupted")
     except HTTPException as error:
         if error.status_code != 404:
             logger.warning("%s", type(error).__name__)
@@ -1617,8 +1621,11 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     looked_up = not current
     # Mails of the batch under way whose outcome the result already holds, or that no longer match.
     settled: set[str] = set()
+    checkpoint_unreadable = False
 
     async def settle() -> ChatMessage | None:
+        if checkpoint_unreadable:
+            return None
         result = proposal.result
         assert result is not None
         status = "done" if not result.failed else "partial" if result.done or any(item.outcome for item in result.failed) else "failed"
@@ -1626,6 +1633,8 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                                                  proposal_status=status, expected_statuses=("running",))
 
     def lost() -> None:
+        if checkpoint_unreadable:
+            return
         # The run broke off outside a batch's own handling: what it did not finish counts as not done.
         result = proposal.result
         assert result is not None and result.search_progress is not None
@@ -1655,7 +1664,7 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
 
         async def apply(id: str, result: ProposalResult, mail_targets: set[str]) -> None:
             item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
-            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, recorded=settled)
             settled.add(id)
 
         for batch in batched(ids, SEARCH_BATCH_SIZE):
@@ -1671,15 +1680,20 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                     # off (an error or a stop, at that commit or right after it), it may be stored
                     # although its answer never arrived here. So the stored card is read before
                     # anything is written to it again, and a batch it holds stays in the result.
+                    checkpoint_unreadable = True
                     committed = await _uninterrupted(_keep_stored_progress(proposal_id, proposal))
+                    checkpoint_unreadable = committed is None
                     if isinstance(error, asyncio.CancelledError):
                         raise
                     logger.warning("proposal_search_batch_failed %s", type(error).__name__)
+                    if checkpoint_unreadable:
+                        # The database may hold the committed batch. Stop without replacing it
+                        # with the older count, even in the final write.
+                        break
                     if committed:
                         # The batch went through; a destination it created is found again by name.
                         continue
-                    # An unreadable card leaves open whether the batch went through.
-                    code = "folder_not_found" if isinstance(error, ValueError) else "action_failed" if committed is False else "interrupted"
+                    code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
                     result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
             else:
                 try:
@@ -1817,9 +1831,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     recorded: set[str] = set()
 
     def outcome() -> str:
-        # Undo IDs without a finished item: the archiving after an unsubscribe broke off part-way.
-        # Mail was moved, so the card does not read as failed.
-        return "done" if not result.failed else "partial" if result.done or result.manual or result.undo_action_ids else "failed"
+        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
 
     async def settle() -> ChatMessage | None:
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
@@ -1856,7 +1868,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             folder_lists: dict[str, list[ProviderFolder]] = {}
 
             async def apply(item: ProposalItem) -> None:
-                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, recorded=recorded)
                 recorded.add(item.id)
 
             for item in proposal.items:

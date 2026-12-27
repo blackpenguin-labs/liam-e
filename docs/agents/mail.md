@@ -239,6 +239,7 @@ accepted or sent. The sender may still deliver mail. A link stays `manual` until
 second button beside the link on the result card. The same confirmation endpoint takes
 `manual_attempt_id` and an empty selection. It rechecks the grant and context, claims the exact
 result and completes that attempt once, then archives the sender's verified inbox mail.
+One-click and mailto confirmations also complete the receipt before archiving the sender's mail.
 Opening the page alone changes nothing.
 
 The chat newsletter list includes past attempts even when all mail was archived. It compares the
