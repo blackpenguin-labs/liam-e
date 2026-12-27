@@ -142,18 +142,20 @@ class Progress:
         stamp = int(now.timestamp())
         poll_boundary = gmail_poll_started or last_sync_at
         upper = int(min(now, poll_boundary).timestamp()) if poll_boundary else stamp
+        inbox_until = upper
         gmail_inbox_until = None
         if account.provider == providers.GOOGLE:
             gmail_inbox_until = previous.gmail_inbox_until if previous else None
             if gmail_inbox_until is None:
-                # Legacy checkpoints may hold a later round's upper bound. Without the
-                # original poll start, account creation is a safe cutoff for a fresh scan.
+                # The first listing without a checkpoint can use the last sync time.
+                # A restart after a span change needs a bound from before later polls.
                 gmail_inbox_until = int(min(now, gmail_poll_started or account.created_at).timestamp())
             if previous:
                 previous.gmail_inbox_until = gmail_inbox_until
         if previous and previous.days != days:
             if gmail_inbox_until is not None:
                 upper = min(upper, previous.until)
+                inbox_until = min(upper, gmail_inbox_until)
             previous = None
         since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         graph = account.provider == providers.MICROSOFT
@@ -174,8 +176,7 @@ class Progress:
             return cls(0, None, upper, {}, gmail_inbox_until=gmail_inbox_until)
         folders = ["SENT", "ARCHIVE"]
         # Graph delta and the bound connector's initial scan already page through INBOX.
-        inbox_until = min(upper, gmail_inbox_until) if gmail_inbox_until is not None else None
-        gmail_inbox = inbox_until is not None and (since is None or since < inbox_until)
+        gmail_inbox = gmail_inbox_until is not None and (since is None or since < inbox_until)
         if not previous and (account.provider == providers.IMAP or gmail_inbox):
             folders.insert(0, "INBOX")
         else:

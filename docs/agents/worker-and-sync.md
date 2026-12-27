@@ -153,8 +153,9 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
 - Gmail lists messages in a fixed time window and follows page tokens. The first window
   ends when the live poll started, so the next delta handles arrivals during that poll.
   Even with the account switch off, the live poll saves that boundary without queuing pages.
-  Later rounds keep that boundary for a fresh inbox scan after a span change. A checkpoint
-  without the saved boundary uses the account creation time for a fresh inbox scan.
+  An already-synced account without a checkpoint uses the last sync time as the upper bound
+  for its first scan. Later rounds keep the original poll boundary for an inbox scan after
+  a span change, falling back to the account creation time if the original poll start is unknown.
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next
