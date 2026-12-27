@@ -25,6 +25,7 @@ UnsubscribeMethod = Literal['one_click', 'mailto', 'link', 'none']
 MAILTO_TEXT_LIMIT = 200
 # The chat listing shows and verifies at most this many senders (#570).
 CHAT_LIST_LIMIT = 20
+CHAT_CHECK_LIMIT = 40  # senders one chat listing checks at most
 # Originals fetched at the same time while listing: few, since IMAP providers limit connections.
 VERIFY_PARALLEL = 4
 # A follow-up chip only needs one usable route; it looks at no more senders than this.
@@ -351,12 +352,15 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     history = await attempts.history(account_ids)
     rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
     candidates = []  # (sender with its header route, row or None)
+    provisional = set()  # listed only if verification finds a route
     for row in rows:
         method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
         sender = _sender(row, accounts.get(row.account_id), method, link, tracked=set(history))
         if sender is None and _may_have_route(row):
             # Only an older mail names a route: verification decides whether this is listed.
             sender = NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, 'none', None)
+            if (row.account_id, row.sender_address) not in history:
+                provisional.add((row.account_id, row.sender_address))
         if sender is not None:
             candidates.append((sender, row))
     present = {(sender.account_id, sender.address) for sender, _ in candidates}
@@ -390,16 +394,26 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
             method, link, error_code, message_id = await _resolve_route(accounts.get(row.account_id), row, chat_only=True, cached=True)
         return _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=set(history))
 
-    senders = await asyncio.gather(*(verified(sender, row) for sender, row in candidates[:CHAT_LIST_LIMIT]))
+    # A sender verification drops must not take a place in the list: keep checking until the list
+    # is full, within a budget that bounds the originals one question can fetch.
+    senders: list[NewsletterSender] = []
+    checked = 0
+    budget = min(len(candidates), CHAT_CHECK_LIMIT)
+    while len(senders) < CHAT_LIST_LIMIT and checked < budget:
+        batch = candidates[checked:min(budget, checked + CHAT_LIST_LIMIT - len(senders))]
+        checked += len(batch)
+        senders.extend(filter(None, await asyncio.gather(*(verified(sender, row) for sender, row in batch))))
     result = []
-    for sender in filter(None, senders):
+    for sender in senders:
         receipt = history.get((sender.account_id, sender.address))
         view = NewsletterView(account_id=sender.account_id, address=sender.address,
                               outcome=receipt.outcome if receipt else None, still_sending=still_sending(sender),
                               message_id=receipt.message_id if receipt else None,
                               can_retry=route_usable(sender.method, sender.link))
         result.append((sender, view))
-    return result, max(0, len(candidates) - CHAT_LIST_LIMIT)
+    # Unchecked senders count only when headers or a past request already make them newsletters.
+    more = sum((sender.account_id, sender.address) not in provisional for sender, _ in candidates[checked:])
+    return result, more
 
 
 async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> NewsletterSender | None:

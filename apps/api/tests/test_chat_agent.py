@@ -1827,7 +1827,10 @@ async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
 async def test_unsubscribe_steps_need_a_sender_with_a_usable_route(store, monkeypatch, senders):
     from api.mail import newsletters
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=senders))
+    rows = [NS(account_id='a', list_unsubscribe='<mailto:u@example.test>', list_unsubscribe_post='', older_headers=()) for _ in senders]
+    monkeypatch.setattr(newsletters, '_sender_rows', AsyncMock(return_value=(rows, {})))
+    monkeypatch.setattr(newsletters, '_resolve_route',
+                        AsyncMock(side_effect=[(s.method, s.link, None, None) for s in senders]))
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx)
     steps = [{'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
@@ -2005,3 +2008,17 @@ async def test_chat_rule_update_shows_the_saved_version_and_keeps_unedited_field
     assert (command.previous.id, command.previous.version, command.previous.sender_domain) == (rule.id, 4, ['example.org'])
     assert command.values() == command.previous.values() | {'sender_domain': ['example.net', 'example.test']}
     assert command.newsletter and command.except_subject_contains == ['Invoice']
+
+
+async def test_a_narrowed_newsletter_lookup_keeps_the_turns_list(store, monkeypatch):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    view = newsletters.NewsletterView(account_id='a', address='n@example.test', outcome=None, still_sending=False,
+                                      message_id=None, can_retry=True)
+    sender = newsletters.NewsletterSender('a|n@example.test', 'a', 'n@example.test', 'N', 1, 0, None, 'none', None)
+    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=[([(sender, view)], 0), ([], 0)]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx)
+    await execute_tool('find_newsletters', {}, ctx)
+    await execute_tool('find_newsletters', {'sender': 'nobody'}, ctx)
+    assert ctx.newsletter_views == [view]
