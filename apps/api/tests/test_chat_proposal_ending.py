@@ -24,12 +24,6 @@ from test_chat_proposals import draft, mail_proposal, search_index, store  # noq
 pytestmark = pytest.mark.anyio
 
 
-@pytest.fixture(autouse=True)
-def no_pauses(monkeypatch):
-    """The retries of a refused final write, without their waiting time."""
-    monkeypatch.setattr(proposals, "END_RETRY_DELAYS", (0, 0))
-
-
 def held():
     """A provider call that waits until the test lets it go on."""
     reached, release = asyncio.Event(), asyncio.Event()
@@ -193,43 +187,69 @@ async def test_a_stop_during_a_refused_claim_touches_nothing(store, monkeypatch)
     assert row.proposal_status == "pending" and proposals.proposal_view(row).result is None
 
 
-@pytest.mark.parametrize("build", [draft, lambda account: mail_proposal()], ids=["send", "serial"])
-async def test_a_refused_final_write_is_tried_again_and_stores_the_result(store, monkeypatch, caplog, build):  # noqa: F811
+@pytest.mark.parametrize(("build", "kind"), [(draft, "send"), (lambda account: mail_proposal(), "archive")], ids=["send", "serial"])
+async def test_a_refused_final_write_is_logged_and_never_tried_again(store, monkeypatch, caplog, build, kind):  # noqa: F811
     monkeypatch.setattr(proposals.send, "send_message", AsyncMock())
     action = archive(monkeypatch)
-    writes = refused_writes(monkeypatch, 2)
+    # Only the first write is refused: a second one would go through, and must not be made.
+    writes = refused_writes(monkeypatch, 1)
     row = await proposals.create_proposal("chat", build(store))
     selected = [item.id for item in proposals.proposal_view(row).items]
-    with caplog.at_level(logging.WARNING, logger=proposals.logger.name):
-        done = await proposals.confirm(row.id, selected_ids=selected)
-    assert done.proposal_status == "done" and writes.attempts == 3
-    assert proposals.proposal_view(done).result.done == (len(selected) or 1)
-    # Nothing ran twice, and the retries name only the kind and the error class.
-    assert action.await_count == len(selected)
-    assert caplog.text.count("proposal_end_retry") == 2 and "test-only" not in caplog.text
-
-
-async def test_a_final_write_that_keeps_failing_is_logged_and_leaves_the_card_running(store, monkeypatch, caplog):  # noqa: F811
-    archive(monkeypatch)
-    writes = refused_writes(monkeypatch, 99)
-    row = await proposals.create_proposal("chat", mail_proposal())
     with caplog.at_level(logging.WARNING, logger=proposals.logger.name), pytest.raises(OSError):
-        await proposals.confirm(row.id, selected_ids=["0"])
-    assert writes.attempts == 3 and row.proposal_status == "running"
-    failures = [record for record in caplog.records if record.levelno == logging.ERROR]
-    assert [record.getMessage() for record in failures] == [f"proposal_end_failed proposal={row.id} kind=archive error=OSError"]
+        await proposals.confirm(row.id, selected_ids=selected)
+    # The card stays running, for the web app's hint after 15 minutes, and nothing ran twice.
+    assert writes.attempts == 1 and row.proposal_status == "running"
+    assert action.await_count == len(selected)
+    # The log names the card, the kind and the error class, and nothing of the error's text.
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+        (logging.ERROR, f"proposal_end_failed proposal={row.id} kind={kind} error=OSError")]
     assert "test-only" not in caplog.text
 
 
+async def test_a_final_write_stored_without_an_answer_is_not_repeated_over_a_new_claim(store, monkeypatch, caplog):  # noqa: F811
+    """An unsubscribe card settles with a manual step, and reporting that step claims the card again.
+
+    The confirmation's write is stored, but the database's answer is lost. A second write would
+    put the first result over the card while the manual step is running it.
+    """
+    sender_id = f"{store.id}|weekly@example.org"
+    link = "https://newsletter.example.org/leave"
+    row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[
+        proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="link", target=link)]))
+
+    async def manual(item, result):
+        result.manual.append(proposals.ManualStep(id=item.id, link=link, attempt_id="attempt"))
+
+    set_proposal = proposals.message_access.set_proposal
+    writes = []
+
+    async def stored_without_an_answer(proposal_id, **fields):
+        writes.append(fields["proposal_status"])
+        stored = await set_proposal(proposal_id, **fields)
+        if len(writes) == 1:
+            # The owner opens the link and reports the step: that request is running the card now.
+            row.proposal_status = "running"
+            raise OSError("test-only")
+        return stored
+
+    monkeypatch.setattr(proposals, "_unsubscribe", manual)
+    monkeypatch.setattr(proposals.message_access, "set_proposal", stored_without_an_answer)
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
+        await proposals.confirm(row.id, selected_ids=[sender_id])
+    # One write and no second: the card is still the one the manual step is running.
+    assert writes == ["done"] and row.proposal_status == "running"
+    assert caplog.text.count("proposal_end_failed") == 1
+
+
 async def test_a_stopped_confirmation_whose_final_write_fails_passes_the_stop_on(store, provider_create, monkeypatch, caplog):  # noqa: F811
-    refused_writes(monkeypatch, 99)
+    writes = refused_writes(monkeypatch, 1)
     row = await proposals.create_proposal("chat", destination_card(store, "folder"))
     running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[]))
     await provider_create.reached.wait()
     running.cancel()
     with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(asyncio.CancelledError):
         await running
-    assert row.proposal_status == "running" and "proposal_end_failed" in caplog.text
+    assert writes.attempts == 1 and row.proposal_status == "running" and "proposal_end_failed" in caplog.text
 
 
 async def search_card(account, fake_store):
@@ -246,7 +266,7 @@ async def search_card(account, fake_store):
     return row
 
 
-async def test_a_search_whose_final_write_is_refused_once_still_ends(store, fake_store, search_index, monkeypatch):  # noqa: F811
+async def test_a_search_whose_final_write_is_refused_stays_running_and_is_logged(store, fake_store, search_index, monkeypatch, caplog):  # noqa: F811
     row = await search_card(store, fake_store)
     applied = []
 
@@ -256,9 +276,12 @@ async def test_a_search_whose_final_write_is_refused_once_still_ends(store, fake
 
     monkeypatch.setattr(proposals.actions, "apply_action", act)
     writes = refused_writes(monkeypatch, 1)
-    done = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
-    assert done.proposal_status == "done" and writes.attempts == 2
-    assert proposals.proposal_view(done).result.done == 3 and sorted(applied) == ["mail-0", "mail-1", "mail-2"]
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
+        await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    # Every mail was archived once. The card keeps the progress of its last checkpoint and stays running.
+    assert writes.attempts == 1 and sorted(applied) == ["mail-0", "mail-1", "mail-2"]
+    assert row.proposal_status == "running" and proposals.proposal_view(row).result.search_progress.processed == 3
+    assert f"proposal_end_failed proposal={row.id} kind=archive error=OSError" in caplog.text
 
 
 async def test_a_search_that_breaks_off_keeps_what_was_done_and_counts_the_rest_once(store, fake_store, search_index, monkeypatch):  # noqa: F811
@@ -353,7 +376,7 @@ async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_
     assert [(problem.id, problem.code) for problem in result.failed] == [("1", "interrupted"), ("2", "interrupted")]
 
 
-async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_once_still_ends(store, monkeypatch):  # noqa: F811
+async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_running_and_is_logged(store, monkeypatch, caplog):  # noqa: F811
     sender_id = f"{store.id}|weekly@example.org"
     link = "https://newsletter.example.org/leave"
     card = proposals.Proposal(kind="unsubscribe", reason="Example", items=[
@@ -366,10 +389,12 @@ async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_once_still
         message.proposal_status = "running"
         return True
 
+    archived = AsyncMock(return_value=["undo"])
     monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim_link)
-    monkeypatch.setattr(proposals.newsletters, "archive_sender", AsyncMock(return_value=["undo"]))
+    monkeypatch.setattr(proposals.newsletters, "archive_sender", archived)
     writes = refused_writes(monkeypatch, 1)
-    done = await proposals.confirm(row.id, selected_ids=[], manual_attempt_id="attempt")
-    result = proposals.proposal_view(done).result
-    assert done.proposal_status == "done" and writes.attempts == 2
-    assert (result.done, result.manual, result.undo_action_ids) == (1, [], ["undo"])
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
+        await proposals.confirm(row.id, selected_ids=[], manual_attempt_id="attempt")
+    assert writes.attempts == 1 and row.proposal_status == "running"
+    archived.assert_awaited_once()
+    assert f"proposal_end_failed proposal={row.id} kind=unsubscribe error=OSError" in caplog.text

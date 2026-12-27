@@ -295,11 +295,15 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   as `unknown` (as `failed` with `calendar_unavailable` when it has no write record), a Google
   Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
   is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
-  rolled back leaves the card pending, and a card another request runs is not touched. A final
-  write the database refuses is tried twice more (`END_RETRY_DELAYS`), then logged as
-  `proposal_end_failed` with the card ID, the kind and the error class; that card stays
-  `running`. Confirmations that claim and change in one transaction (task, filing, rule,
-  preference, skill, routine) need none of this: a rollback leaves the card pending.
+  rolled back leaves the card pending, and a card another request runs is not touched. The final
+  write is tried once and never again: a write that reports a failure may have gone through all
+  the same, and the card it settled or reopened (a refused draft save, an unsubscribe card with a
+  manual step) may be claimed again by then. A failed one is logged as `proposal_end_failed` with
+  the card ID, the kind and the error class; a card it leaves `running` is left to the hint
+  below. A claim that commits while its acknowledgement is lost also leaves a `running` card that
+  no code ends; the same hint covers it (ending such cards: #565). Confirmations that claim and
+  change in one transaction (task, filing, rule, preference, skill, routine) need none of this: a
+  rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
   kind that is still `running` 15 minutes later with a hint that the outcome is unknown
   (`useRunningLong` in `ProposalCard.tsx`); a search keeps its progress line, a calendar or Google
@@ -307,11 +311,14 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   a search does not start it again. A row from before `claimed_at` counts from `created_at`. The
   tab that sent the confirmation or the draft save counts from its click until the card shows
   its claim, for every kind, also while the card still reads pending because the request has not
-  answered; the hint then stands below the card. On an open page a timer shows the hint the
-  moment the time is up. It also asks for the card once more, because the page stops asking after
-  a minute, and does not wait for that answer. The stored status is not changed, and nothing ends
-  a card of another request automatically (a card whose process died stays `running`; tracked
-  separately).
+  answered; the hint then stands below the card. When that request ends without an answer of the
+  server (no response, or an error without a code), the tab reads the card's stored status again
+  (`checkStoredStatus`), after a draft save as after a confirmation: a card claimed on the server
+  then shows as running and counts from its `claimed_at`. A calendar card offers its own check
+  instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
+  card once more, because the page stops asking after a minute, and does not wait for that
+  answer. The stored status is not changed, and nothing ends a card of another request
+  automatically (a card whose process died stays `running`; #565).
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings

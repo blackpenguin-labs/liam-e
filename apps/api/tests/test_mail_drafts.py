@@ -7,6 +7,7 @@ import asyncio
 import base64
 import imaplib
 import json
+import logging
 from datetime import datetime, timezone
 from email import message_from_bytes
 from unittest.mock import AsyncMock, Mock
@@ -732,25 +733,52 @@ async def test_a_save_stopped_at_the_provider_and_again_while_it_is_stored_ends_
     provider.sent.assert_not_awaited()
 
 
-async def test_a_reopening_that_the_database_refuses_once_is_tried_again(store, fake_store, provider, monkeypatch):
-    monkeypatch.setattr(proposals, "END_RETRY_DELAYS", (0, 0))
+async def test_a_reopening_the_database_refuses_is_logged_and_leaves_the_card_running(store, fake_store, provider, monkeypatch, caplog):
     set_proposal = proposals.message_access.set_proposal
-    attempts = []
+    writes = []
 
     async def refused_once(proposal_id, **changes):
-        attempts.append(changes["proposal_status"])
-        if len(attempts) == 1:
+        writes.append(changes["proposal_status"])
+        if len(writes) == 1:
             raise OSError("test-only")
         return await set_proposal(proposal_id, **changes)
 
     monkeypatch.setattr(proposals.message_access, "set_proposal", refused_once)
     provider.saved.side_effect = refusal(403)
     card = await proposals.create_proposal("chat", send_card(store))
-    with pytest.raises(proposals.DraftSaveError) as failure:
+    # The caller hears the failed write, not the provider's refusal: the card is not open again.
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
         await proposals.save_draft(card.id)
-    # A certain failure still reopens the card, although the first write of that did not go through.
-    assert failure.value.code == "draft_save_failed" and attempts == ["pending", "pending"]
-    assert fake_store.rows[card.id].proposal_status == "pending"
+    assert writes == ["pending"] and fake_store.rows[card.id].proposal_status == "running"
+    assert f"proposal_end_failed proposal={card.id} kind=send error=OSError" in caplog.text and "test-only" not in caplog.text
+    provider.saved.assert_awaited_once()
+
+
+async def test_a_reopening_stored_without_an_answer_is_not_repeated_over_a_send_that_claimed_the_card(store, fake_store, provider, monkeypatch):
+    """A refused save reopens the card. That write is stored, but the database's answer is lost.
+
+    The owner sends from the open card meanwhile. A second write of the reopening would open the
+    card again while the send is running, and one more click could send the mail twice.
+    """
+    set_proposal = proposals.message_access.set_proposal
+    writes = []
+
+    async def stored_without_an_answer(proposal_id, **changes):
+        writes.append(changes["proposal_status"])
+        stored = await set_proposal(proposal_id, **changes)
+        if len(writes) == 1:
+            # The send's own claim of the reopened card.
+            assert await proposals.message_access.claim_proposal(proposal_id) is not None
+            raise OSError("test-only")
+        return stored
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", stored_without_an_answer)
+    provider.saved.side_effect = refusal(403)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(OSError):
+        await proposals.save_draft(card.id)
+    # One write and no second: the card is still the one the send is running.
+    assert writes == ["pending"] and fake_store.rows[card.id].proposal_status == "running"
     provider.saved.assert_awaited_once()
 
 

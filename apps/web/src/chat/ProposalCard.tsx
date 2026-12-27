@@ -426,7 +426,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     }
     setStatusCheck('failed')
   }
-  // `claims`: the request claims the card, so the 15 minutes count from this click until it answers.
+  // `claims`: the request claims the card (a confirmation or a draft save), so the 15 minutes count
+  // from this click until it answers. Without an answer of the server the card may be claimed
+  // there all the same: its stored status is read again and, while it runs, shown as running.
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false, claims = confirm) => {
     if (pending.current || statusCheck) return
     pending.current = true; setBusy(true); setError(undefined)
@@ -467,7 +469,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       }
     } catch (failure) {
       const refusal = errorCode(failure instanceof Error ? failure.cause : failure)
-      if (confirm && refusal === undefined) {
+      if (claims && refusal === undefined) {
         await checkStoredStatus()
         return
       }

@@ -725,7 +725,8 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
         try:
             return await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
         except IntegrityError:
-            # A newer card took the conversation's one open slot while this save ran.
+            # A newer card took the conversation's one open slot while this save ran. The database
+            # refused the reopening, so the card is still running under this save's own claim.
             slot_taken = True
             stored = await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="cancelled", expected_statuses=("running",))
             await draft_attachment_access.delete_for_proposal(proposal_id)
@@ -1863,10 +1864,6 @@ async def _claimed[T](claim: Coroutine[Any, Any, T]) -> T:
             caller.cancel()
 
 
-# Pauses before the final write of a card is tried again. After the last one the failure is logged.
-END_RETRY_DELAYS = (0.5, 2.0)
-
-
 class _Ending:
     """The one way a card leaves ``running`` after its claim was committed on its own.
 
@@ -1879,9 +1876,10 @@ class _Ending:
     the stored row. It runs on every way out of the block: after the work, after an error and
     after a cancellation. For the last two ``lost`` first records, in the path's own result, that
     the outcome is unknown. The write runs to its end even when the request is cancelled again
-    meanwhile and is tried again when the database refuses it. When it still fails, that is
-    logged: the card then stays ``running`` and the web app says after 15 minutes that the outcome
-    is unknown. Nothing here ever touches the card of another request.
+    meanwhile. It is tried once and never again: a write that reports a failure may have gone
+    through all the same, and the card it settled or reopened may be claimed again by then, so a
+    second write could change the card of another request. A failed write is logged; a card it
+    leaves ``running`` gets the web app's hint after 15 minutes that the outcome is unknown.
     """
 
     def __init__(self, proposal_id: str, kind: str, write: Callable[[], Awaitable[ChatMessage | None]],
@@ -1903,17 +1901,12 @@ class _Ending:
     async def _end(self, *, lost: bool) -> ChatMessage | None:
         if lost and self._lost is not None:
             self._lost()
-        for delay in (*END_RETRY_DELAYS, None):
-            try:
-                return await self._write()
-            except Exception as failure:
-                if delay is None:
-                    logger.error("proposal_end_failed proposal=%s kind=%s error=%s",
-                                 self._proposal_id, self._kind, type(failure).__name__)
-                    raise
-                logger.warning("proposal_end_retry kind=%s error=%s", self._kind, type(failure).__name__)
-                await asyncio.sleep(delay)
-        return None
+        try:
+            return await self._write()
+        except Exception as failure:
+            logger.error("proposal_end_failed proposal=%s kind=%s error=%s",
+                         self._proposal_id, self._kind, type(failure).__name__)
+            raise
 
 
 async def confirm_by_standing_approval(message: ChatMessage) -> ChatMessage:

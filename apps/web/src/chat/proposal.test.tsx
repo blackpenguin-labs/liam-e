@@ -1348,6 +1348,53 @@ test.each([
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
 })
 
+test.each([
+  ['no answer', new TypeError('Network error')],
+  ['a server error', 'Internal Server Error'],
+])('after a draft save with %s the card is read again: claimed on the server, it shows as running and gets the unknown outcome', async (_case, failure) => {
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockRejectedValue(failure)
+  const confirm = spyOn(sdk, 'chatProposalConfirm')
+  const initial = sendMessage([])
+  // The server claimed the card a minute before this tab learned that its request had failed.
+  const running: ChatMessageOut = { ...initial, proposal_status: 'running', claimed_at: new Date(CLAIMED).toISOString() }
+  const clock = steppedClock(CLAIMED + MINUTE)
+  const loadHistory = mock(async () => [running])
+  const client = setup(initial, clock, loadHistory)
+  fireEvent.click(await screen.findByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(save).toHaveBeenCalledTimes(1)
+  // The card is not open any more: a second save or a send could store or send the mail twice.
+  expect(screen.queryByRole('button', { name: 'Als Entwurf speichern' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByText(de.proposal.requestError)).toBeNull()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  // The 15 minutes count from the claim the history reported.
+  await clock.advance(14 * MINUTE - 1_000)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(1_000)
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
+  expect(confirm).not.toHaveBeenCalled()
+})
+
+test('after a draft save without an answer a card the server never claimed is open again, with its edits', async () => {
+  spyOn(sdk, 'chatProposalSaveDraft').mockRejectedValue(new TypeError('Network error'))
+  const initial = sendMessage([])
+  const clock = steppedClock(CLAIMED)
+  const loadHistory = mock(async () => [initial])
+  setup(initial, clock, loadHistory)
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Hallo Anna' } })
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Als Entwurf speichern' })
+  fireEvent.click(button)
+  await waitFor(() => expect(loadHistory).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(button.disabled).toBe(false))
+  expect((screen.getByRole('textbox', { name: 'Entwurf' }) as HTMLTextAreaElement).value).toBe('Hallo Anna')
+  // Nothing runs, so nothing waits for an unknown outcome.
+  await waitFor(() => expect(clock.delays()).toEqual([]))
+  await clock.advance(16 * MINUTE)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+})
+
 test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {
   const initial = sendMessage([])
   const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code: 'draft_save_unsupported' } } }) as never)
