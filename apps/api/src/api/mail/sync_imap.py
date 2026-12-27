@@ -166,7 +166,22 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         status, data = connection.uid("search", None, "ALL" if rebuild else "UID", *(() if rebuild else (f"{last + 1}:*",)))
         if status != "OK":
             raise RuntimeError("IMAP search failed")
-        uids = sorted(int(uid) for uid in (data[0].split() if data and data[0] else []) if int(uid) > last)
+        uids = []
+        skipped = 0
+        for line in data or []:
+            for token in (line or b"").split():
+                # IMAP UIDs are nonzero unsigned 32-bit numbers.
+                uid = int(token) if len(token) <= 10 and token.isdigit() else 0
+                if not 0 < uid <= 0xFFFFFFFF:
+                    skipped += 1
+                elif uid > last:
+                    uids.append(uid)
+        if skipped:
+            logger.warning("IMAP inbox search skipped %d malformed UID tokens", skipped)
+            if rebuild and not uids:
+                # Publishing an empty rebuild would delete the indexed inbox.
+                raise RuntimeError("IMAP inbox search returned no valid UIDs")
+        uids.sort()
         selected = uids[-limit:] if rebuild else uids[:limit]
         changes = SyncChanges(full_rebuild=rebuild, cursor=f"{validity}:{selected[-1] if selected else last}")
         changes.imap_retired = {key: local_id for key, local_id in hidden.items() if not key.startswith(prefix)}
@@ -337,8 +352,11 @@ def _exact_text(part, text: str) -> bool:
     """Do the transfer encoding and charset preserve this decoded part for comparison?"""
     encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
     if encoding == "quoted-printable":
-        # The decoder silently removes malformed soft line breaks and trailing "=".
-        if re.search(r"=(?![0-9a-fA-F]{2}|\r?\n)", part.get_payload()):
+        # get_payload() can apply the charset when the wire payload contains 8-bit bytes.
+        # Recover those bytes from the parser's surrogate-escaped payload before inspecting
+        # soft line breaks and trailing "=", which the transfer decoder may silently discard.
+        raw = part._payload.encode("ascii", "surrogateescape")
+        if re.search(rb"=(?![0-9a-fA-F]{2}|\r?\n)", raw):
             return False
     elif encoding not in ("7bit", "8bit", "binary", "base64"):
         return False
