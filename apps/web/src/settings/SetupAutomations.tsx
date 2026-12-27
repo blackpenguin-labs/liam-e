@@ -297,7 +297,6 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
                 onChange={event => editRoutine(entry.key, { selected: event.target.checked })}>{t.routine}</Checkbox>
               <TextField label={t.name} aria-label={t.routineName(entry.originalName)} value={entry.name} maxLength={80} disabled={disabled}
                 onChange={event => editRoutine(entry.key, { name: event.target.value })} />
-              {entry.description && <p className="le-hint">{entry.description}</p>}
               <TextField multiline rows={5} label={t.routineInstructions} aria-label={t.routinePrompt(entry.originalName)} value={entry.prompt}
                 maxLength={4000} disabled={disabled} onChange={event => editRoutine(entry.key, { prompt: event.target.value })} />
               <div className="le-setup-meta">

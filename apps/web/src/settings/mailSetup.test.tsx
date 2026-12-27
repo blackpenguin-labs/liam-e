@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
-import type { MailSetup as SetupResponse } from '../api/generated/types.gen'
+import type { MailSetup as SetupResponse, SetupSuggestions } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
 import { en } from '../i18n/en'
 import { de } from '../i18n/de'
@@ -212,7 +212,7 @@ test('reports individual failures, skips a dependent rule, and retries with the 
   expect(screen.queryByRole('checkbox', { name: t.select(en.mailFiling.label, 'Travel') })).toBeNull()
 })
 
-const automationsFixture = {
+const automationsFixture: SetupSuggestions = {
   skills: [
     {
       slug: 'review-quotes',
@@ -236,7 +236,6 @@ const automationsFixture = {
   routines: [
     {
       name: 'Weekly newsletter summary',
-      description: 'Summarizes weekly newsletters on Monday morning.',
       prompt: 'Summarize the key topics from newsletters received in the last seven days.',
       start_local: '2026-12-28T08:00',
       timezone: 'Europe/Berlin',
@@ -244,7 +243,6 @@ const automationsFixture = {
     },
     {
       name: 'Daily mail check',
-      description: 'Highlights urgent emails every morning.',
       prompt: 'List unread emails that need a reply today.',
       start_local: '2026-12-28T07:30',
       timezone: 'Europe/Berlin',

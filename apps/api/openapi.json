@@ -11468,10 +11468,6 @@
       },
       "SetupRoutineSuggestion": {
         "properties": {
-          "description": {
-            "title": "Description",
-            "type": "string"
-          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -11495,7 +11491,6 @@
         },
         "required": [
           "name",
-          "description",
           "prompt",
           "start_local",
           "timezone",

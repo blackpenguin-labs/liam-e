@@ -6187,10 +6187,6 @@ export type SetupDestination = {
  */
 export type SetupRoutineSuggestion = {
     /**
-     * Description
-     */
-    description: string;
-    /**
      * Name
      */
     name: string;
