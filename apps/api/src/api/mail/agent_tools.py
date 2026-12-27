@@ -1113,9 +1113,9 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows = await newsletters.newsletter_report(scope)
+        rows, more = await newsletters.newsletter_report(scope, arguments.get('sender'))
         ctx.newsletter_views = [view for _, view in rows]
-        return result({'untrusted_senders': [
+        return result({'more_senders': more, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())
             for s, view in rows
@@ -1208,8 +1208,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 if _UNSUBSCRIBE_WORDS.search(text):
                     # Only when a sender in scope has a route that confirmation accepts.
                     if unsubscribable is None:
-                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True, verify_one_click=True) if ctx.account_ids else []
-                        unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
+                        unsubscribable = await newsletters.has_usable_route(ctx.account_ids) if ctx.account_ids else False
                     if not unsubscribable:
                         continue
                 texts.append(text)
