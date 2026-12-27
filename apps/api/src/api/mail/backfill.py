@@ -118,6 +118,10 @@ class Progress:
     # Whether the last step behind the pages was a check. A sweep and a check take turns, so
     # neither waits for the end of the other in a large mailbox.
     check_ran: bool = False
+    # Whether the last step was a history page. A page and a step behind the pages take turns
+    # too: every round begins with fresh pages, and a worker that reaches the account only as
+    # often as a round has pages would otherwise never get to a sweep or a check.
+    page_ran: bool = False
 
     @classmethod
     def load(cls, saved: str) -> "Progress | None":
@@ -182,7 +186,7 @@ class Progress:
         if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
             self.checks, self.checked = dict.fromkeys(CHECK_FOLDERS, ""), stamp
         self.sweeps, self.sweep_window, self.swept = dict(previous.sweeps), list(previous.sweep_window), previous.swept
-        self.check_ran = previous.check_ran
+        self.check_ran, self.page_ran = previous.check_ran, previous.page_ran
         open_steps = set(self.steps())
         self.failures = {step: count for step, count in previous.failures.items() if step in open_steps}
         self.retry = {step: after for step, after in previous.retry.items() if step in open_steps}
@@ -198,10 +202,15 @@ class Progress:
         return json.dumps(asdict(self))
 
     def steps(self) -> list[str]:
-        """What is still open: history pages first, then the sweep and the checks of loaded mail, whichever did not run last."""
+        """What is still open, in the order of its turn.
+
+        History pages come first unless a page ran last: then the steps behind them do, so they
+        run at least every second turn. Of those, the sweep and the checks of loaded mail, the
+        kind that did not run last comes first.
+        """
         behind = [[CHECK + folder for folder in self.checks], [SWEEP + folder for folder in self.sweeps]]
         first, second = reversed(behind) if self.check_ran else behind
-        return [*self.pages, *first, *second]
+        return [*first, *second, *self.pages] if self.page_ran else [*self.pages, *first, *second]
 
     def _queue(self, step: str) -> tuple[dict[str, str], str]:
         """The steps of this step's kind, and the folder it stands for."""
@@ -216,7 +225,8 @@ class Progress:
         if step is not None:
             queue, folder = self._queue(step)
             queue[folder] = queue.pop(folder)
-            if queue is not self.pages:
+            self.page_ran = queue is self.pages
+            if not self.page_ran:
                 self.check_ran = queue is self.checks
         return step
 
@@ -322,8 +332,7 @@ async def _dead_archive_uids(account: MailAccount, page: HistoryPage) -> set[str
     """
     if account.provider != providers.MICROSOFT:
         return set()
-    uids = await mail_message.unproven_archive_uids(account.id, page.rows, body_version=BODY_VERSION,
-                                                    max_body_chars=mail_env.mail_sync_max_body_chars)
+    uids = await mail_message.unproven_archive_uids(account.id, page.rows, body_version=BODY_VERSION)
     return await sync_graph.gone_from(account, "ARCHIVE", uids) if uids else set()
 
 
@@ -411,7 +420,7 @@ async def run_page(account: MailAccount) -> None:
                     await mail_message.retire_imap_generation(session, account.id, folder, page.generation)
                 await mail_message.insert_history(session, account.id, page.rows,
                                                   imap=account.provider == providers.IMAP, body_version=BODY_VERSION,
-                                                  max_body_chars=request.max_body_chars, dead=dead)
+                                                  dead=dead)
                 progress.succeeded(step)
             locked.backfill_cursor = progress.encode()
             locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)

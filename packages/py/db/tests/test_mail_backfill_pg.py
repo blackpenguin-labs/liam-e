@@ -473,6 +473,10 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             # The copy's text as extraction 0 stored it, which the scan reads next to the current one.
             return {mail_message.EARLIER_TEXTS: {0: text}}
 
+        def uncut(text):
+            # The scan cut the copy's text at the limit and passes the whole one.
+            return {mail_message.UNCUT_TEXTS: {1: text}}
+
         kept = [
             await stored(1, rfc_message_id="<old@example.test>", body_text="p { margin: 0 } Your invoice", body_version=0),
             await stored(2, subject="Reminder", body_text="No Message-ID"),
@@ -484,8 +488,9 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
         same = [
             copy(1, rfc_message_id="<old@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
             copy(2, subject="Reminder", body_text="No Message-ID"),
-            # The current limit cuts the copy's text where the stored text goes on.
-            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
+            # The current limit cuts the copy's text where the stored text goes on, and the
+            # copy's whole text starts with the stored one.
+            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text, **uncut(long_text + "y" * 900)),
             # No Message-ID and a text of the older extraction: the date and that text decide.
             copy(4, subject="Notice", body_text="No Message-ID either", **earlier("p { margin: 0 } No Message-ID either")),
         ]
@@ -509,6 +514,11 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             copy(12, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200 + " and a postscript"),
             # Nor does a text that only starts the stored one without reaching the current limit.
             copy(13, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text[:1400]),
+            # A whole mail that is exactly as long as the limit was not cut: the stored mail,
+            # which goes on, is another one.
+            copy(14, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
+            # This one was cut, but its whole text leaves the stored text behind the cut.
+            copy(17, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text, **uncut(long_text + "w" * 900)),
             *([] if imap else [twin]),
         ]
         recognized = same + ([twin] if imap else [])
@@ -518,7 +528,7 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             async with mail_message.writing() as session:
                 # The other mails come first, while no stored row has met its own copy yet.
                 await mail_message.insert_history(session, account.id, different + recognized, imap=imap, body_version=1,
-                                                  max_body_chars=limit, dead=dead)
+                                                  dead=dead)
         archived = await mail_message.list_page(folder="ARCHIVE")
         assert {m.id for m in archived if not m.backfilled} == {m.id for m in [*kept, prefix]}
         assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(row["provider_uid"] for row in different)
@@ -728,16 +738,26 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
     mail = dict(rfc_message_id="<kept@example.test>", sender_address="sender@example.test", subject="Lease", body_text="Signed lease")
     deed = dict(rfc_message_id="<deed@example.test>", sender_address="sender@example.test", subject="Deed", body_text="Signed deed")
 
+    def row(folder, uid, subject, **fields):
+        live = generation[0]
+        named = {} if subject == "Note" else {"rfc_message_id": f"<{subject.replace(' ', '-').lower()}@example.test>"}
+        return dict(named, folder=folder, provider_uid=f"{live}:{uid}", imap_uidvalidity=live, subject=subject, **fields)
+
     async def fetch(account, state, progress, request):
         live = generation[0]
         if request.folder == "SENT":
-            rows = [dict(folder="SENT", provider_uid=f"{live}:{uid}", imap_uidvalidity=live, subject=f"Sent {uid}") for uid in (1, 2)]
+            # A mail without Message-ID and date: nothing proves that two such mails are one.
+            rows = [row("SENT", 1, "Sent 1"), row("SENT", 2, "Sent 2"), row("SENT", 4, "Note")]
         elif request.folder == "ARCHIVE":
-            rows = [dict(folder="ARCHIVE", provider_uid=f"{live}:1", imap_uidvalidity=live, subject="Old news"),
+            rows = [row("ARCHIVE", 1, "Old news"),
                     dict(mail, folder="ARCHIVE", provider_uid=f"{live}:9", imap_uidvalidity=live),
                     dict(deed, folder="ARCHIVE", provider_uid=f"{live}:5", imap_uidvalidity=live)]
         else:
             return HistoryPage()
+        if live == "7":
+            # The listing has a lower date bound. By the time the mailbox has its new UIDVALIDITY,
+            # this mail is older than that bound, and the scan does not meet it again.
+            rows.append(row(request.folder, 3 if request.folder == "SENT" else 2, "Long ago"))
         return HistoryPage(rows=rows, generation=live)
 
     monkeypatch.setattr(backfill, "_fetch", fetch)
@@ -766,31 +786,41 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
             return row.folder, row.provider_uid
 
         await scan()
-        assert set(await mail_message.known_uids(account.id, "SENT")) == {"7:1", "7:2"}
+        assert set(await mail_message.known_uids(account.id, "SENT")) == {"7:1", "7:2", "7:3", "7:4"}
         # That row remembers the copy the scan met and stays in the archive folder.
         assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "7:5")
-        assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"7:1", "7:9", mail_message.SEEN_IN_ARCHIVE + "7:5"}
+        assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {
+            "7:1", "7:2", "7:9", mail_message.SEEN_IN_ARCHIVE + "7:5"}
         generation[0] = "8"
         for _ in range(2):
             await scan()
-            assert set(await mail_message.known_uids(account.id, "SENT")) == {"8:1", "8:2"}
-            assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"8:1", mail_message.SEEN_IN_ARCHIVE + "8:5"}
+            # A loaded row goes when the scan stores its mail again, so one row per mail
+            # remains. The mail the scan does not meet again keeps its row, and so does the
+            # one nothing proves to be the mail the scan met.
+            assert set(await mail_message.known_uids(account.id, "SENT")) == {"8:1", "8:2", "7:3", "7:4", "8:4"}
+            assert sorted(m.subject for m in await mail_message.list_page(folder="SENT")) == [
+                "Long ago", "Note", "Note", "Sent 1", "Sent 2"]
+            assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {
+                "8:1", "7:2", mail_message.SEEN_IN_ARCHIVE + "8:5"}
             archived = await mail_message.list_page(folder="ARCHIVE")
             # The owner's row keeps its ID and state, and the copy the scan meets is that mail:
             # the row remembers it, so a later deletion of that copy is noticed.
-            assert sorted(m.subject for m in archived) == ["Deed", "Lease", "Old news"]
+            assert sorted(m.subject for m in archived) == ["Deed", "Lease", "Long ago", "Old news"]
             assert [(m.id, m.folder, m.provider_uid) for m in archived if m.is_flagged] == [
                 (kept.id, IMAP_RETIRED, mail_message.SEEN_IN_ARCHIVE + "8:9")]
             assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "8:5")
-        assert {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)} == {"8:1", "8:5", "8:9"}
+        # The check asks for the kept row under its old UID too. The mailbox answers only for
+        # UIDs of its live generation (`sync_imap._gone`), so nothing proves that mail gone.
+        assert {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)} == {
+            "8:1", "7:2", "8:5", "8:9"}
         # Another new generation: the remembered copies name no mail any more and are forgotten
-        # until the scan meets the mails again.
+        # until the scan meets the mails again. The loaded rows stay until then.
         async with mail_message.writing() as session:
-            assert await mail_message.retire_imap_generation(session, account.id, "ARCHIVE", "9") == 3
+            assert await mail_message.retire_imap_generation(session, account.id, "ARCHIVE", "9") == 2
         assert await remembered(kept) == (IMAP_RETIRED, f"retired:{kept.id}")
         # The row without COPYUID stays in the archive folder, again without an ID of the mailbox.
         assert await remembered(legacy) == ("ARCHIVE", mail_message.UNBOUND_IN_ARCHIVE + legacy.id)
-        assert not await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)
+        assert {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)} == {"8:1", "7:2"}
         await engine.dispose_engine()
 
     asyncio.run(run())

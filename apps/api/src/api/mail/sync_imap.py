@@ -5,6 +5,7 @@ import email
 import imaplib
 import json
 import re
+import sys
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
 from email.utils import parsedate_to_datetime
@@ -17,7 +18,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -389,6 +390,12 @@ def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
     return {0: "\n".join(parts)[:max_body_chars]}
 
 
+def uncut_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
+    """The whole text of a mail for each extraction, ``BODY_VERSION`` included, whose text ``max_body_chars`` cuts."""
+    whole = {BODY_VERSION: parse_rfc822(raw, max_body_chars=sys.maxsize)["body_text"], **earlier_texts(raw, max_body_chars=sys.maxsize)}
+    return {version: text for version, text in whole.items() if len(text) > max_body_chars}
+
+
 def _imap_date(date: datetime) -> str:
     return f"{date.day:02}-{_MONTHS[date.month - 1].title()}-{date.year}"
 
@@ -475,9 +482,12 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
                    imap_uidvalidity=validity, internal_date=row["internal_date"] or delivered,
                    is_read=b"\\seen" in flags, is_flagged=b"\\flagged" in flags)
-        if request.folder == "ARCHIVE":
-            # Only an archive copy is compared with a stored row.
+        if request.folder != "INBOX":
+            # A mail outside the inbox is compared with stored rows: an archive copy with the row
+            # that lost its ID, and both with rows of an earlier generation of the mailbox.
             row[message_access.EARLIER_TEXTS] = earlier_texts(part[1], max_body_chars=request.max_body_chars)
+            if uncut := uncut_texts(part[1], max_body_chars=request.max_body_chars):
+                row[message_access.UNCUT_TEXTS] = uncut
         page.rows.append(row)
     return page
 
@@ -525,7 +535,8 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
         return set()  # Without a recognized mailbox nothing is proven.
     _ok(connection.select(_quoted(mailbox), readonly=True))
     prefix = _uidvalidity(connection) + ":"
-    # A row of another generation is retired by the scan, with the page that proves the change.
+    # The UID of another generation names no mail here, so nothing is proven for its row. The
+    # scan replaces such a row when it stores the mail again.
     wanted = sorted(int(uid.removeprefix(prefix)) for uid in uids
                     if uid.startswith(prefix) and uid.removeprefix(prefix).isdigit())
     if not wanted:

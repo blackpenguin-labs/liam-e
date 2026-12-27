@@ -341,10 +341,13 @@ class HistoryRequest:
 
 @dataclass
 class HistoryPage:
-    # Columns of the mail. An IMAP or Graph archive row also has `mail_message.EARLIER_TEXTS`, which is no column.
+    # Columns of the mail. An IMAP row outside the inbox and a Graph archive row also have
+    # `mail_message.EARLIER_TEXTS` and, when the limit cut the text, `mail_message.UNCUT_TEXTS`,
+    # which are no columns.
     rows: list[dict[str, Any]] = field(default_factory=list)
     cursor: str = ""
     watermark: str = ""
     # IMAP archive and sent only: the UIDVALIDITY the page was read in. Rows the index holds
-    # from another generation of that mailbox no longer name a mail.
+    # from another generation of that mailbox no longer name a mail
+    # (`mail_message.retire_imap_generation`).
     generation: str = ""

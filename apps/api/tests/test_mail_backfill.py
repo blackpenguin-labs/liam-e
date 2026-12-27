@@ -477,7 +477,7 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
 
 
 def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
-    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+    from db.accessors.mail_message import EARLIER_TEXTS, UNCUT_TEXTS, _same_mail
     from db.models.mail_message import IMAP_RETIRED, MailMessage
 
     article = "The annual report is attached. " * 40
@@ -515,32 +515,56 @@ def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
 
     # A common beginning is no evidence, however long: a longer mail can begin like a shorter one.
     text = copy["body_text"]
-    assert len(text) > 1000
+    assert len(text) > 1100
     longer = stored(body_text=text + " One more paragraph.", body_version=1)
-    shorter = stored(body_text=text[:1100], body_version=1)
-    for limit in (None, 5000, len(text) + 1, 1099):
-        assert not _same_mail(longer, copy, 1, limit) and not _same_mail(shorter, copy, 1, limit)
-    # Only a text that is exactly as long as the current limit was cut there: the limit stores
-    # both mails with that text. The stored one came from a larger limit.
-    assert _same_mail(longer, copy, 1, len(text))
+    assert not _same_mail(longer, copy, 1) and not _same_mail(stored(body_text=text[:1100], body_version=1), copy, 1)
+    # A text that ends exactly at the limit is no cut text. Here the limit is the mail's own
+    # length: the scan cut nothing, and the stored mail that goes on is another mail.
+    exact = sync_imap.parse_rfc822(raw, max_body_chars=len(text))
+    assert exact["body_text"] == text and sync_imap.uncut_texts(raw, max_body_chars=len(text)) == {}
+    assert not _same_mail(longer, exact, 1)
+    # The scan cuts the text itself and then knows the whole one. A stored text from a larger
+    # limit agrees when that whole text starts with it.
+    cut = sync_imap.parse_rfc822(raw, max_body_chars=1000)
+    whole = sync_imap.uncut_texts(raw, max_body_chars=1000)
+    assert cut["body_text"] == text[:1000] and whole == {1: text}
+    known_cut = {**cut, UNCUT_TEXTS: whole}
+    for kept in (text, text[:1100], text[:1000]):
+        assert _same_mail(stored(body_text=kept, body_version=1), known_cut, 1)
+    # A stored text that leaves the whole text behind the cut is another mail.
+    assert not _same_mail(stored(body_text=text[:1000] + " Another ending.", body_version=1), known_cut, 1)
+    assert not _same_mail(longer, known_cut, 1)
     # A stored text cut at an earlier, smaller limit is not recorded as cut and proves nothing.
-    assert not _same_mail(shorter, copy, 1, len(text))
+    assert not _same_mail(stored(body_text=text[:900], body_version=1), known_cut, 1)
+    # Without the whole text the cut is not known.
+    assert not _same_mail(stored(body_text=text, body_version=1), cut, 1)
     # The same for the text of an earlier extraction.
     earlier_cut = sync_imap.earlier_texts(raw, max_body_chars=20)
-    assert _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1, 20)
-    assert not _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1, 5000)
+    assert sync_imap.uncut_texts(raw, max_body_chars=20) == {0: earlier[0], 1: text}
+    assert _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut, UNCUT_TEXTS: {0: earlier[0]}}, 1)
+    assert not _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1)
 
-    html = {"body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
+    html = {"id": "a", "body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
+    plain = {"id": "b", "body": {"contentType": "text", "content": " Plain "}}
     assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
-    assert sync_graph.earlier_texts({"body": {"contentType": "text", "content": " Plain "}}, max_body_chars=3) == {0: " Pl"}
+    assert sync_graph.earlier_texts(plain, max_body_chars=3) == {0: " Pl"}
+    assert sync_graph.uncut_texts(html, max_body_chars=100) == {}
+    assert sync_graph.uncut_texts(html, max_body_chars=15) == {0: "p { margin: 0 } Dear customer"}
+    assert sync_graph.uncut_texts(plain, max_body_chars=3)[0] == " Plain "
 
 
-async def test_only_archive_pages_carry_the_earlier_texts(monkeypatch):
-    from db.accessors.mail_message import EARLIER_TEXTS
+async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
+    from db.accessors.mail_message import EARLIER_TEXTS, UNCUT_TEXTS
 
+    # An IMAP mail outside the inbox is compared with stored rows, a Graph mail in the archive.
     for folder in ("ARCHIVE", "SENT", "INBOX"):
         page = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder), "7:5", "")
-        assert [EARLIER_TEXTS in row for row in page.rows] == [folder == "ARCHIVE"]
+        assert [EARLIER_TEXTS in row for row in page.rows] == [folder != "INBOX"]
+        assert not any(UNCUT_TEXTS in row for row in page.rows)
+        # Only a text the limit cut comes with the whole text.
+        cut = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder, max_body_chars=3), "7:5", "").rows[0]
+        assert len(cut["body_text"]) == 3
+        assert (cut.get(UNCUT_TEXTS) or {}).get(backfill.BODY_VERSION, "")[:3] == (cut["body_text"] if folder != "INBOX" else "")
 
     def respond(req):
         field = "sentDateTime" if "sentitems" in req.url.path else "receivedDateTime"
@@ -551,6 +575,10 @@ async def test_only_archive_pages_carry_the_earlier_texts(monkeypatch):
     for folder in ("ARCHIVE", "SENT"):
         page = await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder))
         assert [row.get(EARLIER_TEXTS) for row in page.rows] == [{0: "Hello"} if folder == "ARCHIVE" else None]
+        assert not any(UNCUT_TEXTS in row for row in page.rows)
+        cut = (await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder, max_body_chars=2))).rows[0]
+        assert cut["body_text"] == "He"
+        assert cut.get(UNCUT_TEXTS) == ({0: "Hello", backfill.BODY_VERSION: "Hello"} if folder == "ARCHIVE" else None)
 
 
 async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action(monkeypatch):
@@ -683,6 +711,34 @@ async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(mon
         assert not backfill.Progress.resume(start.encode(), other, later).sweeps
 
 
+async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_turn(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    first = backfill.Progress.resume("", owner, STAMP)
+    first.pages.clear()
+    saved, ran = first.encode(), []
+    # A slow worker reaches the account twice per round, which is as often as a round has fresh
+    # pages. A day after the first round a check and a sweep are due.
+    for number in range(1, 5):
+        now = STAMP + backfill.CHECK_INTERVAL + timedelta(minutes=5) * number
+        for _ in range(2):
+            progress = backfill.Progress.resume(saved, owner, now)
+            step = progress.next_step(int(now.timestamp()))
+            ran.append(step)
+            if step in progress.pages:
+                progress.advance(step, HistoryPage())
+            saved = progress.encode()
+    # Every second turn belongs to a step behind the pages, and the pages keep the other one.
+    assert ran == ["SENT", "check:SENT", "ARCHIVE", "sweep:SENT", "SENT", "check:ARCHIVE", "ARCHIVE", "sweep:ARCHIVE"]
+    # A step behind the pages that waits for its retry leaves its turn to a page.
+    stamp = int(STAMP.timestamp())
+    waiting = backfill.Progress(30, None, stamp, {"SENT": ""}, checks={"SENT": ""}, page_ran=True)
+    assert waiting.steps() == ["check:SENT", "SENT"]
+    waiting.failed("check:SENT", stamp, "provider_error")
+    assert waiting.next_step(stamp) == "SENT" and waiting.next_step(stamp + 300) == "check:SENT"
+    assert waiting.next_step(stamp + 300) == "SENT"
+
+
 async def test_sweep_step_stores_what_it_finds_and_restarts_only_its_own_listing(monkeypatch):
     from api.mail.sync_types import HistoryCursorExpired
 
@@ -783,13 +839,12 @@ async def test_graph_archive_page_asks_graph_which_stored_ids_are_gone_before_it
     monkeypatch.setattr(sync_graph, "gone_from", gone)
     monkeypatch.setattr(backfill, "_fetch", fetch)
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
-    limit = backfill.mail_env.mail_sync_max_body_chars
     await backfill.run_page(owner)
     await backfill.run_page(owner)
     gone.assert_awaited_once_with(owner, "ARCHIVE", ["before", "works"])
     assert [call.kwargs["dead"] for call in stored.await_args_list] == [set(), {"before"}]
-    assert all(call.kwargs["max_body_chars"] == limit and not call.kwargs["imap"] for call in stored.await_args_list)
-    unproven.assert_awaited_with(owner.id, rows, body_version=backfill.BODY_VERSION, max_body_chars=limit)
+    assert not any(call.kwargs["imap"] for call in stored.await_args_list)
+    unproven.assert_awaited_with(owner.id, rows, body_version=backfill.BODY_VERSION)
     # No stored row in question: no request. And only Graph renumbers a moved mail.
     unproven.side_effect, unproven.return_value = None, []
     assert await backfill._dead_archive_uids(owner, pages["ARCHIVE"]) == set()

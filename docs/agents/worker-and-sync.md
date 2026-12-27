@@ -107,6 +107,12 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   does. The next sweep begins 24 hours after the last one began, never beside a running
   one. A refused continuation restarts only that listing, with the same growing wait as a
   page. A checkpoint from before sweeps existed is swept in its next round.
+
+  Pages and the steps behind them take turns as well (`Progress.page_ran`): while a sweep or
+  a check is open and may run, it gets at least every second turn of the account. Every
+  round begins with fresh pages, so a worker that reaches the account only as often as a
+  round has pages would otherwise never get to them. A step that waits for its retry leaves
+  its turn to a page.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
   highest UID. Archive and sent have independent UIDVALIDITY and UIDNEXT values. A mailbox
@@ -130,24 +136,28 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- The texts agree: they are equal, or the shorter one is exactly as long as the current
-  `MAIL_SYNC_MAX_BODY_CHARS` and the other one starts with it. The current limit then
-  stores both mails with that same text; the longer text was stored under a larger limit.
+- The texts agree: they are equal, or the scan itself cut the copy's text at
+  `MAIL_SYNC_MAX_BODY_CHARS` and the copy's whole text starts with the longer stored text.
+  The scan passes that whole text only for a text it cut (`UNCUT_TEXTS`, from `uncut_texts`
+  in `sync_imap.py` and `sync_graph.py`); the stored text then comes from a larger limit.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
 mails that agree in Message-ID, sender, subject and date but not in their text both keep
 their row, and so do two mails that share only subject, sender and date. A common beginning
-is no agreement, however long it is: a longer mail can begin like a shorter one, and no row
-records where its text was cut.
+is no agreement, however long it is: a longer mail can begin like a shorter one. No row
+records where its text was cut, so the length of a text proves nothing either: a text of
+exactly the limit's length can be a whole mail.
 
 Texts are compared within one extraction version (`BODY_VERSION`), because another
 extraction can turn the same mail into any other text. An archive row without a provider ID
 is never re-read and keeps the text of the extraction that stored it. An IMAP or Graph
 archive page therefore also carries each mail's text as every earlier extraction stored it
 (`earlier_texts` in `sync_imap.py` and `sync_graph.py`), and the stored row is compared with
-the text of its own version. This holds with and without a Message-ID. Four cases are not
-recognized and can get a second row, because nothing proves the mail is the same:
+the text of its own version. An IMAP sent page carries the same, for the rows of an earlier
+UIDVALIDITY ([below](#loaded-mail-the-provider-no-longer-has)). This holds with and without
+a Message-ID. Five cases are not recognized and can get a second row, because nothing proves
+the mail is the same:
 
 - The earlier extraction kept no text. Version 0 stored nothing for an IMAP mail without a
   text part.
@@ -157,6 +167,9 @@ recognized and can get a second row, because nothing proves the mail is the same
   extractions. Both texts are stored then, and loaded mail is not re-read.
 - The stored text was cut at a smaller `MAIL_SYNC_MAX_BODY_CHARS` than the current one, so
   it only starts the copy's text. After the limit was raised, such a mail keeps two rows.
+- The loaded copy and the row that later joins it in the archive were stored under
+  different limits, and the mail is longer than the smaller one. Both texts are stored
+  then, neither is known to be cut, and only equal texts agree.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`
@@ -206,14 +219,22 @@ back to the inbox, where the live poll then indexes it as a new row.
 
 - IMAP reads the flags of one UID range, up to 2,000 rows per batch. A UID missing from the
   answer is expunged. A mail that only carries `\Deleted` still exists and keeps its row.
-  A page read in a new UIDVALIDITY of the archive or sent mailbox removes the rows the scan
-  loaded in the old one, and the scan loads the mailbox again, so one row per mail remains.
+  After a new UIDVALIDITY of the archive or sent mailbox the scan lists that mailbox again.
+  A row it loaded in the old generation is removed in the commit that stores the same mail
+  under the new one (`insert_history`, decided by `_same_mail` as
+  [above](#one-archive-row-per-mail)), so one row per mail remains. Until then the row
+  stays, and it stays for good when the scan does not meet its mail again: the listing has
+  a lower date bound, and a mail that is older than the current span by then is not listed.
+  Such a row keeps the indexed mail readable and searchable. Its UID names no mail any
+  more, so the check proves nothing for it, also when the mail was deleted since, and a
+  provider action on it or a read of its original or attachments fails
+  (`action_backends._message_uid`). A mail the scan meets again but that
+  nothing proves to be the mail of the old row keeps both rows, for example one without
+  Message-ID and date. A replaced row loses filing, labels and summary.
   An archive row from an owner action keeps its ID, filing and summary as a row without
   provider ID, and the copy the scan meets is recognized as that mail. A row that remembers
   a copy of the old generation forgets it and remembers the copy the scan meets next; one
-  in the `ARCHIVE` folder stays there (`UNBOUND_IN_ARCHIVE`). Loaded
-  rows lose filing, labels and summary with their row, and loaded mail older than the
-  current span is not loaded again.
+  in the `ARCHIVE` folder stays there (`UNBOUND_IN_ARCHIVE`).
 - Gmail asks for each mail's labels (`format=minimal`), 50 per batch: `404`, `TRASH` or
   `SPAM` removes the row. The live poll's history reports the same sooner: a deleted mail
   leaves the index, and a trashed sent mail moves to the trash like a trashed archive mail.

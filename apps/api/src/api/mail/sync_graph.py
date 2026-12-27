@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -16,7 +17,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +312,13 @@ def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, 
     return {0: text[:max_body_chars]}
 
 
+def uncut_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
+    """The whole text of a mail for each extraction, ``BODY_VERSION`` included, whose text ``max_body_chars`` cuts."""
+    whole = {BODY_VERSION: parse_message(message, folder="", max_body_chars=sys.maxsize)["body_text"],
+             **earlier_texts(message, max_body_chars=sys.maxsize)}
+    return {version: text for version, text in whole.items() if len(text) > max_body_chars}
+
+
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
     """Which of these loaded archive or sent mails Graph no longer has in that folder.
 
@@ -417,5 +425,7 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
                 if request.folder == "ARCHIVE":
                     # Only an archive copy is compared with a stored row.
                     row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
+                    if uncut := uncut_texts(item, max_body_chars=request.max_body_chars):
+                        row[message_access.UNCUT_TEXTS] = uncut
                 page.rows.append(row)
         return page
