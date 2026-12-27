@@ -162,22 +162,44 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
-            if expected_count is not None and count != expected_count:
+            # The listing explicitly includes hidden folders. Extra rows are safe to
+            # inspect; fewer rows than advertised leave the traversal incomplete.
+            if expected_count is not None and count < expected_count:
                 raise ValueError("Incomplete Graph child folder listing")
         if mutable_only:
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
             root = by_alias["msgfolderroot"]
+            outside_parents: dict[str, str | None] = {}
             for alias, (uid, parent) in systems.items():
                 if uid is None or alias == "msgfolderroot":
                     continue
                 if uid in parents:
-                    consistent = (parents[uid] or root) == parent
-                else:
-                    # Some well-known folders live outside the message folder root.
-                    consistent = parent != root and parent not in parents and parent != uid
-                if not consistent:
-                    raise ValueError("Inconsistent Graph system folder parent")
+                    if (parents[uid] or root) != parent:
+                        raise ValueError("Inconsistent Graph system folder parent")
+                    continue
+                # An unlisted system folder may live outside the message root. Follow its
+                # ancestry until Graph confirms the end of the chain.
+                seen = {uid}
+                while parent is not None:
+                    if parent == root or parent in parents or parent in seen or parent in (".", ".."):
+                        raise ValueError("Inconsistent Graph system folder parent")
+                    seen.add(parent)
+                    if parent not in outside_parents:
+                        if len(outside_parents) >= 500:
+                            raise ValueError("Invalid Graph system folder ancestry")
+                        response = await client.get(
+                            f"/me/mailFolders/{quote(parent, safe='')}", params={"$select": "id,parentFolderId"},
+                        )
+                        response.raise_for_status()
+                        data = response.json()
+                        if response.status_code != 200 or not isinstance(data, dict) or data.get("id") != parent:
+                            raise ValueError("Invalid Graph system folder ancestor")
+                        ancestor = data["parentFolderId"]
+                        if ancestor is not None and (not isinstance(ancestor, str) or not ancestor):
+                            raise ValueError("Invalid Graph system folder ancestry")
+                        outside_parents[parent] = ancestor
+                    parent = outside_parents[parent]
             protected = {uid for uid in by_alias.values() if uid}
             for uid in list(protected):
                 parent = parents.get(uid)

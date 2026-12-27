@@ -287,7 +287,7 @@ HIDDEN_TREE = {
 WELL_KNOWN = {"inbox": "inbox", "sentitems": "sent", "msgfolderroot": "root"}
 
 
-def serve_graph(monkeypatch, tree, *, alias_parents=None, page_overrides=None):
+def serve_graph(monkeypatch, tree, *, alias_parents=None, page_overrides=None, root_count=None):
     """A fake Graph: a folder tree by listing path and the well-known names in ``WELL_KNOWN``.
 
     It lists hidden folders only when asked for them, answers only the selected properties and
@@ -316,11 +316,11 @@ def serve_graph(monkeypatch, tree, *, alias_parents=None, page_overrides=None):
                 {key: value for key, value in item.items() if key in select}
                 for item in tree.get(path, []) if with_hidden or not item["isHidden"]]})
         alias = path.rsplit("/", 1)[-1]
-        if alias not in WELL_KNOWN:
+        uid = WELL_KNOWN.get(alias, alias)
+        if alias not in WELL_KNOWN and uid not in parents:
             return httpx.Response(404)
-        uid = WELL_KNOWN[alias]
         return httpx.Response(200, json={"id": uid, "parentFolderId": parents.get(uid),
-                                        "childFolderCount": len(tree["/me/mailFolders"])})
+                                        "childFolderCount": len(tree["/me/mailFolders"]) if root_count is None else root_count})
 
     client = httpx.AsyncClient
     monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
@@ -351,14 +351,15 @@ async def test_graph_complete_paginated_listing_keeps_safe_folders_mutable(monke
 
 async def test_graph_system_folder_outside_the_message_root_keeps_safe_folders_mutable(monkeypatch):
     tree = {"/me/mailFolders": [graph_folder("other", "Other"), graph_folder("inbox", "Inbox")]}
-    serve_graph(monkeypatch, tree, alias_parents={"sent": "outside"})
+    serve_graph(monkeypatch, tree, alias_parents={"sent": "outside", "outside": None})
     assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
 
 
 @BOTH_ACTIONS
 @pytest.mark.parametrize("problem", ["missing_count", "null_count", "string_count", "bool_count", "negative_count",
                                      "short_child_page", "short_root_page", "missing_value", "bad_next_link",
-                                     "alias_parent", "missing_system_child"])
+                                     "alias_parent", "missing_system_child", "missing_system_grandchild",
+                                     "unreadable_system_ancestor", "cyclic_system_ancestors", "missing_root_branch"])
 async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake_store, monkeypatch, kind, extra, problem):
     root_path = "/me/mailFolders"
     tree = {**NESTED_TREE, root_path: [item.copy() for item in NESTED_TREE[root_path]]}
@@ -381,11 +382,20 @@ async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake
         pages["/me/mailFolders/other/childFolders"] = {}
     elif problem == "bad_next_link":
         pages[root_path] = {"value": tree[root_path], "@odata.nextLink": ""}
-    elif problem == "missing_system_child":
+    elif problem in {"missing_system_child", "missing_system_grandchild", "unreadable_system_ancestor",
+                     "cyclic_system_ancestors", "missing_root_branch"}:
         tree[root_path][0]["childFolderCount"] = 0
         del tree["/me/mailFolders/top/childFolders"]
         del tree["/me/mailFolders/mid/childFolders"]
         alias_parents["sent"] = "other"
+        if problem != "missing_system_child":
+            alias_parents["sent"] = "unlisted"
+            alias_parents.update({
+                "missing_system_grandchild": {"unlisted": "other"},
+                "unreadable_system_ancestor": {},
+                "cyclic_system_ancestors": {"unlisted": "sent"},
+                "missing_root_branch": {"unlisted": "root"},
+            }[problem])
     else:
         alias_parents["sent"] = "other"
 
@@ -425,11 +435,16 @@ async def test_graph_confirm_of_a_hidden_folder_or_the_parent_of_a_hidden_system
     assert calls and changes(calls) == []
 
 
-@pytest.mark.parametrize("tree", [NESTED_TREE, HIDDEN_TREE], ids=["nested", "hidden"])
+@pytest.mark.parametrize("tree,root_count", [
+    (NESTED_TREE, 3),
+    (HIDDEN_TREE, 4),
+    ({**HIDDEN_TREE, "/me/mailFolders": [HIDDEN_TREE["/me/mailFolders"][0] | {"childFolderCount": 1},
+                                        *HIDDEN_TREE["/me/mailFolders"][1:]]}, 3),
+], ids=["nested", "hidden", "higher_listing_with_hidden"])
 @pytest.mark.parametrize("kind,extra,method", [("rename", {"new_name": "Neu"}, "PATCH"), ("delete", {"deletes_mail": True}, "DELETE")])
 async def test_graph_confirm_of_a_folder_without_a_system_folder_still_reaches_the_provider(
-        store, fake_store, monkeypatch, tree, kind, extra, method):
-    calls = serve_graph(monkeypatch, tree)
+        store, fake_store, monkeypatch, tree, root_count, kind, extra, method):
+    calls = serve_graph(monkeypatch, tree, root_count=root_count)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
     confirmed = await confirm_card(row, kind, extra, "Other", "other")
     assert proposals.proposal_view(confirmed).result.done == 1
