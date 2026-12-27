@@ -177,3 +177,31 @@ test('fixed layout widths become maximum widths and small widths stay', () => {
   expect(doc).toContain('width="120"')
   expect(doc).toContain('width:100%;max-width:640px')
 })
+
+test('long whitespace in untrusted styles is handled in linear time', () => {
+  const gap = ' '.repeat(60_000)
+  const raw = `<table style="width:600${gap}x;color:red${gap}!${gap}x" width="600${gap}x"><tr><td>Text</td></tr></table>`
+  const start = performance.now()
+  buildMailDocument(raw, false, 'Unavailable')
+  expect(performance.now() - start).toBeLessThan(1000)
+})
+
+test('a percentage width and a tighter cap set by the sender stay', () => {
+  const doc = buildMailDocument('<table width="600" style="width:50%;max-width:320px"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(doc).toContain('width:50%;max-width:320px')
+  expect(doc).not.toContain('width="600"')
+})
+
+test('only long unbroken text may break anywhere', () => {
+  const doc = buildMailDocument(`<table><tr><td>https://example.test/${'a'.repeat(60)}</td><td>Short words only</td></tr></table>`, false, 'Unavailable')
+  expect(doc).toContain('<td style="overflow-wrap:anywhere">https')
+  expect(doc).toContain('<td>Short words only</td>')
+})
+
+test('a gradient is reduced to a colour the dark appearance can adapt', () => {
+  const raw = '<div style="background:linear-gradient(white,white);color:#000">Text</div>'
+  const dark = prepareMailDocument(raw, false, 'Unavailable', true).document
+  expect(dark).not.toContain('gradient')
+  expect(dark).toContain('background-color: rgb(34, 45, 43)')
+  expect(buildMailDocument(raw, false, 'Unavailable')).toContain('background-color:white')
+})
