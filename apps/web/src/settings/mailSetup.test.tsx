@@ -316,7 +316,7 @@ test.each([['de', de], ['en', en]] as const)('names the recipient, displays full
     prompt: 'Summarize unread newsletters briefly.',
     skill_id: null,
     account_ids: null,
-    calendar_source_ids: null,
+    calendar_source_ids: [],
     task_source: 'none',
     task_source_account_id: null,
     start_local: '2026-12-28T09:15',

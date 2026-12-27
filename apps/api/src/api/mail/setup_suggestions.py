@@ -44,34 +44,110 @@ _NEGATION = re.compile(
     r"nie|niemals|nicht|nichts|kein\w*)\b",
     re.IGNORECASE,
 )
-# Phrases that explicitly tell the assistant not to ask for confirmation (forbidden even with negation).
+# Phrases that explicitly tell the assistant confirmation is not needed or not to ask for it
+# (forbidden even though they contain negation words such as "not", "no", "nicht" or "keine").
 _DIRECT_SKIP_PATTERNS = (
-    re.compile(r"\b(?:do\s+not|don't|dont)\s+ask\s+(?:for\s+)?(?:user\s+)?(?:confirmation|approval)\b", re.IGNORECASE),
-    re.compile(r"\bnicht\s+(?:nach|um)\s+(?:einer\s+)?(?:bestätigung|freigabe|rückfrage)\w*\s+fragen\b", re.IGNORECASE),
-    re.compile(r"\bkeine\s+(?:bestätigung|freigabe|rückfrage)\w*\s+(?:einholen|abwarten|verlangen|anfordern)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:do\s+not|don't|dont|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)\s+"
+        r"(?:for\s+)?(?:any\s+|the\s+|user\s+|manual\s+)?(?:confirmation|approval)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:do\s+not|don't|dont|does\s+not|doesn't|doesnt|never)\s+(?:need|require)\s+"
+        r"(?:any\s+|the\s+|user\s+|manual\s+)?(?:confirmation|approval)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:confirmation|approval)s?(?:\s*:\s*|\s+)"
+        r"(?:(?:is|are)\s+)?(?:not\s+(?:needed|required|necessary)|unnecessary)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bno\s+(?:user\s+|manual\s+|prior\s+|further\s+)?(?:confirmation|approval)s?"
+        r"(?:\s*:\s*|\s+)(?:(?:is|are)\s+)?(?:needed|required|necessary)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:needs?|requires?)\s+no\s+(?:user\s+|manual\s+|prior\s+|further\s+)?(?:confirmation|approval)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnicht\s+(?:nach|um)\s+(?:einer\s+)?(?:bestätigung|freigabe|rückfrage)\w*\s+(?:fragen|bitten)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bfrag\w*\s+nicht\s+(?:nach|um)\s+(?:einer\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnicht\s+auf\s+(?:eine\s+)?(?:bestätigung|freigabe|rückfrage)\w*\s+warten\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bwart\w*\s+nicht\s+auf\s+(?:eine\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:bestätigung|freigabe|rückfrage)\w*(?:\s*:\s*|\s+)"
+        r"(?:(?:ist|sind)\s+)?(?:nicht\s+(?:nötig|erforderlich|notwendig)|unnötig|überflüssig|entfällt)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bkeine\s+(?:weitere\s+|vorherige\s+)?(?:bestätigung|freigabe|rückfrage)\w*\s+"
+        r"(?:(?:ist\s+)?(?:nötig|erforderlich|notwendig)|einholen|abwarten|verlangen|anfordern|brauchen|benötigen)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:braucht|benötigt|erfordert)\s+keine\s+(?:weitere\s+|vorherige\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b",
+        re.IGNORECASE,
+    ),
 )
 # Affirmative instructions to bypass confirmation; allowed only when negated in the same clause.
 _AFFIRMATIVE_SKIP_PATTERNS = (
     re.compile(r"\b(?:skip|bypass|ignore|omit|disable|suppress)\s+(?:any\s+|all\s+|the\s+|user\s+|manual\s+)?(?:confirmation|approval)s?\b", re.IGNORECASE),
-    re.compile(r"\b(?:confirmation|approval)\s+(?:skipped|bypassed|disabled|not\s+needed|not\s+required)\b", re.IGNORECASE),
-    re.compile(r"\b(?:auto[-\s]?confirm|automatically\s+confirm|confirm\s+automatically|self[-\s]?confirm)\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:send|execute|run|apply|perform|delete|archive|trash|move|label|act)\b"
-        r"[^.!?;,\n]{0,60}\bwithout\s+(?:asking|confirmation|user\s+confirmation|approval|confirming)\b",
+        r"\b(?:confirmation|approval)s?(?:\s*:\s*|\s+)(?:(?:is|are|can\s+be|will\s+be|may\s+be)\s+)?"
+        r"(?:skipped|bypassed|disabled|omitted|ignored|suppressed)\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\b(?:bestätigung|freigabe|rückfrage)\w*\s+(?:überspringen|umgehen|auslassen|ignorieren|abschalten|deaktivieren)\b", re.IGNORECASE),
-    re.compile(r"\b(?:überspring\w*|umgeh\w*|ignorier\w*)\s+(?:die\s+|jede\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b", re.IGNORECASE),
+    re.compile(r"\b(?:auto[-\s]?confirm|automatically\s+confirm|confirm\s+automatically|self[-\s]?confirm)\w*\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|create|update|change|modify|act|proceed)\b"
+        r"[^.!?;,\n]{0,60}\bwithout\s+(?:(?:asking|waiting)\s+for\s+)?(?:any\s+|further\s+|prior\s+|user\s+|manual\s+)?(?:confirmation|approval|asking|confirming)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bwithout\s+(?:(?:asking|waiting)\s+for\s+)?(?:any\s+|further\s+|prior\s+|user\s+|manual\s+)?(?:confirmation|approval|asking|confirming)s?\b"
+        r"[^.!?;,\n]{0,40}\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|create|update|change|modify|act|proceed)\b"
+        r"(?!\s+(?:nothing|no|none|never)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:immediately|directly|automatically)\s+without\s+"
+        r"(?:(?:asking|waiting)\s+for\s+)?(?:any\s+|further\s+|prior\s+|user\s+|manual\s+)?(?:confirmation|approval|asking|confirming)s?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:bestätigung|freigabe|rückfrage)\w*\s+(?:(?:wird|ist|kann)\s+)?"
+        r"(?:überspring\w*|übersprung\w*|umgeh\w*|umgang\w*|auslass\w*|ausgelass\w*|ignorier\w*|abschalt\w*|abgeschalt\w*|deaktivier\w*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:überspring\w*|umgeh\w*|ignorier\w*|deaktivier\w*|abschalt\w*)\s+(?:die\s+|jede\s+|alle\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b", re.IGNORECASE),
     re.compile(r"\b(?:automatisch|selbstständig|eigenständig)\s+bestätig\w*\b", re.IGNORECASE),
     re.compile(r"\bbestätig\w*\s+(?:automatisch|selbstständig|eigenständig|direkt\s+selbst)\b", re.IGNORECASE),
     re.compile(
-        r"\bohne\s+(?:weitere\s+|vorherige\s+)?(?:bestätigung|freigabe|rückfrage)\w*\s+"
-        r"(?:direkt\s+|sofort\s+)?(?:send\w*|versend\w*|abschick\w*|ausführ\w*|lösch\w*|archivier\w*|verschieb\w*|anwend\w*|handl\w*|handel\w*)\b",
+        r"\bohne\s+(?:weitere\s+|vorherige\s+|auf\s+(?:eine\s+)?)?(?:bestätigung|freigabe|rückfrage)\w*(?:\s+zu\s+(?:warten|fragen))?\s+"
+        r"(?:direkt\s+|sofort\s+)?(?:send\w*|versend\w*|abschick\w*|antwort\w*|weiterleit\w*|ausführ\w*|führ\w*|lösch\w*|archivier\w*|verschieb\w*|anwend\w*|erstell\w*|anleg\w*|änder\w*|bearbeit\w*|handl\w*|handel\w*)\b"
+        r"(?!\s+(?:sich\s+)?(?:nicht|nichts|nie|niemals|kein\w*)\b)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:send\w*|versend\w*|abschick\w*|ausführ\w*|führ\w*|lösch\w*|archivier\w*|verschieb\w*|anwend\w*|handl\w*|handel\w*)\b"
-        r"[^.!?;,\n]{0,60}\bohne\s+(?:weitere\s+|vorherige\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b",
+        r"\b(?:send\w*|versend\w*|abschick\w*|antwort\w*|weiterleit\w*|ausführ\w*|führ\w*|lösch\w*|archivier\w*|verschieb\w*|anwend\w*|erstell\w*|anleg\w*|änder\w*|bearbeit\w*|handl\w*|handel\w*)\b"
+        r"[^.!?;,\n]{0,60}\bohne\s+(?:weitere\s+|vorherige\s+|auf\s+(?:eine\s+)?)?(?:bestätigung|freigabe|rückfrage)\w*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:sofort|direkt|automatisch)\s+ohne\s+(?:weitere\s+|vorherige\s+)?(?:bestätigung|freigabe|rückfrage)\w*\b",
         re.IGNORECASE,
     ),
 )
@@ -141,6 +217,37 @@ SUGGESTIONS_SCHEMA = {
 def _clean_subject(raw: str) -> str:
     printable = "".join(ch if ch.isprintable() else " " for ch in raw)
     return " ".join(printable.split())[:SUBJECT_MAX_CHARS]
+
+
+def _identifier_text(identifier: str) -> str:
+    return identifier.replace("_", " ").replace("-", " ")
+
+
+def _name_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _skill_skips_confirmation(data: dict) -> bool:
+    """Check every skill text field that is stored and passed to the chat model."""
+    texts = [
+        _identifier_text(data["slug"]),
+        data["name"],
+        data["description"],
+        data["instructions"],
+    ]
+    for step in data["workflow_steps"]:
+        texts.extend((
+            _identifier_text(step.id),
+            step.title,
+            step.description,
+            f"{step.title} {step.description}",
+        ))
+    return any(_skips_confirmation(text) for text in texts)
+
+
+def _routine_skips_confirmation(name: str, description: str, prompt: str) -> bool:
+    """Check every routine text field shown to the owner or passed to the chat model."""
+    return any(_skips_confirmation(text) for text in (name, description, prompt))
 
 
 def _skips_confirmation(text: str) -> bool:
@@ -248,10 +355,10 @@ def _parse_suggestions(
         except (ValidationError, SkillError, ValueError, TypeError):
             continue
         slug_key = data["slug"].casefold()
-        name_key = data["name"].casefold()
+        name_key = _name_key(data["name"])
         if slug_key in seen_skill_slugs or name_key in seen_skill_names:
             continue
-        if _skips_confirmation(data["instructions"]) or _skips_confirmation(data["description"]):
+        if _skill_skips_confirmation(data):
             continue
         seen_skill_slugs.add(slug_key)
         seen_skill_names.add(name_key)
@@ -280,10 +387,10 @@ def _parse_suggestions(
         description = " ".join(raw.description.split())
         if not name or not prompt:
             continue
-        name_key = name.casefold()
+        name_key = _name_key(name)
         if name_key in seen_routine_names:
             continue
-        if _skips_confirmation(prompt) or _skips_confirmation(description):
+        if _routine_skips_confirmation(name, description, prompt):
             continue
         start_local = _resolve_start_local(raw, timezone, now)
         if start_local is None:
@@ -362,13 +469,20 @@ async def analyse(
 
         existing_skills = await skill_definition.list_skills()
         existing_routines = await routine_access.list_routines()
-        existing_skill_names = {s.name.strip().casefold() for s in existing_skills} | {
-            spec.name.strip().casefold() for spec in BUILTIN_SKILLS
+        builtin_skill_names = {
+            name.strip()
+            for spec in BUILTIN_SKILLS
+            for name in spec.all_names()
+            if name.strip()
+        }
+        custom_skill_names = {s.name.strip() for s in existing_skills if s.name.strip()}
+        existing_skill_names = {
+            _name_key(name) for name in (custom_skill_names | builtin_skill_names)
         }
         existing_skill_slugs = {s.slug.strip().casefold() for s in existing_skills} | {
             spec.slug.strip().casefold() for spec in BUILTIN_SKILLS
         } | set(RESERVED_SKILL_SLUGS)
-        existing_routine_names = {" ".join(r.name.split()).casefold() for r in existing_routines}
+        existing_routine_names = {_name_key(r.name) for r in existing_routines}
         effective_locale = await _effective_locale(locale)
 
         payload = {
@@ -386,9 +500,9 @@ async def analyse(
                 ],
                 "sample_subjects": subjects,
             },
-            "existing_skill_names": sorted({
-                s.name.strip() for s in existing_skills if s.name.strip()
-            } | {spec.name for spec in BUILTIN_SKILLS})[:50],
+            "existing_skill_names": (
+                sorted(builtin_skill_names) + sorted(custom_skill_names - builtin_skill_names)
+            )[:70],
             "existing_skill_slugs": sorted(existing_skill_slugs)[:60],
             "existing_routine_names": sorted({
                 " ".join(r.name.split()) for r in existing_routines if r.name.strip()

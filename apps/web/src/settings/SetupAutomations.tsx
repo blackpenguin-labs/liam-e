@@ -105,7 +105,7 @@ async function submitRoutine(entry: RoutineDraft): Promise<RoutineOutcome> {
     name, prompt,
     skill_id: null,
     account_ids: null,
-    calendar_source_ids: null,
+    calendar_source_ids: [],
     task_source: 'none',
     task_source_account_id: null,
     start_local: startLocal,
