@@ -8,13 +8,12 @@ import asyncio
 
 from env.db import env
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 _engine: AsyncEngine | None = None
 _session_maker: async_sessionmaker[AsyncSession] | None = None
 _readiness_engine: AsyncEngine | None = None
-_lock_engine: AsyncEngine | None = None
 
 # Keep below the API readiness probe's timeout (3s), or the probe gives up first and a reachable
 # database reads as unready.
@@ -91,22 +90,8 @@ async def readiness_ping(timeout_s: float = _PING_TIMEOUT_S) -> bool:
     return True
 
 
-async def open_lock_connection() -> AsyncConnection:
-    """A connection of its own, outside the pool, for a session-level advisory lock held for a process's life.
-
-    The lock lives exactly as long as this connection, so it is released when the process dies.
-    """
-    global _lock_engine
-    if _lock_engine is None:
-        _lock_engine = create_async_engine(env.async_database_url, echo=env.db_echo, poolclass=NullPool)
-    return await _lock_engine.connect()
-
-
 async def dispose_engine() -> None:
-    global _engine, _session_maker, _readiness_engine, _lock_engine
-    if _lock_engine is not None:
-        await _lock_engine.dispose()
-        _lock_engine = None
+    global _engine, _session_maker, _readiness_engine
     if _engine is not None:
         await _engine.dispose()
         _engine = None

@@ -1,6 +1,5 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
 
 import pytest
 from db.models.mail_account import MailAccount
@@ -343,10 +342,6 @@ async def test_calendar_scheduler_failure_logs_only_a_fixed_warning(monkeypatch,
 async def test_worker_not_started_when_disabled(monkeypatch):
     from fastapi import FastAPI
     monkeypatch.setattr(mail_worker.mail_env, "mail_worker_enabled", False)
-    monkeypatch.setattr(mail_worker.chat_message, "end_interrupted_proposals", AsyncMock(return_value=0))
     app = FastAPI()
     await mail_worker.startup(app)
     assert not hasattr(app.state, "mail_worker")
-    stop, task = app.state.proposal_recovery
-    stop.set()
-    await task

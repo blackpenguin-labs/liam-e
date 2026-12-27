@@ -3,17 +3,15 @@
 Proposals are confirmed via ``POST /api/v1/chat/proposals/{proposal_id}/confirm``.
 """
 
-import asyncio
 from collections.abc import Collection
 import json
 
-from sqlalchemy import select, text, update
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy import select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.accessors import calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
-from db.engine import get_session_maker, open_lock_connection
-from db.models._common import new_id
+from db.engine import get_session_maker
+from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
 from db.models.mail_account import MailAccount, ProviderActionPermissionMissing, ProviderActionUnsupported
@@ -57,11 +55,9 @@ async def add_message(
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
                          mail_ids: Collection[str] = (), label_write: str | None = None,
-                         standing_kind: str | None = None, claim_kind: str | None = None) -> ChatMessage | None:
-    await _hold_process_lock()
+                         standing_kind: str | None = None) -> ChatMessage | None:
     async with get_session_maker()() as session:
-        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind,
-                                                  claim_kind=claim_kind)
+        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind)
         if message is not None and (required_accounts or mail_ids):
             context = await session.get(ChatContext, message.context_id)
             permitted = set(json.loads(context.account_scope_json)['account_ids'])
@@ -107,8 +103,7 @@ async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, accoun
 
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
                                     standing_kind: str | None = None,
-                                    manual_result: str | None = None,
-                                    claim_kind: str | None = None) -> ChatMessage | None:
+                                    manual_result: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
     The caller must keep claim, domain mutation and finish in one transaction.
@@ -155,114 +150,9 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running", claim_owner=PROCESS_ID, claim_kind=claim_kind, **marker).returning(ChatMessage)
+        ).values(proposal_status="running", claimed_at=utcnow(), **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
-
-
-# These kinds settle through their own recheck or progress record (#458, #439 stay out of scope).
-_OWN_RECOVERY_KINDS = frozenset({"calendar", "google_task", "unsubscribe"})
-# Each API process holds a session-level advisory lock named after its id on a connection of its
-# own, for as long as it lives. A card claimed by a process whose lock nobody holds was left
-# running by a process that is gone. No timer is involved, so a confirmation that runs long or
-# misses database writes is never mistaken for a dead one.
-PROCESS_ID = new_id()
-_lock_conn: AsyncConnection | None = None
-_lock_guard = asyncio.Lock()
-_LOCK_KEY = "hashtextextended(:owner, 0)"
-
-
-async def _hold_process_lock() -> None:
-    """Make sure this process holds its lock; call before a claim stores ``PROCESS_ID``."""
-    global _lock_conn
-    async with _lock_guard:
-        if _lock_conn is not None:
-            try:
-                await _lock_conn.execute(text("SELECT 1"))
-                return
-            except Exception:  # the connection is gone, and with it the lock
-                _lock_conn = None
-        conn = await open_lock_connection()
-        try:
-            await conn.execute(text(f"SELECT pg_advisory_lock({_LOCK_KEY})"), {"owner": PROCESS_ID})
-        except BaseException:
-            await conn.close()
-            raise
-        _lock_conn = conn
-
-
-async def release_process_lock() -> None:
-    """Give the lock up at a clean shutdown."""
-    global _lock_conn
-    async with _lock_guard:
-        conn, _lock_conn = _lock_conn, None
-    if conn is not None:
-        await conn.close()
-
-
-async def end_interrupted_proposals() -> int:
-    """Mark ``running`` cards whose claiming process is gone as failed; return how many.
-
-    A card is left alone while another database session holds the advisory lock of the process
-    that claimed it (this process included), however long the confirmation has run, and a row
-    another session still holds locked is skipped. A card with no recorded process was claimed
-    before the process was recorded and counts as gone. The failure code is ``interrupted``;
-    ``send_unconfirmed`` for a send claim and ``draft_save_unconfirmed`` for a Save Draft claim,
-    because the provider may hold the result. Search cards (stored ``search`` field) and the
-    kinds in ``_OWN_RECOVERY_KINDS`` are left. A confirmation that ends without storing a result
-    inside a live process is not recovered until that process ends.
-    """
-    ended = 0
-    held: list[str] = []
-    gone: dict[str, bool] = {}
-    async with get_session_maker()() as session:
-        try:
-            rows = (await session.execute(select(ChatMessage).where(
-                ChatMessage.role == "proposal", ChatMessage.proposal_status == "running",
-            ).with_for_update(skip_locked=True))).scalars().all()
-            for row in rows:
-                try:
-                    stored = json.loads(row.proposal_json)
-                except ValueError:
-                    stored = {}
-                if not isinstance(stored, dict):
-                    stored = {}
-                result = stored.get("result")
-                result = result if isinstance(result, dict) else {}
-                if stored.get("kind") in _OWN_RECOVERY_KINDS or stored.get("search") or result.get("search_progress"):
-                    continue
-                owner = row.claim_owner
-                if owner is not None:
-                    if owner not in gone:
-                        # Taking the lock proves nobody holds it; keep it until this pass is done.
-                        gone[owner] = bool((await session.execute(
-                            text(f"SELECT pg_try_advisory_lock({_LOCK_KEY})"), {"owner": owner})).scalar())
-                        if gone[owner]:
-                            held.append(owner)
-                    if not gone[owner]:
-                        continue
-                if row.claim_kind == "draft_save":
-                    item = {"id": "draft", "code": "draft_save_unconfirmed"}
-                elif stored.get("kind") == "send" and owner is None:
-                    # Claimed before the claim kind was recorded: a send or a draft save.
-                    item = {"id": "draft", "code": "send_or_draft_unconfirmed"}
-                elif stored.get("kind") == "send":
-                    item = {"id": "draft", "code": "send_unconfirmed"}
-                else:
-                    item = {"id": "card", "code": "interrupted"}
-                failed = [entry for entry in result.get("failed") or [] if isinstance(entry, dict)]
-                failed.append(item)
-                stored["result"] = {**result, "failed": failed}
-                row.proposal_json = json.dumps(stored, ensure_ascii=False)
-                row.proposal_status = "failed"
-                ended += 1
-            await session.commit()
-        finally:
-            await session.rollback()
-            for owner in held:
-                await session.execute(text(f"SELECT pg_advisory_unlock({_LOCK_KEY})"), {"owner": owner})
-            await session.commit()
-    return ended
 
 
 async def finish_proposal_in_session(

@@ -56,6 +56,8 @@ class ChatMessageOut(BaseModel):
     content: str
     tool_name: str
     created_at: datetime
+    # When a proposal card started running; the app hints at a card that has run for a long time.
+    claimed_at: datetime | None = None
     proposal: Proposal | None
     proposal_status: str
     stopped: bool
@@ -80,6 +82,7 @@ def to_message_out(message: ChatMessage) -> ChatMessageOut:
     return ChatMessageOut(
         id=message.id, conversation_id=message.conversation_id, role=message.role,
         content=message.content, tool_name=message.tool_name, created_at=message.created_at,
+        claimed_at=message.claimed_at if status == "running" else None,
         proposal=proposal, proposal_status=status, stopped=message.stopped,
         extras=extras,
     )

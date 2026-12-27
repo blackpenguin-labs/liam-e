@@ -23,6 +23,8 @@ import type { TaskFormDraft } from '../tasks/TaskForm'
 
 type Clock = { now: () => number; setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (id: ReturnType<typeof setTimeout>) => void }
 const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) }
+// A card still running after this long shows that its outcome is unknown; its stored status stays.
+const RUNNING_UNKNOWN_MS = 15 * 60_000
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
@@ -110,7 +112,6 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
-    case 'send_or_draft_unconfirmed': return texts.proposalErrors.send_or_draft_unconfirmed
     case 'draft_save_failed': return texts.proposalErrors.draft_save_failed
     case 'draft_save_unconfirmed': return texts.proposalErrors.draft_save_unconfirmed
     case 'draft_save_unsupported': return texts.proposalErrors.draft_save_unsupported
@@ -494,6 +495,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     }
     if (current.proposal_status === 'running') {
       const progress = proposal.result?.search_progress
+      // Still running after RUNNING_UNKNOWN_MS: the stored status stays, only the hint changes.
+      const claimed = current.claimed_at ? Date.parse(current.claimed_at) : NaN
+      if (!progress && !searchCard && clock.now() - claimed > RUNNING_UNKNOWN_MS) return settled(<Notice tone="info">{texts.proposal.runningLong}</Notice>)
       return settled(<p className="le-hint" role={searchCard ? 'status' : undefined}>
         {progress ? texts.proposal.search.progress(progress.processed ?? 0, progress.total) : texts.proposal.running}
       </p>)

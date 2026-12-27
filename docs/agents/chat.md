@@ -278,6 +278,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
   was under way) with its `undo_action_ids`. The result is stored even when the cancellation
   arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.
+  A cancelled send ends as `failed` with `send_unconfirmed`. A claim stores `claimed_at`; the web
+  app shows a card still `running` after 15 minutes with a hint that the outcome is unknown. The
+  stored status is not changed, and nothing ends a card of another request automatically (a card
+  whose process died stays `running`; tracked separately).
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings

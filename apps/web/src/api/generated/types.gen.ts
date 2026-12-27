@@ -967,6 +967,10 @@ export type ChatExtrasOut = {
  */
 export type ChatMessageOut = {
     /**
+     * Claimed At
+     */
+    claimed_at?: string | null;
+    /**
      * Content
      */
     content: string;

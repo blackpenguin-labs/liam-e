@@ -18,10 +18,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.add_column('chat_message', sa.Column('claim_owner', sa.String(), nullable=True))
-    op.add_column('chat_message', sa.Column('claim_kind', sa.String(), nullable=True))
+    op.add_column('chat_message', sa.Column('claimed_at', sa.DateTime(timezone=True), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column('chat_message', 'claim_kind')
-    op.drop_column('chat_message', 'claim_owner')
+    op.drop_column('chat_message', 'claimed_at')

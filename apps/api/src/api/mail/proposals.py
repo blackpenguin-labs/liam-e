@@ -692,8 +692,7 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
         raise ProposalSelectionError("selection_invalid")
     mail_ids = {proposal.draft.reply_to_message_id} if proposal.draft.reply_to_message_id else set()
     try:
-        claimed = await message_access.claim_proposal(proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids,
-                                                      claim_kind="draft_save")
+        claimed = await message_access.claim_proposal(proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids)
     except chat_settings.AccountNotGranted:
         raise ProposalContextRevokedError from None
     if claimed is None:
@@ -1722,6 +1721,9 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             result.failed.extend(ItemProblem(id=item.id, code="interrupted")
                                  for item in proposal.items if item.selected and item.id not in started)
             status = outcome()
+        elif not result.done and not result.failed:
+            # The provider may already hold the mail: the card ends with an outcome that is unknown.
+            result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
         raise
     finally:
         # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.

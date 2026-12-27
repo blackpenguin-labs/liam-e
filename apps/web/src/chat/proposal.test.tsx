@@ -1088,6 +1088,20 @@ test('an unconfirmed draft save closes the card and points to the drafts folder'
   expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
 })
 
+test('a card still running after 15 minutes says the outcome is unknown and keeps its status', async () => {
+  const claimed = Date.parse('2026-01-01T10:00:00Z')
+  const running = { ...message('running'), claimed_at: new Date(claimed).toISOString() }
+  const clockAt = (now: number) => ({ now: () => now, setTimeout: ((fn: () => void, ms: number) => setTimeout(fn, ms)) as never, clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id) })
+  const young = setup(running, clockAt(claimed + 14 * 60_000), async () => [running])
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(screen.queryByText(/seit über 15 Minuten/)).toBeNull()
+  cleanup()
+  const old = setup(running, clockAt(claimed + 16 * 60_000), async () => [running])
+  expect(await screen.findByText(/Das Ergebnis ist unbekannt/)).toBeTruthy()
+  expect(old.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
+  expect(young).not.toBe(old)
+})
+
 test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {
   const initial = sendMessage([])
   const save = spyOn(sdk, 'chatProposalSaveDraft').mockImplementation((async () => { throw { detail: { code: 'draft_save_unsupported' } } }) as never)
