@@ -1093,6 +1093,104 @@ async def test_new_mail_and_its_insight_job_are_stored_by_the_same_sync_step(mon
 
 
 @pytest.mark.anyio
+async def test_a_mail_the_index_refuses_is_skipped_and_the_rest_of_the_page_is_published(monkeypatch, fake_store, caplog):
+    rows = [{"folder": "INBOX", "provider_uid": uid, "subject": f"Subject {uid}", "body_text": "text"} for uid in ("5", "6", "7")]
+    refresh_store(monkeypatch, fake_store, [], AsyncMock(return_value={}), upserts=rows)
+
+    async def upsert(*, provider_uid, **fields):
+        if provider_uid == "6":
+            raise sync.message_access.UnstorableMessage("22021")
+        return SimpleNamespace(id=f"local-{provider_uid}")
+
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+
+    result = await sync.sync_account("a")
+
+    assert (result.status, result.synced, result.new_message_ids) == ("ok", 2, ["local-5", "local-7"])
+    assert fake_store.states["a"].cursor == "7:9" and fake_store.states["a"].last_error == ""
+    assert [(job.kind, job.dedupe_key) for job in fake_store.jobs.values()] == [("insights", "insights:a")]
+    assert "Mail skipped" in caplog.text and "22021" in caplog.text and "Subject" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_a_stored_mail_whose_refresh_is_refused_keeps_its_read_and_star_state(monkeypatch, fake_store):
+    rows = [{"folder": "INBOX", "provider_uid": uid, "body_text": "text"} for uid in ("5", "6", "7")]
+    known = [stored(f"m{uid}", uid, version=sync_types.BODY_VERSION, body="text") for uid in ("5", "6", "7")]
+    refresh_store(monkeypatch, fake_store, known, AsyncMock(return_value={}), upserts=rows)
+    changes = sync_imap.fetch_changes.return_value
+    changes.read_updates.update({"5": True, "6": True})
+    changes.flag_updates.update({"5": True, "6": True})
+    # Leaving the inbox is no part of the refresh: it still counts for a mail whose refresh was refused.
+    changes.moved_out.append("7")
+
+    async def upsert(*, provider_uid, **fields):
+        if provider_uid in ("5", "7"):
+            raise sync.message_access.UnstorableMessage("22021")
+        return fake_store.messages[f"m{provider_uid}"]
+
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+
+    result = await sync.sync_account("a")
+
+    assert (result.status, result.synced) == ("ok", 1) and fake_store.states["a"].cursor == "7:9"
+    refused, refreshed, left = (fake_store.messages[local_id] for local_id in ("m5", "m6", "m7"))
+    assert (refused.is_read, refused.is_flagged) == (False, False)
+    assert (refreshed.is_read, refreshed.is_flagged) == (True, True)
+    assert left.folder != "INBOX"
+
+
+@pytest.mark.anyio
+async def test_a_stored_mail_whose_refresh_is_refused_stays_in_the_folder_it_was_in(monkeypatch, fake_store, caplog):
+    """A mail back in the inbox moves its stored row there before the mail itself is written."""
+    rows = [{"folder": "INBOX", "provider_uid": uid, "body_text": "text"} for uid in ("5", "6")]
+    archived = [stored(f"m{uid}", uid, version=sync_types.BODY_VERSION, body="text") for uid in ("5", "6")]
+    for row in archived:
+        row.folder = "ARCHIVE"
+    refresh_store(monkeypatch, fake_store, archived, AsyncMock(return_value={}), upserts=rows)
+    fake_store.accounts["a"] = account("google", "oauth2")
+    monkeypatch.setattr(sync_gmail, "fetch_changes", sync_imap.fetch_changes)
+    monkeypatch.setattr(sync_gmail, "fetch_bodies", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.backfill.env, "mail_backfill_days", 0)
+    moves = []
+
+    async def reconcile(session, account_id, inbox, archived, *, verified, restored, trashed):
+        """As the accessor: a stored row whose id is in the inbox again moves back there."""
+        moves.append(set(inbox))
+        for row in fake_store.messages.values():
+            if row.provider_uid in inbox and row.folder == "ARCHIVE":
+                row.folder = "INBOX"
+        return set(), {}
+
+    async def upsert(*, provider_uid, **fields):
+        if provider_uid == "5":
+            raise sync.message_access.UnstorableMessage("22021")
+        return fake_store.messages[f"m{provider_uid}"]
+
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", reconcile)
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+
+    result = await sync.sync_account("a")
+
+    assert (result.status, result.synced) == ("ok", 1) and fake_store.states["a"].cursor == "7:9"
+    # The page is taken back together with the refused mail's move and applied again without that mail.
+    assert moves == [{"5", "6"}, {"6"}]
+    assert (fake_store.messages["m5"].folder, fake_store.messages["m6"].folder) == ("ARCHIVE", "INBOX")
+    assert caplog.text.count("Mail skipped: the index cannot hold it (22021)") == 1
+
+
+@pytest.mark.anyio
+async def test_any_other_database_failure_still_fails_the_page(monkeypatch, fake_store):
+    row = {"folder": "INBOX", "provider_uid": "5", "body_text": "text"}
+    refresh_store(monkeypatch, fake_store, [], AsyncMock(return_value={}), upserts=[row])
+    monkeypatch.setattr(sync.message_access, "upsert_message", AsyncMock(side_effect=RuntimeError("connection lost")))
+
+    result = await sync.sync_account("a")
+
+    assert (result.status, result.error_code) == ("error", "provider_error")
+    assert fake_store.states["a"].cursor == ""
+
+
+@pytest.mark.anyio
 async def test_sync_rereads_stale_bodies_and_drops_their_insights(monkeypatch, fake_store):
     fetch_bodies = AsyncMock(return_value={"5": read("Lesbarer Text", "<m@x>")})
     refresh_store(monkeypatch, fake_store, [stored("m1", "5", body="96 p{ margin:10px }", rfc="<m@x>"), stored("m2", "6", version=sync_types.BODY_VERSION, body="aktuell")], fetch_bodies)
