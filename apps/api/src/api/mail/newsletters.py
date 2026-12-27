@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+import httpcore
 import httpx
 from db.accessors import mail_account, mail_message, mail_unsubscribe_attempt as attempts
 from db.models.mail_account import MailAccount
@@ -484,11 +485,16 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
         # verified and offered — never to a redirect. If the selected message or the target
         # changed, or the check could not run, the confirmation is rejected before sending:
         # no POST and no archiving.
-        message = await mail_message.get_message(sender.message_id) if sender.message_id else None
-        if message is None or message.account_id != sender.account_id:
+        try:
+            message = await mail_message.get_message(sender.message_id) if sender.message_id else None
+            if message is None or message.account_id != sender.account_id:
+                outcome.error_code = 'unsubscribe_unverified'
+                return outcome
+            proof, error_code = await _verified_one_click(account, message, sender.address)
+        except Exception as error:
+            logger.warning("unsubscribe_preflight_failed %s", type(error).__name__)
             outcome.error_code = 'unsubscribe_unverified'
             return outcome
-        proof, error_code = await _verified_one_click(account, message, sender.address)
         if proof is None or proof.url != sender.link:
             outcome.error_code = error_code or 'unsubscribe_unverified'
             return outcome
@@ -500,7 +506,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 outcome.error_code = 'unsubscribe_rejected'
         except netguard.BlockedAddressError:
             outcome.error_code = 'unsubscribe_blocked'
-        except (httpx.HTTPError, OSError):
+        except (httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout):
             outcome.error_code = 'unsubscribe_unreachable'
     elif sender.method == 'mailto':
         target = parse_mailto(sender.link)

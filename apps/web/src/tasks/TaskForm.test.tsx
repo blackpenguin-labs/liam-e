@@ -8,6 +8,24 @@ import { TaskForm } from './TaskForm'
 const originalFetch = globalThis.fetch, originalConfig = api.getConfig()
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
+test('the mail picker caps the search before loading results', async () => {
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  const searches: (string | null)[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    searches.push(new URL(request.url).searchParams.get('q'))
+    return Response.json({ items: [], next_cursor: null })
+  }) as typeof fetch
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={query}><TaskForm busy={false} save={() => {}} /></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Quellmail auswählen' }))
+  const input = screen.getByLabelText('Mails suchen') as HTMLInputElement
+  fireEvent.change(input, { target: { value: 'x'.repeat(501) } })
+  expect(input.value).toBe('x'.repeat(500))
+  await waitFor(() => expect(searches).toContain('x'.repeat(500)))
+  expect(searches).not.toContain('x'.repeat(501))
+})
+
 test('weekdays are independently selectable chips', () => {
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(<QueryClientProvider client={query}><TaskForm busy={false} save={() => {}} /></QueryClientProvider>)

@@ -209,9 +209,9 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = changes.cursor
                 if changes.full_rebuild:
                     state.backfill_cursor = ""
-                # Gmail takes the historyId before listing the inbox. Arrivals during
-                # that request belong to the next delta, even after a worker restart.
-                if provider is sync_gmail and not state.backfill_cursor and backfill.env.mail_backfill_days:
+                # The next Gmail delta owns arrivals during this poll, even after a worker
+                # restart. A rebuild takes its new historyId before listing the inbox.
+                if provider is sync_gmail and not state.backfill_cursor:
                     state.backfill_cursor = backfill.Progress.resume(
                         "", account, datetime.now(UTC), gmail_poll_started=previous.last_sync_at,
                     ).encode()

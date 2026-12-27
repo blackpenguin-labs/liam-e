@@ -17,7 +17,7 @@ import { shortcutHint } from './inboxShortcuts'
 import { ShortcutOverview } from './ShortcutOverview'
 import { QuickActions } from './QuickActions'
 import { MailRowWithQuickActions } from '../ds/MailRow'
-import { hasActiveFilters, inNamedProviderFolder, toMessageFilters, type InboxSearch } from './filters'
+import { hasActiveFilters, inNamedProviderFolder, limitMailSearch, toMessageFilters, type InboxSearch } from './filters'
 import { destinationName, findSelectedProviderFolder, inboxHeading, providerFolderGroups } from './heading'
 import { groupByDay } from './groups'
 import { useInboxKeys } from './useInboxKeys'
@@ -261,7 +261,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     {breakpoint === 'mobile' && (selectionMode ? selectionBar : <div className="le-inbox-mobile-status"><small className="le-muted le-num">{texts.inbox.unreadStand(summary.data?.unread_total ?? 0, time)}</small><span className="le-grow" />{buttons}</div>)}
     {selectionMode && selectionBlocked && <Notice tone="info">{selectionHint}</Notice>}
     {swipeSettings.status === 'error' && (coarse || breakpoint === 'mobile') && <Notice tone="info" action={{ label: texts.chat.retry, onClick: swipeSettings.retry }}>{texts.inbox.swipeUnavailable}</Notice>}
-    {searchOpen && <div className="le-inbox-search" ref={searchRef}><TextField label={texts.inbox.search} type="search" placeholder={texts.inbox.searchPlaceholder} value={value} onChange={event => setValue(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { setValue(''); setSearchOpen(false); changeSearch({ q: undefined }) } }} /></div>}
+    {searchOpen && <div className="le-inbox-search" ref={searchRef}><TextField label={texts.inbox.search} type="search" placeholder={texts.inbox.searchPlaceholder} value={value} onChange={event => setValue(limitMailSearch(event.target.value))} onKeyDown={event => { if (event.key === 'Escape') { setValue(''); setSearchOpen(false); changeSearch({ q: undefined }) } }} /></div>}
     <div className="le-inbox-scroll" ref={scrollRef} tabIndex={-1}>
       {messages.isPending && <><span className="le-sr" role="status">{texts.inbox.loading}</span><div aria-hidden="true">{Array.from({ length: 6 }, (_, i) => <div key={i} className="le-mailrow le-mailrow--placeholder"><span /><span /></div>)}</div></>}
       {messages.isError && !messages.data && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void messages.refetch() } }}>{texts.inbox.loadError}</Notice>}

@@ -45,6 +45,24 @@ const settle = () => act(async () => { await new Promise(resolve => setTimeout(r
 // Waits until a removal's follow-up refetches are done, then lets their renders settle.
 const settleFetches = async (client: QueryClient) => { await waitFor(() => expect(client.isFetching()).toBe(0)); await settle() }
 
+test('a long URL query and an oversized search edit are capped before loading mail', async () => {
+  const { client, list, router } = setup('row', `/mail?q=${'x'.repeat(501)}&unread=true`)
+  const input = await screen.findByRole('searchbox', { name: 'Suchen' }) as HTMLInputElement
+  await waitFor(() => expect(list.mock.calls[0]?.[0]?.query?.q).toBe('x'.repeat(500)))
+  expect(new URLSearchParams(router.state.location.searchStr).get('q')).toBe('x'.repeat(500))
+  expect(input.value).toBe('x'.repeat(500))
+
+  const edited = `${'y'.repeat(499)}😀`
+  await act(async () => {
+    fireEvent.change(input, { target: { value: `${edited}y` } })
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  await waitFor(() => expect(list.mock.lastCall?.[0]?.query?.q).toBe(edited))
+  expect(input.value).toBe(edited)
+  expect(router.state.location.search.unread).toBe(true)
+  await settleFetches(client)
+})
+
 test('shortcut overview is visible by button and the question-mark key', async () => {
   setup('row')
   await screen.findByText('Termin')
