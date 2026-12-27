@@ -1248,7 +1248,7 @@ export const en = {
       flag: n => `Mark ${emails(n)} as important?`,
       unflag: n => `Remove the important mark from ${emails(n)}?`,
       delete: n => `Permanently delete ${emails(n)}?`,
-      empty_trash: n => `Empty the trash with ${emails(n)}?`,
+      empty_trash: n => `Permanently delete ${emails(n)} from the trash?`,
     },
     confirm: {
       unsubscribe: n => 'Unsubscribe and archive (' + numberFormat.format(n) + ')',
@@ -1264,7 +1264,7 @@ export const en = {
       flag: n => `Mark ${numberFormat.format(n)} as important`,
       unflag: n => `Unmark ${numberFormat.format(n)}`,
       delete: n => `Permanently delete ${numberFormat.format(n)}`,
-      empty_trash: () => 'Empty trash permanently',
+      empty_trash: () => 'Permanently delete selection',
     },
     folderMoveTitle: n => `Move ${emails(n)}?`,
     folderMoveConfirm: n => `Move ${emails(n)}`,
@@ -1334,6 +1334,9 @@ export const en = {
     },
     manualSubtitle: 'via the link in the newsletter', manualLink: 'Open unsubscribe page',
     manualNoLink: 'No unsubscribe link was found. Open an email from this sender to unsubscribe.',
+    noDeletionConfirmed: 'No deletions confirmed.',
+    deleteUnconfirmed: (n: number) => `Couldn’t confirm deletion for ${emails(n)}.`,
+    trashMayContainMail: 'There may still be email in the trash.',
     results: {
       unsubscribe: (n, mails) => plural(n, { zero: 'No unsubscribe requests sent', one: '# unsubscribe request sent', other: '# unsubscribe requests sent' }) + (mails ? ', ' + emails(mails) + ' archived' : '') + '.',
       archive: n => 'Archived ' + emails(n) + '.',
@@ -1348,7 +1351,7 @@ export const en = {
       flag: n => `Marked ${emails(n)} as important.`,
       unflag: n => `Removed the important mark from ${emails(n)}.`,
       delete: n => `Permanently deleted ${emails(n)}.`,
-      empty_trash: n => `Trash emptied, permanently deleted ${emails(n)}.`,
+      empty_trash: n => `Permanently deleted ${emails(n)}.`,
     },
     partial: {
       archive: n => ' Couldn’t archive ' + numberFormat.format(n) + '.',

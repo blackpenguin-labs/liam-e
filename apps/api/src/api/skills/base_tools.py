@@ -380,7 +380,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "Use destination for move, and add_labels or remove_labels for label. "
             "flag marks mail as important (star or flag at the provider); unflag removes that mark. "
             "kind delete permanently deletes mail that is already in the trash; it is irreversible, has no undo and is "
-            "only offered where action_capabilities reports delete. Use propose_empty_trash to empty one account's trash."
+            "only offered where action_capabilities reports delete. Use propose_empty_trash to propose deleting up to 10,000 indexed messages from one account's trash."
         ),
         parameters=_params(
             {
@@ -402,7 +402,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         kind="propose",
         status_code="preparing_proposal",
         description=(
-            "Propose emptying one account's indexed trash for confirmation on its own card. The selected mail is "
+            "Propose up to 10,000 indexed trash messages from one account for permanent deletion. The card does not check whether the provider trash is empty. The selected mail is "
             "permanently deleted at the provider if it is still in the trash, then removed from the index. Irreversible, no undo, "
             "never covered by a standing approval; only where action_capabilities reports delete. Never confirm it yourself."
         ),

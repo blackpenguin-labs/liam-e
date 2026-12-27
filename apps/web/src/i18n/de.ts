@@ -1242,7 +1242,7 @@ export const de = {
       flag: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} als wichtig markieren?`,
       unflag: (n: number) => `Wichtig-Markierung von ${plural(n, { one: '# Mail', other: '# Mails' })} entfernen?`,
       delete: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} endgültig löschen?`,
-      empty_trash: (n: number) => `Papierkorb mit ${plural(n, { one: '# Mail', other: '# Mails' })} leeren?`,
+      empty_trash: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} aus dem Papierkorb endgültig löschen?`,
     },
     confirm: {
       unsubscribe: (n: number) => plural(n, { one: '# abbestellen und archivieren', other: '# abbestellen und archivieren' }),
@@ -1258,7 +1258,7 @@ export const de = {
       flag: (n: number) => `${plural(n, { one: '#', other: '#' })} als wichtig markieren`,
       unflag: (n: number) => `Markierung von ${plural(n, { one: '#', other: '#' })} entfernen`,
       delete: (n: number) => plural(n, { one: '# endgültig löschen', other: '# endgültig löschen' }),
-      empty_trash: () => 'Papierkorb endgültig leeren',
+      empty_trash: () => 'Auswahl endgültig löschen',
     },
     folderMoveTitle: (n: number) => plural(n, { one: '# Mail neu einsortieren?', other: '# Mails neu einsortieren?' }),
     folderMoveConfirm: (n: number) => plural(n, { one: '# Mail neu einsortieren', other: '# Mails neu einsortieren' }),
@@ -1328,6 +1328,9 @@ export const de = {
     },
     manualSubtitle: 'nur über den Link im Newsletter', manualLink: 'Abmeldeseite öffnen',
     manualNoLink: 'Kein Abmeldelink bekannt. Öffne eine Mail dieses Newsletters und bestell ihn dort ab.',
+    noDeletionConfirmed: 'Keine Löschung bestätigt.',
+    deleteUnconfirmed: (n: number) => plural(n, { one: 'Bei # Mail ist offen, ob sie gelöscht wurde.', other: 'Bei # Mails ist offen, ob sie gelöscht wurden.' }),
+    trashMayContainMail: 'Im Papierkorb können noch Mails liegen.',
     results: {
       unsubscribe: (n: number, mails: number) => `${plural(n, { zero: 'Keine Abmeldung', one: '# Abmeldung', other: '# Abmeldungen' })} angefragt${mails ? `, ${plural(mails, { one: '# Mail', other: '# Mails' })} archiviert` : ''}.`,
       archive: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} archiviert.`,
@@ -1342,7 +1345,7 @@ export const de = {
       flag: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} als wichtig markiert.`,
       unflag: (n: number) => `Wichtig-Markierung von ${plural(n, { one: '# Mail', other: '# Mails' })} entfernt.`,
       delete: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} endgültig gelöscht.`,
-      empty_trash: (n: number) => `Papierkorb geleert, ${plural(n, { one: '# Mail', other: '# Mails' })} endgültig gelöscht.`,
+      empty_trash: (n: number) => `${plural(n, { one: '# Mail', other: '# Mails' })} endgültig gelöscht.`,
     },
     partial: {
       archive: (n: number) => ` ${plural(n, { one: '# ließ sich nicht archivieren.', other: '# ließen sich nicht archivieren.' })}`,

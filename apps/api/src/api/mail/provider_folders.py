@@ -172,10 +172,10 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
-# A LIST attribute must be one flag atom: an optional backslash followed by atom characters
+# A LIST attribute must be one flag atom: a backslash followed by atom characters
 # (RFC 3501 atom-specials, controls and non-ASCII excluded). Two flags merged into a single
 # token, as in ``\Trash\HasNoChildren``, fail this and mark the entry as malformed.
-_FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
+_FLAG_ATOM = re.compile(rb"\\[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
 
 
 def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
@@ -207,8 +207,8 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
         flags_match = re.match(rb"\(([^)]*)\)", line)
         raw_flags = flags_match[1] if flags_match else None
         flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
-        well_formed = raw_flags is not None and all(
-            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split())
+        well_formed = raw_flags is not None and (not raw_flags or all(
+            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split(b" ")))
         if not head:
             entries.append((flags, None, None, False))
             continue

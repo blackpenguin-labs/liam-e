@@ -15,7 +15,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 
 from api.mail import action_capabilities, connectors, providers, service, transport
 from api.mail.actions import (
-    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
 from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
@@ -721,6 +721,19 @@ def _uidvalidity(connection) -> str:
     return values[0].decode()
 
 
+class _ImapDeleteRefused(RuntimeError):
+    """The provider refused expunge and the original flag state was verified."""
+
+
+def _imap_uid_present(connection, uid: str, *criteria: str) -> bool:
+    data = _ok(connection.uid("SEARCH", None, "UID", uid, *criteria))
+    if data == [uid.encode()]:
+        return True
+    if data == [b""]:
+        return False
+    raise RuntimeError("IMAP UID search unconfirmed")
+
+
 def _confirm_flagged(connection, uid: str, flagged: bool) -> None:
     # STORE answers OK for a UID that no longer exists, so read the flags back.
     if _flagged(connection, uid) != flagged:
@@ -942,10 +955,52 @@ class ImapBackend:
             uid = _message_uid(connection, message)
             if not uid.isdigit():
                 raise ActionUnsupportedError()
-            _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
-            _ok(connection.uid("EXPUNGE", uid))
-            if _ok(connection.uid("SEARCH", None, "UID", uid)) != [b""]:
-                raise RuntimeError("IMAP permanent delete unconfirmed")
+            already_deleted = _imap_uid_present(connection, uid, "DELETED")
+            expunge_attempted = False
+            expunge_refused = False
+            try:
+                if not already_deleted:
+                    _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+                expunge_attempted = True
+                try:
+                    status, _ = connection.uid("EXPUNGE", uid)
+                except imaplib.IMAP4.abort:
+                    raise
+                except imaplib.IMAP4.error:
+                    # imaplib raises for tagged BAD instead of returning the status.
+                    status = "BAD"
+                if status != "OK":
+                    expunge_refused = True
+                    # Remove only the flag this call added. Never close with EXPUNGE.
+                    if not already_deleted:
+                        _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
+                    if (_imap_uid_present(connection, uid)
+                            and _imap_uid_present(connection, uid, "DELETED") == already_deleted):
+                        raise _ImapDeleteRefused()
+                elif not _imap_uid_present(connection, uid):
+                    return
+            except _ImapDeleteRefused:
+                raise
+            except (imaplib.IMAP4.error, OSError, RuntimeError):
+                # A dropped reply does not establish whether the provider ran the command.
+                pass
+
+        if expunge_attempted:
+            try:
+                with self._connection(host, port, password) as connection:
+                    # Recheck the exact mailbox and UID generation without issuing another write.
+                    _ok(connection.select(_quoted(trash), readonly=True))
+                    if _uidvalidity(connection) == message.provider_uid.partition(":")[0]:
+                        present = _imap_uid_present(connection, uid)
+                        if not present and not expunge_refused:
+                            return
+                        if present and expunge_refused and _imap_uid_present(connection, uid, "DELETED") == already_deleted:
+                            raise _ImapDeleteRefused()
+            except _ImapDeleteRefused:
+                raise
+            except (imaplib.IMAP4.error, OSError, RuntimeError):
+                pass
+        raise ActionDeleteUnconfirmedError()
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,
                    *, named: bool = False) -> dict:

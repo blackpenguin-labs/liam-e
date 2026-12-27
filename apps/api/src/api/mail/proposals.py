@@ -195,7 +195,7 @@ class DestinationDelete(BaseModel):
 class ItemProblem(BaseModel):
     id: str
     code: str
-    outcome: Literal["reconciled", "partial"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    outcome: Literal["reconciled", "partial", "unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ManualStep(BaseModel):
@@ -921,6 +921,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail("action_unsupported")
     except write_result.PermissionMissing as error:
         fail(error.code)
+    except actions.ActionDeleteUnconfirmedError:
+        result.failed.append(ItemProblem(id=item.id, code="delete_unconfirmed", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
     except actions.ActionUndoUnconfirmedError:
@@ -1863,7 +1865,11 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     recorded: set[str] = set()
 
     def outcome() -> str:
-        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+        if not result.failed:
+            return "done"
+        if result.done or result.manual or any(item.outcome == "unconfirmed" for item in result.failed):
+            return "partial"
+        return "failed"
 
     async def settle() -> ChatMessage | None:
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)

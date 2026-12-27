@@ -1610,22 +1610,18 @@ async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMe
         return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id).limit(1))).scalar_one_or_none()
 
 
-async def delete_message(message_id: str) -> bool:
-    """Remove one indexed message and its per-message rows after the provider confirmed its deletion.
-
-    The sync fence runs in the same commit, so a fetched but unpublished batch cannot re-add the
-    row. There is no undo: the deletion is irreversible and only runs through a confirmed proposal.
-    """
+async def delete_message(message: MailMessage) -> bool:
+    """Remove only the trash identity the provider confirmed, together with its dependent rows."""
     async with _writer(None) as session:
-        row = await get_message(message_id, session)
+        # Acquire locks in the same order as the folder writers and fence unpublished sync batches.
+        await mail_sync_state.fence_folder_change(session, message.account_id)
+        row = (await session.execute(select(MailMessage.id).where(
+            MailMessage.id == message.id, MailMessage.account_id == message.account_id,
+            MailMessage.folder == "TRASH", MailMessage.provider_uid == message.provider_uid,
+        ).with_for_update())).scalar_one_or_none()
         if row is None:
             return False
-        await mail_sync_state.fence_folder_change(session, row.account_id)
-        await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
-        await session.execute(delete(MailAction).where(MailAction.message_id == message_id))
-        await session.execute(delete(MailFiling).where(MailFiling.message_id == message_id))
-        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == message_id))
-        await session.execute(delete(MailMessage).where(MailMessage.id == message_id))
+        await _delete_rows(session, [row])
         return True
 
 

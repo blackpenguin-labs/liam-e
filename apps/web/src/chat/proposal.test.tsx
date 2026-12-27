@@ -1900,18 +1900,27 @@ test('a permanent delete card warns it cannot be undone, confirms in danger tone
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
-test('an empty trash card lists every trash mail and confirms the permanent emptying', async () => {
+test('a trash card confirms only the selected indexed mail', async () => {
   const initial = trashDeleteCard('empty_trash')
-  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 2, undo_action_ids: [] } } } })) as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: [] } } } })) as never)
   setup(initial)
-  expect(await screen.findByText('Papierkorb mit 2 Mails leeren?')).toBeTruthy()
+  expect(await screen.findByText('2 Mails aus dem Papierkorb endgültig löschen?')).toBeTruthy()
   expect(screen.getByText('Endgültiges Löschen lässt sich nicht rückgängig machen.')).toBeTruthy()
-  const button = screen.getByRole('button', { name: 'Papierkorb endgültig leeren' }) as HTMLButtonElement
+  const button = screen.getByRole('button', { name: 'Auswahl endgültig löschen' }) as HTMLButtonElement
   expect(button.className).toContain('le-btn--danger')
+  fireEvent.click(screen.getByRole('checkbox', { name: /Beta/ }))
   fireEvent.click(button)
-  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined, acknowledge: 'empty_trash' }, throwOnError: true }))
-  expect(await screen.findByText('Papierkorb geleert, 2 Mails endgültig gelöscht.')).toBeTruthy()
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a'], body: undefined, acknowledge: 'empty_trash' }, throwOnError: true }))
+  expect(await screen.findByText('1 Mail endgültig gelöscht. Im Papierkorb können noch Mails liegen.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test('a partial trash card distinguishes confirmed and unconfirmed deletions', async () => {
+  setup(trashDeleteCard('empty_trash', 'partial', {
+    done: 1, failed: [{ id: 'b', code: 'delete_unconfirmed', outcome: 'unconfirmed' }],
+  }))
+  expect(await screen.findByText('1 Mail endgültig gelöscht. Bei 1 Mail ist offen, ob sie gelöscht wurde. Im Papierkorb können noch Mails liegen.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Auswahl endgültig löschen' })).toBeNull()
 })
 
 test('a settled delete card from history shows the result without an undo button', async () => {
@@ -1922,12 +1931,14 @@ test('a settled delete card from history shows the result without an undo button
 
 test('a Gmail trash card reports a refused confirmation when the account loses full access', async () => {
   const initial = trashDeleteCard('empty_trash')
-  const failed = { ...initial, proposal_status: 'failed', proposal: { ...initial.proposal,
-    result: { done: 0, failed: [{ id: 'a', code: 'provider_action_unsupported' }, { id: 'b', code: 'provider_action_unsupported' }] } } }
-  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: failed } as never)
-  setup(initial)
-  fireEvent.click(await screen.findByRole('button', { name: 'Papierkorb endgültig leeren' }))
+  const failed = trashDeleteCard('empty_trash', 'failed', {
+    done: 0, failed: [{ id: 'a', code: 'provider_action_unsupported' }, { id: 'b', code: 'provider_action_unsupported' }],
+  })
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'provider_action_unsupported' } })
+  setup(initial, undefined, async () => [confirm.mock.calls.length ? failed : initial])
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl endgültig löschen' }))
   expect(await screen.findByText('Endgültiges Löschen ist für dieses Konto nicht verfügbar.')).toBeTruthy()
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Auswahl endgültig löschen' })).toBeNull())
   expect(confirm).toHaveBeenCalledTimes(1)
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
