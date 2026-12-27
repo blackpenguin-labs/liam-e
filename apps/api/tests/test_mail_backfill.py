@@ -476,28 +476,38 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
     assert account_status(owner, state, None).state == "ok"
 
 
-def test_archive_copy_is_recognized_only_by_the_whole_text_of_the_stored_extraction(monkeypatch):
-    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail, mail_env
+def test_archive_copy_is_recognized_only_by_a_text_proven_whole_in_the_stored_extraction():
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
     from db.models.mail_message import IMAP_RETIRED, MailMessage
 
+    headers = "From: Sender <sender@example.test>\r\nSubject: Report\r\nMessage-ID: <report@example.test>\r\n"
     article = "The annual report is attached. " * 40
-    raw = ("From: Sender <sender@example.test>\r\nSubject: Report\r\nMessage-ID: <report@example.test>\r\n"
-           "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=part\r\n\r\n"
+    raw = (headers + "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=part\r\n\r\n"
            "--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOpen this mail in your browser.\r\n"
            f"--part\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<style>p {{ margin: 0 }}</style><p>{article}</p>\r\n"
            "--part--\r\n").encode()
-    copy = sync_imap.parse_rfc822(raw, max_body_chars=5000)
-    copy.update(folder="ARCHIVE", provider_uid="7:91", internal_date=STAMP)
-    earlier = sync_imap.earlier_texts(raw, max_body_chars=5000)
+
+    def scanned(mail=raw, *, limit=5000):
+        """The mail as the scan reads it from the archive under this ``MAIL_SYNC_MAX_BODY_CHARS``."""
+        return {**sync_imap.parse_rfc822(mail, max_body_chars=limit), "folder": "ARCHIVE", "provider_uid": "7:91",
+                "internal_date": STAMP, EARLIER_TEXTS: sync_imap.earlier_texts(mail, max_body_chars=limit)}
+
+    seen = scanned()
+    text, earlier = seen["body_text"], seen[EARLIER_TEXTS]
     # The current extraction reads the HTML part; the one before it stored the text part only.
-    assert copy["body_text"].startswith("The annual report") and earlier == {0: "Open this mail in your browser."}
+    assert text.startswith("The annual report") and earlier == {0: "Open this mail in your browser."}
+    assert seen["body_complete"] is True
 
     def stored(**fields):
+        """A row whose text sync stored whole, and recorded as whole."""
         mail = dict(rfc_message_id="<report@example.test>", sender_address="sender@example.test", subject="Report",
-                    internal_date=STAMP, body_text=earlier[0], body_version=0)
+                    internal_date=STAMP, body_text=earlier[0], body_version=0, body_complete=True)
         return MailMessage(account_id="account", folder=IMAP_RETIRED, provider_uid="inbox:4:12", **{**mail, **fields})
 
-    seen = {**copy, EARLIER_TEXTS: earlier}
+    def current(body, **fields):
+        return stored(body_text=body, body_version=1, **fields)
+
+    copy = {key: value for key, value in seen.items() if key != EARLIER_TEXTS}
     assert _same_mail(stored(), seen, 1)
     # Also without a Message-ID, by the date.
     assert _same_mail(stored(rfc_message_id=""), {**seen, "rfc_message_id": ""}, 1)
@@ -510,43 +520,51 @@ def test_archive_copy_is_recognized_only_by_the_whole_text_of_the_stored_extract
     # An extraction that kept no text says nothing about the body.
     assert not _same_mail(stored(body_text=""), {**seen, EARLIER_TEXTS: {0: ""}}, 1)
     # The same extraction compares the stored texts themselves.
-    assert _same_mail(stored(body_text=copy["body_text"], body_version=1), copy, 1)
+    assert _same_mail(current(text), copy, 1)
     assert not _same_mail(stored(body_version=1), seen, 1)
-
     # A common beginning is no evidence, however long: a longer mail can begin like a shorter one.
-    text = copy["body_text"]
     assert len(text) > 1100
-    longer = stored(body_text=text + " One more paragraph.", body_version=1)
-    assert not _same_mail(longer, copy, 1) and not _same_mail(stored(body_text=text[:1100], body_version=1), copy, 1)
-    # Only whole texts are compared. The scan cuts this mail at the limit: the two texts are
-    # equal, and nothing says what follows the cut in either mail.
-    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", 1000)
-    cut = {**copy, **sync_imap.parse_rfc822(raw, max_body_chars=1000)}
-    assert cut["body_text"] == text[:1000]
-    assert not _same_mail(stored(body_text=text[:1000], body_version=1), cut, 1)
-    # A stored text from a larger limit goes on behind the cut, and one from a smaller limit ends before it.
-    for kept in (text, text[:1100], text[:900]):
-        assert not _same_mail(stored(body_text=kept, body_version=1), cut, 1)
-    # A whole mail that is exactly as long as the limit cannot be told from a cut one.
-    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(text))
-    exact = {**copy, **sync_imap.parse_rfc822(raw, max_body_chars=len(text))}
-    assert exact["body_text"] == text and not _same_mail(stored(body_text=text, body_version=1), exact, 1)
-    assert not _same_mail(longer, exact, 1)
-    # One character below the limit the text is whole.
-    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(text) + 1)
-    assert _same_mail(stored(body_text=text, body_version=1), exact, 1)
-    # The same for the text of an earlier extraction.
-    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(earlier[0]))
-    assert not _same_mail(stored(), seen, 1)
-    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(earlier[0]) + 1)
-    assert _same_mail(stored(), seen, 1)
-    # A text stored under an earlier, smaller limit only starts the whole one.
-    assert not _same_mail(stored(body_text=earlier[0][:20]), seen, 1)
+    assert not _same_mail(current(text + " One more paragraph."), copy, 1) and not _same_mail(current(text[:1100]), copy, 1)
+
+    # Sync stored this mail while MAIL_SYNC_MAX_BODY_CHARS was 1,000 and cut its text there.
+    cut = sync_imap.parse_rfc822(raw, max_body_chars=1000)
+    assert cut["body_text"] == text[:1000] and cut["body_complete"] is False
+    truncated = current(cut["body_text"], body_complete=cut["body_complete"])
+    # The limit was raised since, so the stored text is shorter than the limit. Another mail with
+    # the same Message-ID, sender, subject and date has, as its whole text, exactly what was kept
+    # of the stored one. Nothing proves that the stored text is whole: both mails stay.
+    other = scanned((headers + f"Content-Type: text/plain; charset=utf-8\r\n\r\n{text[:1000]}\r\n").encode(), limit=200_000)
+    assert other["body_text"] == truncated.body_text and other["body_complete"] is True
+    assert not _same_mail(truncated, other, 1)
+    # The same mail read again under the raised limit is whole now, and the stored text only starts it.
+    assert not _same_mail(truncated, scanned(limit=200_000), 1)
+    # A row from before rows recorded whether their text is whole holds no proof either.
+    assert not _same_mail(current(text, body_complete=False), copy, 1)
+    assert not _same_mail(stored(body_complete=False), seen, 1)
+    # Nor does a copy whose text the scan cut, whatever the stored row holds.
+    cut_copy = scanned(limit=1000)
+    assert cut_copy["body_complete"] is False
+    for kept in (text[:1000], text, text[:900]):
+        assert not _same_mail(current(kept), cut_copy, 1)
+    # A whole text that is exactly as long as the limit is whole, and recorded as that.
+    exact = scanned(limit=len(text))
+    assert exact["body_text"] == text and exact["body_complete"] is True and _same_mail(current(text), exact, 1)
+    assert scanned(limit=len(text) - 1)["body_complete"] is False
+
+    # The text of an earlier extraction is carried only whole.
+    assert sync_imap.earlier_texts(raw, max_body_chars=len(earlier[0])) == earlier
+    assert sync_imap.earlier_texts(raw, max_body_chars=len(earlier[0]) - 1) == {}
+    assert not _same_mail(stored(), scanned(limit=len(earlier[0]) - 1), 1)
+    # A stored text that was cut at an earlier, smaller limit only starts the whole one.
+    assert not _same_mail(stored(body_text=earlier[0][:20], body_complete=False), seen, 1)
 
     html = {"id": "a", "body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
     plain = {"id": "b", "body": {"contentType": "text", "content": " Plain "}}
     assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
-    assert sync_graph.earlier_texts(plain, max_body_chars=3) == {0: " Pl"}
+    assert sync_graph.earlier_texts(plain, max_body_chars=7) == {0: " Plain "} and sync_graph.earlier_texts(plain, max_body_chars=6) == {}
+    # Graph: the row says whether the limit cut its text, and an answer without a body proves nothing.
+    assert [sync_graph.parse_message(plain, folder="ARCHIVE", max_body_chars=limit)["body_complete"] for limit in (5, 4)] == [True, False]
+    assert sync_graph.parse_message({"id": "c"}, folder="ARCHIVE", max_body_chars=100)["body_complete"] is False
 
 
 async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
@@ -554,12 +572,12 @@ async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
 
     # An IMAP mail outside the inbox is compared with stored rows, a Graph mail in the archive.
     for folder in ("ARCHIVE", "SENT", "INBOX"):
-        page = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder), "7:5", "")
-        assert [EARLIER_TEXTS in row for row in page.rows] == [folder != "INBOX"]
-        # A text the limit cuts is exactly as long as the limit, in every extraction: that
-        # length is how the comparison knows a text may be cut.
+        row = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder), "7:5", "").rows[0]
+        assert (EARLIER_TEXTS in row) == (folder != "INBOX") and row["body_complete"] is True
+        # A text the limit cuts is stored as cut, and its earlier extraction is not carried:
+        # only a text proven whole is compared.
         cut = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder, max_body_chars=3), "7:5", "").rows[0]
-        assert len(cut["body_text"]) == 3 and all(len(text) == 3 for text in cut.get(EARLIER_TEXTS, {}).values())
+        assert len(cut["body_text"]) == 3 and cut["body_complete"] is False and not cut.get(EARLIER_TEXTS)
 
     def respond(req):
         field = "sentDateTime" if "sentitems" in req.url.path else "receivedDateTime"
@@ -568,10 +586,11 @@ async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
 
     http(monkeypatch, respond)
     for folder in ("ARCHIVE", "SENT"):
-        page = await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder))
-        assert [row.get(EARLIER_TEXTS) for row in page.rows] == [{0: "Hello"} if folder == "ARCHIVE" else None]
+        row = (await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder))).rows[0]
+        assert row.get(EARLIER_TEXTS) == ({0: "Hello"} if folder == "ARCHIVE" else None) and row["body_complete"] is True
         cut = (await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder, max_body_chars=2))).rows[0]
-        assert cut["body_text"] == "He" and cut.get(EARLIER_TEXTS) == ({0: "He"} if folder == "ARCHIVE" else None)
+        assert cut["body_text"] == "He" and cut["body_complete"] is False
+        assert cut.get(EARLIER_TEXTS) == ({} if folder == "ARCHIVE" else None)
 
 
 async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action(monkeypatch):

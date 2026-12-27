@@ -328,7 +328,8 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
                 texts[part.get_content_type()].append(_part_text(part))
         except Exception:
             pass
-    body = body_text(texts["text/plain"], texts["text/html"])[:max_body_chars]
+    whole = body_text(texts["text/plain"], texts["text/html"])
+    body = whole[:max_body_chars]
     html, html_status = html_body(texts["text/html"])
     def header(key: str) -> str:
         try:
@@ -368,17 +369,19 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
-            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
+            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': len(whole) <= max_body_chars,
+            'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
             'is_flagged': False, 'labels_json': '[]'})
 
 
 def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
-    """The text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+    """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
     Version 0 joined the text/plain parts as they were, skipped a part in an unknown charset
-    and ignored HTML.
+    and ignored HTML. A text the limit would cut is left out: a cut text is compared with nothing
+    (`mail_message._same_mail`).
     """
     msg = email.message_from_bytes(raw, policy=policy.default)
     parts = []
@@ -390,7 +393,8 @@ def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
                 parts.append(content)
         except Exception:
             pass
-    return {0: "\n".join(parts)[:max_body_chars]}
+    text = "\n".join(parts)
+    return {0: text} if len(text) <= max_body_chars else {}
 
 
 def _imap_date(date: datetime) -> str:

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
-from env.mail import env as mail_env
 from sqlalchemy import (
     String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
     tuple_, update,
@@ -116,6 +115,7 @@ async def upsert_message(
     attachments_json: str = "[]",
     is_flagged: bool | None = False,
     body_version: int = 0,
+    body_complete: bool = False,
     drop_insight: bool = False,
     unverified_connector: bool = False,
     session: AsyncSession | None = None,
@@ -125,7 +125,8 @@ async def upsert_message(
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
     removes its insight in the same transaction (the summarized text changed). `created` collects
     the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
-    folder it was before.
+    folder it was before. `body_complete` is stored with the text it describes: pass true only
+    when `body_text` is known to be the whole text of the extraction, not a cut one.
 
     The row is written inside a savepoint. When the database refuses its values, only the
     savepoint is rolled back and ``UnstorableMessage`` is raised: nothing of this mail is stored
@@ -173,6 +174,7 @@ async def upsert_message(
                 message.snippet = snippet
                 message.body_text = body_text
                 message.body_version = body_version
+                message.body_complete = body_complete
                 if html_version is None:
                     message.body_html, message.html_status, message.html_version = None, "pending", 0
                 elif html_version is not _HTML_UNSET:
@@ -1366,14 +1368,19 @@ async def _drop_insight(session, message_id: str) -> bool:
     return bool(removed.rowcount)
 
 
-async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, drop_insight: bool = False) -> None:
+async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, body_complete: bool = False, drop_insight: bool = False) -> None:
     """Store a re-read body; without text only the version moves on (the provider no longer has the mail).
-    `drop_insight` removes its insight in the same transaction."""
+    `drop_insight` removes its insight in the same transaction.
+
+    `body_complete` belongs to the text passed with it. Without text the row keeps the text of
+    the extraction before, which is not the whole text of the version it now carries: the row
+    then holds no proof (`_same_mail`)."""
     async with _writer(session) as session:
         row = await get_message(message_id, session)
         if row is None:
             return
         row.body_version = body_version
+        row.body_complete = body_complete and body_text is not None
         if body_text is not None:
             row.body_text = body_text
         if snippet is not None:
@@ -1591,8 +1598,8 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     IMAP mailbox left behind.
 
     Both must agree in Message-ID (also when both have none), sender address and subject, their
-    texts must be whole and equal, and they must share a Message-ID or a date. The Message-ID
-    and the date never decide alone: a sender sets both.
+    texts must be proven whole and equal, and they must share a Message-ID or a date. The
+    Message-ID and the date never decide alone: a sender sets both.
 
     Texts are compared within one extraction version, because another extraction can turn the
     same mail into any other text. ``version`` produced ``other``'s text. For a stored text of an
@@ -1600,40 +1607,82 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     (``EARLIER_TEXTS``); without one nothing proves the mail is the same, and an empty earlier
     text proves nothing either, since an earlier extraction could drop a whole body.
 
-    Only equal texts agree, and only whole ones. Sync cuts a text at
-    ``MAIL_SYNC_MAX_BODY_CHARS`` and no row records that it did. A text that reaches that limit
-    may therefore be cut, in the stored row or by the scan that read ``other``, and agrees with
-    nothing: two mails can differ behind the cut. A text that only starts the other one is no
-    agreement either, however long it is. On any doubt both mails keep their row.
+    Only equal texts agree, and only texts proven whole. Sync cuts a text at
+    ``MAIL_SYNC_MAX_BODY_CHARS``, and two mails can differ behind a cut. The proof is
+    ``body_complete``, which the sync stores with the text: the stored row must carry it, and so
+    must ``other`` for its own text (``EARLIER_TEXTS`` holds whole texts only). The length of a
+    text proves nothing, because the limit can change: a text cut at an earlier, smaller limit
+    is shorter than the current one and can equal the whole text of another mail. A row without
+    the proof, such as every row from before it was stored, is the same mail as nothing. A text
+    that only starts the other one is no agreement either, however long it is. On any doubt both
+    mails keep their row.
     """
     message_id = (other.get("rfc_message_id") or "").strip()
     if (stored.rfc_message_id or "").strip() != message_id:
         return False
     if stored.sender_address != (other.get("sender_address") or "").lower() or stored.subject != (other.get("subject") or ""):
         return False
+    if not stored.body_complete:
+        return False
     if stored.body_version == version:
+        if other.get("body_complete") is not True:
+            return False
         text = other.get("body_text") or ""
     else:
         text = (other.get(EARLIER_TEXTS) or {}).get(stored.body_version)
         if not text or not stored.body_text:
             return False
-    kept = stored.body_text or ""
-    if kept != text or len(kept) >= mail_env.mail_sync_max_body_chars:
+    if (stored.body_text or "") != text:
         return False
     dates = [date if date is None or date.tzinfo else date.replace(tzinfo=UTC)
              for date in (stored.internal_date, other.get("internal_date"))]
     return bool(message_id) or (dates[0] is not None and dates[0] == dates[1])
 
 
+# What no Postgres text value takes, stored or as a query parameter: U+0000, which the server
+# refuses, and a surrogate, which the driver cannot encode.
+_NO_TEXT_VALUE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _bindable(*values: object) -> bool:
+    """Whether a query can carry these values of a mail the sync read.
+
+    A lookup binds values of every row of a page at once, before any row is written. One value
+    the database refuses would fail it for the whole page, where the mail it belongs to should
+    only be left out (`upsert_message`). No stored row holds such a value, so a lookup that
+    leaves it out misses nothing.
+    """
+    return all(isinstance(value, str) and not _NO_TEXT_VALUE.search(value) for value in values)
+
+
+# The longest copy ID, in bytes, that an archive row remembers. `provider_uid` is part of a
+# unique index, whose entries are bounded (see `db.models.mail_message.MAX_FOLDER_KEY_BYTES`).
+_MAX_REMEMBERED_BYTES = 2048
+
+
+def _rememberable(uid: object) -> bool:
+    """Whether an archive row can remember the copy under this provider ID (`SEEN_IN_ARCHIVE`).
+
+    The reference is written to a stored row, outside the savepoint of the copy's own write. A
+    copy whose ID the row could not hold is therefore never taken as that row's mail: it takes
+    the ordinary path, where the database stores or refuses it alone.
+    """
+    return _bindable(uid) and len(uid.encode()) <= _MAX_REMEMBERED_BYTES
+
+
 def _mail_keys(rows: Collection[Mapping]):
-    """Narrow stored rows to those that can be the same mail as one of ``rows``; `_same_mail` decides."""
+    """Narrow stored rows to those that can be the same mail as one of ``rows``; `_same_mail` decides.
+
+    A value no query can carry is left out (`_bindable`): its mail is no stored one."""
     ids = {row["rfc_message_id"] for row in rows if (row.get("rfc_message_id") or "").strip()}
     unnamed = [row for row in rows if not (row.get("rfc_message_id") or "").strip()]
+    senders = {(row.get("sender_address") or "").lower() for row in unnamed}
+    subjects = {row.get("subject") or "" for row in unnamed}
     return or_(
-        MailMessage.rfc_message_id.in_(ids) if ids else false(),
+        MailMessage.rfc_message_id.in_(list(filter(_bindable, ids))) if ids else false(),
         and_(func.btrim(MailMessage.rfc_message_id) == "",
-             MailMessage.sender_address.in_({(row.get("sender_address") or "").lower() for row in unnamed}),
-             MailMessage.subject.in_({row.get("subject") or "" for row in unnamed})) if unnamed else false(),
+             MailMessage.sender_address.in_(list(filter(_bindable, senders))),
+             MailMessage.subject.in_(list(filter(_bindable, subjects)))) if unnamed else false(),
     )
 
 
@@ -1703,11 +1752,15 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     (`unproven_archive_uids`).
 
     A row the database refuses is left out and the page goes on. Returns the reason of each
-    such row (``UnstorableMessage.reason``).
+    such row (``UnstorableMessage.reason``). That holds for the lookups below too, which bind
+    values of every row before the first one is written: a row whose folder or provider ID no
+    query can carry takes no part in them (`_bindable`) and is refused by its own write, and
+    `_mail_keys` leaves such a Message-ID, sender address or subject out.
     """
     refused: list[str] = []
     if not rows:
         return refused
+    sound = [row for row in rows if _bindable(row["folder"], row["provider_uid"])]
     # A live removal or an older archive action leaves an archive row without the mail's ID in
     # the archive mailbox. The copy the scan meets there is that same mail and gets no second
     # row. The comparison never rebinds a stored reference or grants write access, because a
@@ -1716,13 +1769,13 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     # copy is gone. Only such rows suppress a copy. A row in the inbox or in another folder is
     # a second copy at the provider: the archive copy is stored beside it, and
     # `absorb_loaded_copies` removes it again once that row moves to the archive.
-    archive = [row for row in rows if row["folder"] == "ARCHIVE"]
+    archive = [row for row in sound if row["folder"] == "ARCHIVE"]
     unbound: list[MailMessage] = []
     if archive and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
         unbound = list(await session.scalars(_unbound(account_id, archive, imap=imap)))
-    outlived = list(await session.scalars(_outlived(account_id, rows))) if imap else []
+    outlived = list(await session.scalars(_outlived(account_id, sound))) if imap else []
 
-    uids = [row["provider_uid"] for row in rows]
+    uids = [row["provider_uid"] for row in sound]
     existing = await session.scalars(select(MailMessage).options(load_only(
         MailMessage.folder, MailMessage.provider_uid, MailMessage.unverified_connector)).where(
         MailMessage.account_id == account_id,
@@ -1745,7 +1798,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
                 copies[0].folder = "INBOX"
                 copies[0].labels_json = row["labels_json"]
             continue
-        if row["folder"] == "ARCHIVE":
+        if row["folder"] == "ARCHIVE" and _rememberable(row["provider_uid"]):
             # An IMAP candidate holds no ID of the archive mailbox: an old inbox UID, or none.
             # A Graph archive row may carry an ID that still works, from an owner action. Only
             # one whose ID Graph no longer has in the archive lost its mail to a new ID; a row
@@ -1804,10 +1857,10 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
         MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
     for copy in copies.all():
         loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
-                  "internal_date": copy.internal_date, "body_text": copy.body_text}
+                  "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete}
         # Both texts are stored ones: they can be compared only when one extraction produced
-        # both, and they agree only when they are equal and shorter than the limit.
-        if _same_mail(keep, loaded, copy.body_version):
+        # both, and they agree only when they are equal and both rows prove their text whole.
+        if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):
             reference = SEEN_IN_ARCHIVE + copy.provider_uid
             await _merge_copy(session, keep, copy, verified=False)
             await session.flush()

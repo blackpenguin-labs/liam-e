@@ -593,5 +593,6 @@ async def _apply_bodies(stale, found, now, *, session=None):
             # Gone or not this mail: the stored text stays and the row is not asked for again.
             await message_access.set_body(message.id, body_version=BODY_VERSION, drop_insight=outdated, **transaction)
         else:
-            await message_access.set_body(message.id, body_version=BODY_VERSION, body_text=text, snippet=parsed["snippet"], drop_insight=outdated, **transaction)
+            await message_access.set_body(message.id, body_version=BODY_VERSION, body_text=text, snippet=parsed["snippet"],
+                                          body_complete=parsed.get("body_complete", False), drop_insight=outdated, **transaction)
     return dropped

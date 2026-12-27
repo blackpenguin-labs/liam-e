@@ -5,7 +5,7 @@ import base64
 import json
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select
 
 from api.mail import backfill, sync, sync_connector, sync_gmail, sync_graph, sync_imap
-from api.mail.sync_types import MAX_HEADER_CHARS, HistoryPage, SyncChanges
+from api.mail.sync_types import BODY_VERSION, MAX_HEADER_CHARS, HistoryPage, SyncChanges
 from db import engine
 from db.accessors import mail_account, mail_message, mail_sync_state
 from db.models.mail_job import MailJob
@@ -222,6 +222,84 @@ def test_history_page_is_stored_without_the_mail_the_database_refuses(pg_db, mon
         assert sorted(skipped) == sorted(f"Mail history: mail skipped, the index cannot hold it ({reason})"
                                          for reason in ("22021", "22000"))
         assert "deferred" not in caplog.text and "hidden" not in caplog.text
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["imap", "microsoft", "google"])
+def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypatch, caplog, provider):
+    """The import looks stored rows up by values of a whole page (provider ID, Message-ID, sender
+    address and subject) before it writes the first row. A value no query can carry must not fail
+    that lookup for the page: its mail is left out like any other the database refuses."""
+    imap = provider == "imap"
+    unnamed = {"rfc_message_id": ""}
+    refused = [
+        ("22021", {**unnamed, "subject": f"hidden{NUL}subject"}),
+        ("22000", {**unnamed, "subject": f"hidden{HALF}subject"}),
+        ("22021", {**unnamed, "sender_address": f"hidden{NUL}@example.org"}),
+        ("22000", {**unnamed, "sender_address": f"hidden{HALF}@example.org"}),
+        ("22021", {"rfc_message_id": f"<hidden{NUL}@example.org>"}),
+        ("22000", {"rfc_message_id": f"<hidden{HALF}@example.org>"}),
+        ("22021", {"provider_uid": f"7:hidden{NUL}"}),
+        ("22000", {"provider_uid": f"7:hidden{HALF}"}),
+        # An ID the index cannot hold, on a mail that agrees with a stored archive row in all else.
+        ("54000", {"provider_uid": "7:" + long_value(), "body_complete": True}),
+    ]
+    # The mails of every page, in this order: the refused ones lie between ordinary ones.
+    mails = [{}, *(fields for _, fields in refused), unnamed, {"body_complete": True}]
+    before, without_id, after = 0, len(mails) - 2, len(mails) - 1
+
+    def uid(folder, number):
+        """An IMAP UID counts per mailbox; the other providers name a mail by one ID everywhere."""
+        return f"7:{number + 1}" if imap else f"{folder.lower()}-{number}"
+
+    async def fetch(account, state, progress, request):
+        if request.folder == "INBOX":
+            return HistoryPage()
+        return HistoryPage(rows=[row(uid(request.folder, number), folder=request.folder, **fields)
+                                 for number, fields in enumerate(mails)], generation="7" if imap else "")
+
+    async def gone_from(account, folder, uids):
+        # Graph no longer has a mail under the ID of the stored archive row.
+        return set(uids)
+
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    monkeypatch.setattr(sync_graph, "gone_from", gone_from)
+
+    async def run():
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="live")
+        # An archive row without the mail's ID in the archive, which the lookups have to find.
+        left = await mail_message.upsert_message(
+            account_id=account.id, folder="IMAP_RETIRED" if imap else "ARCHIVE", provider_uid="inbox:4:1" if imap else "moved",
+            **{**ORDINARY, "internal_date": DATE, "body_version": BODY_VERSION, "body_complete": True})
+        with caplog.at_level(logging.WARNING):
+            for _ in range(3):
+                await backfill.run_page(account)
+        state = await mail_sync_state.get_state(account.id)
+        # Every folder's page is published: no step failed, and none waits for a retry.
+        saved = json.loads(state.backfill_cursor)
+        assert (state.status, state.cursor) == ("ok", "live") and not saved["pages"] and not saved["failures"]
+        assert "deferred" not in caplog.text and "hidden" not in caplog.text
+        assert (await mail_message.known_uids(account.id, "SENT")).keys() == {
+            uid("SENT", number) for number in (before, without_id, after)}
+        skipped = [record.getMessage() for record in caplog.records if "mail skipped" in record.getMessage()]
+        assert sorted(skipped) == sorted(f"Mail history: mail skipped, the index cannot hold it ({reason})"
+                                         for reason, _ in refused for _ in ("SENT", "ARCHIVE"))
+        archived = {message.provider_uid for message in await mail_message.list_page(folder="ARCHIVE")}
+        kept = await mail_message.get_message(left.id)
+        if provider == "google":
+            # Gmail never renumbers a mail, so no stored row is compared: every mail has its row.
+            assert archived == {"moved", *(uid("ARCHIVE", number) for number in (before, without_id, after))}
+        else:
+            # The lookups still found the stored row, and it took the one copy that proves to be
+            # its mail. It remembers that copy, never one whose ID it could not hold.
+            assert kept.provider_uid == mail_message.SEEN_IN_ARCHIVE + uid("ARCHIVE", after)
+            assert archived == {kept.provider_uid, uid("ARCHIVE", before), uid("ARCHIVE", without_id)}
         await engine.dispose_engine()
 
     asyncio.run(run())

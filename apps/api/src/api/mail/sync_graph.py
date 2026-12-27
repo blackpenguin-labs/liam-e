@@ -277,7 +277,8 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
     body = message.get('body') or {}
     content = body.get('content') or ''
     html = body.get('contentType', '').lower() == 'html'
-    text = body_text([] if html else [content], [content] if html else [])[:max_body_chars]
+    whole = body_text([] if html else [content], [content] if html else [])
+    text = whole[:max_body_chars]
     html_content, html_status = html_body([content] if html else [])
     sender = (message.get('from') or {}).get('emailAddress', {}).get('address', '')
     headers = {h['name'].lower(): h['value'] for h in message.get('internetMessageHeaders') or []}
@@ -290,7 +291,10 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
     return storable({**common(sender, headers), 'folder': folder, 'provider_uid': message['id'],
             'thread_id': message.get('conversationId', ''), 'subject': message.get('subject') or '',
             'sender': sender, 'recipients_json': recipients('toRecipients'), 'cc_json': recipients('ccRecipients'), 'reply_to_json': reply_to,
-            'snippet': ' '.join(text.split())[:500], 'body_text': text, 'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
+            'snippet': ' '.join(text.split())[:500], 'body_text': text,
+            # Without body content in the answer, the empty text is no whole one.
+            'body_complete': isinstance(body.get('content'), str) and len(whole) <= max_body_chars,
+            'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'})
@@ -300,15 +304,17 @@ _HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
 
 
 def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
-    """The text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+    """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
-    Version 0 kept a text body as it was and replaced every tag of an HTML body by a space.
+    Version 0 kept a text body as it was and replaced every tag of an HTML body by a space. A
+    text the limit would cut is left out: a cut text is compared with nothing
+    (`mail_message._same_mail`).
     """
     body = message.get('body') or {}
     text = body.get('content') or ''
     if body.get('contentType', '').lower() == 'html':
         text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()
-    return {0: text[:max_body_chars]}
+    return {0: text} if len(text) <= max_body_chars else {}
 
 
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:

@@ -3,7 +3,7 @@
 ``provider_uid`` is the provider's own id (Gmail message id, IMAP UID per folder, Graph id), unique
 per (account, folder). Named folders use PROVIDER: followed by the Graph folder ID or IMAP wire name.
 Confirmed IMAP trash and named moves store the destination as UIDVALIDITY:UID. ``body_text`` is capped at ``MAIL_SYNC_MAX_BODY_CHARS`` during sync so one
-huge mail cannot dominate the index. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
+huge mail cannot dominate the index; ``body_complete`` records that a stored text was not cut. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
 are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
 an IMAP poll observes its flag cleared or the delivery expunged.
@@ -223,6 +223,12 @@ class MailMessage(SQLModel, table=True):
     connector_alias_ids: list[str] = Field(default_factory=list, sa_column=Column(
         ARRAY(String), nullable=False, server_default=text("'{}'")))
     body_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    # True only when the sync that stored body_text knows it is the whole text of that extraction,
+    # not one it cut at MAIL_SYNC_MAX_BODY_CHARS. False also means unknown: every row from before
+    # this column, and every provider whose rows are never compared. Only this proof lets two rows
+    # count as one mail (db.accessors.mail_message._same_mail); the limit can change, so the
+    # length of a text proves nothing.
+    body_complete: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     # Never select historical imports for automatic summaries, even in later jobs.
     backfilled: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     internal_date: datetime | None = Field(

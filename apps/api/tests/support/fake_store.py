@@ -541,9 +541,10 @@ class FakeStore:
     async def stale_bodies(self, account_id, folder, version, *, limit, exclude=()):
         return [row.model_copy() for row in self._stale(account_id, folder, version) if row.id not in exclude][:limit]
 
-    async def set_body(self, message_id, *, body_version, body_text=None, snippet=None, drop_insight=False):
+    async def set_body(self, message_id, *, body_version, body_text=None, snippet=None, body_complete=False, drop_insight=False):
         row = self.messages[message_id]
         row.body_version = body_version
+        row.body_complete = body_complete and body_text is not None
         if body_text is not None:
             row.body_text = body_text
         if snippet is not None:

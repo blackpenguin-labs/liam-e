@@ -68,6 +68,16 @@ or query can carry is not handled: a provider request built from a listed id, an
 that bind the ids of a whole page before any row is written, fail as they did before, and the
 poll or history page is retried from the same place.
 
+The store of a history page (`mail_message.insert_history`) is the exception. Its lookups over
+the rows of a page (the stored rows under the page's provider IDs, the rows of an earlier IMAP
+generation and the stored rows a mail may be, `_mail_keys`; also `unproven_archive_uids`
+before it) leave out every value that holds U+0000 or a surrogate (`_bindable`): no stored row
+holds one, so the lookup misses nothing, and the mail is then refused by its own write. An
+archive row also never remembers a copy whose provider ID it could not hold (`_rememberable`,
+2,048 bytes): that copy takes the ordinary path, where the database stores or refuses it alone.
+The lookups a history listing makes before it reads a mail (`known_uids`, `held_uids`), which
+come with a provider request for the same ID, and those of the live poll are not covered.
+
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
 by these two headers before a label change on an incoming-only connector mailbox, compares them
@@ -182,9 +192,10 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- Both texts are whole and exactly equal. Sync cuts a text at `MAIL_SYNC_MAX_BODY_CHARS`,
-  and no row records that it did. A text that reaches the current limit may therefore be
-  cut, in the stored row or by the scan, and agrees with nothing.
+- Both texts are proven whole and exactly equal. Sync cuts a text at
+  `MAIL_SYNC_MAX_BODY_CHARS`. `mail_message.body_complete` records that the sync which stored
+  a text did not cut it: the stored row must carry it, and the scan must know the same of the
+  copy's text. The length of a text proves nothing, because the limit can change.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
@@ -210,19 +221,24 @@ proves the mail is the same:
   `BODY_VERSION` has to keep the replaced extraction in `earlier_texts`.
 - The loaded copy and the row that later joins it in the archive were stored by different
   extractions. Both texts are stored then, and loaded mail is not re-read.
-- The mail's text reaches `MAIL_SYNC_MAX_BODY_CHARS` (200,000 characters by default), in
-  the extraction that is compared. Sync cuts such a text or may have cut it, so it is never
-  compared: the mail gets a second archive row, the loaded copy stays beside the row that
-  joins it in the archive, and after a new UIDVALIDITY the row of the old generation stays
-  beside the new one. A whole text of exactly the limit's length counts as cut too, since
-  nothing tells it from a cut one.
-- The stored text was cut at another `MAIL_SYNC_MAX_BODY_CHARS` than the current one. Cut
-  at a larger limit it reaches the current one, and cut at a smaller limit it only starts
-  the copy's text.
+- The stored row has no proof that its text is whole (`body_complete` is false). That is
+  every row stored before the column existed, which includes every row of extraction
+  version 0; a row whose text sync cut at `MAIL_SYNC_MAX_BODY_CHARS` (200,000 characters by
+  default), at whatever limit applied then; and a row whose text is older than its version
+  says, because a re-read found its mail gone (`set_body` without a text). A refresh by the
+  live poll and a re-read that stores a text store the proof for it too, so an indexed inbox
+  mail gains it with the next change of `BODY_VERSION`. An archive row without a provider ID
+  is never re-read and never gains it.
+- The scan cut the copy's text, or the text an earlier extraction would have stored for it.
+  A cut earlier text is not carried at all (`earlier_texts`).
 
-One doubt remains, because no row records a cut: a text that was cut at an earlier, smaller
-limit counts as whole. It agrees only with a whole text of exactly that length and content,
-from a mail with the same Message-ID (or none and the same date), sender and subject.
+Such a mail gets a second archive row, the loaded copy stays beside the row that joins it in
+the archive, and after a new UIDVALIDITY the row of the old generation stays beside the new
+one. A text of exactly the limit's length is whole and is compared. Only the IMAP and Graph
+parsers set the proof (`parse_rfc822`, `parse_message`), for every folder including the
+inbox; Gmail and connector rows are never compared and stay without it. The proof says that
+this app's sync did not cut the text. Whether a provider returns a shortened body of its own
+is not checked.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`
@@ -283,8 +299,8 @@ back to the inbox, where the live poll then indexes it as a new row.
   provider action on it or a read of its original or attachments fails
   (`action_backends._message_uid`). A mail the scan meets again but that
   nothing proves to be the mail of the old row keeps both rows, for example one without
-  Message-ID and date, or one whose text reaches `MAIL_SYNC_MAX_BODY_CHARS`. A replaced row
-  loses filing, labels and summary.
+  Message-ID and date, or one whose stored text is not proven whole (`body_complete`). A
+  replaced row loses filing, labels and summary.
   An archive row from an owner action keeps its ID, filing and summary as a row without
   provider ID, and the copy the scan meets is recognized as that mail. A row that remembers
   a copy of the old generation forgets it and remembers the copy the scan meets next; one
