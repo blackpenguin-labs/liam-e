@@ -33,6 +33,7 @@ export const en = {
     analysisError: 'Couldn’t analyse your sent emails. Try again.',
     empty: account => `There are no stored sent emails for ${account}.`,
     unusable: account => `There are no usable excerpts from sent emails for ${account}.`,
+    unknown: account => `No analysis result for ${account}. Try again.`,
     noSuggestions: 'There are no further preference suggestions from these emails.',
     current: 'Already saved', field: (key, scope) => `${key} · ${scope}`,
     select: label => `Select ${label}`,
