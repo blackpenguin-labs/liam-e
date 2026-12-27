@@ -32,7 +32,8 @@ const analysisPath = '/api/v1/settings/setup/preferences'
 const preferencesPath = '/api/v1/preferences'
 const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex\nExample', status: 'active' }
 
-function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response, initial = [existing]) {
+function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response,
+  initial = [existing], accounts = fixture.accounts) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const methods: string[] = []
   const writes: [string, Record<string, unknown>][] = []
@@ -46,7 +47,7 @@ function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unk
       if (url.pathname === '/api/v1/settings') return Response.json({ personalization: {
         recipient: { id: 'mistral', provider: 'mistral' }, use_preferences: false, suggest_preferences: false, version: 1,
       } })
-      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts: fixture.accounts, destinations: [], rules: [] })
+      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts, destinations: [], rules: [] })
     }
     const body = await request.json() as Record<string, unknown>
     writes.push([url.pathname, body])
@@ -147,6 +148,26 @@ test('a failed model request leaves filing analysis and previously saved prefere
   fireEvent.click(screen.getByRole('button', { name: filing.analyse }))
   expect(await screen.findAllByText(filing.sender_domain(filing.count(4), 'example.org'))).toHaveLength(2)
   expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])
+})
+
+test.each([['de', de], ['en', en]] as const)('a missing account has an unknown result until a later analysis reports it (%s)', async (locale, texts) => {
+  const t = texts.mailSetupPreferences
+  const accounts = [...fixture.accounts, { id: 'later', name: 'Club', count: 4, has_sent_mail: true }]
+  let includeAccount = false
+  open(locale, () => Response.json(includeAccount ? {
+    ...style, accounts: [...style.accounts, { account_id: 'later', sample: 'unusable', suggestions: [] }],
+  } : style), [existing], accounts)
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.unknown('Club'))
+  expect(screen.getByText(t.empty('Empty'))).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: t.field(texts.preferences.keys.salutation, 'Work') })).toBeTruthy()
+
+  includeAccount = true
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  await screen.findByText(t.unusable('Club'))
+  expect(screen.queryByText(t.unknown('Club'))).toBeNull()
 })
 
 test('a partial save retries only the selected preference still missing', async () => {

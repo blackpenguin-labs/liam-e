@@ -27,6 +27,7 @@ export const de = {
     analysisError: 'Die gesendeten Mails konnten nicht ausgewertet werden. Versuch es noch einmal.',
     empty: (account: string) => `Für ${account} sind keine gesendeten Mails gespeichert.`,
     unusable: (account: string) => `Für ${account} gibt es keine verwendbaren Ausschnitte aus gesendeten Mails.`,
+    unknown: (account: string) => `Für ${account} liegt kein Ergebnis vor. Versuch es noch einmal.`,
     noSuggestions: 'Aus diesen Mails ergeben sich keine weiteren Präferenzvorschläge.',
     current: 'Bereits gespeichert', field: (key: string, scope: string) => `${key} · ${scope}`,
     select: (label: string) => `${label} auswählen`,

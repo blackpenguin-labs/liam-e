@@ -33,10 +33,13 @@ _REPLY_HEADER = re.compile(
     r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n]*|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
     r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
-    r"(?P<marked_colon>^(?![^\S\n]*>)[^\n]*[:：](?=[^\S\n]*\n\s*>))|"
-    r"^[ \t]*[^\n:]+ schrieb:[ \t]*$"
+    r"^[ \t]*El [^\n]*(?:\n(?![^\S\n]*>)[^\n]*)??escribió[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
+    # A German attribution can start with the sender address on its own line.
+    r"^(?![^\S\n]*>)(?:[^\n@]*[^\s@]@\w[^\n]*\n(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?|"
+    r"[^\n:]+ )schrieb[ \t]*:[ \t]*$|"
+    # A bare colon before a marked quote identifies only that line.
+    r"^(?![^\S\n]*>)[^\n]*[:：](?=[^\S\n]*\n\s*>)"
 )
-_ATTRIBUTION_BREAK = re.compile(r"(?m)^[^\S\n]*(?:>.*)?\n")
 _FORWARD_HEADER = re.compile(
     r"(?im)^[ \t]*(?:-{2,}[ \t]*(?:original message|forwarded message|ursprüngliche nachricht|"
     r"weitergeleitete nachricht)[ \t]*-{2,}|(?:begin forwarded message|anfang der weitergeleiteten nachricht|"
@@ -101,13 +104,7 @@ def _authored_parts(text: str) -> list[str]:
     position = 0
     pieces = []
     for header in _REPLY_HEADER.finditer(text):
-        before = text[position:header.start()]
-        if header.lastgroup == "marked_colon":
-            # A colon immediately before a marked quote ends a localized attribution.
-            # Its wrapped lines belong to the same block, up to a blank or quoted line.
-            start = max((line.end() for line in _ATTRIBUTION_BREAK.finditer(before)), default=0)
-            before = before[:start]
-        pieces.extend(_QUOTE_LINE.split(before))
+        pieces.extend(_QUOTE_LINE.split(text[position:header.start()]))
         position = header.end()
         if not text[position:].lstrip().startswith(">"):
             return [part.strip() for part in pieces if part.strip()]

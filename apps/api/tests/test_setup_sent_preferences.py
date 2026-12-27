@@ -206,6 +206,9 @@ def test_agent_cannot_run_analysis(client, monkeypatch, model, enabled, detail):
 @pytest.mark.parametrize("text, html, expected", [
     ("Own message\n\nOn Monday, the team\nwrote:\nUnmarked reply text", None, ["Own message"]),
     ("Own message\n\nLe lundi, Sam Exemple\na écrit :\nUnmarked reply text", None, ["Own message"]),
+    ("Thanks.\nRegards\nAlex\nMontag, <sam@example.test>\nSam Beispiel schrieb:\nUnmarked reply text",
+     None, ["Thanks.\nRegards\nAlex"]),
+    ("Own message\n\nSam Beispiel <sam@example.test>\nschrieb:\nUnmarked reply text", None, ["Own message"]),
     ("Own message\n\n-----Original Message-----\nForwarded text", None, ["Own message"]),
     ("Own message\n\nVon: sample@example.test\nForwarded text", None, ["Own message"]),
     ("Flattened copy", '<p>Own message</p><div id="divRplyFwdMsg">From:</div><p>Forwarded text</p>', ["Own message"]),
@@ -229,6 +232,18 @@ def test_localized_reply_attribution_is_dropped_with_quote(separator, attributio
     text = f"{authored}{separator}{attribution}{gap} > Quoted text\n> More quoted text\n\n{signature}"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
     assert sample.pieces == [authored, signature]
+
+
+@pytest.mark.parametrize("attribution", [
+    "El lunes, Sam Muestra <sam@example.test> escribió:",
+    "El lunes, Sam Muestra\nescribió:",
+    "月曜日にサムさんが書きました：",
+])
+def test_attribution_directly_after_signature_keeps_authored_paragraph(attribution):
+    authored = "Thanks.\nRegards\nAlex"
+    text = f"{authored}\n{attribution}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
 
 
 def test_authored_colon_at_end_without_following_quote_is_kept():
