@@ -207,10 +207,11 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- Both texts are proven whole and exactly equal. A text is whole only when the sync that
-  stored it lost nothing on the way: it did not cut it at `MAIL_SYNC_MAX_BODY_CHARS`,
-  removed no character from it and, for IMAP, replaced no byte while decoding it and found
-  the MIME structure of the mail in order.
+- Both texts are proven whole and exactly equal. A text is whole only when the mail has a
+  structure of which the extraction is known to lose nothing
+  ([below](#structures-known-to-keep-everything)) and the sync that stored it lost nothing
+  on the way: it did not cut it at `MAIL_SYNC_MAX_BODY_CHARS`, removed no character from it
+  and, for IMAP, replaced no byte while decoding it.
   `mail_message.body_complete` records that: the stored row must carry it, and the scan must
   know the same of the copy's text. The length of a text proves nothing, because the limit
   can change.
@@ -263,30 +264,70 @@ proves the mail is the same:
   missing from the text: both leave the proof off. The text an earlier extraction would
   have stored is not carried for such a mail either (`earlier_texts`). A text that holds
   U+FFFD because the sender wrote that character keeps the proof.
-- The MIME structure of an IMAP mail has a defect, in any part of it (`sync_imap._intact`).
-  The email package reads past a structure it cannot follow and reports a defect for the
-  part it belongs to: a multipart without its opening boundary, without a boundary
-  parameter or without its closing boundary, a part whose headers do not end in an empty
-  line. A multipart without its opening boundary has no parts at all, so nothing of its
-  body reaches the text and two such mails with different bodies read the same. The defect
-  is the container's, and no text part carries it. So the mail itself, every container and
-  every attached mail are asked, and one defect anywhere leaves the proof off and the
-  earlier text out (`earlier_texts`), also when the text parts that were found decode
-  without loss. A file that cannot be decoded is no part of the text and changes nothing.
+- The mail has a structure that is not known to keep everything
+  ([below](#structures-known-to-keep-everything)): an invitation with its calendar part, a
+  mail with an attached mail or a signature, a mail whose MIME structure has a defect, a
+  meeting request in Graph.
 
 Such a mail gets a second archive row, the loaded copy stays beside the row that joins it in
 the archive, and after a new UIDVALIDITY the row of the old generation stays beside the new
 one. A text of exactly the limit's length is whole and is compared. Only the IMAP and Graph
 parsers set the proof (`parse_rfc822`, `parse_message`), for every folder including the
 inbox; Gmail and connector rows are never compared and stay without it. The proof says that
-this app's sync lost nothing of the text: it did not cut it, removed no character from it,
-replaced no byte while decoding it and found the structure of the mail in order. Whether a
-provider returns a shortened body of its own, or one in which it replaced what it could not
-decode, is not checked: Graph decodes the mail itself and returns text. The proof speaks for
-the text alone: subject, sender address and Message-ID are compared as `storable` left them,
-the first two cleaned and capped, the last as it came or as none. It also speaks for the
-text as the extraction defines it: markup, layout whitespace and invisible characters that
-the extraction drops by design are no part of it.
+this app's sync lost nothing of the text: the mail has a structure known to keep everything,
+and the sync did not cut the text, removed no character from it and replaced no byte while
+decoding it. Whether a provider returns a shortened body of its own, or one in which it
+replaced what it could not decode, is not checked: Graph decodes the mail itself and returns
+text. The proof speaks for the text alone: subject, sender address and Message-ID are
+compared as `storable` left them, the first two cleaned and capped, the last as it came or
+as none. It also speaks for the text as the extraction defines it: markup, layout whitespace
+and invisible characters that the extraction drops by design are no part of it, and of an
+HTML part beside a plain-text part of 200 characters or more only the plain text counts.
+
+#### Structures known to keep everything
+
+The proof is an allowlist. A text counts as whole only for the structures listed here;
+every other one leaves `body_complete` off and the earlier text out (`earlier_texts`),
+whether or not a loss is known for it. A new kind of mail is therefore never compared until
+it is added here.
+
+IMAP (`sync_imap._lossless`), all of these:
+
+- The mail is a single `text/plain` or `text/html` part, or `multipart/*` containers,
+  nested to any depth, whose leaves are each such a text part or an attachment. An
+  attachment is a part with a file name or the `attachment` disposition, as the extraction
+  files it; its content is no part of the text and is not compared. A mail without a
+  `Content-Type` is `text/plain`.
+- The parser reports no defect for any part. The email package reads past a structure it
+  cannot follow and reports a defect for the part it belongs to: a multipart without its
+  opening boundary, without a boundary parameter or without its closing boundary, a part
+  whose headers do not end in an empty line. A multipart without its opening boundary has
+  no parts at all, so nothing of its body reaches the text. The defect is the container's,
+  and no text part carries it, so every part is asked. A defect the package reports for the
+  wording of one header field is not counted: common harmless forms have one, an encoded
+  file name inside quotes for example. What such a header changes shows in the other rules:
+  the type of the part, the boundary, the charset.
+- Every text part decodes without loss (`_part_text`, above).
+
+That leaves the proof off for a part of any other type that is no attachment: the
+`text/calendar` part of an invitation, alone or beside a text part, another `text/*` type,
+an image without a file name, a signature (`multipart/signed`), a delivery report. Two
+invitations that differ only in their calendar part read the same. It also leaves it off
+for an attached mail (`message/rfc822`, also in a `multipart/digest` and also when it is
+marked as an attachment), because the extraction reads the text parts of that mail and
+leaves its headers out, for a container that is itself marked as an attachment, and for a
+type the parser cannot read as one of the two text types. The text before the first and
+after the last boundary of a multipart is no part of the mail (RFC 2046 has a reader ignore
+it) and is not looked at.
+
+Graph (`sync_graph._lossless`): the answer is a plain message, so it names no type or
+`#microsoft.graph.message`, and its body has content of the kind `text` or `html`. A
+meeting request, response or cancellation (`eventMessage` and its kinds) keeps its time and
+place in fields of its own and not in the body, so two invitations that differ only there
+read the same; it carries no proof, and neither does a type or a body kind this code does
+not know. That Graph marks such a message with its type in a listing is taken from the
+Graph documentation and not checked live. Which parts of a mail Graph puts into the body is
+not visible in its answer.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`
@@ -330,15 +371,25 @@ ID, whether the live poll or the scan first stored that row. Once every 24 hours
 (`CHECK_INTERVAL`) the worker goes through these sent and archive rows of an account in
 batches, one batch per turn like a page, and removes the rows whose mail the provider
 proves gone. It reads IDs, flags or labels, never content. A mail without
-an answer keeps its row, also when Gmail or Graph refuses the question for that one mail
-or the Studio connector lists it without an ID that can be used
-([A mail that cannot be read](#a-mail-that-cannot-be-read)); a failure that concerns the
+an answer keeps its row, also when the question fails for that one mail or its thread:
+Gmail or Graph refuses it, the Studio connector refuses the thread or lists the mail
+without an ID that can be used
+([A mail that cannot be read](#a-mail-that-cannot-be-read)). The batch still counts as
+checked, so the check moves on and is not held at that mail. A failure that concerns the
 whole account fails the batch, which is retried like a page. A
 row removed this way loses its filing, labels and summary, also when the mail only moved
 back to the inbox, where the live poll then indexes it as a new row.
 
 - IMAP reads the flags of one UID range, up to 2,000 rows per batch. A UID missing from the
   answer is expunged. A mail that only carries `\Deleted` still exists and keeps its row.
+  Only presence counts, so the flags themselves are not read: an item that names its UID
+  stands for a mail that exists, also when the server left its FLAGS out. An item that
+  names no UID cannot be placed, and a UID missing from the answer may be the mail it
+  stands for. Such an answer proves no mail gone: every row of the batch stays, a log line
+  counts those items, the batch is stored as checked, and the next check asks again
+  (`sync_imap._gone`). A server may send such an item unasked when another client changes a
+  flag meanwhile, so on a busy mailbox a batch can pass without a result. A range read the
+  server refuses fails the batch.
   After a new UIDVALIDITY of the archive or sent mailbox the scan lists that mailbox again.
   A row it loaded in the old generation is removed in the commit that stores the same mail
   under the new one (`insert_history`, decided by `_same_mail` as
@@ -366,16 +417,19 @@ back to the inbox, where the live poll then indexes it as a new row.
   rows per batch. A missing thread removes its rows, and so does a `TRASH` or `SPAM` label
   on a listed message. A message missing from the members of a thread that still exists
   keeps its row: the answer may be a partial member list, and nothing in it says that it is
-  complete. A member without an ID that can be used (none, an empty one, one that is no
-  text, or an entry that is no object) names no mail and only leaves itself out: the row it
-  may stand for has no answer and stays, the other members of that thread and the threads
-  after it still count, and the batch is stored as checked
-  ([A mail that cannot be read](#a-mail-that-cannot-be-read)). An answer that is no member
-  list (another thread, no members) fails the batch. Known limit: a permanently deleted
-  message of a thread that still exists stays in the index. The connector has no read of a
-  single message (its read tools are `search_threads`, `get_thread`, `list_labels` and
-  `list_drafts`), so nothing short of reading the whole thread again could show it, and
-  that answer could be partial too.
+  complete. A thread whose read fails for a reason of its own only leaves itself out: the
+  connector refuses it with a client error (`400` for an ID it rejects, for example), or
+  answers with something that is no member list of that thread (another thread, no
+  members). Nothing is known about its mails, which keep their rows, the threads after it
+  still count, and the batch is stored as checked. The same holds for a member without an
+  ID that can be used (none, an empty one, one that is no text, or an entry that is no
+  object): it names no mail, the row it may stand for has no answer and stays, and the
+  other members of that thread still count
+  ([A mail that cannot be read](#a-mail-that-cannot-be-read)). Known limit: a permanently
+  deleted message of a thread that still exists stays in the index. The connector has no
+  read of a single message (its read tools are `search_threads`, `get_thread`,
+  `list_labels` and `list_drafts`), so nothing short of reading the whole thread again
+  could show it, and that answer could be partial too.
 
 An archive row that neither was loaded nor remembers a copy is never checked: its old inbox
 ID proves nothing about the archive. That is a row whose mail the scan has not met in the
@@ -384,24 +438,37 @@ archive: the mail was deleted, lies in another folder or outside the span, or is
 
 ### A mail that cannot be read
 
-One mail never costs the import its page, its sweep or its check. Everything a history step
-does for one mail (the request for it, the handling of its IDs, its parsing) runs inside
-`sync_types.one_mail`. A mail that fails there for a reason of its own is left out, and the
-step goes on with the next mail: the rest of the page is stored and the listing continues.
-After the commit a log line per mail gives a reason code, the class of the error and for HTTP
-the status, and nothing of the mail (`HistoryPage.skipped`).
+One mail or one thread never costs the import its page, its sweep or its check. Everything a
+history step does for one item runs inside `sync_types.one_mail`: the request for it, the
+handling of its IDs, its parsing. An item is one mail, one thread of the Studio connector
+with all its mails, or one entry of an answer that lists several. An item that fails there
+for a reason of its own is left out, and the step goes on with the next one. On a page or a
+sweep it is not loaded, the rest is stored and the listing continues. In a check nothing is
+known about it, its rows stay, and the batch is stored as checked. After the commit of a page
+a log line per item gives a reason code, the class of the error and for HTTP the status, and
+nothing of the mail (`HistoryPage.skipped`); a check logs its items itself, by the same codes
+or, for IMAP, by their number.
 
-A failure that concerns the whole account still fails the step, which is retried as described
-under [Leases and failures](#leases-and-failures), because the next mail would fail the same
-way (`sync_types.concerns_account`):
+Only a failure that concerns the whole account fails the step, which is retried as described
+under [Leases and failures](#leases-and-failures), because the next item would fail the same
+way. One function decides that for every provider and every step,
+`sync_types.concerns_account`, and no provider keeps a list of its own:
 
-- HTTP (Gmail, Graph): `401`, `403`, `408`, `429`, every status outside `4xx`, a timeout and
-  a connection error. Any other `4xx` in answer to the request for one mail is that mail's.
+- HTTP (Gmail, Graph, Studio connector): `401`, `403`, `408`, `429` and every status outside
+  `4xx`. Any other `4xx` in answer to the request for one mail or thread is that item's.
+- A request without an answer: a timeout, a lost connection and any other transport failure.
 - IMAP: a lost connection, a command the server rejects as such (`BAD`), and a `NO` that
   carries a response code (`[UNAVAILABLE]`, `[SERVERBUG]`, ...) or the wording of a limit. A
   plain `NO` to the FETCH of one mail is that mail's only when the server still returns the
   flags of the same mail; the import asks for them before it leaves the mail out
   (`sync_imap._history_mail`). A server that refuses those too fails the page.
+- Studio connector: the pause after a rate limit (`connector_throttle.RateLimited`), and an
+  answer that is no JSON. The connector words a missing permission as text with HTTP `200`
+  ([studio-probes.md](studio-probes.md)), and nothing in such a text tells that from a
+  failure of the one thread.
+
+Everything else is the item's own, whatever it is: another client error, an answer of
+another shape than the one owed, an ID or content the code cannot handle.
 
 What that covers per provider:
 
@@ -410,42 +477,44 @@ What that covers per provider:
   form that names no mail (`400`); and each question about a stored mail (`gone_from`), for a
   page and for the check.
 - Gmail: a listed entry without an ID or with one no query can bind, a mail Gmail refuses to
-  return, a mail that cannot be parsed, and each question of the check.
+  return, a mail with an HTML part Gmail refuses to return, a mail that cannot be parsed, and
+  each question of the check.
 - IMAP: a mail whose FETCH is answered with a plain `NO` or without its UID or its
-  INTERNALDATE, and a mail that cannot be parsed.
-- Studio Gmail connector: a member of a thread answer without an ID or one that cannot be
-  parsed, on a page; and in the check a member without an ID that can be used
-  (`sync_connector._member_id`).
+  INTERNALDATE, and a mail that cannot be parsed; in the check, an item of the flags answer
+  that names no UID (`sync_imap._gone`).
+- Studio Gmail connector: a thread the connector refuses (`400`, for example) or answers
+  with something that is no member list of that thread, on a page and in the check; a member
+  of a thread answer without an ID or one that cannot be parsed, on a page; and in the check
+  a member without an ID that can be used (`sync_connector._member_id`).
 
 A left-out mail is not loaded. A Graph sweep asks for it again every 24 hours. Gmail, IMAP
 and the connector do not list its place again in a later round; only a changed span starts a
-new scan. In a check, a mail without an answer keeps its row.
+new scan. In a check, a mail without an answer keeps its row, and the next check asks again.
 
 A loaded mail is stored once and not read again, so its text has to be there when its page
 is stored. Gmail returns a large HTML part by reference, and the import fetches it with a
-request of its own (`sync_gmail._hydrate_html_parts`). When that request fails for a reason
-of the account (any status outside `4xx`, `401`, `403`, `408`, `429`, a timeout, a lost
-connection or any other transport failure), the page fails and is read again like any failed
-page; nothing of it is stored, so a mail whose only text is that part never keeps an empty
-text after a passing failure. Any other `4xx` for that part, and an answer that holds no
-content, is the mail's own: the mail is stored without the part, with `html_status`
-`pending`, and the page goes on.
+request of its own (`sync_gmail._hydrate_html_parts`). Every failure of that request is
+raised there, and so is an answer that holds no content, and the same rule decides. A failure
+of the account fails the page, which is read again like any failed page; nothing of it is
+stored. Any other one (a `400` or `404` for that part, an answer without the content) is the
+mail's own: the mail is left out and reported, and the page goes on. A history page therefore
+never stores a Gmail mail without a part it could not fetch.
 
 Known limits:
 
 - A provider that answers a problem of the whole account with a plain client error for each
   mail (`400` for every read, or a plain `NO` for every FETCH of a text while the flags are
-  still returned) makes the import leave those mails out. Only the log shows it.
+  still returned) makes the import leave those mails out. So does a Studio connector that
+  answers one with JSON of another shape for each thread. Only the log shows it.
 - An IMAP server that reports one unreadable mail with a response code, as some do with
   `[SERVERBUG]`, still holds that listing at the mail: nothing tells it from a server
   error. The step backs off and the account status shows it.
-- A thread the Studio connector does not return fails the page or the check as before, and
-  so does a listing or a thread answer that is no list of members. The connector reports a
-  tool error and a rate limit the same way, so nothing says the failure is that thread's own.
-- A loaded Gmail mail whose HTML part Gmail refuses for that mail alone stays stored
-  without that part. Loaded mail is not read again, so a mail whose only text is that part
-  keeps an empty text. So does a mail the import loaded at a time when a failed request
-  for that part did not yet fail the page.
+- A thread the Studio connector answers with text that is no JSON still fails the page or
+  the check, also when the text speaks of that thread alone. A failed listing of a page
+  fails the page as before: no thread is known yet.
+- A Gmail mail left out for its HTML part is not loaded later either, like every left-out
+  mail. A mail the import stored without that part at a time when such a failure did not yet
+  leave the mail out keeps its row and its empty text: loaded mail is not read again.
 - The live poll and the reread of stored bodies are not part of this rule.
 
 ### Leases and failures

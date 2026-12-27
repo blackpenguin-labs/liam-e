@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, concerns_account, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -156,9 +156,10 @@ async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any]
     A part that cannot be fetched stays without its content, and the mail is stored with
     ``html_status`` ``pending``. The history import (``history``) stores a mail once and never
     reads it again: a mail whose only text is that part would keep an empty text for good. There
-    a failure that says nothing about this mail (`concerns_account`: a server error, a timeout,
-    a lost connection, a rate limit, the sign-in) is raised and fails the page, which is then
-    read again.
+    every failure to fetch a part is raised, also an answer without the content, and the guard
+    around the mail decides (`sync_types.one_mail`): a failure that concerns the whole account
+    fails the page, which is then read again, and any other one leaves the mail out of the
+    page and reports it. The two bounds below are no failures and apply there too.
     """
     pending = [message.get('payload') or {}]
     checked = 0
@@ -191,8 +192,9 @@ async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any]
                     result = json.loads(payload)
                     data = result.get('data') if isinstance(result, dict) else None
                     if isinstance(data, str): body['data'] = data
-        except (httpx.HTTPError, ValueError, KeyError) as error:
-            if history and concerns_account(error):
+                    elif history: raise ValueError("Gmail HTML part without content")
+        except (httpx.HTTPError, ValueError, KeyError):
+            if history:
                 raise
             continue  # do not silently mark a failed HTML fetch as absent
 

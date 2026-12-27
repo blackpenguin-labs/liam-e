@@ -273,6 +273,30 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
         )
 
 
+# What Graph returns for a mail whose text is everything it says outside its attachments: a
+# plain message (an answer names its type only when it is another one, or names this one) with
+# a body of one of the two kinds the extraction reads.
+_PLAIN_MESSAGE = "#microsoft.graph.message"
+_BODY_KINDS = frozenset({"text", "html"})
+
+
+def _lossless(message: dict[str, Any]) -> bool:
+    """Whether the answer is of a shape whose text is known to hold all the mail says.
+
+    Only a plain message with a text or an HTML body is known. Every other shape leaves the
+    proof off (``body_complete``), whether or not a loss is known for it: a meeting request,
+    response or cancellation (``eventMessage`` and its kinds) keeps its time and place in
+    fields of its own and not in the body, so two invitations that differ only there read the
+    same, and so may a type or a body kind this code does not know. An answer without body
+    content proves nothing either.
+    """
+    body = message.get('body')
+    if not isinstance(body, dict) or message.get('@odata.type', _PLAIN_MESSAGE) != _PLAIN_MESSAGE:
+        return False
+    kind = body.get('contentType')
+    return isinstance(body.get('content'), str) and isinstance(kind, str) and kind.lower() in _BODY_KINDS
+
+
 def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) -> dict[str, Any]:
     body = message.get('body') or {}
     content = body.get('content') or ''
@@ -292,8 +316,8 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
             'thread_id': message.get('conversationId', ''), 'subject': message.get('subject') or '',
             'sender': sender, 'recipients_json': recipients('toRecipients'), 'cc_json': recipients('ccRecipients'), 'reply_to_json': reply_to,
             'snippet': ' '.join(text.split())[:500], 'body_text': text,
-            # Without body content in the answer, the empty text is no whole one.
-            'body_complete': isinstance(body.get('content'), str) and len(whole) <= max_body_chars,
+            # Whole only for an answer of a known shape (`_lossless`) whose text the limit did not cut.
+            'body_complete': _lossless(message) and len(whole) <= max_body_chars,
             'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
@@ -307,12 +331,15 @@ def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, 
     """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
     Version 0 kept a text body as it was and replaced every tag of an HTML body by a space. A
-    text the limit would cut is left out: a cut text is compared with nothing
-    (`mail_message._same_mail`).
+    text the limit would cut is left out, and so is the text of an answer whose shape is not
+    known to hold all the mail says (`_lossless`): a text that is not whole is compared with
+    nothing (`mail_message._same_mail`).
     """
-    body = message.get('body') or {}
-    text = body.get('content') or ''
-    if body.get('contentType', '').lower() == 'html':
+    if not _lossless(message):
+        return {}
+    body = message['body']
+    text = body['content']
+    if body['contentType'].lower() == 'html':
         text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()
     return {0: text} if len(text) <= max_body_chars else {}
 

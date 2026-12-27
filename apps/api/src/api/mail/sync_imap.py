@@ -4,6 +4,7 @@ import asyncio
 import email
 import imaplib
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
@@ -19,6 +20,7 @@ from api.mail import service, transport
 from api.mail.headers import sender_address
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
+logger = logging.getLogger(__name__)
 
 # How a server words a limit or a quota when it refuses a command for the time being.
 _LIMIT_WORDS = ("OVERQUOTA", "RATE LIMIT", "THROTTL", "TOO MANY", "[LIMIT]")
@@ -332,25 +334,52 @@ def _part_text(part) -> tuple[str, bool]:
     return content, kept
 
 
-def _intact(msg) -> bool:
-    """Whether the parser found the MIME structure of the mail in order, in every part of it.
+# The part types whose content the text extraction reads.
+_TEXT_TYPES = frozenset({"text/plain", "text/html"})
 
-    The email package reads past a structure it cannot follow and reports a defect for the part
-    it belongs to. A multipart body without its opening boundary, for example, has no parts at
-    all, and nothing of what it says reaches the text: two such mails with different bodies read
-    the same. That defect is the container's and no text part carries it, so every part is
-    asked, the mail itself and the containers included. These defects are known once the mail is
-    parsed; what decoding a text part reports comes on top (`_part_text`).
+
+def _attached(part) -> bool:
+    """Whether the extraction files this part as an attachment: it has a file name or says so."""
+    return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
+
+
+def _lossless(msg) -> bool:
+    """Whether the mail has a structure of which the text extraction is known to lose nothing.
+
+    Only these structures are known: a mail that is a single ``text/plain`` or ``text/html``
+    part, and ``multipart/*`` containers, nested to any depth, whose leaves are each such a
+    text part or an attachment (`_attached`). The parser must also report no defect for any
+    part: it reads past a structure it cannot follow, and a multipart without its opening
+    boundary, for example, has no parts at all.
+
+    Every other structure leaves the proof off, whether or not a loss is known for it, because
+    something the mail says may be missing from the text: a part of another type that is no
+    attachment (the ``text/calendar`` of an invitation, an image without a file name, a
+    signature, a delivery report), an attached mail, whose headers are no part of the text,
+    and a container that is itself marked as an attachment. Two invitations that differ only
+    in their calendar part read the same, for example. What decoding a text part reports comes
+    on top (`_part_text`). A check that fails says nothing, so it leaves the proof off too.
     """
-    return not any(part.defects for part in msg.walk())
+    try:
+        for part in msg.walk():
+            if part.defects:
+                return False
+            if part.is_multipart():
+                if part.get_content_maintype() != "multipart" or _attached(part):
+                    return False
+            elif not _attached(part) and part.get_content_type() not in _TEXT_TYPES:
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
     files = []
-    # Whether the text below holds everything the mail's text parts say (`body_complete`).
-    kept = _intact(msg)
+    # Whether the text below holds everything the mail says outside its attachments (`body_complete`).
+    kept = _lossless(msg)
     for part in msg.walk():
         try:
             filename = part.get_filename()
@@ -405,8 +434,8 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
-            # Whole only when nothing was lost on the way: not to a broken structure, not to
-            # decoding, not to the limit.
+            # Whole only for a structure known to keep everything (`_lossless`), and when nothing
+            # was lost on the way: not to decoding, not to the limit.
             'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept and len(whole) <= max_body_chars,
             'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
@@ -418,14 +447,14 @@ def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
     """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
     Version 0 joined the text/plain parts as they were, skipped a part in an unknown charset
-    and ignored HTML. A text the limit would cut is left out, and so is one that lost something
-    to a broken MIME structure (`_intact`), to decoding or to a part that could not be read
-    (`_part_text`): a text that is not whole is compared with nothing
-    (`mail_message._same_mail`).
+    and ignored HTML. A text the limit would cut is left out, and so is the text of a mail
+    whose structure is not known to keep everything (`_lossless`) and one that lost something
+    to decoding or to a part that could not be read (`_part_text`): a text that is not whole
+    is compared with nothing (`mail_message._same_mail`).
     """
     msg = email.message_from_bytes(raw, policy=policy.default)
     parts = []
-    kept = _intact(msg)
+    kept = _lossless(msg)
     for part in msg.walk():
         try:
             if part.get_filename() or part.get_content_disposition() == "attachment":
@@ -511,7 +540,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         check_cancelled()
         # A mail the server refuses to return, or one that cannot be parsed, only leaves itself
         # out. A lost connection or a command the server rejects as such (BAD) ends the page.
-        with one_mail(page.skipped, stop=imaplib.IMAP4.error):
+        with one_mail(page.skipped):
             data = _history_mail(connection, uid)
             part = _message_part(data)
             if part is None:
@@ -596,7 +625,25 @@ async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cur
         cancelled.set()
 
 
+def _item_uid(item: bytes) -> str:
+    """The UID one item of a FETCH answer names. Raises for an item that names none."""
+    match = re.search(rb"\bUID\s+(\d+)", item, re.I)
+    if match is None:
+        raise ValueError("IMAP FETCH item without a UID")
+    return match[1].decode()
+
+
 def _gone(connection, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded UIDs the mailbox no longer holds, from one FLAGS range read.
+
+    Only presence counts. A mail flagged ``\\Deleted`` still exists and can be restored, so
+    only an expunged UID is gone, and the flags themselves are not read: an item that names
+    its UID stands for a mail that exists, also when the server left its FLAGS out. An item
+    that names no UID cannot be placed (`one_mail`), and a UID missing from the answer may be
+    the mail it stands for. Such an answer proves no mail gone: every row of the batch stays,
+    a log line counts those items, and the next check asks again. A refused range read fails
+    the check.
+    """
     from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
 
     try:
@@ -611,13 +658,24 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
                     if uid.startswith(prefix) and uid.removeprefix(prefix).isdigit())
     if not wanted:
         return set()
-    present = _inbox_flags(connection, f"{wanted[0]}:{wanted[-1]}")
-    # A mail flagged \Deleted still exists and can be restored. Only an expunged UID is gone.
+    status, data = connection.uid("fetch", f"{wanted[0]}:{wanted[-1]}", "(FLAGS)")
+    if status != "OK":
+        raise RuntimeError("IMAP flags fetch failed")
+    present: set[str] = set()
+    unplaced: list[str] = []
+    for entry in data or []:
+        item = entry[0] if isinstance(entry, tuple) else entry
+        if isinstance(item, bytes):
+            with one_mail(unplaced):
+                present.add(_item_uid(item))
+    if unplaced:
+        logger.warning("IMAP history: FLAGS answer with items that name no UID proves no mail gone (%d)", len(unplaced))
+        return set()
     return {f"{prefix}{uid}" for uid in wanted if str(uid) not in present}
 
 
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
-    """Which of these loaded archive or sent UIDs the mailbox no longer holds, from one FLAGS range read."""
+    """Which of these loaded archive or sent UIDs the mailbox no longer holds (`_gone`)."""
     credentials = await service.load_credentials(account)
     host = credentials["imap_host"]
     await transport.check_mail_host(host)

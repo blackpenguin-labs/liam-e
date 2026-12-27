@@ -688,13 +688,37 @@ def test_imap_mails_that_differ_only_in_bytes_decoding_replaced_both_stay(pg_db)
     asyncio.run(run())
 
 
-def test_imap_mails_with_a_broken_mime_structure_both_stay(pg_db):
-    """A multipart body without its opening boundary has no parts, so mails with different bodies
-    are stored with the same, empty text. Such a text proves nothing: with Message-ID, sender,
-    subject and date equal as well, both mails keep their row."""
+def _invitation(summary):
+    return (b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nSUMMARY:" + summary
+            + b"\r\nDTSTART:20261203T120000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+
+
+def _invitation_with_text(summary):
+    return (b"--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYou are invited.\r\n--part\r\n"
+            b"Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n" + _invitation(summary) + b"--part--\r\n")
+
+
+# A Content-Type, the bodies of two different mails of that structure, and the text both are
+# stored with, because the extraction leaves out what they differ in.
+UNPROVEN_IMAP_STRUCTURES = {
+    # A multipart body without its opening boundary has no parts.
+    "no-opening-boundary": (b'multipart/mixed; boundary="part"', b"Pay 100 now\r\n", b"Pay 200 now\r\n", b""),
+    # An invitation says what it invites to in its calendar part, which is no part of the text.
+    "invitation": (b"text/calendar; method=REQUEST; charset=utf-8", _invitation(b"Lunch"), _invitation(b"Dinner"), b""),
+    "invitation-with-text": (b'multipart/alternative; boundary="part"', _invitation_with_text(b"Lunch"),
+                             _invitation_with_text(b"Dinner"), b"You are invited."),
+}
+
+
+@pytest.mark.parametrize(("structure", "first", "second", "text"), UNPROVEN_IMAP_STRUCTURES.values(), ids=UNPROVEN_IMAP_STRUCTURES)
+def test_imap_mails_of_a_structure_not_known_to_keep_everything_both_stay(pg_db, structure, first, second, text):
+    """Only a structure known to keep everything proves a text whole: text/plain and text/html
+    parts, alone or in multipart containers beside attachments, without a parser defect. Two
+    different mails of any other structure can be stored with the same text, so that text proves
+    nothing: with Message-ID, sender, subject and date equal as well, both mails keep their row."""
     from api.mail import sync_imap
 
-    broken, plain = b'multipart/mixed; boundary="part"', b"text/plain; charset=utf-8"
+    plain = b"text/plain; charset=utf-8"
 
     def parsed(number, structure, body):
         """The mail as the parser returns it to the scan of the archive."""
@@ -710,15 +734,14 @@ def test_imap_mails_with_a_broken_mime_structure_both_stay(pg_db):
             return await mail_message.upsert_message(account_id=account.id, body_version=1, **{
                 **parsed(number, structure, body), "folder": IMAP_RETIRED, "provider_uid": f"inbox:4:{number}"})
 
-        # What the index holds and what the scan then meets under the same Message-ID: two mails
-        # without their opening boundary, such a mail and one that really says nothing, in either
-        # order, and a mail that is the same on both sides and whose structure is in order.
-        rows = [await stored(1, broken, b"Pay 100 now\r\n"), await stored(2, broken, b"Pay 100 now\r\n"),
-                await stored(3, plain, b""), await stored(4, plain, b"")]
-        copies = [parsed(1, broken, b"Pay 200 now\r\n"), parsed(2, plain, b""), parsed(3, broken, b"Pay 100 now\r\n"),
-                  parsed(4, plain, b"")]
+        # What the index holds and what the scan then meets under the same Message-ID: two
+        # different mails of that structure, such a mail and a plain one that says just the
+        # stored text, in either order, and a plain mail that is the same on both sides.
+        rows = [await stored(1, structure, first), await stored(2, structure, first),
+                await stored(3, plain, text), await stored(4, plain, text)]
+        copies = [parsed(1, structure, second), parsed(2, plain, text), parsed(3, structure, first), parsed(4, plain, text)]
         # Every one of them is stored with the same text.
-        assert {row.body_text for row in rows} == {copy["body_text"] for copy in copies} == {""}
+        assert {row.body_text for row in rows} == {copy["body_text"] for copy in copies} == {text.decode()}
         for _ in range(2):
             async with mail_message.writing() as session:
                 assert not await mail_message.insert_history(session, account.id, copies, imap=True, body_version=1)
@@ -729,7 +752,7 @@ def test_imap_mails_with_a_broken_mime_structure_both_stay(pg_db):
         assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(copy["provider_uid"] for copy in copies[:3])
         # The mail that is whole on both sides still has one row, which remembers its copy.
         assert kept[3] == mail_message.SEEN_IN_ARCHIVE + copies[3]["provider_uid"] and len(archived) == 7
-        # What decided it: a text is stored as proven whole only when the structure of its mail is in order.
+        # What decided it: a text is stored as proven whole only for a structure known to keep everything.
         assert [row.body_complete for row in rows] == [False, False, True, True]
         assert [copy["body_complete"] for copy in copies] == [False, True, False, True]
         await engine.dispose_engine()
@@ -1056,6 +1079,172 @@ def test_connector_check_keeps_the_row_of_a_member_without_an_id_and_removes_the
         saved = json.loads(state.backfill_cursor)
         assert not saved["checks"] and not saved["failures"] and not saved["retry"] and not saved["error"]
         assert state.status == "ok" and state.connector_verified
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+async def _begin_sent_check(account):
+    """Leave the check of the account's loaded sent mail as the only open step, due now."""
+    now = datetime.now(UTC)
+    progress = backfill.Progress.resume("", account, now)
+    progress.pages.clear()
+    progress.checks = {"SENT": ""}
+    state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
+    async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
+        locked.backfill_cursor = progress.encode()
+        locked.backfill_after = now
+
+
+def test_connector_check_keeps_the_rows_of_a_thread_the_connector_refuses_and_removes_the_proven_one(pg_db, monkeypatch):
+    """The connector rejects the ID of one stored thread with 400, and another thread lists a mail
+    in the trash. Nothing is known about the mails of the rejected thread, so their rows stay. The
+    mail in the trash leaves the index, and the check is stored as done instead of starting again
+    at the same row."""
+    from api.mail import connector_mailbox, connectors
+
+    owner = "owner@example.test"
+    asked = []
+
+    async def call(provider, name, args):
+        assert name == "get_thread"
+        if args["threadId"] == "anchor":
+            return {"id": "anchor", "messages": [{"id": "proof", "sender": owner, "labelIds": ["SENT"]}]}
+        asked.append(args)
+        if args["threadId"] == "refused":
+            raise httpx.HTTPStatusError("", request=httpx.Request("POST", "https://connector.example"), response=httpx.Response(400))
+        return {"id": "later", "messages": [{"id": "trashed", "labelIds": ["SENT", "TRASH"]}]}
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", call)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await service.upsert_account(provider="gmail", auth_type=connectors.CONNECTOR, email_address=owner)
+        state = await mail_sync_state.save_state(account_id=account.id, cursor="15", connector_verified=True,
+                                                 connector_cursor=connector_mailbox.encode(("named", "anchor", "proof"), "15"))
+        # Loaded sent mails of two threads, stored as a history page stores them.
+        async with mail_sync_state.sync_transaction(account.id, state, verified=True) as (session, _):
+            await mail_message.insert_history(session, account.id, [
+                dict(folder="SENT", provider_uid=uid, thread_id=thread, subject=f"Offer {uid}", labels_json='["SENT"]')
+                for uid, thread in (("unknown", "refused"), ("other", "refused"), ("trashed", "later"))], imap=False, body_version=1)
+        await _begin_sent_check(account)
+        await backfill.run_page(account)
+        # Both threads were asked about, whichever came first.
+        assert sorted(args["threadId"] for args in asked) == ["later", "refused"]
+        assert all(args["messageFormat"] == "MINIMAL" for args in asked)
+        # Only the proven removal is applied. The mails of the rejected thread keep their rows.
+        assert set(await mail_message.known_uids(account.id, "SENT")) == {"unknown", "other"}
+        # The check position is committed: nothing is left to check, and no step failed or waits.
+        state = await mail_sync_state.get_state(account.id)
+        saved = json.loads(state.backfill_cursor)
+        assert not saved["checks"] and not saved["failures"] and not saved["retry"] and not saved["error"]
+        assert state.status == "ok" and state.connector_verified
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_imap_check_keeps_a_mail_listed_without_flags_and_removes_the_expunged_one(pg_db, monkeypatch):
+    """The answer to the FLAGS range read lists one mail without its FLAGS and does not list an
+    expunged one. The mail the answer names exists and keeps its row, the expunged one leaves the
+    index, and the check is stored as done instead of starting again at the same row."""
+    from api.mail import sync_imap
+
+    commands = []
+
+    class Server:
+        def login(self, *args):
+            return "OK", []
+
+        def list(self, *args):
+            return "OK", [b'(\\Sent) "/" "Out"']
+
+        def select(self, *args, **kwargs):
+            return "OK", [b"3"]
+
+        def response(self, name):
+            return name, [b"7"]
+
+        def uid(self, command, *args):
+            commands.append((command, *args))
+            # UID 2 comes without its FLAGS, and UID 3 is expunged.
+            return "OK", [b"1 (UID 1 FLAGS (\\Seen))", b"2 (UID 2)", b"3 (UID 4 FLAGS ())"]
+
+        def logout(self):
+            return "BYE", []
+
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "mail.example.test"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(sync_imap.transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: Server())
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="4:100")
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, [
+                dict(folder="SENT", provider_uid=f"7:{uid}", imap_uidvalidity="7", subject=f"Offer {uid}")
+                for uid in (1, 2, 3, 4)], imap=True, body_version=1)
+        await _begin_sent_check(account)
+        await backfill.run_page(account)
+        assert commands == [("fetch", "1:4", "(FLAGS)")]
+        # Only the proven removal is applied. The mail listed without its FLAGS keeps its row.
+        assert set(await mail_message.known_uids(account.id, "SENT")) == {"7:1", "7:2", "7:4"}
+        # The check position is committed: nothing is left to check, and no step failed or waits.
+        state = await mail_sync_state.get_state(account.id)
+        saved = json.loads(state.backfill_cursor)
+        assert not saved["checks"] and not saved["failures"] and not saved["retry"] and not saved["error"]
+        assert state.status == "ok"
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_gmail_history_page_is_stored_without_a_mail_whose_html_body_gmail_refuses(pg_db, monkeypatch, caplog):
+    """Gmail returns the only text of two sent mails by reference and refuses the read of the first
+    one's with 400. That mail is left out and reported, never stored with an empty text. The mail
+    listed after it is stored with its text, and the listing ends instead of repeating the page."""
+    import base64
+
+    stamp = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
+    content = base64.urlsafe_b64encode(b"<p>Pay 100 now</p>").decode()
+
+    def respond(request):
+        path = request.url.path.partition("/messages")[2].removeprefix("/")
+        if not path:
+            sent = request.url.params["q"].startswith("in:sent")
+            return httpx.Response(200, json={"messages": [{"id": "refused"}, {"id": "kept"}] if sent else []})
+        if path.endswith("/attachments/body"):
+            return httpx.Response(400) if path.startswith("refused/") else httpx.Response(200, json={"data": content})
+        return httpx.Response(200, json={"id": path, "labelIds": ["SENT"], "internalDate": stamp * 1000, "payload": {
+            "mimeType": "text/html", "headers": [{"name": "Subject", "value": "Hidden" if path == "refused" else "Invoice"}],
+            "body": {"attachmentId": "body", "size": 18}}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="live")
+        with caplog.at_level("WARNING"):
+            for _ in range(3):
+                await backfill.run_page(account)
+        # The mail after the refused one is stored with its text, and the refused one not at all.
+        loaded = await mail_message.list_page(folder="SENT")
+        assert [(m.provider_uid, m.body_text, m.html_status) for m in loaded] == [("kept", "Pay 100 now", "available")]
+        # Every listing ended: the page was not held back for that mail, and no step failed or waits.
+        state = await mail_sync_state.get_state(account.id)
+        saved = json.loads(state.backfill_cursor)
+        assert not saved["pages"] and not saved["failures"] and not saved["retry"] and not saved["error"]
+        assert state.status == "ok"
+        # Reported with the reason and nothing of the mail.
+        assert "mail skipped, it could not be read (HTTPStatusError 400)" in caplog.text
+        assert "Hidden" not in caplog.text and "deferred" not in caplog.text
         await engine.dispose_engine()
 
     asyncio.run(run())

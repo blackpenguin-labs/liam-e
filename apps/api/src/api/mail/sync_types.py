@@ -1,6 +1,7 @@
 """Shared helpers for provider message parsers."""
 
 import hashlib
+import imaplib
 import json
 import re
 from collections import Counter
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from api.mail import connector_throttle
 from api.mail.headers import sender_address
 
 
@@ -369,35 +371,49 @@ class HistoryCursorExpired(Exception):
 # provider all the same: the sign-in (Gmail also refuses a quota with 403), a timeout and a rate
 # limit.
 _ACCOUNT_STATUSES = frozenset({401, 403, 408, 429})
+# Failures that never belong to one mail or thread, whatever was being read:
+# - a request that got no answer (timeout, lost connection, any other transport failure);
+# - an IMAP command the server rejects as such (BAD) and a connection it closed;
+# - a Studio connector that is rate limited (the pause after a 429 or 503);
+# - an answer that is no JSON where the provider owes JSON. A Studio connector words a missing
+#   permission that way, with HTTP 200 (docs/agents/studio-probes.md), and nothing tells a rate
+#   limit or a tool error in such a text from a failure of the one thread.
+_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited, json.JSONDecodeError)
 
 
 def concerns_account(error: Exception) -> bool:
-    """Whether a failure while one mail was read says something about the whole account.
+    """Whether a failure while one mail or thread was read says something about the whole account.
 
-    That is a refused sign-in, a rate limit, a server error, a timeout and a lost connection. The
-    step that met one stops and is retried, since the next mail would fail the same way. Any
-    other failure belongs to the mail that was being read: a client error the provider answers
-    for that mail alone, or an ID or content the code cannot handle.
+    This is the one place that decides it, for every provider and for every step of the history
+    import: a page, a sweep and the check of loaded mail. Only these stop a step: a refused
+    sign-in, a rate limit, a server error and a transport failure (`_ACCOUNT_STATUSES`, every
+    status outside 4xx, `_ACCOUNT_ERRORS`). The step is retried, since the next item would fail
+    the same way. Any other failure belongs to the item that was being read: a client error the
+    provider answers for it alone, an answer of another shape than the one owed, or an ID or
+    content the code cannot handle.
     """
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         return not 400 <= status < 500 or status in _ACCOUNT_STATUSES
-    return isinstance(error, (httpx.HTTPError, OSError))
+    return isinstance(error, _ACCOUNT_ERRORS)
 
 
 @contextmanager
-def one_mail(skipped: list[str], *, stop: type[Exception] | tuple[type[Exception], ...] = ()):
-    """Everything the history import does for one mail of a page, a sweep or a check runs in here.
+def one_mail(skipped: list[str]):
+    """Everything the history import does for one item of a page, a sweep or a check runs in here.
 
-    A mail whose read, ID or parsing fails for a reason of its own is left out: the block ends,
-    ``skipped`` gains a reason code that holds nothing of the mail, and the caller goes on with
-    the next mail. A failure that concerns the whole account (`concerns_account`, and every
-    error of a type in ``stop``) is raised as before.
+    An item is one mail, one thread of a Studio connector with all its mails, or one entry of an
+    answer that lists several. An item whose read, ID or parsing fails for a reason of its own
+    is left out: the block ends, ``skipped`` gains a reason code that holds nothing of the mail,
+    and the caller goes on with the next item. On a page or a sweep the item is not loaded; in a
+    check nothing is known about it and its rows stay. The step itself goes through, so what it
+    did for the other items and its position are stored. A failure that concerns the whole
+    account (`concerns_account`) is raised and fails the step, which is then retried.
     """
     try:
         yield
     except Exception as error:
-        if isinstance(error, stop) or concerns_account(error):
+        if concerns_account(error):
             raise
         status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
         skipped.append(type(error).__name__ + status)
@@ -452,5 +468,5 @@ class HistoryPage:
     # from another generation of that mailbox no longer name a mail
     # (`mail_message.retire_imap_generation`).
     generation: str = ""
-    # One reason code for each mail the page left out because it could not be read (`one_mail`).
+    # One reason code for each mail or thread the page left out because it could not be read (`one_mail`).
     skipped: list[str] = field(default_factory=list)

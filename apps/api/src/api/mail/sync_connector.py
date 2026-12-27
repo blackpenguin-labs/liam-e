@@ -145,12 +145,12 @@ def merge_observations(current: SyncChanges, later: SyncChanges) -> None:
         current.restored_members.setdefault(thread, {}).update(labels)
 
 
-async def _thread_messages(provider: str, thread_id: str, *, history: bool = False):
+async def _thread_messages(provider: str, thread_id: str):
     try:
         thread = await connectors.call_read_tool_json(provider, "get_thread",
             {"threadId": thread_id, "messageFormat": "FULL_CONTENT"})
     except httpx.HTTPStatusError as error:
-        if error.response.status_code in (401, 403) or (history and error.response.status_code in (429, 503)):
+        if error.response.status_code in (401, 403):
             raise
         return [] if error.response.status_code == 404 else None
     except (ValueError, TypeError, httpx.TransportError):
@@ -618,36 +618,41 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
     that it is complete. A permanently deleted mail of a thread that still exists therefore
     stays in the index; the connector offers no read of a single mail that could prove it gone.
 
-    A member without an ID that can be used names no mail and only leaves itself out
-    (`one_mail`): the mail it stands for has no answer and keeps its row, and the other members
-    of the thread and the threads after it still count. A log line gives the reason for each
-    such member and nothing of the answer. An answer that is no member list (another thread, no
-    members) fails the check.
+    A thread whose read fails for a reason of its own only leaves itself out (`one_mail`): the
+    connector refuses it (``400``, for example), or answers with something that is no member
+    list of that thread (another thread, no members). Nothing is known about its mails, which
+    keep their rows, and the threads after it still count. The same holds for a member without
+    an ID that can be used: it names no mail, the mail it stands for keeps its row, and the
+    other members of the thread still count. A log line gives the reason for each such thread
+    and member and nothing of the answer. A failure that concerns the whole account
+    (`sync_types.concerns_account`) fails the check, which is then retried.
     """
     gone: set[str] = set()
     unknown: list[str] = []
     for thread_id, uids in threads.items():
-        try:
-            thread = await connectors.call_read_tool_json(account.provider, "get_thread",
-                                                          {"threadId": thread_id, "messageFormat": "MINIMAL"})
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code != 404:
-                raise
-            gone.update(uids)
-            continue
-        listed = thread.get("messages") if isinstance(thread, dict) and thread.get("id") == thread_id else None
-        if not isinstance(listed, list) or not listed:
-            raise ValueError("Incomplete connector thread")
-        members: dict[str, Any] = {}
-        for item in listed:
-            with one_mail(unknown):
-                members[_member_id(item)] = item.get("labelIds")
-        for uid in uids:
-            labels = members.get(uid)
-            if isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
-                gone.add(uid)
+        with one_mail(unknown):
+            try:
+                thread = await connectors.call_read_tool_json(account.provider, "get_thread",
+                                                              {"threadId": thread_id, "messageFormat": "MINIMAL"})
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+                gone.update(uids)
+                continue
+            listed = thread.get("messages") if isinstance(thread, dict) and thread.get("id") == thread_id else None
+            if not isinstance(listed, list) or not listed:
+                raise ValueError("Incomplete connector thread")
+            members: dict[str, Any] = {}
+            for item in listed:
+                with one_mail(unknown):
+                    members[_member_id(item)] = item.get("labelIds")
+            for uid in uids:
+                labels = members.get(uid)
+                if isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
+                    gone.add(uid)
     if unknown:
-        logger.warning("Connector history: thread member without a usable ID proves nothing (%s)", ", ".join(sorted(unknown)))
+        logger.warning("Connector history: thread or thread member without a usable answer proves nothing (%s)",
+                       ", ".join(sorted(unknown)))
     return gone
 
 
@@ -659,13 +664,30 @@ def _member_id(item) -> str:
     return item["id"]
 
 
+async def _history_thread(provider: str, thread_id: str) -> list:
+    """The members of one thread of a history page, with their content. A thread that is gone
+    since the listing (``404``) has none. Raises for every other refusal, and for an answer
+    that is no member list of that thread."""
+    try:
+        thread = await connectors.call_read_tool_json(provider, "get_thread",
+                                                      {"threadId": thread_id, "messageFormat": "FULL_CONTENT"})
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code != 404:
+            raise
+        return []
+    if not isinstance(thread, dict) or thread.get("id", thread_id) != thread_id or not isinstance(thread.get("messages"), list):
+        raise ValueError("Incomplete history thread")
+    return thread["messages"]
+
+
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
     """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail.
 
-    A member of a thread answer that has no ID or cannot be parsed only leaves itself out
-    (`one_mail`). A thread the connector does not return fails the page as before: the connector
-    reports a tool error and a rate limit the same way, so nothing says the failure is that
-    thread's own.
+    A thread whose read fails for a reason of its own only leaves itself out, with all its
+    mails (`one_mail`): the connector refuses it (``400``, for example), or answers with
+    something that is no member list of that thread. So does a member of a thread answer that
+    has no ID or cannot be parsed. A failure that concerns the whole account
+    (`sync_types.concerns_account`) fails the page, which is then read again.
     """
     args = {"query": request.gmail_query(), "pageSize": min(request.limit, 10)}
     if request.cursor:
@@ -676,28 +698,28 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         raise ValueError("Oversized connector history page")
     page = HistoryPage(cursor=cursor)
     for thread in threads:
-        thread_id = thread["id"]
-        messages = await _thread_messages(account.provider, thread_id, history=True)
-        if messages is None:
-            raise ValueError("Incomplete history thread")
-        members = _member_labels(thread) or {}
-        listed = []
-        for item in messages:
-            # Before the labels of the members are looked up by their IDs.
-            with one_mail(page.skipped):
-                _member_id(item)
-                listed.append(item)
-        missing = {item["id"] for item in listed if item.get("labelIds") is None and members.get(item["id"]) is None}
-        if missing:
-            members.update(await connectors.thread_labels(account.provider, thread_id, missing, minimal_only=True))
-        for item in listed:
-            with one_mail(page.skipped):
-                labels = item.get("labelIds")
-                if labels is None:
-                    labels = members.get(item["id"])
-                if not isinstance(labels, list) or not request.matches_labels(labels):
-                    continue
-                row = parse_message({"htmlBody": None, **item}, thread_id=thread_id, folder="INBOX", max_body_chars=request.max_body_chars)
-                if request.contains(row["internal_date"]):
-                    page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
+        # No row of the thread is kept before the last loop, so a thread that fails leaves none.
+        with one_mail(page.skipped):
+            thread_id = thread["id"]
+            messages = await _history_thread(account.provider, thread_id)
+            members = _member_labels(thread) or {}
+            listed = []
+            for item in messages:
+                # Before the labels of the members are looked up by their IDs.
+                with one_mail(page.skipped):
+                    _member_id(item)
+                    listed.append(item)
+            missing = {item["id"] for item in listed if item.get("labelIds") is None and members.get(item["id"]) is None}
+            if missing:
+                members.update(await connectors.thread_labels(account.provider, thread_id, missing, minimal_only=True))
+            for item in listed:
+                with one_mail(page.skipped):
+                    labels = item.get("labelIds")
+                    if labels is None:
+                        labels = members.get(item["id"])
+                    if not isinstance(labels, list) or not request.matches_labels(labels):
+                        continue
+                    row = parse_message({"htmlBody": None, **item}, thread_id=thread_id, folder="INBOX", max_body_chars=request.max_body_chars)
+                    if request.contains(row["internal_date"]):
+                        page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
     return page
