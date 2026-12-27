@@ -665,7 +665,44 @@ def test_search_orders_by_date_and_pages_like_the_unfiltered_list(pg_db):
     _run(scenario)
 
 
-def test_a_very_long_body_keeps_addresses_and_phrases_searchable(pg_db):
+def test_codes_and_phrases_match_throughout_stored_bodies(pg_db):
+    async def scenario():
+        from db.accessors import mail_account, mail_message as m
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="search@example.org")
+        filler = "wort " * 20_000
+        terms = "AB-98765-XY Schlussformel hinten Rechnungen und Belege"
+        bodies = {
+            "early": terms + " " + filler,
+            "late": filler + terms,
+            "split": filler + "AB andere 98765 andere XY Rechnungen andere und Belege",
+            # The stored vector clamps every position from 16383 onward to 16383.
+            "at-limit": "wort " * 16_381 + "Schlussformel " + filler + "hinten",
+        }
+        ids = {name: (await m.upsert_message(account_id=account.id, folder="INBOX", provider_uid=name,
+                                            body_text=body, internal_date=NOW)).id for name, body in bodies.items()}
+        await m.upsert_message(account_id=account.id, folder="TRASH", provider_uid="trash", body_text=bodies["late"])
+
+        async def found(query):
+            return {row.id for row in await m.list_page(account_ids=[account.id], query=query)}
+
+        expected = {ids["early"], ids["late"]}
+        for query in ("AB-98765-XY", "AB-98765-X", '"Schlussformel hinten"', '"Rechnung und Beleg"'):
+            assert await found(query) == expected, query
+        assert await found('wort -"Rechnung und Beleg"') == {ids["split"], ids["at-limit"]}
+        filters = m.ProposalSearchFilters(account_ids=[account.id], folder="INBOX", query='"Rechnung und Beleg"',
+                                          sender_address=None, include_retired=False)
+        assert set(await m.proposal_search_ids(filters)) == expected
+        # A body reread can move the match across the position limit.
+        await m.set_body(ids["late"], body_version=1, body_text=bodies["split"])
+        assert await found('"Schlussformel hinten"') == {ids["early"]}
+        await m.set_body(ids["late"], body_version=2, body_text="wort " * 16_381 + terms)
+        assert await found("AB-98765-XY") == expected
+
+    _run(scenario)
+
+
+def test_a_very_long_body_keeps_addresses_and_single_words_searchable(pg_db):
     async def scenario():
         from db.accessors import mail_message as m
 
