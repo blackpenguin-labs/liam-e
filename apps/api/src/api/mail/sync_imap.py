@@ -5,7 +5,6 @@ import email
 import imaplib
 import json
 import re
-import sys
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
 from email.utils import parsedate_to_datetime
@@ -18,7 +17,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import BODY_VERSION, HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -390,12 +389,6 @@ def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
     return {0: "\n".join(parts)[:max_body_chars]}
 
 
-def uncut_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
-    """The whole text of a mail for each extraction, ``BODY_VERSION`` included, whose text ``max_body_chars`` cuts."""
-    whole = {BODY_VERSION: parse_rfc822(raw, max_body_chars=sys.maxsize)["body_text"], **earlier_texts(raw, max_body_chars=sys.maxsize)}
-    return {version: text for version, text in whole.items() if len(text) > max_body_chars}
-
-
 def _imap_date(date: datetime) -> str:
     return f"{date.day:02}-{_MONTHS[date.month - 1].title()}-{date.year}"
 
@@ -486,8 +479,6 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
             # A mail outside the inbox is compared with stored rows: an archive copy with the row
             # that lost its ID, and both with rows of an earlier generation of the mailbox.
             row[message_access.EARLIER_TEXTS] = earlier_texts(part[1], max_body_chars=request.max_body_chars)
-            if uncut := uncut_texts(part[1], max_body_chars=request.max_body_chars):
-                row[message_access.UNCUT_TEXTS] = uncut
         page.rows.append(row)
     return page
 

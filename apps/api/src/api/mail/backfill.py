@@ -28,6 +28,8 @@ VISIBLE_FAILURES = 3
 PAGE_TIMEOUT = 120
 SPAN_DAYS = {"30d": 30, "90d": 90, "1y": 365, "5y": 1825, "all": None}
 # Loaded archive and sent mail is checked against the provider once per interval, in batches.
+# A check that is due begins on the account's next turn, also beside a listing that still
+# continues (`Progress.begin_due`).
 CHECK_INTERVAL = timedelta(hours=24)
 CHECK_FOLDERS = ("SENT", "ARCHIVE")
 CHECK = "check:"
@@ -111,7 +113,7 @@ class Progress:
     started: int = 0
     # Graph only, the running sweep: per folder the continuation of its listing, the
     # [since, until) all of them list, and when the sweep began. A checkpoint from before these
-    # fields is swept in its next round.
+    # fields is swept from its next turn on.
     sweeps: dict[str, str] = field(default_factory=dict)
     sweep_window: list[int | None] = field(default_factory=list)
     swept: int = 0
@@ -142,16 +144,23 @@ class Progress:
             if account.provider == providers.GOOGLE:
                 upper = min(upper, previous.until)
             previous = None
+        since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
+        graph = account.provider == providers.MICROSOFT
         if previous and previous.steps():
             # A round ends with its pages. A page that keeps failing, a sweep or a long check of
             # loaded mail holds the next round back for one round interval only.
             page_due = any(previous.retry.get(folder, 0) <= stamp for folder in previous.pages)
             if page_due or stamp < previous.started + _round_seconds():
+                # A listing can go on for longer than a day, and one whose continuation keeps
+                # expiring starts over each time. A check or a sweep that is due does not wait
+                # for the end of the round: it is queued here and takes the next turn, before
+                # the listing continues.
+                if previous.begin_due(since, stamp, graph=graph):
+                    previous.page_ran = True
                 return previous
         if days == 0:
             # Keep only the Gmail poll boundary, with no pending history pages.
             return cls(0, None, upper, {})
-        since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         folders = ["SENT", "ARCHIVE"]
         # Graph delta and the bound connector's initial scan already page through INBOX.
         gmail_inbox = account.provider == providers.GOOGLE and (since is None or since < upper)
@@ -166,13 +175,12 @@ class Progress:
         current = cls(days, since, upper, dict.fromkeys(folders, ""),
                       dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp)
         if previous:
-            current.carry(previous, stamp)
-            if account.provider == providers.MICROSOFT:
-                current.sweep(span, stamp)
+            current.carry(previous)
+            current.begin_due(span, stamp, graph=graph)
         return current
 
-    def carry(self, previous: "Progress", stamp: int) -> None:
-        """Take over what the previous round left open, and begin a check of loaded mail when one is due."""
+    def carry(self, previous: "Progress") -> None:
+        """Take over what the previous round left open."""
         for folder, cursor in previous.pages.items():
             # Behind the fresh folders, in its own window and position.
             self.pages.pop(folder, None)
@@ -183,8 +191,6 @@ class Progress:
                 if folder in old:
                     kept[folder] = old[folder]
         self.checks, self.checked = dict(previous.checks), previous.checked
-        if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
-            self.checks, self.checked = dict.fromkeys(CHECK_FOLDERS, ""), stamp
         self.sweeps, self.sweep_window, self.swept = dict(previous.sweeps), list(previous.sweep_window), previous.swept
         self.check_ran, self.page_ran = previous.check_ran, previous.page_ran
         open_steps = set(self.steps())
@@ -193,10 +199,15 @@ class Progress:
         self.expired = {step: count for step, count in previous.expired.items() if step in open_steps}
         self.error = previous.error if self._standing() else ""
 
-    def sweep(self, since: int | None, stamp: int) -> None:
-        """Begin a sweep of the whole span from ``since`` when one is due and none is running."""
-        if not self.sweeps and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
-            self.sweeps, self.sweep_window, self.swept = dict.fromkeys(CHECK_FOLDERS, ""), [since, self.until], stamp
+    def begin_due(self, since: int | None, stamp: int, *, graph: bool) -> bool:
+        """Begin the check of loaded mail, and for Graph the sweep of the whole span from
+        ``since``, when its interval has passed and none is running. Whether one began."""
+        began = False
+        if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
+            self.checks, self.checked, began = dict.fromkeys(CHECK_FOLDERS, ""), stamp, True
+        if graph and not self.sweeps and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
+            self.sweeps, self.sweep_window, self.swept, began = dict.fromkeys(CHECK_FOLDERS, ""), [since, stamp], stamp, True
+        return began
 
     def encode(self) -> str:
         return json.dumps(asdict(self))

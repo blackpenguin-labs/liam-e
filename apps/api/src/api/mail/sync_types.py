@@ -342,8 +342,7 @@ class HistoryRequest:
 @dataclass
 class HistoryPage:
     # Columns of the mail. An IMAP row outside the inbox and a Graph archive row also have
-    # `mail_message.EARLIER_TEXTS` and, when the limit cut the text, `mail_message.UNCUT_TEXTS`,
-    # which are no columns.
+    # `mail_message.EARLIER_TEXTS`, which is no column.
     rows: list[dict[str, Any]] = field(default_factory=list)
     cursor: str = ""
     watermark: str = ""

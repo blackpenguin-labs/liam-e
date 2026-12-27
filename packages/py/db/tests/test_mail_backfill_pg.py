@@ -449,16 +449,20 @@ def test_account_choice_fences_old_pages_and_extends_without_duplicates(pg_db, m
 
 
 @pytest.mark.parametrize("provider", ["imap", "microsoft"])
-def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider):
+def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, monkeypatch, provider):
+    # The current MAIL_SYNC_MAX_BODY_CHARS: sync cuts a longer text there, and a text that
+    # reaches it may be cut.
+    limit = 1500
+    monkeypatch.setattr(mail_message.mail_env, "mail_sync_max_body_chars", limit)
+
     async def run():
         imap = provider == "imap"
         account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
                                                     email_address="owner@example.test")
         date = datetime(2026, 11, 2, 9, tzinfo=UTC)
         common = dict(sender_address="sender@example.test", subject="Invoice", internal_date=date)
-        # The current MAIL_SYNC_MAX_BODY_CHARS, and a text it cuts.
-        limit = 1500
-        long_text = "x" * limit
+        # A whole text just below the limit, and a text as sync stores it after a cut at the limit.
+        whole_text, cut_text = "x" * (limit - 1), "x" * limit
 
         async def stored(number, **fields):
             # An archive row without the mail's ID in the archive: a live removal or an old action left it.
@@ -473,37 +477,38 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             # The copy's text as extraction 0 stored it, which the scan reads next to the current one.
             return {mail_message.EARLIER_TEXTS: {0: text}}
 
-        def uncut(text):
-            # The scan cut the copy's text at the limit and passes the whole one.
-            return {mail_message.UNCUT_TEXTS: {1: text}}
-
         kept = [
             await stored(1, rfc_message_id="<old@example.test>", body_text="p { margin: 0 } Your invoice", body_version=0),
             await stored(2, subject="Reminder", body_text="No Message-ID"),
-            # Stored under a larger MAIL_SYNC_MAX_BODY_CHARS than the current one.
-            await stored(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text + "y" * 500),
+            await stored(3, rfc_message_id="<whole@example.test>", subject="Long", body_text=whole_text),
             await stored(4, subject="Notice", body_text="p { margin: 0 } No Message-ID either", body_version=0),
             await stored(5, rfc_message_id="<works@example.test>", subject="Offer", body_text="Our offer"),
         ]
         same = [
             copy(1, rfc_message_id="<old@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
             copy(2, subject="Reminder", body_text="No Message-ID"),
-            # The current limit cuts the copy's text where the stored text goes on, and the
-            # copy's whole text starts with the stored one.
-            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text, **uncut(long_text + "y" * 900)),
+            # Both texts are whole and equal, up to the last character below the limit.
+            copy(3, rfc_message_id="<whole@example.test>", subject="Long", body_text=whole_text),
             # No Message-ID and a text of the older extraction: the date and that text decide.
             copy(4, subject="Notice", body_text="No Message-ID either", **earlier("p { margin: 0 } No Message-ID either")),
         ]
         # Graph still has a mail under the ID of this stored row: the row is that mail, and the
         # identical copy under another ID is a second one. An IMAP row holds no ID of the archive.
         twin = copy(5, rfc_message_id="<works@example.test>", subject="Offer", body_text="Our offer")
-        prefix = await stored(6, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200)
+        # Stored rows that meet no copy, because nothing proves which mail a copy is.
+        unmet = [
+            await stored(6, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200),
+            # A text that reaches the limit: sync may have cut it.
+            await stored(7, rfc_message_id="<cut@example.test>", subject="Cut", body_text=cut_text),
+            # Stored under a larger MAIL_SYNC_MAX_BODY_CHARS than the current one.
+            await stored(8, rfc_message_id="<larger@example.test>", subject="Larger", body_text=cut_text + "y" * 500),
+        ]
         different = [
             # The same subject, sender and date as a stored mail, but another mail each time.
             copy(15, rfc_message_id="<other@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
             copy(16, subject="Reminder", body_text="Another mail without Message-ID"),
             copy(7, rfc_message_id="<old@example.test>", body_text="Reused Message-ID", internal_date=date + timedelta(seconds=1)),
-            copy(8, rfc_message_id="<cut@example.test>", subject="Long", body_text="Short and different"),
+            copy(8, rfc_message_id="<whole@example.test>", subject="Long", body_text="Short and different"),
             # Message-ID, sender, subject and date of a stored mail of the older extraction, another body.
             copy(9, rfc_message_id="<old@example.test>", body_text="Your reminder", **earlier("p { margin: 0 } Your reminder")),
             copy(10, subject="Notice", body_text="Another notice", **earlier("p { margin: 0 } Another notice")),
@@ -512,33 +517,35 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             # Message-ID, sender, subject and date of a stored mail whose whole text only starts
             # this one. Nothing says the stored text was cut: a long common beginning proves nothing.
             copy(12, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200 + " and a postscript"),
-            # Nor does a text that only starts the stored one without reaching the current limit.
-            copy(13, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text[:1400]),
-            # A whole mail that is exactly as long as the limit was not cut: the stored mail,
-            # which goes on, is another one.
-            copy(14, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
-            # This one was cut, but its whole text leaves the stored text behind the cut.
-            copy(17, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text, **uncut(long_text + "w" * 900)),
+            # Nor does a text that only starts the stored one.
+            copy(13, rfc_message_id="<whole@example.test>", subject="Long", body_text=whole_text[:1400]),
+            # Message-ID, sender, subject, date and text of a stored mail, but the text reaches
+            # the limit: the scan cut this copy there, or sync cut the stored mail, and the two
+            # can differ behind the cut. Equal texts are no agreement then.
+            copy(14, rfc_message_id="<cut@example.test>", subject="Cut", body_text=cut_text),
+            # The scan cut this copy where the stored text goes on.
+            copy(17, rfc_message_id="<larger@example.test>", subject="Larger", body_text=cut_text),
             *([] if imap else [twin]),
         ]
         recognized = same + ([twin] if imap else [])
         # What Graph answers for the stored IDs: every mail but the one of the twin moved on.
-        dead = {f"before-{number}" for number in (1, 2, 3, 4, 6)}
+        dead = {f"before-{number}" for number in (1, 2, 3, 4, 6, 7, 8)}
         for _ in range(2):
             async with mail_message.writing() as session:
                 # The other mails come first, while no stored row has met its own copy yet.
                 await mail_message.insert_history(session, account.id, different + recognized, imap=imap, body_version=1,
                                                   dead=dead)
         archived = await mail_message.list_page(folder="ARCHIVE")
-        assert {m.id for m in archived if not m.backfilled} == {m.id for m in [*kept, prefix]}
+        assert {m.id for m in archived if not m.backfilled} == {m.id for m in [*kept, *unmet]}
         assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(row["provider_uid"] for row in different)
         # A row that met its copy remembers where the scan saw it, so the copy's deletion is
         # noticed. A Graph row whose own ID still works keeps it.
         seen = [mail_message.SEEN_IN_ARCHIVE + row["provider_uid"] for row in same] + [
             mail_message.SEEN_IN_ARCHIVE + "7:5" if imap else "before-5"]
         assert [(await mail_message.get_message(m.id)).provider_uid for m in kept] == seen
-        # The row whose text only starts another mail met no copy and keeps what it had.
-        assert (await mail_message.get_message(prefix.id)).provider_uid == ("inbox:4:6" if imap else "before-6")
+        # The rows whose text only starts another mail, or may be cut, met no copy and keep what they had.
+        assert [(await mail_message.get_message(m.id)).provider_uid for m in unmet] == [
+            f"inbox:4:{number}" if imap else f"before-{number}" for number in (6, 7, 8)]
         # Every remembered copy is asked for under its own ID, next to the loaded rows.
         checked = {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=50)}
         assert checked == {row["provider_uid"] for row in different + recognized}

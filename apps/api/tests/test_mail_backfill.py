@@ -476,8 +476,8 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
     assert account_status(owner, state, None).state == "ok"
 
 
-def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
-    from db.accessors.mail_message import EARLIER_TEXTS, UNCUT_TEXTS, _same_mail
+def test_archive_copy_is_recognized_only_by_the_whole_text_of_the_stored_extraction(monkeypatch):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail, mail_env
     from db.models.mail_message import IMAP_RETIRED, MailMessage
 
     article = "The annual report is attached. " * 40
@@ -518,53 +518,48 @@ def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
     assert len(text) > 1100
     longer = stored(body_text=text + " One more paragraph.", body_version=1)
     assert not _same_mail(longer, copy, 1) and not _same_mail(stored(body_text=text[:1100], body_version=1), copy, 1)
-    # A text that ends exactly at the limit is no cut text. Here the limit is the mail's own
-    # length: the scan cut nothing, and the stored mail that goes on is another mail.
-    exact = sync_imap.parse_rfc822(raw, max_body_chars=len(text))
-    assert exact["body_text"] == text and sync_imap.uncut_texts(raw, max_body_chars=len(text)) == {}
+    # Only whole texts are compared. The scan cuts this mail at the limit: the two texts are
+    # equal, and nothing says what follows the cut in either mail.
+    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", 1000)
+    cut = {**copy, **sync_imap.parse_rfc822(raw, max_body_chars=1000)}
+    assert cut["body_text"] == text[:1000]
+    assert not _same_mail(stored(body_text=text[:1000], body_version=1), cut, 1)
+    # A stored text from a larger limit goes on behind the cut, and one from a smaller limit ends before it.
+    for kept in (text, text[:1100], text[:900]):
+        assert not _same_mail(stored(body_text=kept, body_version=1), cut, 1)
+    # A whole mail that is exactly as long as the limit cannot be told from a cut one.
+    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(text))
+    exact = {**copy, **sync_imap.parse_rfc822(raw, max_body_chars=len(text))}
+    assert exact["body_text"] == text and not _same_mail(stored(body_text=text, body_version=1), exact, 1)
     assert not _same_mail(longer, exact, 1)
-    # The scan cuts the text itself and then knows the whole one. A stored text from a larger
-    # limit agrees when that whole text starts with it.
-    cut = sync_imap.parse_rfc822(raw, max_body_chars=1000)
-    whole = sync_imap.uncut_texts(raw, max_body_chars=1000)
-    assert cut["body_text"] == text[:1000] and whole == {1: text}
-    known_cut = {**cut, UNCUT_TEXTS: whole}
-    for kept in (text, text[:1100], text[:1000]):
-        assert _same_mail(stored(body_text=kept, body_version=1), known_cut, 1)
-    # A stored text that leaves the whole text behind the cut is another mail.
-    assert not _same_mail(stored(body_text=text[:1000] + " Another ending.", body_version=1), known_cut, 1)
-    assert not _same_mail(longer, known_cut, 1)
-    # A stored text cut at an earlier, smaller limit is not recorded as cut and proves nothing.
-    assert not _same_mail(stored(body_text=text[:900], body_version=1), known_cut, 1)
-    # Without the whole text the cut is not known.
-    assert not _same_mail(stored(body_text=text, body_version=1), cut, 1)
+    # One character below the limit the text is whole.
+    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(text) + 1)
+    assert _same_mail(stored(body_text=text, body_version=1), exact, 1)
     # The same for the text of an earlier extraction.
-    earlier_cut = sync_imap.earlier_texts(raw, max_body_chars=20)
-    assert sync_imap.uncut_texts(raw, max_body_chars=20) == {0: earlier[0], 1: text}
-    assert _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut, UNCUT_TEXTS: {0: earlier[0]}}, 1)
-    assert not _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1)
+    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(earlier[0]))
+    assert not _same_mail(stored(), seen, 1)
+    monkeypatch.setattr(mail_env, "mail_sync_max_body_chars", len(earlier[0]) + 1)
+    assert _same_mail(stored(), seen, 1)
+    # A text stored under an earlier, smaller limit only starts the whole one.
+    assert not _same_mail(stored(body_text=earlier[0][:20]), seen, 1)
 
     html = {"id": "a", "body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
     plain = {"id": "b", "body": {"contentType": "text", "content": " Plain "}}
     assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
     assert sync_graph.earlier_texts(plain, max_body_chars=3) == {0: " Pl"}
-    assert sync_graph.uncut_texts(html, max_body_chars=100) == {}
-    assert sync_graph.uncut_texts(html, max_body_chars=15) == {0: "p { margin: 0 } Dear customer"}
-    assert sync_graph.uncut_texts(plain, max_body_chars=3)[0] == " Plain "
 
 
 async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
-    from db.accessors.mail_message import EARLIER_TEXTS, UNCUT_TEXTS
+    from db.accessors.mail_message import EARLIER_TEXTS
 
     # An IMAP mail outside the inbox is compared with stored rows, a Graph mail in the archive.
     for folder in ("ARCHIVE", "SENT", "INBOX"):
         page = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder), "7:5", "")
         assert [EARLIER_TEXTS in row for row in page.rows] == [folder != "INBOX"]
-        assert not any(UNCUT_TEXTS in row for row in page.rows)
-        # Only a text the limit cut comes with the whole text.
+        # A text the limit cuts is exactly as long as the limit, in every extraction: that
+        # length is how the comparison knows a text may be cut.
         cut = sync_imap._history(Mailbox([1]), replace(PAGE, folder=folder, max_body_chars=3), "7:5", "").rows[0]
-        assert len(cut["body_text"]) == 3
-        assert (cut.get(UNCUT_TEXTS) or {}).get(backfill.BODY_VERSION, "")[:3] == (cut["body_text"] if folder != "INBOX" else "")
+        assert len(cut["body_text"]) == 3 and all(len(text) == 3 for text in cut.get(EARLIER_TEXTS, {}).values())
 
     def respond(req):
         field = "sentDateTime" if "sentitems" in req.url.path else "receivedDateTime"
@@ -575,10 +570,8 @@ async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
     for folder in ("ARCHIVE", "SENT"):
         page = await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder))
         assert [row.get(EARLIER_TEXTS) for row in page.rows] == [{0: "Hello"} if folder == "ARCHIVE" else None]
-        assert not any(UNCUT_TEXTS in row for row in page.rows)
         cut = (await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder=folder, max_body_chars=2))).rows[0]
-        assert cut["body_text"] == "He"
-        assert cut.get(UNCUT_TEXTS) == ({0: "Hello", backfill.BODY_VERSION: "Hello"} if folder == "ARCHIVE" else None)
+        assert cut["body_text"] == "He" and cut.get(EARLIER_TEXTS) == ({0: "He"} if folder == "ARCHIVE" else None)
 
 
 async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action(monkeypatch):
@@ -737,6 +730,53 @@ async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_tu
     waiting.failed("check:SENT", stamp, "provider_error")
     assert waiting.next_step(stamp) == "SENT" and waiting.next_step(stamp + 300) == "check:SENT"
     assert waiting.next_step(stamp + 300) == "SENT"
+
+
+@pytest.mark.parametrize(("provider", "turns"), [
+    ("microsoft", ["check:SENT", "SENT", "sweep:SENT", "SENT", "check:ARCHIVE", "SENT", "sweep:ARCHIVE", "SENT"]),
+    ("google", ["check:SENT", "SENT", "check:ARCHIVE", "SENT", "check:SENT", "SENT", "check:ARCHIVE", "SENT"]),
+])
+async def test_check_and_sweep_that_are_due_are_queued_before_a_long_listing_continues(monkeypatch, provider, turns):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner, day = account(provider), backfill.CHECK_INTERVAL
+    first = backfill.Progress.resume("", owner, STAMP)
+    # The listing of the first round is long: every page leaves a continuation, so the round
+    # never ends and no later round begins.
+    first.pages, first.page_ran = {"SENT": "page-0"}, False
+    saved = first.encode()
+    # Until a day has passed nothing is due, and the listing just goes on.
+    early = backfill.Progress.resume(saved, owner, STAMP + day - timedelta(seconds=30))
+    assert early.steps() == ["SENT"] and early.checked == first.checked
+    due, ran = STAMP + day, []
+    for number in range(1, 9):
+        now = due + timedelta(seconds=30) * (number - 1)
+        progress = backfill.Progress.resume(saved, owner, now)
+        # Still the first round and its listing, with the check (and the Graph sweep) beside it.
+        assert progress.started == first.started and progress.window("SENT") == (first.since, first.until)
+        step = progress.next_step(int(now.timestamp()))
+        ran.append(step)
+        if step == "SENT":
+            progress.advance("SENT", HistoryPage(cursor=f"page-{number}"))
+        saved = progress.encode()
+    # The step that became due takes the next turn, before the continuation, and from then on
+    # every second one.
+    assert ran == turns
+    stamp, span = int(due.timestamp()), int((due - timedelta(days=30)).timestamp())
+    # The pass began when it was due, once: no second one begins beside it.
+    assert progress.checked == stamp and list(progress.checks) == ["SENT", "ARCHIVE"]
+    if provider == "microsoft":
+        assert progress.swept == stamp and progress.sweep_window == [span, stamp]
+    else:
+        assert not progress.sweeps
+    # A listing whose continuation keeps expiring starts over each time and gets no further:
+    # the next pass is queued all the same once the last one has ended and a day has passed.
+    progress.checks.clear()
+    progress.sweeps.clear()
+    progress.restart("SENT", stamp)
+    again = due + day
+    later = backfill.Progress.resume(progress.encode(), owner, again)
+    assert later.started == first.started and later.pages == {"SENT": ""} and later.checked == int(again.timestamp())
+    assert later.next_step(int(again.timestamp())) == "check:SENT"
 
 
 async def test_sweep_step_stores_what_it_finds_and_restarts_only_its_own_listing(monkeypatch):

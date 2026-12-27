@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
+from env.mail import env as mail_env
 from sqlalchemy import (
     String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
     tuple_, update,
@@ -1514,9 +1515,6 @@ _PHYSICAL_IMAP_UID = "^[0-9]+:[0-9]+$"
 # A history row carries, under this key, its text as each earlier extraction would have stored
 # it, by version (see ``api.mail.sync_types.BODY_VERSION``). It is no column of the row.
 EARLIER_TEXTS = "earlier_texts"
-# A history row whose text the length limit cut carries, under this key, the whole text of each
-# extraction version it was cut in, the current one included. It is no column of the row either.
-UNCUT_TEXTS = "uncut_texts"
 # An archive row whose own ID in the archive is unknown remembers the copy the history scan saw
 # there as this prefix plus that copy's provider ID. The reference only lets the check of loaded
 # mail notice that the copy is gone. No provider accepts it as an ID, so it authorizes no action.
@@ -1534,8 +1532,8 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     IMAP mailbox left behind.
 
     Both must agree in Message-ID (also when both have none), sender address and subject, their
-    texts must agree, and they must share a Message-ID or a date. The Message-ID and the date
-    never decide alone: a sender sets both.
+    texts must be whole and equal, and they must share a Message-ID or a date. The Message-ID
+    and the date never decide alone: a sender sets both.
 
     Texts are compared within one extraction version, because another extraction can turn the
     same mail into any other text. ``version`` produced ``other``'s text. For a stored text of an
@@ -1543,13 +1541,11 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     (``EARLIER_TEXTS``); without one nothing proves the mail is the same, and an empty earlier
     text proves nothing either, since an earlier extraction could drop a whole body.
 
-    Texts agree when they are equal. A stored text that is longer than ``other``'s agrees in one
-    case: the scan cut ``other``'s text itself and passes the whole text (``UNCUT_TEXTS``), and
-    that whole text starts with the stored one, which a larger ``MAIL_SYNC_MAX_BODY_CHARS``
-    stored. No other text is known to be cut. No row records where its text was cut, so the
-    length of a text proves nothing, not even a length of exactly the limit, and a text that only
-    starts the other one is no agreement, however long it is: a longer mail can simply begin
-    like a shorter one.
+    Only equal texts agree, and only whole ones. Sync cuts a text at
+    ``MAIL_SYNC_MAX_BODY_CHARS`` and no row records that it did. A text that reaches that limit
+    may therefore be cut, in the stored row or by the scan that read ``other``, and agrees with
+    nothing: two mails can differ behind the cut. A text that only starts the other one is no
+    agreement either, however long it is. On any doubt both mails keep their row.
     """
     message_id = (other.get("rfc_message_id") or "").strip()
     if (stored.rfc_message_id or "").strip() != message_id:
@@ -1563,8 +1559,7 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
         if not text or not stored.body_text:
             return False
     kept = stored.body_text or ""
-    whole = (other.get(UNCUT_TEXTS) or {}).get(stored.body_version)
-    if kept != text and not (whole and len(kept) > len(text) and whole.startswith(kept)):
+    if kept != text or len(kept) >= mail_env.mail_sync_max_body_chars:
         return False
     dates = [date if date is None or date.tzinfo else date.replace(tzinfo=UTC)
              for date in (stored.internal_date, other.get("internal_date"))]
@@ -1678,7 +1673,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             folder, uid = "ARCHIVE", uid.removeprefix(SEEN_IN_ARCHIVE)
         known.setdefault((folder if imap else None, uid), []).append(message)
     for candidate in rows:
-        row = {key: value for key, value in candidate.items() if key not in (EARLIER_TEXTS, UNCUT_TEXTS)}
+        row = {key: value for key, value in candidate.items() if key != EARLIER_TEXTS}
         identity = (row["folder"] if imap else None, row["provider_uid"])
         if copies := known.get(identity):
             # An earlier scan could classify a Gmail delivery to oneself as sent.
@@ -1742,7 +1737,7 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
         loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
                   "internal_date": copy.internal_date, "body_text": copy.body_text}
         # Both texts are stored ones: they can be compared only when one extraction produced
-        # both, and neither is known to be cut, so they have to be equal.
+        # both, and they agree only when they are equal and shorter than the limit.
         if _same_mail(keep, loaded, copy.body_version):
             reference = SEEN_IN_ARCHIVE + copy.provider_uid
             await _merge_copy(session, keep, copy, verified=False)
