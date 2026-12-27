@@ -334,10 +334,6 @@ def _part_text(part) -> tuple[str, bool]:
     return content, kept
 
 
-# The part types whose content the text extraction reads.
-_TEXT_TYPES = frozenset({"text/plain", "text/html"})
-
-
 def _attached(part) -> bool:
     """Whether the extraction files this part as an attachment: it has a file name or says so."""
     return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
@@ -346,11 +342,10 @@ def _attached(part) -> bool:
 def _lossless(msg) -> bool:
     """Whether the mail has a structure of which the text extraction is known to lose nothing.
 
-    Only these structures are known: a mail that is a single ``text/plain`` or ``text/html``
-    part, and ``multipart/*`` containers, nested to any depth, whose leaves are each such a
-    text part or an attachment (`_attached`). The parser must also report no defect for any
-    part: it reads past a structure it cannot follow, and a multipart without its opening
-    boundary, for example, has no parts at all.
+    Only plain text parts and attachments (`_attached`) can be leaves, including inside
+    nested ``multipart/*`` containers. HTML can lose link targets when converted to text,
+    or be omitted entirely when a plain alternative is used. The parser must report no
+    defect for any part. A multipart without its opening boundary has no parts at all.
 
     Every other structure leaves the proof off, whether or not a loss is known for it, because
     something the mail says may be missing from the text: a part of another type that is no
@@ -367,7 +362,7 @@ def _lossless(msg) -> bool:
             if part.is_multipart():
                 if part.get_content_maintype() != "multipart" or _attached(part):
                     return False
-            elif not _attached(part) and part.get_content_type() not in _TEXT_TYPES:
+            elif not _attached(part) and part.get_content_type() != "text/plain":
                 return False
     except Exception:
         return False
@@ -530,7 +525,15 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         criteria.extend(["SINCE", _imap_date(since)])
     check_cancelled()
     result = _ok(connection.uid("search", None, *criteria))
-    found = {int(uid) for line in result if line for uid in line.split() if low <= int(uid) <= high}
+    found = set()
+    for line in result:
+        for token in (line or b"").split():
+            with one_mail(page.skipped):
+                if not token.isdigit():
+                    raise ValueError("Invalid IMAP search UID")
+                uid = int(token)
+                if low <= uid <= high:
+                    found.add(uid)
     uids = sorted(found - known_inbox, reverse=True)
     selected = uids[:request.limit]
     upper = selected[-1] - 1 if len(uids) > len(selected) else low - 1

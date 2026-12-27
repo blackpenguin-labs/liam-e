@@ -273,28 +273,23 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
         )
 
 
-# What Graph returns for a mail whose text is everything it says outside its attachments: a
-# plain message (an answer names its type only when it is another one, or names this one) with
-# a body of one of the two kinds the extraction reads.
 _PLAIN_MESSAGE = "#microsoft.graph.message"
-_BODY_KINDS = frozenset({"text", "html"})
 
 
 def _lossless(message: dict[str, Any]) -> bool:
     """Whether the answer is of a shape whose text is known to hold all the mail says.
 
-    Only a plain message with a text or an HTML body is known. Every other shape leaves the
-    proof off (``body_complete``), whether or not a loss is known for it: a meeting request,
-    response or cancellation (``eventMessage`` and its kinds) keeps its time and place in
-    fields of its own and not in the body, so two invitations that differ only there read the
-    same, and so may a type or a body kind this code does not know. An answer without body
-    content proves nothing either.
+    Only a plain message with a plain-text body is known. HTML conversion drops content such
+    as link targets. The proof (``body_complete``) also requires the ordinary message type.
+    A meeting request, response or cancellation (``eventMessage`` and its kinds) keeps its
+    time and place in separate fields, so invitations that differ there can have matching
+    bodies. The proof requires a body with content of the expected kind.
     """
     body = message.get('body')
     if not isinstance(body, dict) or message.get('@odata.type', _PLAIN_MESSAGE) != _PLAIN_MESSAGE:
         return False
     kind = body.get('contentType')
-    return isinstance(body.get('content'), str) and isinstance(kind, str) and kind.lower() in _BODY_KINDS
+    return isinstance(body.get('content'), str) and isinstance(kind, str) and kind.lower() == 'text'
 
 
 def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) -> dict[str, Any]:
@@ -330,17 +325,12 @@ _HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
 def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
     """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
-    Version 0 kept a text body as it was and replaced every tag of an HTML body by a space. A
-    text the limit would cut is left out, and so is the text of an answer whose shape is not
-    known to hold all the mail says (`_lossless`): a text that is not whole is compared with
-    nothing (`mail_message._same_mail`).
+    Version 0 kept a plain-text body as it was. A text the limit would cut is left out, as is
+    any body whose shape is not known to hold all the mail says (`_lossless`).
     """
     if not _lossless(message):
         return {}
-    body = message['body']
-    text = body['content']
-    if body['contentType'].lower() == 'html':
-        text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()
+    text = message['body']['content']
     return {0: text} if len(text) <= max_body_chars else {}
 
 

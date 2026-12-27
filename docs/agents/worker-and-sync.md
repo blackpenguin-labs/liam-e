@@ -213,8 +213,9 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
   on the way: it did not cut it at `MAIL_SYNC_MAX_BODY_CHARS`, removed no character from it
   and, for IMAP, replaced no byte while decoding it.
   `mail_message.body_complete` records that: the stored row must carry it, and the scan must
-  know the same of the copy's text. The length of a text proves nothing, because the limit
-  can change.
+  know the same of the copy's text. Both rows also need `html_status=absent` because older
+  parsers could mark the text complete even when the mail had HTML. The length of a text
+  proves nothing, because the limit can change.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
@@ -258,7 +259,7 @@ proves the mail is the same:
 - IMAP decoding lost something (`sync_imap._part_text`). The app decodes an IMAP mail
   itself, and the email package replaces every byte a part's charset cannot decode by
   U+FFFD, so two mails with different bytes read the same afterwards. A mail carries the
-  proof only when every text part, plain and HTML, also decodes with errors refused and
+  proof only when every plain-text part also decodes with errors refused and
   without a defect the package reports for it (invalid Base64, which it reads past). A part
   in an unknown charset is decoded as a guess, and a part that cannot be read at all is
   missing from the text: both leave the proof off. The text an earlier extraction would
@@ -280,9 +281,9 @@ decoding it. Whether a provider returns a shortened body of its own, or one in w
 replaced what it could not decode, is not checked: Graph decodes the mail itself and returns
 text. The proof speaks for the text alone: subject, sender address and Message-ID are
 compared as `storable` left them, the first two cleaned and capped, the last as it came or
-as none. It also speaks for the text as the extraction defines it: markup, layout whitespace
-and invisible characters that the extraction drops by design are no part of it, and of an
-HTML part beside a plain-text part of 200 characters or more only the plain text counts.
+as none. The searchable text can omit an IMAP HTML alternative or content such as link targets
+when it converts HTML. A mail with an HTML body therefore stays outside the comparison,
+even when its plain-text part takes precedence for search.
 
 #### Structures known to keep everything
 
@@ -293,8 +294,8 @@ it is added here.
 
 IMAP (`sync_imap._lossless`), all of these:
 
-- The mail is a single `text/plain` or `text/html` part, or `multipart/*` containers,
-  nested to any depth, whose leaves are each such a text part or an attachment. An
+- The mail is a single `text/plain` part, or `multipart/*` containers,
+  nested to any depth, whose leaves are each a plain-text part or an attachment. An
   attachment is a part with a file name or the `attachment` disposition, as the extraction
   files it; its content is no part of the text and is not compared. A mail without a
   `Content-Type` is `text/plain`.
@@ -316,12 +317,12 @@ invitations that differ only in their calendar part read the same. It also leave
 for an attached mail (`message/rfc822`, also in a `multipart/digest` and also when it is
 marked as an attachment), because the extraction reads the text parts of that mail and
 leaves its headers out, for a container that is itself marked as an attachment, and for a
-type the parser cannot read as one of the two text types. The text before the first and
+type the parser cannot read as plain text. The text before the first and
 after the last boundary of a multipart is no part of the mail (RFC 2046 has a reader ignore
 it) and is not looked at.
 
 Graph (`sync_graph._lossless`): the answer is a plain message, so it names no type or
-`#microsoft.graph.message`, and its body has content of the kind `text` or `html`. A
+`#microsoft.graph.message`, and its body has content of the kind `text`. A
 meeting request, response or cancellation (`eventMessage` and its kinds) keeps its time and
 place in fields of its own and not in the body, so two invitations that differ only there
 read the same; it carries no proof, and neither does a type or a body kind this code does
@@ -467,8 +468,9 @@ way. One function decides that for every provider and every step,
   ([studio-probes.md](studio-probes.md)), and nothing in such a text tells that from a
   failure of the one thread.
 
-Everything else is the item's own, whatever it is: another client error, an answer of
-another shape than the one owed, an ID or content the code cannot handle.
+Everything else is the item's own, including another client error, a malformed JSON response
+to a Gmail or Graph message read, and an ID or content the code cannot handle. A malformed
+listing response still fails the step because the import has no usable page or continuation.
 
 What that covers per provider:
 
@@ -479,9 +481,9 @@ What that covers per provider:
 - Gmail: a listed entry without an ID or with one no query can bind, a mail Gmail refuses to
   return, a mail with an HTML part Gmail refuses to return, a mail that cannot be parsed, and
   each question of the check.
-- IMAP: a mail whose FETCH is answered with a plain `NO` or without its UID or its
-  INTERNALDATE, and a mail that cannot be parsed; in the check, an item of the flags answer
-  that names no UID (`sync_imap._gone`).
+- IMAP: a non-numeric token in a history SEARCH reply, a mail whose FETCH is answered with
+  a plain `NO` or without its UID or INTERNALDATE, and a mail that cannot be parsed. The
+  check skips an item of the flags answer that names no UID (`sync_imap._gone`).
 - Studio Gmail connector: a thread the connector refuses (`400`, for example) or answers
   with something that is no member list of that thread, on a page and in the check; a member
   of a thread answer without an ID or one that cannot be parsed, on a page; and in the check

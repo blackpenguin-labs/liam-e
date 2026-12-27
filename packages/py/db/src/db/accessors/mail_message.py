@@ -1691,7 +1691,9 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
         return False
     if stored.sender_address != (other.get("sender_address") or "").lower() or stored.subject != (other.get("subject") or ""):
         return False
-    if not stored.body_complete:
+    # Older parsers could mark a text whole even if the body contained HTML. This also covers
+    # oversized HTML and rows whose HTML state is unknown, without loading the deferred HTML.
+    if not stored.body_complete or stored.html_status != "absent" or other.get("html_status") != "absent":
         return False
     if stored.body_version == version:
         if other.get("body_complete") is not True:
@@ -1926,7 +1928,8 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
         MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
     for copy in copies.all():
         loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
-                  "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete}
+                  "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete,
+                  "html_status": copy.html_status}
         # Both texts are stored ones: they can be compared only when one extraction produced
         # both, and they agree only when they are equal and both rows prove their text whole.
         if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):

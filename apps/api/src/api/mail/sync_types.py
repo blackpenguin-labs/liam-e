@@ -374,14 +374,11 @@ _ACCOUNT_STATUSES = frozenset({401, 403, 408, 429})
 # Failures that never belong to one mail or thread, whatever was being read:
 # - a request that got no answer (timeout, lost connection, any other transport failure);
 # - an IMAP command the server rejects as such (BAD) and a connection it closed;
-# - a Studio connector that is rate limited (the pause after a 429 or 503);
-# - an answer that is no JSON where the provider owes JSON. A Studio connector words a missing
-#   permission that way, with HTTP 200 (docs/agents/studio-probes.md), and nothing tells a rate
-#   limit or a tool error in such a text from a failure of the one thread.
-_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited, json.JSONDecodeError)
+# - a Studio connector that is rate limited (the pause after a 429 or 503).
+_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited)
 
 
-def concerns_account(error: Exception) -> bool:
+def concerns_account(error: Exception, *, connector: bool = False) -> bool:
     """Whether a failure while one mail or thread was read says something about the whole account.
 
     This is the one place that decides it, for every provider and for every step of the history
@@ -395,11 +392,14 @@ def concerns_account(error: Exception) -> bool:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         return not 400 <= status < 500 or status in _ACCOUNT_STATUSES
+    # Studio can report a missing permission as non-JSON text with HTTP 200.
+    if connector and isinstance(error, json.JSONDecodeError):
+        return True
     return isinstance(error, _ACCOUNT_ERRORS)
 
 
 @contextmanager
-def one_mail(skipped: list[str]):
+def one_mail(skipped: list[str], *, connector: bool = False):
     """Everything the history import does for one item of a page, a sweep or a check runs in here.
 
     An item is one mail, one thread of a Studio connector with all its mails, or one entry of an
@@ -413,7 +413,7 @@ def one_mail(skipped: list[str]):
     try:
         yield
     except Exception as error:
-        if concerns_account(error):
+        if concerns_account(error, connector=connector):
             raise
         status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
         skipped.append(type(error).__name__ + status)

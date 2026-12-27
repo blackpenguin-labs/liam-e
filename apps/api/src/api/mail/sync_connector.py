@@ -630,7 +630,7 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
     gone: set[str] = set()
     unknown: list[str] = []
     for thread_id, uids in threads.items():
-        with one_mail(unknown):
+        with one_mail(unknown, connector=True):
             try:
                 thread = await connectors.call_read_tool_json(account.provider, "get_thread",
                                                               {"threadId": thread_id, "messageFormat": "MINIMAL"})
@@ -699,7 +699,7 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     page = HistoryPage(cursor=cursor)
     for thread in threads:
         # No row of the thread is kept before the last loop, so a thread that fails leaves none.
-        with one_mail(page.skipped):
+        with one_mail(page.skipped, connector=True):
             thread_id = thread["id"]
             messages = await _history_thread(account.provider, thread_id)
             members = _member_labels(thread) or {}
