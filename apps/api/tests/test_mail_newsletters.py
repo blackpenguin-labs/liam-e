@@ -973,3 +973,79 @@ def test_sender_by_id_keeps_error_state_for_an_imap_row_without_mailbox_generati
     send.assert_not_called()
     archive.assert_not_called()
     ids.assert_not_called()
+
+
+def test_proposing_one_of_ten_senders_fetches_only_that_originals(monkeypatch, fake_store):
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    _dkim_env(monkeypatch, originals={'m1': [signed], 'm2': [signed]}, dns=dns)
+    _proposal_store(monkeypatch)
+    rows = [NewsletterRow('a', f'n{i}@beispiel-shop.test', f'N{i} <n{i}@beispiel-shop.test>', 2, 1, None,
+                          f'<{ONE_CLICK_URL}>', 'List-Unsubscribe=One-Click', '[]', older_headers=(), older_mails=())
+            for i in range(9)]
+    rows.append(NewsletterRow('a', SENDER_ADDRESS, f'Shop <{SENDER_ADDRESS}>', 2, 1, None,
+                              f'<{ONE_CLICK_URL}>', 'List-Unsubscribe=One-Click', '[]', older_headers=(), older_mails=()))
+
+    async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
+        return [r for r in rows if sender_address is None or r.sender_address == sender_address]
+
+    monkeypatch.setattr(mail_message, 'newsletter_senders', newsletter_senders)
+    fetched = []
+    inner = newsletters.original.fetch_raw
+
+    async def counting(account, message, **kwargs):
+        fetched.append(message.id)
+        return await inner(account, message, **kwargs)
+
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', counting)
+    ctx = TurnContext('conv-1', None, date(2026, 12, 22), account_ids=['a'], context_id='ctx-1')
+    outcome = run(execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'a|{SENDER_ADDRESS}'], 'reason': 'Alt'}, ctx))
+    assert outcome.proposal_message is not None
+    assert len(fetched) == 1
+
+
+def test_exact_gmail_original_above_the_cap_is_not_downloaded(monkeypatch):
+    from api.mail import original
+
+    requests = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, path, params=None):
+            requests.append(params["format"])
+            return SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"sizeEstimate": original.MAX_EXACT_BYTES + 1})
+
+    monkeypatch.setattr(original.httpx, 'AsyncClient', Client)
+    monkeypatch.setattr(original, 'available', lambda account, message: True)
+    monkeypatch.setattr(original, '_headers', AsyncMock(return_value={}))
+    account = SimpleNamespace(provider=original.providers.GOOGLE, id='a')
+    raw, truncated = run(original.fetch_raw(account, SimpleNamespace(provider_uid='1'), max_bytes=original.MAX_EXACT_BYTES, exact=True))
+    assert (raw, truncated) == (b'', True)
+    assert requests == ['minimal']
+
+
+def test_newest_inbox_from_sender_limits_the_query_to_one_row(monkeypatch):
+    seen = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def scalar(self, stmt):
+            seen.append(stmt)
+
+    monkeypatch.setattr(mail_message, 'get_session_maker', lambda: (lambda: Session()))
+    assert run(mail_message.newest_inbox_from_sender('a', SENDER_ADDRESS, chat_only=True)) is None
+    assert seen[0]._limit == 1

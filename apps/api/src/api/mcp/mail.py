@@ -123,7 +123,8 @@ async def liam_mail_search(grant: ReadGrant, *, query: str = "", account_ids: li
         raise HTTPException(status_code=422, detail="invalid_search")
     scope = _scope(grant, account_ids)
     before = _decode_cursor(cursor, query, scope) if cursor else None
-    rows = await mail_message.list_page(folder="INBOX", account_ids=scope, query=query, before=before, limit=limit + 1)
+    rows = await mail_message.list_page(folder="INBOX", account_ids=scope, query=query, before=before, limit=limit + 1,
+                                        chat_only=True)
     selected = rows[:limit]
     result = SearchResult(**await _envelope(scope), untrusted_messages=[_item(row) for row in selected])
     while True:
@@ -150,7 +151,7 @@ async def liam_mail_read(grant: ReadGrant, message_id: str) -> ReadResult:
         raise HTTPException(status_code=404, detail="message_not_found") from None
     # The read space is the inbox index, like search: a mail moved elsewhere answers like a
     # missing one instead of widening access to other folders by ID.
-    row = await mail_message.get_scoped_message(message_id, scope, folder="INBOX")
+    row = await mail_message.get_scoped_message(message_id, scope, folder="INBOX", verified_only=True)
     if row is None:
         raise HTTPException(status_code=404, detail="message_not_found")
     body, cut = _bounded(row.body_text, 20_000)
@@ -168,7 +169,7 @@ async def liam_mail_read(grant: ReadGrant, message_id: str) -> ReadResult:
 async def liam_mail_summary(grant: ReadGrant, *, account_ids: list[str] | None = None) -> SummaryResult:
     await ensure_agent_access()
     scope = _scope(grant, account_ids)
-    values = await mail_message.inbox_counts(scope)
+    values = await mail_message.inbox_counts(scope, verified_only=True)
     counts = [AccountCount(account_id=id, total=values.get(id, (0, 0))[0], unread=values.get(id, (0, 0))[1]) for id in scope]
     result = SummaryResult(**await _envelope(scope), counts=counts,
                            total=sum(c.total for c in counts), unread=sum(c.unread for c in counts))

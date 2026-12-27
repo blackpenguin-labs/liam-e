@@ -247,6 +247,7 @@ export const en = {
     focusHint: 'When a conversation covers only one email account, “All tasks” means that account’s tasks and personal tasks with no account or email link. If the choice doesn’t fit that account, the conversation starts without tasks.',
     unavailableNotice: 'Chat can no longer use the saved account. New conversations start without tasks until you save another choice.',
     google: 'Google Tasks in chat',
+    googleUnavailable: 'Google Tasks is not connected or needs to be reconnected. Connect the account below under “Google Tasks”.',
     googleDescription: 'In new conversations, chat can read the saved copy of your selected Google lists and suggest changes.',
     conflict: 'The choice was changed on another device. Load the current choice.',
     invalid: 'Chat can’t use this account. Reload the choice and pick another account.',
@@ -768,6 +769,7 @@ export const en = {
   },
   agentAccess: {
     title: 'Outside access',
+    selfhosted: 'Outside access is not available in a self-hosted installation.',
     description: 'Choose whether assistants outside liam-e may read your data in liam-e: email, conversations, events and tasks. They can never change or send your mail.',
     loading: 'Loading outside access …',
     statusOff: 'Off',
@@ -1314,6 +1316,7 @@ export const en = {
     },
     partialChanged: n => ' ' + plural(n, { one: '# sender changed how to unsubscribe.', other: '# senders changed how to unsubscribe.' }),
     undo: 'Undo', undone: 'Action undone.', cancelled: 'Canceled. Everything stays as it was.', running: 'Applying change …',
+    checkingStatus: 'Checking what happened to the proposal …', statusCheckFailed: 'The proposal status is unavailable right now.', retryStatusCheck: 'Check status again',
     uploading: 'Uploading …', attachmentsUnavailable: 'Attachments are not available for this account.',
     saveDraft: 'Save as draft', draftSaved: 'Draft saved to the account’s drafts folder. Nothing was sent.',
     requestError: 'The request didn’t go through. Try again in a moment.',

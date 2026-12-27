@@ -7,6 +7,7 @@ import { chatTaskSettingsQuery, summaryQuery } from '../api/queries'
 import { errorCode } from '../api/unwrap'
 import { Notice, Switch } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { googleTasksQuery } from '../tasks/googleTasksApi'
 import { TaskSelect } from '../tasks/TaskSelect'
 import { SettingsSaveScope, useSettingsSlice } from './SettingsSave'
 import './settings.css'
@@ -31,6 +32,8 @@ function ChatTaskSettingsForm() {
   const settings = useQuery(chatTaskSettingsQuery())
   // The accounts a turn may name: active and granted to the chat.
   const summary = useQuery(summaryQuery(true))
+  const google = useQuery(googleTasksQuery())
+  const googleAvailable = google.isSuccess && !google.isError && !!google.data.binding_id && !google.data.needs_reconnect
   const [edit, setEdit] = useState<ChatTaskSettingsOut>()
   const [status, setStatus] = useState<Status>()
   const saving = useRef(false)
@@ -117,8 +120,9 @@ function ChatTaskSettingsForm() {
           <p className="le-swipe-intro">{t.focusHint}</p>
         </div>
         {missing && <Notice tone="info">{t.unavailableNotice}</Notice>}
-        <Switch checked={shown.google_tasks_enabled} label={t.google} description={t.googleDescription} disabled={locked}
+        <Switch checked={shown.google_tasks_enabled} label={t.google} description={t.googleDescription} disabled={locked || (!shown.google_tasks_enabled && !googleAvailable)}
           onChange={next => change({ google_tasks_enabled: next })} />
+        {!googleAvailable && <Notice tone="info">{google.isPending ? texts.settingsUi.loading : google.isError ? texts.googleTasks.error : t.googleUnavailable}</Notice>}
         {status === 'conflict' && <Notice tone="danger" action={retry}>{t.conflict}</Notice>}
         {status === 'invalid' && <Notice tone="danger" action={retry}>{t.invalid}</Notice>}
         {status === 'owner' && <Notice tone="danger">{t.ownerRequired}</Notice>}

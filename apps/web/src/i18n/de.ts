@@ -244,6 +244,7 @@ export const de = {
     focusHint: 'Gilt eine Unterhaltung nur für ein Mailkonto, meint „Alle Aufgaben“ die Aufgaben dieses Kontos und persönliche Aufgaben ohne Konto- und Mailbezug. Passt die Auswahl nicht zu diesem Konto, startet die Unterhaltung ohne Aufgaben.',
     unavailableNotice: 'Der Chat darf das gespeicherte Konto nicht mehr verwenden. Neue Unterhaltungen starten ohne Aufgaben, bis du eine andere Auswahl speicherst.',
     google: 'Google Aufgaben im Chat',
+    googleUnavailable: 'Google Aufgaben ist nicht verbunden oder muss erneut verbunden werden. Verbinde das Konto unten unter „Google Aufgaben“.',
     googleDescription: 'Der Chat darf in neuen Unterhaltungen den gespeicherten Stand der ausgewählten Google-Listen lesen und Änderungen vorschlagen.',
     conflict: 'Die Auswahl wurde auf einem anderen Gerät geändert. Lade die aktuelle Auswahl.',
     invalid: 'Der Chat darf dieses Konto nicht verwenden. Lade die Auswahl erneut und wähle ein anderes Konto.',
@@ -762,6 +763,7 @@ export const de = {
   },
   agentAccess: {
     title: 'Zugriff von außen',
+    selfhosted: 'Zugriff von außen gibt es bei dieser selbst betriebenen Installation nicht.',
     description: 'Hier legst du fest, ob Assistenten außerhalb von liam-e deine Daten lesen dürfen: Mails, Unterhaltungen, Termine und Aufgaben. Deine Mails ändern oder senden können sie nie.',
     loading: 'Zugriff von außen wird geladen …',
     statusOff: 'Aus',
@@ -1308,6 +1310,7 @@ export const de = {
     },
     partialChanged: (n: number) => ` ${plural(n, { one: '# Absender hat seinen Abmeldeweg geändert.', other: '# Absender haben ihren Abmeldeweg geändert.' })}`,
     undo: 'Rückgängig', undone: 'Rückgängig gemacht.', cancelled: 'Abgebrochen, es wurde nichts geändert.', running: 'Wird ausgeführt …',
+    checkingStatus: 'Ich prüfe, was mit dem Vorschlag passiert ist …', statusCheckFailed: 'Der Stand des Vorschlags lässt sich gerade nicht abrufen.', retryStatusCheck: 'Stand erneut prüfen',
     uploading: 'Wird hochgeladen …', attachmentsUnavailable: 'Anhänge sind für dieses Konto nicht verfügbar.',
     saveDraft: 'Als Entwurf speichern', draftSaved: 'Entwurf im Entwurfsordner des Kontos gespeichert. Gesendet wurde nichts.',
     requestError: 'Das hat nicht geklappt. Versuch es gleich noch mal.',

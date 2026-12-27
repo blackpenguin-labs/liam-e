@@ -31,6 +31,10 @@ updates:
       # (tools/gen-types.sh) needs it. Lift this once the generator supports TypeScript 7.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # Update these web dependencies and their root overrides together in a manual PR.
+      - dependency-name: "@tanstack/react-query"
+      - dependency-name: "@tanstack/react-router"
+      - dependency-name: "@tanstack/react-start"
     commit-message:
       prefix: "deps"
   - package-ecosystem: "uv"

@@ -421,6 +421,7 @@ async def run_page(account: MailAccount) -> None:
             # A provider may expire a continuation. Restart just that listing in its original window.
             progress.restart(step, int(datetime.now(UTC).timestamp()))
             page = None
+        refused: list[str] = []
         async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
             if page is not None:
                 if sweep:
@@ -429,12 +430,15 @@ async def run_page(account: MailAccount) -> None:
                     progress.advance(folder, page, catch_up=account.provider != providers.IMAP)
                 if page.generation:
                     await mail_message.retire_imap_generation(session, account.id, folder, page.generation)
-                await mail_message.insert_history(session, account.id, page.rows,
-                                                  imap=account.provider == providers.IMAP, body_version=BODY_VERSION,
-                                                  dead=dead)
+                refused = await mail_message.insert_history(session, account.id, page.rows,
+                                                            imap=account.provider == providers.IMAP, body_version=BODY_VERSION,
+                                                            dead=dead)
                 progress.succeeded(step)
             locked.backfill_cursor = progress.encode()
             locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
+        for reason in refused:
+            # After the commit: the page and its continuation are stored without these mails.
+            logger.warning("Mail history: mail skipped, the index cannot hold it (%s)", reason)
     except mail_sync_state.StaleMailSync:
         await mail_sync_state.defer_backfill(state, datetime.now(UTC) + PAGE_DELAY)
     except Exception as error:

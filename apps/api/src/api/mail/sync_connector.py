@@ -23,7 +23,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, storable
 
 
 logger = logging.getLogger(__name__)
@@ -600,12 +600,12 @@ def parse_message(message: dict[str, Any], *, thread_id: str, folder: str, max_b
     except ValueError:
         date = None
     files = attachments(message.get('attachments') or [])
-    return {**common(sender, {}), 'folder': folder, 'provider_uid': message['id'],
+    return storable({**common(sender, {}), 'folder': folder, 'provider_uid': message['id'],
             'thread_id': thread_id, 'subject': message.get('subject') or '', 'sender': sender,
             'recipients_json': json.dumps(message.get('toRecipients') or []), 'cc_json': json.dumps(message.get('ccRecipients') or []),
             'snippet': ' '.join((message.get('snippet') or body).split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status if 'htmlBody' in message else 'pending', 'html_version': HTML_VERSION if 'htmlBody' in message else None,
             'internal_date': date, 'has_attachments': bool(message.get('attachmentIds') or files),
-            'attachments_json': json.dumps(files), **_label_fields(labels)}
+            'attachments_json': json.dumps(files), **_label_fields(labels)})
 
 
 async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[str]]) -> set[str]:

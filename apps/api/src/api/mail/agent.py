@@ -57,7 +57,8 @@ DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
 def _closes_answer(text: str, calls: list[dict]) -> bool:
     if not text.strip() or any(call['function']['name'] not in DISPLAY_TOOLS for call in calls):
         return False
-    return any(_says_complete(call) for call in calls if call['function']['name'] == CLOSING_TOOL)
+    closing_calls = [call for call in calls if call['function']['name'] == CLOSING_TOOL]
+    return bool(closing_calls) and all(_says_complete(call) for call in closing_calls)
 
 
 def _says_complete(call: dict) -> bool:
@@ -178,7 +179,7 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     if ctx.google_tasks_scope:
         lines.append('Google Aufgaben: Freigegeben. Der folgende Aufgabenstatus betrifft nur lokale Aufgaben.')
     else:
-        lines.append('Google Aufgaben: Zugriff ausgeschaltet.')
+        lines.append('Google Aufgaben: Nicht freigegeben oder nicht verbunden. Stelle keinen Zugriff auf Google Aufgaben als vorhanden dar.')
     if ctx.task_scope.get('source') == 'none':
         lines.append('Aufgabenstatus: Ausgeschlossen (Keine Aufgaben ausgewählt; Aufgaben wurden nicht geprüft und dürfen nicht als leer dargestellt werden).')
     else:

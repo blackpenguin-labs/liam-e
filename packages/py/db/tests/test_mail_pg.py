@@ -337,6 +337,11 @@ def test_action_release_and_latest_open(pg_db):
         assert await a.mark_undone(second.id, datetime.now(UTC))
         assert await a.mark_undone(first.id, datetime.now(UTC))
         assert await a.latest_open("m") is None
+        read = await a.record(message_id="m", account_id="a", kind="mark_read", previous_json="{}")
+        assert (await a.latest_open("m")).id == read.id
+        assert await a.latest_open("m", excluding=frozenset({"mark_read"})) is None
+        await a.release(second.id)
+        assert (await a.latest_open("m", excluding=frozenset({"mark_read"}))).id == second.id
         await a.release("missing")
     asyncio.run(run())
 
@@ -453,7 +458,6 @@ def test_insight_language_change_replaces_only_matching_body(pg_db):
 def test_html_backfill_is_independent_bounded_and_does_not_touch_text(pg_db):
     async def run():
         from db.accessors import mail_message as m
-        from sqlalchemy.exc import DBAPIError
         initial = await m.upsert_message(account_id='a', folder='INBOX', provider_uid='html', body_text='plain', body_version=1)
         archive = await m.upsert_message(account_id='a', folder='ARCHIVE', provider_uid='archive', body_text='old', body_version=1)
         assert {row.id for row in await m.stale_html_bodies('a', 1, limit=10)} == {initial.id}
@@ -467,6 +471,8 @@ def test_html_backfill_is_independent_bounded_and_does_not_touch_text(pg_db):
         assert 'body_html' not in inspect(current).unloaded
         assert (current.body_html, current.html_status, current.body_text, current.body_version) == ('<p>ok</p>', 'available', 'plain', 1)
         assert (await m.get_message(archive.id)).html_status == 'pending'
-        with pytest.raises(DBAPIError):
+        # The column bounds the stored HTML: the database refuses the row, and the caller can go on without it.
+        with pytest.raises(m.UnstorableMessage) as refused:
             await m.upsert_message(account_id='a', folder='INBOX', provider_uid='too-long', body_html='x' * 200001, html_version=1, html_status='available')
+        assert refused.value.reason == '22001' and 'too-long' not in await m.known_uids('a', 'INBOX')
     asyncio.run(run())

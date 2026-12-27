@@ -316,19 +316,55 @@ async def _refine_connector_changes(
     return changes, remaining
 
 
+class _RefusedMails(Exception):
+    """A page held mails the database refused; ``uids`` names them."""
+
+    def __init__(self, uids: set[str]) -> None:
+        super().__init__()
+        self.uids = uids
+
+
 async def _apply_changes(account, changes, session, verified, native_moves, *, initial_import_id='', suppress_import_page=False):
+    """Store one page, without the mails the database refuses.
+
+    A page changes a stored row before it writes that row's mail: a mail back in the inbox moves
+    its row there from the archive or the trash and merges its copies. When the database then
+    refuses the mail, that row must be as it was. So the page is applied inside a savepoint; when
+    a mail is refused, the savepoint takes the whole page back and the page is applied again,
+    this time without doing anything for that mail. Every mail is refused at most once, so the
+    second pass ends the loop.
+    """
+    refused: set[str] = set()
+    while True:
+        try:
+            async with message_access.savepoint(session):
+                return await _apply_page(account, changes, session, verified, native_moves, refused,
+                                         initial_import_id=initial_import_id, suppress_import_page=suppress_import_page)
+        except _RefusedMails as found:
+            refused |= found.uids
+
+
+async def _apply_page(account, changes, session, verified, native_moves, refused, *, initial_import_id, suppress_import_page):
+    """One pass over the page. ``refused`` names the mails an earlier pass found the database
+    refuses: nothing is done for them, so their stored rows stay as they are."""
     account_id = account.id
     connector = account.auth_type == connectors.CONNECTOR
     label_folders = connector or account.provider == providers.GOOGLE
     unverified = connector and not verified
     invalidated = []
+    # Narrowed below. The page's own list changes only once a pass is the last: a pass that is
+    # taken back must leave the next one the same mails to decide on.
+    upserts = changes.upserts
     moved = set(changes.moved_out) - changes.confirmed_inbox
     graph = account.provider == providers.MICROSOFT
     imap_validity = changes.cursor.partition(":")[0] if account.provider == providers.IMAP and not connector else None
     restored_ids = {}
     for uid, (original, in_inbox) in native_moves.items():
-        if await message_access.reconcile_native_trash(session, account_id, uid, original, in_inbox=in_inbox,
-                                                      graph=graph, imap_validity=imap_validity):
+        if uid in refused:
+            # The provider holds this mail in the inbox, so its row is not one that left.
+            moved.discard(uid)
+        elif await message_access.reconcile_native_trash(session, account_id, uid, original, in_inbox=in_inbox,
+                                                        graph=graph, imap_validity=imap_validity):
             moved.discard(uid)
     # A verified Graph return reuses an existing row. Do not schedule it as new mail.
     known = await message_access.known_uids(account_id, "INBOX", session=session)
@@ -337,7 +373,7 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     if changes.full_rebuild:
         retained = changes.confirmed_inbox | moved if label_folders else {uid for uid, (_, present) in native_moves.items() if graph and present}
         # Keep only IDs proven to identify the same delivery across this rebuild.
-        candidates = {row["provider_uid"] for row in changes.upserts}
+        candidates = {row["provider_uid"] for row in upserts}
         if (not connector and account.provider in (providers.GOOGLE, providers.MICROSOFT)) or (connector and verified):
             retained.update(candidates)
         elif imap_validity:
@@ -353,8 +389,13 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         uid = row["provider_uid"].removeprefix(f"{imap_validity}:")
         if uid in imap_moves:
             changes.imap_hidden[uid] = imap_moves[uid]
-        else:
-            await message_access.upsert_message(account_id=account_id, **row, body_version=BODY_VERSION, session=session)
+        elif row["provider_uid"] not in refused:
+            try:
+                await message_access.upsert_message(account_id=account_id, **row, body_version=BODY_VERSION, session=session)
+            except message_access.UnstorableMessage as error:
+                # Nothing was done for this mail before its own write: the page need not start again.
+                _log_skipped(error)
+                refused.add(row["provider_uid"])
     if changes.imap_hidden or changes.imap_retired:
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
@@ -362,13 +403,14 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
         await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
     if label_folders:
-        changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in moved]
+        upserts = [row for row in upserts if row["provider_uid"] not in moved]
+        # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,
-            {row["provider_uid"] for row in changes.upserts} | changes.confirmed_inbox, moved,
-            verified=not unverified, restored=changes.confirmed_inbox, trashed=changes.trashed)
-        changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in blocked]
+            ({row["provider_uid"] for row in upserts} | changes.confirmed_inbox) - refused, moved,
+            verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=changes.trashed)
+        upserts = [row for row in upserts if row["provider_uid"] not in blocked]
     # Rows this run rewrites that still hold text from an older extraction.
-    old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in changes.upserts], session=session)
+    old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in upserts], session=session)
     new_ids = []
     rule_ids = []
     # New deliveries by local id, with the provider's own delivery time: IMAP's INTERNALDATE, never
@@ -379,8 +421,13 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     # Rows this run inserted. A row it only refreshed is mail the index already held, also when
     # it was outside the inbox until now: a label provider moves the stored row back in.
     created: set[str] = set()
-    for parsed in changes.upserts:
+    # Mail the database refuses even after the parser's clean-up, found in this pass. The page is
+    # stored without it and the cursor moves on, so one such mail never holds up the rest.
+    found: set[str] = set()
+    for parsed in upserts:
         uid = parsed["provider_uid"]
+        if uid in refused:
+            continue
         if uid not in known and (local_id := changes.imap_undeleted.get(uid)):
             if await message_access.restore_imap_flagged(session, account_id, uid, local_id, imap_validity):
                 known[uid] = local_id
@@ -390,8 +437,13 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
             if uid in changes.flag_updates:
                 parsed["is_flagged"] = changes.flag_updates[uid]
         outdated = uid in old_texts and insight_outdated(old_texts[uid], parsed.get("body_text", ""))
-        row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
-                                                  unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
+        try:
+            row = await message_access.upsert_message(account_id=account_id, **parsed, body_version=BODY_VERSION, drop_insight=outdated,
+                                                      unverified_connector=unverified, invalidated_insights=invalidated, created=created, session=session)
+        except message_access.UnstorableMessage as error:
+            _log_skipped(error)
+            found.add(uid)
+            continue
         if uid not in known and not imap_reset and not getattr(row, "backfilled", False):
             new_ids.append(row.id)
             if not suppress_import_page and uid not in changes.initial_history_uids:
@@ -404,15 +456,21 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
                 deliveries[row.id] = changes.imap_delivered_at.get(uid) if imap else parsed.get("internal_date")
         if changes.full_rebuild or label_folders:
             known[parsed["provider_uid"]] = row.id
+    if found:
+        # The rows of these mails may already have been moved for them: take the page back.
+        raise _RefusedMails(found)
+    changes.upserts = [row for row in upserts if row["provider_uid"] not in refused]
     known.update(restored_ids)
     archived: list[str] = []
     for uid in set(changes.read_updates) | set(changes.flag_updates) | moved:
         if uid not in known:
             continue
         updates = {}
-        if uid in changes.read_updates:
+        # Read and star state belong to the refresh: a row whose refresh was refused keeps both, so
+        # it never shows half of a mail the index does not hold. Leaving the inbox is not part of it.
+        if uid in changes.read_updates and uid not in refused:
             updates["is_read"] = changes.read_updates[uid]
-        if uid in changes.flag_updates:
+        if uid in changes.flag_updates and uid not in refused:
             updates["is_flagged"] = changes.flag_updates[uid]
         if imap_validity and updates:
             updates["imap_uidvalidity"] = imap_validity
@@ -440,6 +498,11 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     # mail the account already holds under another row (a provider that renumbers on a move).
     await message_access.mark_important_candidates(session, deliveries, not_before=account.created_at)
     return new_ids, invalidated
+
+
+def _log_skipped(error: message_access.UnstorableMessage) -> None:
+    # Only the SQLSTATE: the database's own message can quote the value it refused.
+    logger.warning("Mail skipped: the index cannot hold it (%s)", error.reason)
 
 
 def insight_outdated(old_text: str, new_text: str) -> bool:
