@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import { ModelMenu } from '../chat/ModelMenu'
 import { Shell, resetShellSyncForTest } from '../routes/_app'
+import { Route as Setup } from '../routes/_app/settings/setup/index'
 
 let width = 1200
 window.matchMedia = ((query: string) => ({ matches: query.includes('640') ? width >= 640 : query.includes('1024') ? width >= 1024 : query.includes('1440') ? width >= 1440 : false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
@@ -20,7 +21,11 @@ function setup(path = '/', client = new QueryClient({ defaultOptions: { queries:
   const index = createRoute({ getParentRoute: () => root, path: '/', component: model })
   const chat = createRoute({ getParentRoute: () => root, path: '/chat/$conversationId', component: model })
   const mail = createRoute({ getParentRoute: () => root, path: '/mail', component: () => null })
-  const router = createRouter({ routeTree: root.addChildren([index, chat, mail]), history: createMemoryHistory({ initialEntries: [path] }) })
+  const setupPage = createRoute({
+    getParentRoute: () => root, path: '/settings/setup', staticData: Setup.options.staticData,
+    component: () => <div>Setup route</div>,
+  })
+  const router = createRouter({ routeTree: root.addChildren([index, chat, mail, setupPage]), history: createMemoryHistory({ initialEntries: [path] }) })
   return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
 }
 afterEach(() => { cleanup(); mock.restore(); resetShellSyncForTest() })
@@ -67,6 +72,20 @@ test('desktop navigation shows summary and conversations and syncs once across m
   await screen.findByText('47')
   expect(sync).toHaveBeenCalledTimes(1)
   expect(sync).toHaveBeenCalledWith({ body: { only_if_older_than_minutes: 10 } })
+})
+test('opening setup skips the shell mail summary and startup sync', async () => {
+  width = 1200
+  const sync = spyOn(sdk, 'mailSyncAll').mockResolvedValue({ data: {} } as never)
+  const summaryRead = spyOn(sdk, 'mailSummary').mockResolvedValue({ data: summary } as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const view = setup('/settings/setup', client)
+  expect(await screen.findByText('Setup route')).toBeTruthy()
+  expect(screen.queryByText('47')).toBeNull()
+  expect(summaryRead).not.toHaveBeenCalled()
+  expect(sync).not.toHaveBeenCalled()
+  view.unmount()
+  setup()
+  await waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
 })
 test('refreshes active messages after sync finishes or the last sync advances', async () => {
   width = 1200

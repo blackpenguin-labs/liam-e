@@ -19,6 +19,7 @@ export function settingsGroups(texts: Catalogue): SettingsGroup[] {
     ] },
     { id: 'data', label: n.groups.data, items: [
       item('accounts', '/accounts', 'at-sign', true),
+      item('setup', '/settings/setup', 'list-checks'),
       item('folders', '/settings/folders', 'folder'),
       item('rules', '/settings/rules', 'list-filter'),
       item('calendar', '/settings/calendar', 'calendar'),

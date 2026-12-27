@@ -2,14 +2,14 @@
 
 import json
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 
 from sqlalchemy import (
-    String, and_, any_, bindparam, case, cast, delete, exists, false, func, literal, not_, or_, select,
+    String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal, literal_column, not_, or_, select,
     tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSQUERY, insert
@@ -26,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -298,6 +298,66 @@ async def count_for_account(account_id: str) -> int:
             .where(MailMessage.account_id == account_id)
         )
         return int(result.scalar_one())
+
+
+@dataclass(frozen=True)
+class SetupMailStats:
+    senders: Sequence[tuple[str, int]]
+    domains: Sequence[tuple[str, int]]
+    provider_labels: Sequence[tuple[str, int]]
+    newsletters: int
+
+
+def _setup_scope(account_ids: list[str]):
+    return (MailMessage.account_id.in_(account_ids), MailMessage.unverified_connector.is_(False))
+
+
+async def setup_counts(account_ids: list[str]) -> dict[str, int]:
+    if not account_ids:
+        return {}
+    stmt = select(MailMessage.account_id, func.count()).where(*_setup_scope(account_ids)).group_by(MailMessage.account_id)
+    async with get_session_maker()() as session:
+        return {account_id: count for account_id, count in await session.execute(stmt)}
+
+
+_GMAIL_LABELS = ("INBOX", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "TRASH", "SPAM", "CHAT", "ALL", "ARCHIVE")
+_SETUP_CANDIDATE_LIMIT = 30
+
+
+async def _top_setup_values(session: AsyncSession, value, count, scope, *conditions, minimum: int = 1) -> list[tuple[str, int]]:
+    stmt = (select(value, count).where(*scope, *conditions)
+            .group_by(value).having(count >= minimum).order_by(count.desc(), value).limit(_SETUP_CANDIDATE_LIMIT))
+    return [(name, total) for name, total in await session.execute(stmt)]
+
+
+async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
+    """Rank indexed metadata in SQL; each ranked result has a fixed limit."""
+    if not account_ids:
+        return SetupMailStats([], [], [], 0)
+    scope = _setup_scope(account_ids)
+    sender = func.lower(func.btrim(MailMessage.sender_address))
+    domain = func.regexp_replace(sender, "^.*@", "")
+    valid_sender = sender.op("~")(r"^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")
+    raw_labels = MailMessage.labels_json
+    # Older rows may contain malformed JSON, non-arrays or escapes that jsonb cannot store.
+    parsed = case((case((func.length(raw_labels) <= SEARCH_JSON_CHARS,
+                         func.pg_input_is_valid(raw_labels, "jsonb")), else_=false()), cast(raw_labels, JSONB)))
+    array = case((func.jsonb_typeof(parsed) == "array", parsed), else_=literal_column("'[]'::jsonb"))
+    entries = func.jsonb_array_elements(array).table_valued(column("value", JSONB), joins_implicitly=True)
+    label = func.btrim(entries.c.value.op("#>>")(literal_column("'{}'")))
+    total = func.count()
+    newsletters = (select(total).select_from(MailMessage)
+                   .where(*scope, MailMessage.list_unsubscribe.op("~")("[^[:space:]]")))
+    async with get_session_maker()() as session:
+        return SetupMailStats(
+            await _top_setup_values(session, sender, total, scope, valid_sender, func.length(sender) <= 120, minimum=2),
+            await _top_setup_values(session, domain, total, scope, valid_sender, func.length(domain) <= 120, minimum=2),
+            await _top_setup_values(session, label, func.count(MailMessage.id.distinct()), scope,
+                                    func.jsonb_typeof(entries.c.value) == "string",
+                                    func.length(label).between(1, 120), ~label.op("~")("[[:cntrl:]]"),
+                                    ~func.upper(label).in_(_GMAIL_LABELS), ~label.op("~*")("^Label_[0-9]+$")),
+            await session.scalar(newsletters) or 0,
+        )
 
 
 async def stored_provider_folders(account_id: str) -> list[str]:

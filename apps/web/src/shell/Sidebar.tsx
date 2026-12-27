@@ -21,9 +21,10 @@ export function Conversations({ onNavigate }: { onNavigate?: () => void }) {
   return <><div className="le-side-label">{texts.shell.conversations}</div>{own.map(c => row(c))}
     {runs.length > 0 && <><div className="le-side-label">{texts.shell.routineRuns}</div>{runs.map(c => row(c, true))}</>}</>
 }
-export function Sidebar({ collapsed = false, hideBrand = false, onConversations, onNavigate }: { collapsed?: boolean; hideBrand?: boolean; onConversations?: () => void; onNavigate?: () => void }) {
+export function Sidebar({ collapsed = false, hideBrand = false, showMailStatus = true, onConversations, onNavigate }: { collapsed?: boolean; hideBrand?: boolean; showMailStatus?: boolean; onConversations?: () => void; onNavigate?: () => void }) {
   const { texts, locale } = useI18n()
-  const { data } = useQuery(summaryQuery())
+  const summary = useQuery({ ...summaryQuery(), enabled: showMailStatus })
+  const data = showMailStatus ? summary.data : undefined
   const unreadNotifications = useQuery(notificationsQuery()).data?.unread_count
   const path = useLocation({ select: location => location.pathname })
   const count = data?.accounts.length ?? 0

@@ -96,7 +96,11 @@ export const historyQuery = (conversationId: string) => queryOptions({ queryKey:
 export const modelsQuery = () => queryOptions({ queryKey: ['models'], refetchOnWindowFocus: 'always', queryFn: () => unwrap(chatModelsList({ throwOnError: true })), staleTime: 60_000 })
 
 // The confirmed device-independent UI settings; a second device reads the same row.
-export const uiSettingsQuery = () => queryOptions({ queryKey: ['ui-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(settingsUiGet({ signal, throwOnError: true })) })
+export const uiSettingsQuery = (initialize = true) => queryOptions({
+  queryKey: initialize ? ['ui-settings'] : ['ui-settings', 'read-only'],
+  refetchOnWindowFocus: 'always',
+  queryFn: ({ signal }) => unwrap(settingsUiGet({ query: initialize ? undefined : { initialize: false }, signal, throwOnError: true })),
+})
 
 /** Apply a confirmed PATCH without allowing its delayed reply to roll back a newer language or swipe setting. */
 export async function cacheUiSettings(client: QueryClient, saved: UiSettingsOut): Promise<UiSettingsOut> {

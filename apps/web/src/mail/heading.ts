@@ -50,11 +50,11 @@ export function inboxHeading(search: InboxSearch, groups: ProviderFolderGroup[],
 }
 
 // The heading for the phone header on /mail, with the same logic as the desktop list. While
-// inactive (other pages) no folder queries fire; the summary query is shared with the shell.
+// inactive (other pages) no mail queries fire; the summary query is shared with the shell.
 export function useInboxHeading(active: boolean): string {
   const { texts } = useI18n()
   const search = useSearch({ strict: false }) as InboxSearch
-  const accounts = useQuery(summaryQuery()).data?.accounts ?? []
+  const accounts = useQuery({ ...summaryQuery(), enabled: active }).data?.accounts ?? []
   const accountId = search.account?.[0]
   const folderQueries = useQueries({
     queries: accounts.map(account => ({ ...providerFoldersQuery(account.id), enabled: active && Boolean(search.provider_folder) && account.id === accountId })),
