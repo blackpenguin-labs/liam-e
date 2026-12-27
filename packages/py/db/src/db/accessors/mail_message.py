@@ -1612,10 +1612,12 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     ``body_complete``, which the sync stores with the text: the stored row must carry it, and so
     must ``other`` for its own text (``EARLIER_TEXTS`` holds whole texts only). The length of a
     text proves nothing, because the limit can change: a text cut at an earlier, smaller limit
-    is shorter than the current one and can equal the whole text of another mail. A row without
-    the proof, such as every row from before it was stored, is the same mail as nothing. A text
-    that only starts the other one is no agreement either, however long it is. On any doubt both
-    mails keep their row.
+    is shorter than the current one and can equal the whole text of another mail. A text the
+    parser had to remove a character from to store it has no proof either
+    (``sync_types.storable``): without that character it can equal the whole text of another
+    mail. A row without the proof, such as every row from before it was stored, is the same mail
+    as nothing. A text that only starts the other one is no agreement either, however long it
+    is. On any doubt both mails keep their row.
     """
     message_id = (other.get("rfc_message_id") or "").strip()
     if (stored.rfc_message_id or "").strip() != message_id:

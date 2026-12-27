@@ -224,7 +224,8 @@ class MailMessage(SQLModel, table=True):
         ARRAY(String), nullable=False, server_default=text("'{}'")))
     body_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     # True only when the sync that stored body_text knows it is the whole text of that extraction,
-    # not one it cut at MAIL_SYNC_MAX_BODY_CHARS. False also means unknown: every row from before
+    # not one it cut at MAIL_SYNC_MAX_BODY_CHARS or removed a character from to store it
+    # (api.mail.sync_types.storable). False also means unknown: every row from before
     # this column, and every provider whose rows are never compared. Only this proof lets two rows
     # count as one mail (db.accessors.mail_message._same_mail); the limit can change, so the
     # length of a text proves nothing.

@@ -581,6 +581,126 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
     asyncio.run(run())
 
 
+# Raw IMAP bytes cannot carry half a surrogate pair.
+@pytest.mark.parametrize(("provider", "removed"), [("imap", "\x00"), ("microsoft", "\x00"), ("microsoft", "\ud83d")],
+                         ids=["imap-U+0000", "graph-U+0000", "graph-U+D83D"])
+def test_mails_that_differ_only_in_what_the_index_cannot_hold_both_stay(pg_db, provider, removed):
+    """The parsers remove the characters no text value takes (`sync_types.storable`). A text that
+    lost one is stored like the whole text of another mail, so it proves nothing: with Message-ID,
+    sender, subject and date equal as well, both mails keep their row."""
+    from api.mail import sync_graph, sync_imap
+
+    imap = provider == "imap"
+    date = datetime(2026, 11, 2, 9, tzinfo=UTC)
+
+    def parsed(number, body):
+        """The mail as the provider's parser returns it to the scan of the archive."""
+        message_id = f"<{number}@example.test>"
+        if imap:
+            raw = (f"From: Sender <sender@example.test>\r\nSubject: Invoice\r\nMessage-ID: {message_id}\r\n"
+                   f"Date: Mon, 02 Nov 2026 09:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}").encode()
+            return dict(sync_imap.parse_rfc822(raw, max_body_chars=1_000), folder="ARCHIVE", provider_uid=f"7:{number}")
+        return sync_graph.parse_message({
+            "id": f"after-{number}", "subject": "Invoice", "internetMessageId": message_id, "receivedDateTime": date.isoformat(),
+            "from": {"emailAddress": {"address": "sender@example.test"}}, "body": {"contentType": "text", "content": body},
+        }, folder="ARCHIVE", max_body_chars=1_000)
+
+    async def run():
+        account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
+                                                    email_address="owner@example.test")
+
+        async def stored(number, body):
+            # The row sync stored for the mail. A live removal left it without the mail's ID in the archive.
+            folder, uid = (IMAP_RETIRED, f"inbox:4:{number}") if imap else ("ARCHIVE", f"before-{number}")
+            return await mail_message.upsert_message(account_id=account.id, body_version=1,
+                                                     **{**parsed(number, body), "folder": folder, "provider_uid": uid})
+
+        whole, cleaned = "Pay 100 now", f"Pay 1{removed}00 now"
+        # The index holds the mail that lost a character and the scan meets the other one, then
+        # the other way round. The third mail is the same on both sides, and whole.
+        rows = [await stored(1, cleaned), await stored(2, whole), await stored(3, whole)]
+        copies = [parsed(1, whole), parsed(2, cleaned), parsed(3, whole)]
+        # Every one of them is stored with the same text.
+        assert {row.body_text for row in rows} == {copy["body_text"] for copy in copies} == {whole}
+        for _ in range(2):
+            async with mail_message.writing() as session:
+                # Graph no longer has a mail under any of the stored IDs.
+                assert not await mail_message.insert_history(session, account.id, copies, imap=imap, body_version=1,
+                                                             dead={row.provider_uid for row in rows})
+        kept = [(await mail_message.get_message(row.id)).provider_uid for row in rows]
+        # Neither row took the other mail as its own, and each of the two copies has its own row.
+        assert kept[:2] == [row.provider_uid for row in rows[:2]]
+        archived = await mail_message.list_page(folder="ARCHIVE")
+        assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(copy["provider_uid"] for copy in copies[:2])
+        # The mail that is whole on both sides still has one row, which remembers its copy.
+        assert kept[2] == mail_message.SEEN_IN_ARCHIVE + copies[2]["provider_uid"] and len(archived) == 5
+        # What decided it: only a text the parser left as it came is stored as proven whole.
+        assert [row.body_complete for row in rows] == [False, True, True]
+        assert [copy["body_complete"] for copy in copies] == [True, False, True]
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", ["hidden\x00id", "hidden\ud83did", "hidden id"], ids=["U+0000", "U+D83D", "space"])
+def test_graph_sweep_page_goes_on_after_a_listed_id_that_is_no_graph_id(pg_db, monkeypatch, caplog, invalid):
+    """A sweep looks its listed IDs up in the index and asks Graph for each mail the index does not
+    hold. A listed value that is no Graph ID must not fail that lookup or that request for the
+    page: the mail listed after it is loaded, and the sweep goes on."""
+    valid = "AAMkAGI2_moved-in="
+    date = datetime.now(UTC) - timedelta(hours=2)
+    mail = {"id": valid, "receivedDateTime": date.isoformat(), "subject": "Moved in", "body": {"contentType": "text", "content": "Hello"}}
+    asked = []
+
+    def respond(request):
+        if request.url.path.endswith("/archive/messages"):
+            # As a response carries them: json.dumps writes half a surrogate pair as an escape.
+            return httpx.Response(200, content=json.dumps({"value": [{"id": invalid}, {"id": valid}]}),
+                                  headers={"Content-Type": "application/json"})
+        asked.append(request.url.path.rpartition("/")[2])
+        return httpx.Response(200, json=mail) if asked[-1] == valid else httpx.Response(400)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="delta")
+
+        async def sweep():
+            """One turn of the account with nothing open but a sweep of the archive."""
+            now = datetime.now(UTC)
+            progress = backfill.Progress.resume("", account, now)
+            progress.pages.clear()
+            progress.sweeps = {"ARCHIVE": ""}
+            progress.sweep_window = [int((now - timedelta(days=30)).timestamp()), int(now.timestamp())]
+            await mail_sync_state.defer_backfill(await mail_sync_state.get_state(account.id), now)
+            state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
+            async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
+                locked.backfill_cursor = progress.encode()
+                locked.backfill_after = now
+            await backfill.run_page(account)
+            return json.loads((await mail_sync_state.get_state(account.id)).backfill_cursor)
+
+        with caplog.at_level("WARNING"):
+            saved = await sweep()
+            # The page went through: the sweep's listing ended, and no step failed or waits.
+            assert not saved["sweeps"] and not saved["failures"] and not saved["retry"] and not saved["error"]
+            assert (await mail_message.known_uids(account.id, "ARCHIVE")).keys() == {valid} and asked == [valid]
+            # The next sweep lists both again. The loaded mail is held now and costs no request.
+            saved = await sweep()
+            assert not saved["sweeps"] and not saved["failures"] and asked == [valid]
+        assert [m.subject for m in await mail_message.list_page(folder="ARCHIVE")] == ["Moved in"]
+        assert "deferred" not in caplog.text and "hidden" not in caplog.text
+        assert caplog.text.count("listed entries skipped, no valid message ID (1)") == 2
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("provider", "loaded"), [("imap", False), ("imap", True), ("microsoft", False)])
 def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone(pg_db, monkeypatch, provider, loaded):
     """``loaded``: the history scan, not the live poll, imported the inbox mail (IMAP only)."""

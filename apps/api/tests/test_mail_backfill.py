@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from urllib.parse import unquote
 from uuid import uuid4
 
 import httpx
@@ -567,6 +568,46 @@ def test_archive_copy_is_recognized_only_by_a_text_proven_whole_in_the_stored_ex
     assert sync_graph.parse_message({"id": "c"}, folder="ARCHIVE", max_body_chars=100)["body_complete"] is False
 
 
+NUL, HALF = "\x00", "\ud83d"
+
+
+def _imap_mail(body, *, kind="plain"):
+    raw = ("From: Sender <sender@example.test>\r\nSubject: Invoice\r\nMessage-ID: <invoice@example.test>\r\n"
+           f"Date: Tue, 01 Dec 2026 12:00:00 +0000\r\nContent-Type: text/{kind}; charset=utf-8\r\n\r\n{body}").encode()
+    return {**sync_imap.parse_rfc822(raw, max_body_chars=1000), "folder": "ARCHIVE", "provider_uid": "7:91"}
+
+
+def _graph_mail(body, *, kind="text"):
+    return sync_graph.parse_message({
+        "id": "after", "subject": "Invoice", "internetMessageId": "<invoice@example.test>", "receivedDateTime": STAMP.isoformat(),
+        "from": {"emailAddress": {"address": "sender@example.test"}}, "body": {"contentType": kind, "content": body},
+    }, folder="ARCHIVE", max_body_chars=1000)
+
+
+# Raw IMAP bytes cannot carry half a surrogate pair.
+@pytest.mark.parametrize(("parse", "removed"), [(_imap_mail, NUL), (_graph_mail, NUL), (_graph_mail, HALF)],
+                         ids=["imap-U+0000", "graph-U+0000", "graph-U+D83D"])
+def test_a_text_the_cleaning_changed_is_not_proven_whole_and_agrees_with_no_other_text(parse, removed):
+    from db.accessors.mail_message import _same_mail
+    from db.models.mail_message import MailMessage
+
+    def stored(row):
+        """The row sync stored for this mail, left in the archive without the mail's ID there."""
+        compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_text", "body_complete")
+        return MailMessage(account_id="account", folder="ARCHIVE", provider_uid="before", body_version=1,
+                           **{key: row[key] for key in compared})
+
+    whole = parse("Pay 100 now")
+    assert whole["body_complete"] is True and _same_mail(stored(whole), whole, 1)
+    # The index cannot hold the character, so this other mail is stored with the same text.
+    for cleaned in (parse(f"Pay 1{removed}00 now"), parse(f"<p>Pay 1{removed}00 now</p>", kind="html")):
+        assert cleaned["body_text"] == whole["body_text"] and cleaned["body_complete"] is False
+        assert all(cleaned[key] == whole[key] for key in ("rfc_message_id", "sender_address", "subject", "internal_date"))
+        # Whichever of the two the index holds, the other one keeps its own row.
+        assert not _same_mail(stored(cleaned), whole, 1) and not _same_mail(stored(whole), cleaned, 1)
+        assert not _same_mail(stored(cleaned), cleaned, 1)
+
+
 async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
     from db.accessors.mail_message import EARLIER_TEXTS
 
@@ -876,6 +917,51 @@ async def test_graph_sweep_lists_ids_and_reads_only_mail_the_index_does_not_hold
          else httpx.Response(503))
     with pytest.raises(httpx.HTTPStatusError):
         await sync_graph.fetch_history(owner, replace(PAGE, folder="ARCHIVE", sweep=True))
+
+
+NO_ID = object()
+# Values a listing can carry where a Graph message ID belongs. None of them names a mail.
+INVALID_GRAPH_IDS = {
+    "U+0000": f"hidden{NUL}id", "U+D83D": f"hidden{HALF}id", "path": "../hidden", "dots": "..", "space": "hidden id",
+    "line-break": "hidden\n", "empty": "", "number": 7, "null": None, "list": ["hidden"], "missing": NO_ID,
+    "too-long": "hidden" + "A" * 1024,
+}
+
+
+@pytest.mark.parametrize("sweep", [True, False], ids=["sweep", "listing"])
+@pytest.mark.parametrize("invalid", INVALID_GRAPH_IDS.values(), ids=INVALID_GRAPH_IDS)
+async def test_graph_history_page_goes_on_after_a_listed_id_that_is_no_graph_id(monkeypatch, caplog, invalid, sweep):
+    held = AsyncMock(return_value=set())
+    monkeypatch.setattr(sync_graph.message_access, "held_uids", held)
+    # A real Graph ID uses the URL-safe alphabet with padding; an EWS-style one "+" and "/".
+    valid = ["AAMkAGI2_valid-1=", "AAMkAGI2+valid/2=="]
+    mail = {"receivedDateTime": STAMP.isoformat(), "subject": "Kept", "body": {"contentType": "text", "content": "Hello"}}
+    asked = []
+
+    def respond(req):
+        # The last path segment as it was sent: an ID is one segment, whatever it holds.
+        uid = unquote(req.url.raw_path.decode().partition("?")[0].rpartition("/")[2])
+        if uid == "messages" and "$filter" in req.url.params:
+            entries = [mail | ({} if invalid is NO_ID else {"id": invalid}), *(mail | {"id": uid} for uid in valid)]
+            # As a response carries them: json.dumps writes half a surrogate pair as an escape.
+            return httpx.Response(200, content=json.dumps({"value": entries}), headers={"Content-Type": "application/json"})
+        asked.append(uid)
+        return httpx.Response(200, json=mail | {"id": uid}) if uid in valid else httpx.Response(400)
+
+    http(monkeypatch, respond)
+    owner = account("microsoft")
+    with caplog.at_level("WARNING"):
+        page = await sync_graph.fetch_history(owner, replace(PAGE, folder="ARCHIVE", limit=3, sweep=sweep))
+    # Only the entry without a Graph ID is left out. The mails listed after it are loaded.
+    assert [(row["provider_uid"], row["body_text"]) for row in page.rows] == [(uid, "Hello") for uid in valid]
+    assert "no valid message ID (1)" in caplog.text and "hidden" not in caplog.text
+    if sweep:
+        # No query binds the value and no request asks for it.
+        held.assert_awaited_once_with(owner.id, valid)
+        assert asked == valid
+    else:
+        held.assert_not_awaited()
+        assert not asked
 
 
 async def test_graph_archive_page_asks_graph_which_stored_ids_are_gone_before_it_is_stored(monkeypatch):

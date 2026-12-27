@@ -41,10 +41,13 @@ their own loop beside this worker, so a model call that takes minutes never hold
 One mail never costs the page it came with. Every provider parser returns its row through
 `sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
 half a surrogate pair), caps subject and sender at 2,000 characters and stores a sender address
-above 320 characters as none. `upsert_message` writes each row inside a savepoint. A row the
-database still refuses (SQLSTATE class 22 or 54000; the driver reports a value it cannot encode
-as 22000) raises `UnstorableMessage`: the live poll and the history import leave that mail out,
-log the reason code and nothing of the mail, store the rest of the page and move the cursor on.
+above 320 characters as none. A text it removed a character from loses `body_complete`, so
+the history import takes its row for the mail of no other row
+([One archive row per mail](#one-archive-row-per-mail)). `upsert_message` writes each row
+inside a savepoint. A row the database still refuses (SQLSTATE class 22 or 54000; the driver
+reports a value it cannot encode as 22000) raises `UnstorableMessage`: the live poll and the
+history import leave that mail out, log the reason code and nothing of the mail, store the
+rest of the page and move the cursor on.
 A stored row whose refresh is refused keeps its old values, and the read and star state the same
 poll reports beside the row is not applied to it either; leaving the inbox still is. Every other
 database error still fails the page.
@@ -75,8 +78,15 @@ before it) leave out every value that holds U+0000 or a surrogate (`_bindable`):
 holds one, so the lookup misses nothing, and the mail is then refused by its own write. An
 archive row also never remembers a copy whose provider ID it could not hold (`_rememberable`,
 2,048 bytes): that copy takes the ordinary path, where the database stores or refuses it alone.
-The lookups a history listing makes before it reads a mail (`known_uids`, `held_uids`), which
-come with a provider request for the same ID, and those of the live poll are not covered.
+
+A Graph history listing, a round's page or a sweep, keeps only the entries whose ID has the
+form of a Graph message ID (`sync_graph._listed`: Base64 text in either alphabet, at most 1,024
+characters). Any other entry is left out before its ID is looked up in the index
+(`held_uids`), put into a request URL or stored. It only skips itself: the page goes on with
+the mail listed after it, and a log line counts the skipped entries without their values. An
+ID of that form that Graph then refuses to read still fails the page, like any provider error.
+The lookup a Gmail history listing makes before it reads a mail (`known_uids`), which comes
+with a provider request for the same ID, and the lookups of the live poll are not covered.
 
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
@@ -149,10 +159,12 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   later round, which lists only the time since the round before, never meets a mail that
   was moved in. Once every 24 hours (`SWEEP_INTERVAL`) the worker therefore lists the whole
   span of both folders again (a sweep): IDs and dates only, 25 per request, and one read for
-  each mail the index does not hold yet (`mail_message.held_uids`). A mail that enters the
-  archive or the sent folder with an older date is found within that interval plus the time
-  the listing takes. A sweep is a listing of its own (`sweep:<folder>` steps) with its own
-  window and position. It runs one request per turn behind the round's pages, in turn with
+  each mail the index does not hold yet (`mail_message.held_uids`). A listed entry whose ID
+  is no Graph message ID is left out and the page goes on (`sync_graph._listed`). A mail
+  that enters the archive or the sent folder with an older date is found within that
+  interval plus the time the listing takes. A sweep is a listing of its own
+  (`sweep:<folder>` steps) with its own window and position.
+  It runs one request per turn behind the round's pages, in turn with
   the check of loaded mail below, and holds back the next round no longer than a check
   does. The next sweep begins 24 hours after the last one began, never beside a running
   one. A refused continuation restarts only that listing, with the same growing wait as a
@@ -194,8 +206,9 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 - Message-ID (also when both have none), sender address and subject agree.
 - Both texts are proven whole and exactly equal. Sync cuts a text at
   `MAIL_SYNC_MAX_BODY_CHARS`. `mail_message.body_complete` records that the sync which stored
-  a text did not cut it: the stored row must carry it, and the scan must know the same of the
-  copy's text. The length of a text proves nothing, because the limit can change.
+  a text did not cut it and removed no character from it: the stored row must carry it, and
+  the scan must know the same of the copy's text. The length of a text proves nothing,
+  because the limit can change.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
@@ -231,14 +244,21 @@ proves the mail is the same:
   is never re-read and never gains it.
 - The scan cut the copy's text, or the text an earlier extraction would have stored for it.
   A cut earlier text is not carried at all (`earlier_texts`).
+- The parser removed a character from the text to store it (`sync_types.storable`): U+0000
+  or half a surrogate pair, which no text value takes. Without it the text can equal the
+  whole text of another mail, so neither the stored row of such a mail nor the copy the
+  scan reads of it carries the proof. A live refresh and a re-read decide it anew for the
+  text they store.
 
 Such a mail gets a second archive row, the loaded copy stays beside the row that joins it in
 the archive, and after a new UIDVALIDITY the row of the old generation stays beside the new
 one. A text of exactly the limit's length is whole and is compared. Only the IMAP and Graph
 parsers set the proof (`parse_rfc822`, `parse_message`), for every folder including the
 inbox; Gmail and connector rows are never compared and stay without it. The proof says that
-this app's sync did not cut the text. Whether a provider returns a shortened body of its own
-is not checked.
+this app's sync did not cut the text and removed no character from it. Whether a provider
+returns a shortened body of its own is not checked. The proof speaks for the text alone:
+subject, sender address and Message-ID are compared as `storable` left them, the first two
+cleaned and capped, the last as it came or as none.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`

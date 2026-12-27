@@ -114,7 +114,13 @@ def storable(row: dict[str, Any]) -> dict[str, Any]:
     The provider's ids stay as they came; the sync does nothing about one the database cannot
     take. The ids the mail states itself are stored as they came or not at all (``_STATED_IDS``).
     A row the database refuses all the same is left out by the write
-    (``mail_message.upsert_message``)."""
+    (``mail_message.upsert_message``).
+
+    A text that loses characters here is no longer proven whole: two mails whose texts differ
+    only in those characters are stored with the same text. Such a row loses ``body_complete``,
+    the proof by which two rows are taken for one mail (``mail_message._same_mail``)."""
+    if row.get("body_complete") and unstorable(row.get("body_text")):
+        row["body_complete"] = False
     for key in _STATED_IDS:
         if key in row and unstorable(row[key]):
             row[key] = ""

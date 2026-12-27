@@ -348,16 +348,34 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
 
 _HISTORY_CONTENT = {"$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
                     "$expand": "attachments($select=id,name,size,contentType)"}
+# A Graph message ID is Base64 text, in the URL-safe alphabet or the plain one, with "=" padding,
+# and about 150 characters long. A listed value of any other form names no mail: no query could
+# bind it or no request could ask for it, and either failure would cost the whole page.
+_MESSAGE_ID = re.compile(r"[A-Za-z0-9+/_=-]{1,1024}")
+
+
+def _listed(items: list[Any]) -> list[dict[str, Any]]:
+    """The entries of a history listing that carry a Graph message ID (`_MESSAGE_ID`).
+
+    Every other entry is left out here, before its ID is bound in a query, put into a URL or
+    stored: it only skips itself, and the page goes on with the mail after it.
+    """
+    listed = [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
+              and _MESSAGE_ID.fullmatch(item["id"])]
+    if len(listed) < len(items):
+        logger.warning("Graph history: listed entries skipped, no valid message ID (%d)", len(items) - len(listed))
+    return listed
 
 
 async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, folder: str,
                   items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Of a sweep's listed IDs, the mail the index does not hold yet, read in full from ``folder``.
 
-    The index holds a mail under its own ID or as the copy an archive row remembers. A mail that
-    left the folder since the listing (``404``) is skipped; a later sweep meets it where it is.
+    ``items`` come from `_listed`, so every ID can be bound and asked for. The index holds a mail
+    under its own ID or as the copy an archive row remembers. A mail that left the folder since
+    the listing (``404``) is skipped; a later sweep meets it where it is.
     """
-    uids = [item["id"] for item in items if isinstance(item.get("id"), str) and not item.get("isDraft") and "@removed" not in item]
+    uids = [item["id"] for item in items if not item.get("isDraft") and "@removed" not in item]
     held = await message_access.held_uids(account.id, uids)
     found = []
     for uid in uids:
@@ -412,7 +430,9 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         page = HistoryPage(cursor=listing.get("@odata.nextLink", ""))
         if page.cursor and not _safe_delta_url(page.cursor):
             raise ValueError("Invalid Graph history link")
-        items = await _unheld(client, headers, account, folder, listing["value"]) if request.sweep else listing["value"]
+        items = _listed(listing["value"])
+        if request.sweep:
+            items = await _unheld(client, headers, account, folder, items)
         for item in items:
             if item.get("isDraft") or "@removed" in item:
                 continue
