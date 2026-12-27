@@ -364,6 +364,16 @@ class NewsletterView(BaseModel):
     can_retry: bool
 
 
+def _query_needle(query: str | None) -> str:
+    return query.strip().casefold() if isinstance(query, str) else ''
+
+
+def matches_sender_query(address: str, display_name: str, query: str | None) -> bool:
+    """Whether a narrowed ``find_newsletters`` query matches a sender's address or display name."""
+    needle = _query_needle(query)
+    return bool(needle) and (needle in address.casefold() or needle in display_name.casefold())
+
+
 async def newsletter_report(account_ids: list[str], query: str | None = None) -> tuple[list[tuple[NewsletterSender, NewsletterView]], int, int]:
     """At most ``CHAT_LIST_LIMIT`` senders for the chat, how many more newsletters match, and how
     many further senders may be newsletters but were not checked. Includes past requests even
@@ -387,9 +397,8 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     present = {(sender.account_id, sender.address) for sender, _ in candidates}
     for account, address in sorted(history.keys() - present):
         candidates.append((NewsletterSender(f'{account}|{address}', account, address, address, 0, 0, None, 'none', None), None))
-    needle = (query or '').strip().casefold()
-    if needle:
-        candidates = [(s, r) for s, r in candidates if needle in s.address.casefold() or needle in s.display_name.casefold()]
+    if _query_needle(query):
+        candidates = [(s, r) for s, r in candidates if matches_sender_query(s.address, s.display_name, query)]
 
     grace = timedelta(days=env.mail_unsubscribe_grace_days)
 
