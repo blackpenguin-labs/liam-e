@@ -6,13 +6,13 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import batched
+from itertools import accumulate, batched
 
 from sqlalchemy import (
-    String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal, literal_column, not_, or_, select,
-    tuple_, update,
+    Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
+    literal_column, not_, or_, select, table, tuple_, update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSQUERY, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -477,7 +477,8 @@ def _important():
 #   1: subject, sender and body in the German configuration, whole words only.
 #   2: every search field, plus word beginnings, parts of addresses and codes, and parts of words.
 #   3: phrases and codes stay within one value, and an unsafe exclusion run only drops its alternative.
-SEARCH_MATCHER = 3
+#   4: phrases and codes keep their positions beyond the body vector's limits.
+SEARCH_MATCHER = 4
 # A query with more terms than this is matched by whole words only, which bounds the statement.
 MAX_SEARCH_ITEMS = 12
 # pg_trgm needs three characters to narrow a search inside words.
@@ -643,15 +644,86 @@ async def _safe_alternatives(query: str, session: AsyncSession | None) -> list[s
     return [safe for alternative in alternatives if (safe := _server_query(alternative)) is not None]
 
 
-def _same_search_value(query, *, config: str, all_fields: bool):
+# A tsvector clamps positions at 16383 and to_tsvector stores up to 255 positions per lexeme.
+_MAX_VECTOR_POSITION = 16_383
+_MAX_LEXEME_POSITIONS = 255
+# PostgreSQL skips parser tokens of 2047 bytes or more.
+_MAX_TOKEN_BYTES = 2_047
+
+
+def _phrase_word_matches(word, lexeme: str, prefix: bool):
+    return func.starts_with(word, lexeme) if prefix else word == lexeme
+
+
+def _search_positions(vector, exact_words: list[str] | None = None):
+    if exact_words is not None:
+        # Body vectors have only the default D weight. PostgreSQL can look up exact lexemes
+        # before expanding position arrays, keeping this check cheap on long bodies.
+        marked = func.setweight(vector, literal_column("'A'"), literal(exact_words, ARRAY(String)))
+        vector = func.ts_filter(marked, literal_column("""'{A}'::"char"[]"""))
+    return func.unnest(vector).table_valued(column("lexeme", String), column("positions", ARRAY(SmallInteger)))
+
+
+def _body_phrase_from_tokens(words: list[tuple[str, bool]], distances: list[int], value, *, config: str):
+    """Check relative positions directly in the parser's token stream. The built-in German and
+    simple configs use one dictionary per mapped token type and produce one lexeme or a stop word.
+    Unmapped tokens take no position, while stop words still take one."""
+    tokens = func.ts_parse("default", value).table_valued(
+        column("tokid", Integer), column("token", String), with_ordinality="ordinality")
+    mapping = table("pg_ts_config_map", column("mapcfg"), column("maptokentype"), column("mapdict"), schema="pg_catalog")
+    lexeme = func.array_to_string(func.ts_lexize(mapping.c.mapdict, tokens.c.token), "")
+    stream = (
+        select(lexeme.label("word"), tokens.c.ordinality)
+        .select_from(tokens.join(mapping, tokens.c.tokid == mapping.c.maptokentype))
+        .where(mapping.c.mapcfg == cast(config, REGCONFIG), func.octet_length(tokens.c.token) < _MAX_TOKEN_BYTES)
+        .correlate(MailMessage)
+        .subquery()
+    )
+
+    checks = []
+    for (lexeme, prefix), offset in zip(words, accumulate(distances, initial=0), strict=True):
+        word = stream.c.word if offset == 0 else func.lead(stream.c.word, offset).over(order_by=stream.c.ordinality)
+        checks.append(_phrase_word_matches(word, lexeme, prefix))
+    positions = select(and_(*checks).label("matches")).select_from(stream).subquery()
+    return exists(select(1).where(positions.c.matches))
+
+
+def _same_search_value(query, candidate, words, distances, *, config: str, all_fields: bool):
     """Recheck an indexed candidate on its individual field values, each with its own positions."""
+    def normalized(value):
+        return func.regexp_replace(value, SEARCH_PUNCTUATION, " ", "g") if config == "simple" else value
+
     def matches(value):
-        if config == "simple":
-            value = func.regexp_replace(value, SEARCH_PUNCTUATION, " ", "g")
-        return func.to_tsvector(config, value).bool_op("@@")(query)
+        return func.to_tsvector(config, normalized(value)).bool_op("@@")(query)
 
     body = MailMessage.search_body_parts if config == "simple" else MailMessage.search_body_words
-    in_body = body.bool_op("@@")(query)
+    vector_match = body.bool_op("@@")(query)
+    body_bytes = func.octet_length(MailMessage.body_text)
+    has_prefix = any(prefix for _, prefix in words)
+    lexemes = _search_positions(body, None if has_prefix else list(dict.fromkeys(word for word, _ in words)))
+    positions = lexemes.c.positions
+    count = func.cardinality(positions)
+    # Only the query's lexemes can affect the result. Clamping can give a false match, while
+    # dropping repeated positions can only hide a match. The last stored position is the largest.
+    at_limit = exists(select(1).where(
+        or_(positions[count] == _MAX_VECTOR_POSITION, and_(count == _MAX_LEXEME_POSITIONS, not_(vector_match))),
+        or_(*(_phrase_word_matches(lexemes.c.lexeme, lexeme, prefix) for lexeme, prefix in words)),
+    ))
+    can_use_match = body_bytes < _MAX_VECTOR_POSITION
+    if has_prefix and words[-1][1] and not words[-2][1] and distances[-1] > 0:
+        # A code's last word is a prefix. A match ending at the clamp must have its exact
+        # predecessor at this position, so most hits need no scan for matching prefixes.
+        previous = _search_positions(body, [words[-2][0]])
+        near_clamp = exists(select(1).where(_MAX_VECTOR_POSITION - distances[-1] == any_(previous.c.positions)))
+        can_use_match = or_(can_use_match, not_(near_clamp))
+    # Byte length can rule out a limit. The stored positions decide whether parsing is needed.
+    in_body = case(
+        (and_(vector_match, can_use_match), True),
+        (body_bytes < _MAX_LEXEME_POSITIONS, False),
+        (not_(body.bool_op("@@")(candidate)), False),
+        (at_limit, _body_phrase_from_tokens(words, distances, normalized(MailMessage.body_text), config=config)),
+        else_=vector_match,
+    )
     headers = [MailMessage.subject, MailMessage.sender]
     if not all_fields:
         return or_(in_body, *(matches(field) for field in headers))
@@ -665,8 +737,8 @@ def _same_search_value(query, *, config: str, all_fields: bool):
 
 # The server's canonical tsquery output quotes every lexeme, doubles quotes and escapes backslashes.
 # Read its separators outside those lexemes. The websearch grammar joins operands with AND or OR.
-# a whole quoted phrase or compound term occupies one operand, even inside parentheses under NOT.
-_TSQUERY_TOKENS = re.compile(r"'(?:''|\\.|[^'\\])*'|[()&|]|<->|<\d+>")
+# A whole quoted phrase or compound term occupies one operand, even inside parentheses under NOT.
+_TSQUERY_TOKENS = re.compile(r"'(?:''|\\.|[^'\\])*'(?::\*)?|[()&|]|<->|<\d+>")
 
 
 def _german_alternatives(normalized: str):
@@ -705,46 +777,67 @@ def _german_match(normalized: str):
         checks = [indexed(" & ".join(words))] if words else []
         for phrase in phrases:
             positive = phrase.lstrip("!")
-            match = and_(indexed(positive), _same_search_value(cast(positive, TSQUERY), config="german", all_fields=False))
+            match = _indexed_match(positive, config="german", all_fields=False)
             negated = (len(phrase) - len(positive)) % 2
             checks.append(not_(match) if negated else match)
         matches.append(and_(*checks))
     return or_(*matches)
 
 
-def _whole_words(normalized: str):
+def _indexed_match(normalized: str, *, config: str, all_fields: bool = True):
     query = cast(normalized, TSQUERY)
-    indexed = or_(MailMessage.search_tsv.bool_op("@@")(query), MailMessage.search_words.bool_op("@@")(query))
-    if "<" in normalized:
-        return and_(indexed, _same_search_value(query, config="german", all_fields=True))
-    return indexed
+    if config == "simple":
+        indexes = [MailMessage.search_parts]
+    else:
+        indexes = [MailMessage.search_tsv, MailMessage.search_words] if all_fields else [MailMessage.search_tsv]
+
+    # One positive positional operand from these configurations is a chain of lexemes and distances.
+    # Require the same lexemes in the GIN indexes, then check their actual positions in one value.
+    tokens = [token[0] for token in _TSQUERY_TOKENS.finditer(normalized) if token[0] not in "()"]
+    operators = tokens[1::2]
+    if not operators or any(not operator.startswith("<") for operator in operators):
+        return or_(*(index.bool_op("@@")(query) for index in indexes))
+    words = tokens[::2]
+    distances = [1 if operator == "<->" else int(operator[1:-1]) for operator in operators]
+    candidate = cast(" & ".join(words), TSQUERY)
+    lexemes = []
+    for word in words:
+        prefix = word.endswith(":*")
+        quoted = word[:-2] if prefix else word
+        lexeme = re.sub(r"''|\\(.)", lambda escape: escape[1] or "'", quoted[1:-1])
+        lexemes.append((lexeme, prefix))
+    return and_(or_(*(index.bool_op("@@")(candidate) for index in indexes)),
+                _same_search_value(query, candidate, lexemes, distances, config=config, all_fields=all_fields))
 
 
-def _simple_match(query):
-    indexed = MailMessage.search_parts.bool_op("@@")(query)
-    # PostgreSQL may split even a single Python letter/digit run (for example ax²by).
-    return and_(indexed, or_(func.numnode(query) == 1, _same_search_value(query, config="simple", all_fields=True)))
+def _simple_query(item: _SearchItem):
+    if item.negated:
+        return None
+    parts = item.parts
+    if parts and item.phrase:
+        return func.phraseto_tsquery("simple", " ".join(parts))
+    if parts and (len(parts) > 1 or len(parts[0]) < MIN_SUBSTRING_CHARS):
+        # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
+        prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
+        return func.to_tsquery("simple", prefix)
+    return None
 
 
-def _wider_match(item: _SearchItem, *, whole: str):
+def _wider_match(item: _SearchItem, *, whole: str, simple: str | None):
     """One wanted term: as a part of a word (from three characters, which covers its beginning), as
     the beginning of a word, as an address or code given by its parts, or as whole words. None if
     nothing can match it."""
     ways = []
     parts = item.parts
-    if parts and item.phrase:
-        ways.append(_simple_match(func.phraseto_tsquery("simple", " ".join(parts))))
-    elif len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
+    if simple:
+        ways.append(_indexed_match(simple, config="simple"))
+    elif not item.phrase and len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
         # search_terms holds lowercase words, so the server lowercases the term the same way and
         # compares with LIKE: ILIKE would lowercase the whole column value for every row it checks.
         ways.append(MailMessage.search_terms.like(literal("%") + func.lower(parts[0]) + "%"))
-    elif parts:
-        # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
-        prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
-        ways.append(_simple_match(func.to_tsquery("simple", prefix)))
     if whole:
         # Try an indexed single word first so an exact email address skips the positional check.
-        ways.insert(len(ways) if "<" in whole else 0, _whole_words(whole))
+        ways.insert(len(ways) if "<" in whole else 0, _indexed_match(whole, config="german"))
     return or_(*ways) if ways else None
 
 
@@ -784,11 +877,12 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
     items = [item for group in groups for item in group]
     if len(items) > MAX_SEARCH_ITEMS:
         groups, items = [], []
-    texts = (query, *(item.websearch for item in items))
-    rows = await _search_read(select(*(_websearch(text) for text in texts)), session)
+    item_queries = [expression for item in items for expression in (_websearch(item.websearch), cast(_simple_query(item), String))]
+    rows = await _search_read(select(_websearch(query), *item_queries), session)
     if rows is None:
         return false()
-    whole_query, *indexed = rows[0]
+    whole_query, *normalized = rows[0]
+    indexed = list(batched(normalized, 2))
     # A single wanted term is the whole query: its own whole-word match below covers the former one.
     alone = len(items) == 1 and not items[0].negated and items[0].websearch == query.strip()
     matches = []
@@ -796,14 +890,14 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
     for group in groups:
         known = list(zip(group, indexed[position:position + len(group)], strict=True))
         position += len(group)
-        wanted = [(item, whole) for item, whole in known if not item.negated]
+        wanted = [(item, whole, simple) for item, (whole, simple) in known if not item.negated]
         # Stop words beside other terms are ignored; alone they can only match by their letters.
         required = [pair for pair in wanted if pair[1]] or wanted
-        ways = [_wider_match(item, whole=whole) for item, whole in required]
+        ways = [_wider_match(item, whole=whole, simple=simple) for item, whole, simple in required]
         if not ways or any(way is None for way in ways):
             continue
         # Exclusions retain their original scope and German whole-word meaning.
-        excluded = [not_(_german_match(whole)) for item, whole in known if item.negated and whole]
+        excluded = [not_(_german_match(whole)) for item, (whole, _) in known if item.negated and whole]
         matches.append(and_(*ways, *excluded))
     if whole_query and not alone:
         matches.append(_german_match(whole_query))
