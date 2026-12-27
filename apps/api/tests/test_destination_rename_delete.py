@@ -154,7 +154,7 @@ async def test_gmail_destination_gone_at_confirm_is_reported(store, fake_store, 
 @pytest.fixture
 def graph_rw_http(monkeypatch):
     calls = GraphFake()
-    calls.aliases = {"inbox": "inbox"}
+    calls.aliases = {"inbox": "inbox", "msgfolderroot": "root"}
     folders = [
         {"id": "inbox", "displayName": "Posteingang", "childFolderCount": 0, "totalItemCount": 7},
         {"id": "f1", "displayName": "Bestehend", "childFolderCount": 0, "totalItemCount": 0},
@@ -184,7 +184,10 @@ def graph_rw_http(monkeypatch):
                                                   "childFolderCount": folder.get("childFolderCount", 0)})
             if folder_id not in calls.aliases:
                 return httpx.Response(404)
-            return httpx.Response(200, json={"id": calls.aliases[folder_id]})
+            # Graph states the parent of every folder: msgfolderroot above each listed folder. A
+            # well-known folder is established only where this answer and the listing agree.
+            return httpx.Response(200, json={"id": calls.aliases[folder_id],
+                                             "parentFolderId": "above" if folder_id == "msgfolderroot" else "root"})
         if request.method == "PATCH" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
             body = json.loads(request.content)
@@ -212,9 +215,10 @@ def graph_rw_http(monkeypatch):
 
 async def test_graph_system_folders_are_excluded_by_live_id_only(store, fake_store, graph_rw_http):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    # msgfolderroot lies above the listed folders and is never listed itself; the fixture resolves it.
     for index, alias in enumerate((
         "archive", "clutter", "conflicts", "conversationhistory", "deleteditems", "drafts", "junkemail",
-        "localfailures", "msgfolderroot", "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders",
+        "localfailures", "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders",
         "sentitems", "serverfailures", "syncissues",
     )):
         graph_rw_http.aliases[alias] = f"id-{index}"

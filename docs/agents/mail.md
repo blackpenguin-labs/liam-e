@@ -95,7 +95,12 @@ exception is a well-known folder outside the walked tree, such as the search fol
 recoverable items: its `parentFolderId` chain, read directly, must end at the parent of
 `msgfolderroot` without passing `msgfolderroot` or a walked folder. A chain that cannot be read
 to that end (no parent stated, a parent Graph does not find, more than 20 steps) establishes
-nothing either. On IMAP the exclusion needs every `LIST` line:
+nothing either. A well-known folder the walk does reach must lie where the answer for its
+well-known name says. When that answer's `parentFolderId` is not the folder the walk listed it
+under (`msgfolderroot` for a top-level folder), is missing, or differs between two well-known
+names for the same folder, the listing offers nothing either: the walk and the answer then
+disagree about which folder contains the system folder. The same holds when `msgfolderroot`
+does not resolve or the walk lists it. On IMAP the exclusion needs every `LIST` line:
 when one cannot be parsed with certainty (a literal outside the name position, anything other than
 extension data after the name, merged flags, a name that is empty or not ASCII, a hierarchy
 delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quoted name with

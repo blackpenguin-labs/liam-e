@@ -73,14 +73,29 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     establish it, no folder is answered and nothing is guessed: a folder without a readable
     ``childFolderCount`` may have folders below it that were not walked, and a well-known
     folder the walk did not reach may lie below any folder, unless its parent chain, read
-    directly, shows that it lies outside the walked tree.
+    directly, shows that it lies outside the walked tree. A well-known folder the walk did
+    reach must lie where the answer for its well-known name says: when that answer states
+    another parent than the walk, or none, the place is not established either.
     """
     from api.mail.sync_graph import _safe_delta_url
 
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
-        # The parent Graph states for each well-known folder; read for rename and delete only.
-        stated_parents: dict[str, object] = {}
+        # Every parent Graph states for a well-known folder, one per name that resolves to it;
+        # read for rename and delete only.
+        stated_parents: dict[str, list[object]] = {}
+
+        def stated_parent(uid: str | None) -> str | None:
+            """The one parent the well-known names state for a folder, or ``None`` without one.
+
+            Several names can resolve to the same folder. Their answers must then state the same
+            parent: answers that differ, or state none, establish nothing.
+            """
+            stated = stated_parents.get(uid) or [None]
+            parent = stated[0]
+            if not isinstance(parent, str) or not parent or any(other != parent for other in stated[1:]):
+                return None
+            return parent
 
         async def special_id(alias: str) -> str | None:
             response = await client.get(f"/me/mailFolders/{alias}",
@@ -92,7 +107,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             uid = folder.get("id")
             if not isinstance(uid, str) or not uid:
                 raise ValueError("Invalid Graph system folder")
-            stated_parents[uid] = folder.get("parentFolderId")
+            stated_parents.setdefault(uid, []).append(folder.get("parentFolderId"))
             return uid
 
         async def lies_outside_the_walk(uid: str) -> bool:
@@ -105,10 +120,10 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             read to its end establishes nothing.
             """
             root = by_alias["msgfolderroot"]
-            above_root = stated_parents.get(root)
-            if not isinstance(above_root, str) or not above_root:
+            above_root = stated_parent(root)
+            if above_root is None:
                 return False
-            parent = stated_parents.get(uid)
+            parent: object = stated_parent(uid)
             for _ in range(_GRAPH_PARENT_CHAIN_LIMIT):
                 if not isinstance(parent, str) or not parent or parent == root or parent in parents:
                     return False
@@ -183,10 +198,23 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
             protected = {uid for uid in ids if uid}
+            root = by_alias["msgfolderroot"]
+            if root is None or root in parents:
+                # The walk lists what lies below msgfolderroot. Without its id, or when the walk
+                # lists it as one of the folders below itself, no place can be compared.
+                return []
             for uid in protected:
-                # The walk gives the parent chain of a folder it reached. A system folder it did
-                # not reach has no known parent, which must not read as "has none".
-                if uid not in parents and not await lies_outside_the_walk(uid):
+                if uid in parents:
+                    # The walk reached this system folder, and Graph states its parent with its
+                    # well-known name too. Both must name the same folder, which is msgfolderroot
+                    # above a top-level folder. When they differ, or no parent is stated, either
+                    # one may be the folder that contains the system folder.
+                    above = parents[uid] if parents[uid] is not None else root
+                    if stated_parent(uid) != above:
+                        return []
+                # A system folder the walk did not reach has no known parent, which must not
+                # read as "has none".
+                elif not await lies_outside_the_walk(uid):
                     return []
             for uid in list(protected):
                 parent = parents.get(uid)

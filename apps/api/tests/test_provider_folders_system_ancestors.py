@@ -366,7 +366,9 @@ def serve_graph(monkeypatch, tree, lookups):
 
 @pytest.fixture
 def graph_hidden_http(monkeypatch):
-    return serve_graph(monkeypatch, HIDDEN_TREE, {"inbox": {"id": "inbox"}, "sentitems": {"id": "sent"}})
+    return serve_graph(monkeypatch, HIDDEN_TREE, {
+        "inbox": {"id": "inbox", "parentFolderId": "root"}, "msgfolderroot": {"id": "root", "parentFolderId": "above"},
+        "sentitems": {"id": "sent", "parentFolderId": "top"}})
 
 
 async def test_graph_hidden_folders_protect_their_ancestors_and_are_never_offered(graph_hidden_http):
@@ -413,7 +415,7 @@ def top(**stated):
 def unplaced(top_folder, below_top=(), **lookups):
     """A mailbox whose walk does not place the well-known sent folder, which lies below Top."""
     tree = {"/me/mailFolders": [top_folder, OTHER, INBOX], "/me/mailFolders/top/childFolders": list(below_top)}
-    return tree, {"inbox": {"id": "inbox"}, "msgfolderroot": {"id": "root", "parentFolderId": "above"},
+    return tree, {"inbox": {"id": "inbox", "parentFolderId": "root"}, "msgfolderroot": {"id": "root", "parentFolderId": "above"},
                   "sentitems": {"id": "sent", "parentFolderId": "top"}} | lookups
 
 
@@ -510,6 +512,96 @@ async def test_graph_confirm_next_to_system_folders_outside_the_walked_tree_stil
     assert len(changes) == 1 and changes[0][0] == method and changes[0][1].endswith("/me/mailFolders/other")
 
 
+VISIBLE_SENT = SENT | {"isHidden": False}
+
+
+def walked(below_top=(VISIBLE_SENT,), at_top=(), **lookups):
+    """A mailbox whose walk lists the well-known sent folder, with what the well-known names answer."""
+    tree = {"/me/mailFolders": [top(childFolderCount=len(below_top)), OTHER, INBOX, *at_top],
+            "/me/mailFolders/top/childFolders": list(below_top)}
+    return tree, {"inbox": {"id": "inbox", "parentFolderId": "root"},
+                  "msgfolderroot": {"id": "root", "parentFolderId": "above"}} | lookups
+
+
+# The walk lists the sent folder in one place, and the answer for its well-known name states
+# another parent or none. Either may be the folder a delete would take the sent folder with.
+DISAGREEING = {
+    # Listed below Top, stated below Other: the walk alone would leave Other changeable.
+    "another-folder": walked(sentitems={"id": "sent", "parentFolderId": "other"}),
+    "listed-at-the-top-level": walked(below_top=[], at_top=[VISIBLE_SENT],
+                                      sentitems={"id": "sent", "parentFolderId": "other"}),
+    "stated-at-the-top-level": walked(sentitems={"id": "sent", "parentFolderId": "root"}),
+    "unknown-folder": walked(sentitems={"id": "sent", "parentFolderId": "ghost"}),
+    # No stated parent is not an agreement.
+    "no-parent-stated": walked(sentitems={"id": "sent"}),
+    "null-parent": walked(sentitems={"id": "sent", "parentFolderId": None}),
+    # Two well-known names resolve to the sent folder. The later answer agrees with the walk, the earlier one does not.
+    "two-names-two-parents": walked(drafts={"id": "sent", "parentFolderId": "other"},
+                                    sentitems={"id": "sent", "parentFolderId": "top"}),
+    # A top-level folder lies below msgfolderroot. Without its id no answer can be compared with the walk.
+    "root-not-resolved": walked(msgfolderroot=None, sentitems={"id": "sent", "parentFolderId": "top"}),
+    # The walk lists msgfolderroot below Top, so "below msgfolderroot" no longer means the top level.
+    "root-listed-by-the-walk": walked(
+        below_top=[VISIBLE_SENT, {"id": "root", "displayName": "Root", "childFolderCount": 0, "isHidden": False}],
+        msgfolderroot={"id": "root", "parentFolderId": "top"}, sentitems={"id": "sent", "parentFolderId": "top"}),
+}
+disagreeing_mailboxes = pytest.mark.parametrize("mailbox", list(DISAGREEING.values()), ids=list(DISAGREEING))
+
+
+@disagreeing_mailboxes
+async def test_graph_walk_and_well_known_answer_that_disagree_about_a_parent_offer_nothing(monkeypatch, mailbox):
+    serve_graph(monkeypatch, *mailbox)
+    assert await graph_folders({}, mutable_only=True) == []
+    # Reading and moving are unchanged: they still list the folders.
+    assert {"Top", "Other", "Inbox"} <= {folder.name for folder in await graph_folders({})}
+
+
+@disagreeing_mailboxes
+@pytest.mark.parametrize("target,name", [("top", "Top"), ("other", "Other")])
+@pytest.mark.parametrize("kind,extra", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
+async def test_graph_confirm_when_walk_and_well_known_answer_disagree_about_a_parent_sends_no_change(
+        store, fake_store, monkeypatch, mailbox, target, name, kind, extra):
+    calls = serve_graph(monkeypatch, *mailbox)
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name=name, kind="folder", id=target, action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert calls and not [call for call in calls if call[0] in ("PATCH", "DELETE")]
+    assert all(call[0] == "GET" for call in calls)
+
+
+# The same mailboxes with answers that agree with the walk: only the parent of the sent folder is protected.
+AGREEING = {
+    "one-name": walked(sentitems={"id": "sent", "parentFolderId": "top"}),
+    "two-names-one-parent": walked(drafts={"id": "sent", "parentFolderId": "top"},
+                                   sentitems={"id": "sent", "parentFolderId": "top"}),
+    "listed-at-the-top-level": walked(below_top=[], at_top=[VISIBLE_SENT],
+                                      sentitems={"id": "sent", "parentFolderId": "root"}),
+}
+
+
+@pytest.mark.parametrize("mailbox", list(AGREEING.values()), ids=list(AGREEING))
+@pytest.mark.parametrize("kind,extra,method", [
+    ("rename", {"new_name": "Neu"}, "PATCH"), ("delete", {"deletes_mail": True}, "DELETE")])
+async def test_graph_confirm_when_walk_and_well_known_answer_agree_still_reaches_the_provider(
+        store, fake_store, monkeypatch, mailbox, kind, extra, method):
+    calls = serve_graph(monkeypatch, *mailbox)
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    assert "Other" in {folder.name for folder in await graph_folders({}, mutable_only=True)}
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Other", kind="folder", id="other", action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    changes = [call for call in calls if call[0] != "GET"]
+    assert len(changes) == 1 and changes[0][0] == method and changes[0][1].endswith("/me/mailFolders/other")
+
+
 @pytest.fixture
 def graph_nested_http(monkeypatch):
     calls = GraphFake()
@@ -517,7 +609,9 @@ def graph_nested_http(monkeypatch):
         "": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "totalItemCount": 5, "isHidden": False}, INBOX],
         "top": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0, "totalItemCount": 0, "isHidden": False}],
     }
-    aliases = {"inbox": "inbox", "sentitems": "sent"}
+    # Each well-known name answers the folder and the parent the walk lists it under.
+    aliases = {"inbox": {"id": "inbox", "parentFolderId": "root"}, "sentitems": {"id": "sent", "parentFolderId": "top"},
+               "msgfolderroot": {"id": "root", "parentFolderId": "above"}}
 
     def handle(request):
         calls.append((request.method, request.url.path, None))
@@ -530,7 +624,7 @@ def graph_nested_http(monkeypatch):
             key = path.rsplit("/", 1)[-1]
             if "totalItemCount" in request.url.params.get("$select", ""):
                 return httpx.Response(200, json={"totalItemCount": 5, "childFolderCount": 1})
-            return httpx.Response(200, json={"id": aliases[key]}) if key in aliases else httpx.Response(404)
+            return httpx.Response(200, json=aliases[key]) if key in aliases else httpx.Response(404)
         return httpx.Response(204)
 
     client = httpx.AsyncClient
@@ -561,7 +655,8 @@ async def test_graph_ancestor_of_a_well_known_folder_is_not_mutable(monkeypatch)
         "/me/mailFolders/mid/childFolders": [
             {"id": "sent", "displayName": "Sent", "childFolderCount": 0, "isHidden": False}],
     }
-    aliases = {"inbox": "inbox", "sentitems": "sent"}
+    aliases = {"inbox": {"id": "inbox", "parentFolderId": "root"}, "sentitems": {"id": "sent", "parentFolderId": "mid"},
+               "msgfolderroot": {"id": "root", "parentFolderId": "above"}}
 
     def handle(request):
         path = request.url.path.split("/v1.0", 1)[-1]
@@ -569,7 +664,7 @@ async def test_graph_ancestor_of_a_well_known_folder_is_not_mutable(monkeypatch)
             return httpx.Response(200, json={"value": tree[path]})
         alias = path.rsplit("/", 1)[-1]
         if alias in aliases:
-            return httpx.Response(200, json={"id": aliases[alias]})
+            return httpx.Response(200, json=aliases[alias])
         return httpx.Response(404)
 
     client = httpx.AsyncClient
