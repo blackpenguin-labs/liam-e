@@ -82,7 +82,22 @@ destination by name (exact, then case-insensitive) and need the capability flags
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
 Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
 attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write. These restrictions leave reading, moving and duplicate checks unchanged.
+last `LIST` before the write; these lookups ask for the roles explicitly (`LIST … RETURN
+(SPECIAL-USE)` or `XLIST`), because a plain `LIST` may omit them. A folder that contains a system
+folder is excluded too, because renaming or deleting it also changes the folders below it. On
+IMAP what lies above a system mailbox follows the hierarchy delimiter of that mailbox's own
+`LIST` row (`NIL`, in any case, is a flat namespace without parents). When a server lists one
+mailbox in several rows, a role on any of them makes it a system folder, and an ordinary one is
+offered once. On Graph the walk for rename and delete asks for hidden folders as well
+(`includeHiddenFolders=true`), because a well-known folder can be hidden. A hidden folder, and
+any folder below one, only protects its ancestors and is never offered itself. All of this
+assumes well-formed provider answers; answers that leave a folder's place open (a `LIST` row
+that cannot be read with certainty, a missing Graph `childFolderCount`, a well-known folder the
+walk places elsewhere than its own answer) are not refused yet (#587). These restrictions leave
+reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)
+now reads `NIL` in any case and keeps parenthesized extension data out of a mailbox name, so
+the checks before and after `RENAME` and `DELETE` read the same names. Permanent deletion and
+empty trash keep their own reader (`imap_listing_entries`), which is unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and

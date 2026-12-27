@@ -385,6 +385,21 @@ class FilingImapServer(ImapServer):
         self.renamed = []
         self.deleted = []
         self.flags = {}
+        self.role_flags = {}
+
+    def capability(self):
+        return "OK", [b" ".join(self.capabilities)]
+
+    def _simple_command(self, command, *arguments):
+        return "OK", []
+
+    def _untagged_response(self, status, data, command):
+        # Role-aware LIST: only here the server reports the flags in ``role_flags``.
+        rows = []
+        for name in sorted(self.boxes):
+            flags = f'{self.flags.get(name, "")} {self.role_flags.get(name, "")}'.strip()
+            rows.append(f'({flags}) "{self.delimiter}" "{name}"'.encode())
+        return "OK", rows
 
     def list(self, *args):
         return "OK", [f'({self.flags.get(name, "")}) "{self.delimiter}" "{name}"'.encode() for name in sorted(self.boxes)]

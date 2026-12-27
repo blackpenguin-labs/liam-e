@@ -63,6 +63,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
     limit for callers that need the complete live inventory (e.g. the duplicate check when
     creating a destination), not for the choices offered for moving or viewing.
+
+    ``mutable_only`` answers the folders that may be renamed or deleted: no well-known folder
+    and no folder that contains one, because deleting a folder removes the folders below it.
+    A well-known folder can be hidden, so this walk asks for hidden folders too. They only
+    protect the folders above them: a hidden folder, or a folder below one, is never answered.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -85,13 +90,20 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
         by_alias = dict(zip(aliases, ids, strict=True))
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
-        pending = deque([("/me/mailFolders", "")])
+        pending = deque([("/me/mailFolders", "", None, False)])
         folders = {}
+        parents: dict[str, str | None] = {}
+        hidden = set()
         pages = set()
         seen_ids = set()
         while pending:
-            url, prefix = pending.popleft()
+            url, prefix, parent, below_hidden = pending.popleft()
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
+            if mutable_only:
+                # Graph leaves hidden folders out by default, yet a well-known folder can be
+                # hidden: without them the walk never reaches the folders above it. isHidden
+                # tells the folders listed only for that from the ones a user sees.
+                params |= {"includeHiddenFolders": "true", "$select": params["$select"] + ",isHidden"}
             while url:
                 if url in pages or len(pages) >= 500:
                     raise ValueError("Invalid Graph folder traversal")
@@ -105,6 +117,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         raise ValueError("Invalid Graph folder")
                     seen_ids.add(uid)
                     path = prefix + item["displayName"]
+                    parents[uid] = parent
+                    # What lies below a hidden folder is reached through it alone and counts as hidden.
+                    is_hidden = below_hidden or bool(item.get("isHidden"))
+                    if is_hidden:
+                        hidden.add(uid)
                     folder = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
@@ -113,13 +130,23 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         # when it stores it.
                         folders[uid] = folder
                     if item.get("childFolderCount"):
-                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/"))
+                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid, is_hidden))
                 url = page.get("@odata.nextLink")
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
         if mutable_only:
-            return [folder for uid, folder in folders.items() if uid not in ids]
+            # Deleting a folder removes the folders below it, so an ancestor of a system folder is
+            # as protected as the system folder itself.
+            protected = {uid for uid in ids if uid}
+            for uid in list(protected):
+                parent = parents.get(uid)
+                while parent is not None and parent not in protected:
+                    protected.add(parent)
+                    parent = parents.get(parent)
+            # Hidden folders were walked only to find those ancestors. They are never offered:
+            # the default listing does not show them either.
+            return [folder for uid, folder in folders.items() if uid not in protected and uid not in hidden]
         return list(folders.values())
 
 
@@ -204,22 +231,32 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
 
 
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
-    """Read selectable LIST entries, including quoted names and IMAP literals."""
+    """Read selectable LIST entries, including quoted names and IMAP literals.
+
+    ``mutable_only`` answers the mailboxes that may be renamed or deleted, each once: no system
+    mailbox and no mailbox that contains one, because RENAME and DELETE also change the
+    mailboxes below. A role on any row of a mailbox counts, and what lies above a system
+    mailbox follows the hierarchy delimiter of its own row.
+    """
     parsed = []
+    protected = set()
     for line in listing:
         literal = None
         if isinstance(line, tuple):
             line, literal = line
         if not isinstance(line, bytes):
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))\s+(.+)', line)
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()
-        raw = literal if literal is not None else match[2]
+        raw = literal if literal is not None else match[3]
+        if literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
+            # Parenthesized extension data (RFC 5258) may follow the name and is not part of it.
+            raw = extended[1]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
-        if not raw or any(c < 32 or c >= 127 for c in raw) or {"\\noselect", "\\nonexistent"}.intersection(flags):
+        if not raw or any(c < 32 or c >= 127 for c in raw):
             continue
         wire = raw.decode("ascii")
         if mutable_only:
@@ -227,8 +264,16 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
             # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
             name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
             if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
-                continue
-        parsed.append((flags, wire))
+                # The system mailbox and every mailbox above it. NIL is a flat namespace: nothing lies above.
+                delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii", "replace")
+                parts = wire.split(delimiter) if delimiter else [wire]
+                protected.update(delimiter.join(parts[:end]) for end in range(1, len(parts) + 1))
+        if not {"\\noselect", "\\nonexistent"}.intersection(flags):
+            parsed.append((flags, wire))
+    if mutable_only:
+        # A server may list one mailbox in several rows. Every row was read above, so a role on
+        # any of them counts, and the mailbox is answered once.
+        return list({wire: (flags, wire) for flags, wire in parsed if wire not in protected}.values())
     return parsed
 
 
