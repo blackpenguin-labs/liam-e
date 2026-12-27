@@ -3,9 +3,11 @@
 Every backend test also asserts the negative: no send endpoint and no SMTP connection is used.
 """
 
+import asyncio
 import base64
 import imaplib
 import json
+import logging
 from datetime import datetime, timezone
 from email import message_from_bytes
 from unittest.mock import AsyncMock, Mock
@@ -498,6 +500,9 @@ async def store(fake_store, monkeypatch):
             if row.conversation_id == conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
 
+    async def open_card(conversation_id):
+        return next((row for row in rows.values() if row.conversation_id == conversation_id and row.proposal_status == "pending"), None)
+
     async def update(id, *, proposal_json, proposal_status, expected_statuses=None):
         row = rows[id]
         if expected_statuses is not None and row.proposal_status not in expected_statuses:
@@ -509,7 +514,8 @@ async def store(fake_store, monkeypatch):
         row.proposal_json, row.proposal_status = proposal_json, proposal_status
         return row
 
-    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_open_proposals", cancel_open), ("set_proposal", update)]:
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_open_proposals", cancel_open),
+                     ("open_proposal", open_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
     fake_store.rows = rows
     fake_store.messages["orig"] = original(id="orig")
@@ -693,6 +699,93 @@ async def test_unconfirmed_save_settles_the_card_instead_of_inviting_a_second_dr
     provider.sent.assert_not_awaited()
 
 
+async def test_a_save_stopped_at_the_provider_and_again_while_it_is_stored_ends_as_unconfirmed(store, fake_store, provider, monkeypatch):
+    saving, storing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    set_proposal = proposals.message_access.set_proposal
+
+    async def held_save(*args, **kwargs):
+        saving.set()
+        await asyncio.Event().wait()
+
+    async def slow_store(proposal_id, **changes):
+        storing.set()
+        await release.wait()
+        return await set_proposal(proposal_id, **changes)
+
+    provider.saved.side_effect = held_save
+    monkeypatch.setattr(proposals.message_access, "set_proposal", slow_store)
+    card = await proposals.create_proposal("chat", send_card(store))
+    running = asyncio.ensure_future(proposals.save_draft(card.id))
+    await saving.wait()
+    running.cancel()
+    await storing.wait()
+    # The second stop arrives while the card's result is written: the write still goes through.
+    running.cancel()
+    await asyncio.sleep(0)
+    assert fake_store.rows[card.id].proposal_status == "running"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    row = fake_store.rows[card.id]
+    view = proposals.proposal_view(row)
+    # The provider may hold the draft, so the card neither reopens nor reads as saved.
+    assert row.proposal_status == "failed" and not view.result.draft_saved
+    assert [(problem.id, problem.code) for problem in view.result.failed] == [("draft", "draft_save_unconfirmed")]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.save_draft(card.id)
+    provider.saved.assert_awaited_once()
+    provider.sent.assert_not_awaited()
+
+
+async def test_a_reopening_the_database_refuses_is_logged_and_leaves_the_card_running(store, fake_store, provider, monkeypatch, caplog):
+    set_proposal = proposals.message_access.set_proposal
+    writes = []
+
+    async def refused_once(proposal_id, **changes):
+        writes.append(changes["proposal_status"])
+        if len(writes) == 1:
+            raise OSError("test-only")
+        return await set_proposal(proposal_id, **changes)
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", refused_once)
+    provider.saved.side_effect = refusal(403)
+    card = await proposals.create_proposal("chat", send_card(store))
+    # The caller hears the failed write, not the provider's refusal: the card is not open again.
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
+        await proposals.save_draft(card.id)
+    assert writes == ["pending"] and fake_store.rows[card.id].proposal_status == "running"
+    assert f"proposal_end_failed proposal={card.id} kind=send error=OSError" in caplog.text and "test-only" not in caplog.text
+    provider.saved.assert_awaited_once()
+
+
+async def test_a_reopening_stored_without_an_answer_is_not_repeated_over_a_send_that_claimed_the_card(store, fake_store, provider, monkeypatch):
+    """A refused save reopens the card. That write is stored, but the database's answer is lost.
+
+    The owner sends from the open card meanwhile. A second write of the reopening would open the
+    card again while the send is running, and one more click could send the mail twice.
+    """
+    set_proposal = proposals.message_access.set_proposal
+    writes = []
+
+    async def stored_without_an_answer(proposal_id, **changes):
+        writes.append(changes["proposal_status"])
+        stored = await set_proposal(proposal_id, **changes)
+        if len(writes) == 1:
+            # The send's own claim of the reopened card.
+            assert await proposals.message_access.claim_proposal(proposal_id) is not None
+            raise OSError("test-only")
+        return stored
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", stored_without_an_answer)
+    provider.saved.side_effect = refusal(403)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(OSError):
+        await proposals.save_draft(card.id)
+    # One write and no second: the card is still the one the send is running.
+    assert writes == ["pending"] and fake_store.rows[card.id].proposal_status == "running"
+    provider.saved.assert_awaited_once()
+
+
 async def test_missing_original_or_account_fails_before_the_provider(store, fake_store, provider):
     card = await proposals.create_proposal("chat", send_card(store))
     del fake_store.messages["orig"]
@@ -723,16 +816,75 @@ async def test_unsupported_and_seed_accounts_fail_before_the_provider(store, fak
     provider.saved.assert_not_awaited()
 
 
-async def test_a_replaced_card_is_cancelled_rather_than_reopened(store, fake_store, provider):
-    card = await proposals.create_proposal("chat", send_card(store))
+def recorded_writes(monkeypatch):
+    """The statuses of the card's writes, in order; each one still reaches the store."""
+    set_proposal = proposals.message_access.set_proposal
+    writes = []
+
+    async def write(proposal_id, **changes):
+        writes.append(changes["proposal_status"])
+        return await set_proposal(proposal_id, **changes)
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", write)
+    return writes
+
+
+def newer_card(fake_store):
+    fake_store.rows["newer"] = ChatMessage(id="newer", conversation_id="chat", role="proposal", proposal_status="pending")
+
+
+async def test_a_replaced_card_is_cancelled_in_its_one_final_write(store, fake_store, provider, monkeypatch):
+    from db.accessors import mail_draft_attachment as draft_attachment
+    card = await proposals.create_proposal("chat", send_card(store, mode="new", quote="", reply_to_message_id=None))
+    upload = await draft_attachment.add(proposal_id=card.id, name="Notiz.txt", content_type="text/plain", content=b"hallo")
 
     async def fail_after_a_newer_card(*args, **kwargs):
-        fake_store.rows["newer"] = ChatMessage(id="newer", conversation_id="chat", role="proposal", proposal_status="pending")
+        newer_card(fake_store)
         raise RuntimeError("provider refused")
+
     provider.saved.side_effect = fail_after_a_newer_card
+    writes = recorded_writes(monkeypatch)
     with pytest.raises(proposals.ProposalStateError):
         await proposals.save_draft(card.id)
+    # The newer card holds the open slot. That was seen before the write: no reopening was tried.
+    assert writes == ["cancelled"]
     assert fake_store.rows[card.id].proposal_status == "cancelled" and fake_store.rows["newer"].proposal_status == "pending"
+    # A cancelled card releases its uploads.
+    assert upload.id not in fake_store.draft_attachments
+
+
+async def test_a_reopening_refused_for_a_card_that_took_the_slot_meanwhile_is_logged_and_not_written_again(store, fake_store, provider, monkeypatch, caplog):
+    open_proposal = proposals.message_access.open_proposal
+
+    async def slot_taken_after_the_look(conversation_id):
+        found = await open_proposal(conversation_id)
+        newer_card(fake_store)
+        return found
+
+    monkeypatch.setattr(proposals.message_access, "open_proposal", slot_taken_after_the_look)
+    provider.saved.side_effect = refusal(403)
+    writes = recorded_writes(monkeypatch)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(IntegrityError):
+        await proposals.save_draft(card.id)
+    # The database refused the reopening. No second write follows: the card stays running, for
+    # the web app's hint after 15 minutes, and the newer card is untouched.
+    assert writes == ["pending"]
+    assert fake_store.rows[card.id].proposal_status == "running" and fake_store.rows["newer"].proposal_status == "pending"
+    assert f"proposal_end_failed proposal={card.id} kind=send error=IntegrityError" in caplog.text
+    provider.saved.assert_awaited_once()
+
+
+async def test_a_slot_lookup_that_fails_is_logged_and_the_card_is_not_written(store, fake_store, provider, monkeypatch, caplog):
+    monkeypatch.setattr(proposals.message_access, "open_proposal", AsyncMock(side_effect=OSError("test-only")))
+    provider.saved.side_effect = refusal(403)
+    writes = recorded_writes(monkeypatch)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
+        await proposals.save_draft(card.id)
+    # Whether the slot is free is unknown, so the card is neither reopened nor cancelled.
+    assert writes == [] and fake_store.rows[card.id].proposal_status == "running"
+    assert f"proposal_end_failed proposal={card.id} kind=send error=OSError" in caplog.text and "test-only" not in caplog.text
 
 
 async def test_only_pending_send_cards_with_known_attachments_can_be_saved(store, fake_store, provider):

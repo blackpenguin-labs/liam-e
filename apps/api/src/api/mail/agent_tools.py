@@ -1113,9 +1113,16 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows = await newsletters.newsletter_report(scope)
-        ctx.newsletter_views = [view for _, view in rows]
-        return result({'untrusted_senders': [
+        rows, more, unchecked = await newsletters.newsletter_report(scope, arguments.get('sender'))
+        views = [view for _, view in rows]
+        if arguments.get('sender'):
+            # A narrowed follow-up leads the turn's list with its fresh entries instead of
+            # replacing it, within the same limit.
+            fresh = {(view.account_id, view.address) for view in views}
+            views += [v for v in ctx.newsletter_views if (v.account_id, v.address) not in fresh]
+            del views[newsletters.CHAT_LIST_LIMIT:]
+        ctx.newsletter_views = views
+        return result({'more_senders': more, 'unchecked_senders': unchecked, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())
             for s, view in rows
@@ -1208,8 +1215,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 if _UNSUBSCRIBE_WORDS.search(text):
                     # Only when a sender in scope has a route that confirmation accepts.
                     if unsubscribable is None:
-                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True, verify_one_click=True) if ctx.account_ids else []
-                        unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
+                        unsubscribable = await newsletters.has_usable_route(ctx.account_ids) if ctx.account_ids else False
                     if not unsubscribable:
                         continue
                 texts.append(text)

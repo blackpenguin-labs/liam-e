@@ -11,6 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.accessors import calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
 from db.engine import get_session_maker
+from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
 from db.models.mail_account import MailAccount, ProviderActionPermissionMissing, ProviderActionUnsupported
@@ -149,7 +150,7 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running", **marker).returning(ChatMessage)
+        ).values(proposal_status="running", claimed_at=utcnow(), **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
 
@@ -273,6 +274,7 @@ async def get_message(message_id: str) -> ChatMessage | None:
 
 
 async def list_messages(conversation_id: str) -> list[ChatMessage]:
+    """The history in order."""
     async with get_session_maker()() as session:
         result = await session.execute(
             select(ChatMessage)

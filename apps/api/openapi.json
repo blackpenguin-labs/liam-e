@@ -1780,6 +1780,18 @@
       },
       "ChatMessageOut": {
         "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -17251,7 +17263,7 @@
     },
     "/api/v1/mail/accounts/{account_id}": {
       "delete": {
-        "description": "Delete a mail account together with its credentials, synced messages and sync state.\n\n``account_id`` selects the account; the data cannot be restored. Answers 204 on success and\n404 for an unknown account.",
+        "description": "Delete a mail account together with its credentials, synced messages and sync state.\n\n``account_id`` selects the account; the data cannot be restored. Answers 204 on success and\n404 for an unknown account. All rows go in one transaction, so a failed delete changes\nnothing and can be repeated.",
         "operationId": "mail_account_delete",
         "parameters": [
           {

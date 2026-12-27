@@ -60,3 +60,23 @@ The list covers every table in `packages/py/db/src/db/models/`, which holds one 
 - `google_task_export` — durable export attempt keyed by write ID, unique per Google account, selected destination, local occurrence and attempt.
   Each occurrence can have at most one dispatched, uncertain, or completed attempt that can still block a replay. Stores the confirmed title and date, task versions,
   fixed status and a Google task ID only when received. No token or mail reference.
+
+## Deleting a mail account
+
+`mail_account.delete_account` removes the account and its rows in one transaction, the account row
+last, so a failed delete changes nothing and can be repeated. A new table that stores an account ID
+or a mail ID is added to that function, or to the last entry of this list.
+
+- Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
+  `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
+  account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
+- Removed by mail ID: `mail_filing` and `mail_label_assignment` of the account's indexed mail and of
+  its mail kept only as a reference snapshot; `mail_insight` of its indexed mail and every insight
+  whose mail is no longer in the index; `mail_rule_action` of its rules, its indexed mail and its
+  runs. A rule for every account stays, with the other accounts' runs and actions.
+- Taken out of stored selections: the account's entry in `chat_settings.account_ids` and
+  `mcp_settings.account_ids`. Preferences scoped to the account become content-free removed rows,
+  and their open candidates expire (`user_preference`, `preference_revision`, `preference_candidate`).
+- Kept on purpose, as IDs without mail content: `notification` (reads as a neutral entry), the source
+  references of `task_series`, the task account in `chat_task_settings` and `routine`, a routine's
+  `account_ids`, and the chat history (`chat_conversation`, `chat_context`, `chat_message`).

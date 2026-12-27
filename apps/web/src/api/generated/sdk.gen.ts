@@ -640,7 +640,8 @@ export const mailAccountOptions = <ThrowOnError extends boolean = false>(options
  * Delete a mail account together with its credentials, synced messages and sync state.
  *
  * ``account_id`` selects the account; the data cannot be restored. Answers 204 on success and
- * 404 for an unknown account.
+ * 404 for an unknown account. All rows go in one transaction, so a failed delete changes
+ * nothing and can be repeated.
  */
 export const mailAccountDelete = <ThrowOnError extends boolean = false>(options: Options<MailAccountDeleteData, ThrowOnError>): RequestResult<MailAccountDeleteResponses, MailAccountDeleteErrors, ThrowOnError> => (options.client ?? client).delete<MailAccountDeleteResponses, MailAccountDeleteErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/{account_id}', ...options });
 

@@ -169,6 +169,99 @@ function applyDarkRules(fragment: DocumentFragment, rules: DarkRule[]): void {
   }
 }
 
+// Inline properties that only affect layout and typography inside the frame. Positioning
+// stays out, and values that could load anything are rejected below.
+const styleNames = new Set([
+  'color', 'background', 'background-color', 'font', 'font-family', 'font-weight', 'font-style', 'font-size', 'line-height', 'letter-spacing',
+  'text-align', 'text-decoration', 'text-transform', 'white-space', 'vertical-align', 'list-style-type',
+  'display', 'visibility', 'opacity', 'overflow', 'width', 'min-width', 'max-width', 'height', 'max-height',
+  'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+  'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+  'border', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border-color', 'border-width', 'border-style',
+  'border-radius', 'border-collapse', 'border-spacing', 'table-layout',
+])
+
+// Splits off a trailing `!important`. Deliberately without a regular expression: mail is
+// untrusted and a backtracking pattern over long whitespace would freeze the tab.
+function splitPriority(input: string): { value: string; important: string } {
+  const trimmed = input.trim()
+  const bang = trimmed.lastIndexOf('!')
+  if (bang < 0 || trimmed.slice(bang + 1).trim().toLowerCase() !== 'important') return { value: trimmed, important: '' }
+  return { value: trimmed.slice(0, bang).trim(), important: '!important' }
+}
+
+function safeStyle(input: string): string {
+  return input.split(';').flatMap(part => {
+    const pieces = part.split(':')
+    if (pieces.length !== 2) return []
+    const property = pieces[0]!.trim().toLowerCase()
+    const { value, important } = splitPriority(pieces[1]!)
+    if (!styleNames.has(property) || !value) return []
+    if (!(property.startsWith('font') ? /^[#\w\s.,%()\-/'"]+$/u : /^[#\w\s.,%()\-]+$/u).test(value)) return []
+    if (/(url|expression|var|image|import)\s*\(|@import/iu.test(value)) return []
+    return [`${property}:${value}${important}`]
+  }).join(';')
+}
+
+// Mail is mostly laid out about 600 px wide. A fixed width above this shrinks with the view.
+const FLEXIBLE_FROM = 320
+
+const pixels = (value: string | null | undefined) => {
+  const match = /^(\d+(?:\.\d+)?)\s*(?:px)?$/iu.exec(splitPriority(value ?? '').value)
+  return match ? Number(match[1]) : 0
+}
+
+// A gradient would paint over the colour the contrast pass of the dark appearance reads, so it
+// is reduced to its first literal colour.
+function flattenGradient(declarations: Map<string, string>): void {
+  const background = declarations.get('background')
+  if (!background?.toLowerCase().includes('gradient(')) return
+  declarations.delete('background')
+  const colour = /#[0-9a-f]{3,8}|rgba?\([^()]*\)|\b(?:white|black|red|blue|gr[ae]y)\b/iu.exec(background)?.[0]
+  if (colour && !declarations.has('background-color')) declarations.set('background-color', colour)
+}
+
+// Turns legacy colour attributes into inline styles (so dark appearance sees them) and fixed
+// layout widths into maximum widths (so a phone does not cut the message off).
+function adaptPresentation(node: Element): void {
+  const declarations = new Map<string, string>()
+  for (const part of (node.getAttribute('style') ?? '').split(';')) {
+    const colon = part.indexOf(':')
+    if (colon > 0) declarations.set(part.slice(0, colon), part.slice(colon + 1))
+  }
+  for (const [attribute, property] of [['bgcolor', 'background-color'], ['color', 'color']] as const) {
+    const value = node.getAttribute(attribute)?.trim()
+    node.removeAttribute(attribute)
+    if (!value || declarations.has(property) || (property === 'background-color' && declarations.has('background'))) continue
+    if (/^#?[0-9a-f]{6}$/iu.test(value)) declarations.set(property, `#${value.replace('#', '')}`)
+    else if (/^(?:#[0-9a-f]{3}|[a-z]+)$/iu.test(value)) declarations.set(property, value)
+  }
+  flattenGradient(declarations)
+  // A declared width wins over the attribute, and a tighter cap set by the sender stays.
+  const attributeWidth = pixels(node.getAttribute('width'))
+  const declared = declarations.get('width')
+  const width = declared === undefined ? attributeWidth : pixels(declared)
+  if (pixels(declarations.get('min-width')) > FLEXIBLE_FROM) declarations.delete('min-width')
+  if (attributeWidth > FLEXIBLE_FROM) node.removeAttribute('width')
+  if (width > FLEXIBLE_FROM) {
+    node.removeAttribute('width')
+    declarations.set('width', '100%')
+    const cap = declarations.get('max-width')
+    const capPixels = pixels(cap)
+    if (cap === undefined || splitPriority(cap).value === '100%' || capPixels > width) declarations.set('max-width', `${width}px`)
+    if (node.nodeName === 'IMG') {
+      node.removeAttribute('height')
+      declarations.delete('height')
+    }
+  }
+  // Long unbroken text (a plain URL) may break anywhere, so it cannot widen a table. Other
+  // cells keep their words whole.
+  if ([...node.childNodes].some(child => child.nodeType === 3 && /\S{25}/u.test(child.textContent ?? ''))) declarations.set('overflow-wrap', 'anywhere')
+  const style = [...declarations].map(([name, value]) => `${name}:${value}`).join(';')
+  if (style) node.setAttribute('style', style)
+  else node.removeAttribute('style')
+}
+
 // The DOM is detached and never inserted into the app; the result is only used inside
 // an opaque-origin, scriptless sandbox with its own restrictive CSP.
 export function prepareMailDocument(raw: string, images: boolean, placeholder: string, dark = false): { document: string; hasRemoteImages: boolean } {
@@ -191,11 +284,10 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
       cssBudget -= css.length
     }
   }
-  const styles = new Set(['color', 'background-color', 'font-weight', 'font-style', 'font-size', 'text-align', 'text-decoration', 'padding', 'margin', 'border', 'border-color', 'border-width', 'border-style', 'width', 'max-width', 'height', 'vertical-align'])
   purifier.addHook('uponSanitizeAttribute', (node, data) => {
     const name = data.attrName.toLowerCase()
     if (name === 'style') {
-      data.attrValue = data.attrValue.split(';').map(part => part.split(':')).filter(parts => parts.length === 2 && styles.has(parts[0]!.trim().toLowerCase()) && /^[#\w\s.,%()\-]+$/u.test(parts[1]!) && !/(url|expression|var|image|import)/iu.test(parts[1]!)).map(parts => `${parts[0]!.trim()}:${parts[1]!.trim()}`).join(';')
+      data.attrValue = safeStyle(data.attrValue)
       if (!data.attrValue) data.keepAttr = false
     }
     if (name === 'href' || name === 'src') {
@@ -212,10 +304,11 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
       node.setAttribute('rel', 'noopener noreferrer')
     }
     if (node.nodeName === 'IMG' && !node.hasAttribute('src')) node.setAttribute('alt', placeholder)
+    adaptPresentation(node)
   })
   const clean = purifier.sanitize(raw, {
-    ALLOWED_TAGS: ['a', 'p', 'div', 'span', 'br', 'hr', 'b', 'strong', 'i', 'em', 'u', 's', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img'],
-    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'style', 'target', 'rel', 'class', 'id'],
+    ALLOWED_TAGS: ['a', 'p', 'div', 'span', 'br', 'hr', 'b', 'strong', 'i', 'em', 'u', 's', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img', 'center', 'font', 'small', 'big', 'sub', 'sup', 'strike', 'ins', 'del', 'caption', 'colgroup', 'col', 'article', 'section', 'header', 'footer', 'dl', 'dt', 'dd', 'address', 'figure', 'figcaption'],
+    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'width', 'height', 'colspan', 'rowspan', 'style', 'target', 'rel', 'class', 'id', 'align', 'valign', 'bgcolor', 'cellpadding', 'cellspacing', 'border', 'color', 'face', 'size', 'dir'],
     ALLOW_DATA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,
   }) ?? window.document.createDocumentFragment() // no fragment renders nothing, never the raw HTML
@@ -233,7 +326,7 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
   const content = wrapper.innerHTML
   const imagePolicy = images ? 'https: http:' : "'none'"
   const colors = dark ? `color-scheme:dark;background:${canvasBackground ? hexColor(canvasBackground) : '#161e1c'};color:#e8efec` : 'color-scheme:light;background:#fff;color:#171b1a'
-  return { document: `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imagePolicy}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"><meta name="referrer" content="no-referrer"><style>html,body{margin:0;${colors};overflow-wrap:anywhere}body{padding:8px;font:16px/1.5 sans-serif}img{max-width:100%;height:auto}table{max-width:100%}</style></head><body>${content}</body></html>`, hasRemoteImages }
+  return { document: `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${imagePolicy}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"><meta name="referrer" content="no-referrer"><style>html,body{margin:0;${colors};overflow-wrap:break-word}body{padding:8px;font:16px/1.5 sans-serif}a{overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}</style></head><body>${content}</body></html>`, hasRemoteImages }
 }
 
 export function buildMailDocument(raw: string, images: boolean, placeholder: string): string {
