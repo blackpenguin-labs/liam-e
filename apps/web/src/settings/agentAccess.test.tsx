@@ -501,7 +501,7 @@ test('a failed background poll keeps the MCP account panel mounted', async () =>
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(input, init)
     const url = new URL(req.url)
-    if (url.pathname.endsWith('/mail/accounts')) return Response.json([])
+    if (url.pathname.endsWith('/mail/accounts')) return Response.json([{ id: 'work', display_name: 'Work', email_address: 'work@example.test', is_active: true, chat_eligibility: 'eligible' }])
     if (url.pathname.endsWith('/settings/mcp')) return Response.json({ account_ids: [], version: 1 })
     if (failing) return Response.json({ detail: 'test-only' }, { status: 500 })
     return Response.json(defaultState())
@@ -511,9 +511,14 @@ test('a failed background poll keeps the MCP account panel mounted', async () =>
   const root = createRootRoute({ component: () => <I18nProvider locale="de"><QueryClientProvider client={queryClient}><SettingsSaveProvider><AccessSettings /><SettingsSaveBar /></SettingsSaveProvider></QueryClientProvider></I18nProvider> })
   render(<RouterProvider router={createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/settings/access'] }) })} />)
   const heading = await screen.findByRole('heading', { name: de.mcpAccounts.title })
+  const box = await screen.findByRole('checkbox', { name: /Work/u })
+  fireEvent.click(box)
+  expect((box as HTMLInputElement).checked).toBe(true)
   failing = true
   await act(async () => { await queryClient.refetchQueries({ queryKey: agentAccessQuery().queryKey }) })
   expect(queryClient.getQueryState(agentAccessQuery().queryKey)?.status).toBe('error')
+  // The unsaved selection survives the failed poll.
+  expect((screen.getByRole('checkbox', { name: /Work/u }) as HTMLInputElement).checked).toBe(true)
   // The same node survives: the panel was not unmounted, so its local state is not discarded.
   expect(screen.getByRole('heading', { name: de.mcpAccounts.title })).toBe(heading)
 })
