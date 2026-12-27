@@ -31,7 +31,9 @@ _QUOTE_LINE = re.compile(r"(?m)^[^\S\n]*>.*$")
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
     r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n]*|[^\n:]+ schrieb|"
-    r"Le [^\n]+ a écrit):[ \t]*$"
+    r"Le [^\n]+ a écrit):[ \t]*$|"
+    # A colon before an explicitly marked quote also identifies localized attributions.
+    r"^[^\n]*[:：](?=[^\S\n]*\n\s*>)"
 )
 _FORWARD_HEADER = re.compile(
     r"(?im)^[ \t]*(?:-{2,}[ \t]*(?:original message|forwarded message|ursprüngliche nachricht|"

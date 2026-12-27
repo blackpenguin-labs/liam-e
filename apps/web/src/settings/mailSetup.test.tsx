@@ -30,7 +30,7 @@ const fixture: SetupResponse = {
 
 const analysisPath = '/api/v1/settings/setup/preferences'
 const preferencesPath = '/api/v1/preferences'
-const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex', status: 'active' }
+const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex\nExample', status: 'active' }
 
 function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response, initial = [existing]) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
@@ -109,7 +109,7 @@ test.each([['de', de], ['en', en]] as const)('names the recipient, then saves on
     ? Response.json(style) : Response.json({ ...body, id: 'created', status: 'active' }))
   await screen.findByText(t.transfer(p.recipientMistral))
   expect(await screen.findByText(t.empty('Empty'))).toBeTruthy()
-  expect(await screen.findByText(existing.value.replace('\n', ' '))).toBeTruthy()
+  expect(await screen.findByText(existing.value.replaceAll('\n', ' '))).toBeTruthy()
   expect(screen.getByRole('link', { name: t.settings }).getAttribute('href')).toBe('/settings/preferences')
   expect(writes).toEqual([])
 
@@ -143,7 +143,7 @@ test('a failed model request leaves filing analysis and previously saved prefere
   await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
   fireEvent.click(analyse)
   await screen.findByText(t.analysisError)
-  expect(await screen.findByText(existing.value.replace('\n', ' '))).toBeTruthy()
+  expect(await screen.findByText(existing.value.replaceAll('\n', ' '))).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: filing.analyse }))
   expect(await screen.findAllByText(filing.sender_domain(filing.count(4), 'example.org'))).toHaveLength(2)
   expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])

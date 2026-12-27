@@ -172,6 +172,19 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     assert sample.pieces == expected
 
 
+@pytest.mark.parametrize("attribution, gap", [
+    ("El lunes, Sam Muestra <sam@example.test> escribió:", "\n"),
+    ("El lunes, Sam Muestra <sam@example.test> escribió: \t", "\n\n \t\n"),
+    ("月曜日にサムさんが書きました：", "\n\n"),
+])
+def test_localized_reply_attribution_is_dropped_with_quote(attribution, gap):
+    authored = "Hello,\n\nMy answer:\nThat works for me."
+    signature = "Regards\nAlex"
+    text = f"{authored}\n\n{attribution}{gap} > Quoted text\n> More quoted text\n\n{signature}"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored, signature]
+
+
 def test_excerpt_caps_and_length_use_authored_text():
     text = "Hello\n\n" + "word " * 400 + "\n\nRegards\nAlex\n> " + "quote " * 400
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent"))
