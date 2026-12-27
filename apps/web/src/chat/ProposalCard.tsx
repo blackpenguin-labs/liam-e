@@ -56,7 +56,7 @@ function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clo
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
 // `reloaded`: the status under which a card carried out without a click last reloaded what it changed.
-type CardState = { undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean }
+type CardState = { undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean; sawOpenDestination?: boolean; refreshedDestination?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -90,6 +90,17 @@ const KNOWN_KINDS: ReadonlySet<string> = new Set(['unsubscribe', 'archive', 'tra
 type ProviderDestinationKind = 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete'
 function isProviderDestinationKind(kind: Proposal['kind']): kind is ProviderDestinationKind {
   return kind === 'provider_destination' || kind === 'provider_destination_rename' || kind === 'provider_destination_delete'
+}
+
+function refreshProviderDestination(client: QueryClient, result: ChatMessageOut) {
+  const proposal = result.proposal
+  const destination = proposal?.provider_destination
+  if (result.proposal_status !== 'done' || !proposal || !isProviderDestinationKind(proposal.kind) || !destination) return
+  const saved = cardState(client, result.id)
+  if (saved.refreshedDestination) return
+  saved.refreshedDestination = true
+  const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
+  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true })
 }
 
 function safeLink(value: string | null): string | null {
@@ -370,6 +381,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const [statusCheck, setStatusCheck] = useState<'loading' | 'failed'>()
   const busy = applying || statusCheck !== undefined
   const [error, setError] = useState<string>()
+  const [unchanged, setUnchanged] = useState(false)
+  const recovery = useRef<{ reads: number; accept: (row: ChatMessageOut) => void } | null>(null)
+  const checking = useRef(false)
   const [, refresh] = useState(0)
   const pending = useRef(false)
   const outcome = useRef<HTMLDivElement>(null)
@@ -402,88 +416,127 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
   const accounts = useQuery({ ...accountsQuery(), enabled: (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
+  const destinationKind = proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)
+  useEffect(() => {
+    if (!destinationKind) return
+    const saved = cardState(client, current.id)
+    if (current.proposal_status === 'pending' || current.proposal_status === 'running') saved.sawOpenDestination = true
+    if (saved.sawOpenDestination) refreshProviderDestination(client, current)
+  }, [client, current, destinationKind])
+
+  // Any successful history fetch can resolve the check, including a refetch after a failed check.
+  // Local cache writes and prior cached data are not evidence of what the server did.
+  useEffect(() => client.getQueryCache().subscribe(event => {
+    const attempt = recovery.current
+    if (!attempt || event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
+    const key = event.query.queryKey
+    if (key.length !== 2 || key[0] !== 'history' || key[1] !== message.conversation_id) return
+    const row = (event.action.data as ChatMessageOut[] | undefined)?.find(row => row.id === message.id)
+    if (!row?.proposal_status) return
+    attempt.reads += 1
+    attempt.accept(row)
+  }), [client, message.conversation_id, message.id])
   const searchCard = Boolean(proposal?.search)
-  const pullingProgress = !statusCheck && (current.proposal_status === 'running' || (searchCard && applying && current.proposal_status === 'pending'))
+  const pollSearch = searchCard && !statusCheck
+  const pullingProgress = statusCheck === 'failed'
+    || (!statusCheck && (current.proposal_status === 'running' || (searchCard && applying && current.proposal_status === 'pending')))
   useEffect(() => {
     if (!pullingProgress) return
     let count = 0
     let timer: ReturnType<typeof setTimeout>
     const poll = () => {
-      void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      void client.invalidateQueries({ queryKey: ['history', current.conversation_id] }, { cancelRefetch: false })
       count += 1
-      if (searchCard || count < 20) timer = clock.setTimeout(poll, 3_000)
+      if (pollSearch || count < 20) timer = clock.setTimeout(poll, 3_000)
     }
     timer = clock.setTimeout(poll, 3_000)
     return () => clock.clearTimeout(timer)
-  }, [client, clock, current.conversation_id, current.id, pullingProgress, searchCard])
-  const refreshCreatedDestination = (result: ChatMessageOut) => {
-    const destination = result.proposal?.provider_destination
-    if (result.proposal_status !== 'done' || result.proposal?.kind !== 'provider_destination' || !destination) return
-    const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
-    void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true })
-  }
+  }, [client, clock, current.conversation_id, current.id, pullingProgress, pollSearch])
   const checkStoredStatus = async () => {
+    const attempt = recovery.current
+    if (!attempt || checking.current) return
+    checking.current = true
     setStatusCheck('loading')
-    const queryKey = ['history', current.conversation_id]
-    const previousReads = client.getQueryState(queryKey)?.dataUpdateCount
+    const previousReads = attempt.reads
     try {
-      await client.invalidateQueries({ queryKey, exact: true, refetchType: 'all' }, { throwOnError: true })
-      const stored = client.getQueryData<ChatMessageOut[]>(queryKey)?.find(row => row.id === current.id)
-      if (stored?.proposal_status && client.getQueryState(queryKey)?.dataUpdateCount !== previousReads && shown.current === current.id) {
-        refreshCreatedDestination(stored)
-        setUpdated(stored)
-        setStatusCheck(undefined)
-        return
-      }
+      await client.invalidateQueries({ queryKey: ['history', current.conversation_id], exact: true, refetchType: 'all' }, { throwOnError: true, cancelRefetch: false })
     } catch {
       // The last cached row cannot tell us whether the confirmation went through.
+    } finally {
+      checking.current = false
+      if (recovery.current === attempt && attempt.reads === previousReads) setStatusCheck('failed')
     }
-    setStatusCheck('failed')
   }
+
+  const followUp = (result: ChatMessageOut, confirm: boolean) => {
+    if (confirm && proposal?.kind === 'unsubscribe') cardState(client, result.id).undoStart = proposal.result?.undo_action_ids?.length ?? 0
+    if (confirm && (result.proposal_status === 'running' || result.proposal_status === 'done' || result.proposal_status === 'partial')) {
+      cardState(client, result.id).deadline = clock.now() + 10_000
+      approval.afterConfirm(result)
+    }
+    if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
+    void client.invalidateQueries({ queryKey: ['summary'] })
+    if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {
+      void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
+      if (proposal.kind === 'filing') void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
+      if ((newDestination || proposal.rule?.new_destination) && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
+    }
+    if (proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete') {
+      void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
+      void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }); void client.invalidateQueries({ queryKey: ['messages'] })
+    }
+    if (proposal?.kind === 'preference') {
+      for (const key of ['preference-candidates', 'preferences', 'personalization']) void client.invalidateQueries({ queryKey: [key] })
+    }
+    if (confirm) {
+      refreshProviderDestination(client, result)
+      if (result.proposal?.result?.failed?.some(item => item.code === 'provider_permission_missing')) void client.invalidateQueries({ queryKey: ['accounts'] })
+      if (proposal?.kind === 'google_task') void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
+      if (proposal?.kind === 'task') void client.invalidateQueries({ queryKey: ['tasks'] })
+      if (proposal?.kind === 'routine') void client.invalidateQueries({ queryKey: ['routines'] })
+      if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
+      void client.invalidateQueries({ queryKey: ['messages'] })
+      void client.invalidateQueries({ queryKey: ['message'] })
+      // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
+      if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
+    }
+  }
+
   // `claims`: the request claims the card (a confirmation or a draft save), so the 15 minutes count
   // from this click until it answers. Without an answer of the server the card may be claimed
   // there all the same: its stored status is read again and, while it runs, shown as running.
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false, claims = confirm) => {
     if (pending.current || statusCheck) return
-    pending.current = true; setBusy(true); setError(undefined)
+    pending.current = true; setBusy(true); setError(undefined); setUnchanged(false)
     if (claims) setConfirming(clock.now())
     // „Ab jetzt immer erlauben“ counts as ticked on screen at this click, not as read once the answer is back.
     if (confirm) approval.beforeConfirm()
     try {
       const result = await operation()
-      if (confirm && proposal?.kind === 'unsubscribe') cardState(client, result.id).undoStart = proposal.result?.undo_action_ids?.length ?? 0
-      if (confirm) { cardState(client, result.id).deadline = clock.now() + 10_000; approval.afterConfirm(result) }
-      if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
+      followUp(result, confirm)
       setUpdated(result)
       client.setQueryData<ChatMessageOut[]>(['history', current.conversation_id], rows => rows?.map(row => canApplyResult(row, result) ? { ...result, context: result.context ?? row.context } : row))
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
-      void client.invalidateQueries({ queryKey: ['summary'] })
-      if (proposal?.kind === 'filing' || proposal?.kind === 'rule') {
-        void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
-        if (proposal.kind === 'filing') void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
-        if ((newDestination || proposal.rule?.new_destination) && result.proposal_status === 'done') void client.invalidateQueries({ queryKey: ['mail-folders'] })
-      }
-      if (proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete') {
-        void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] })
-        void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }); void client.invalidateQueries({ queryKey: ['messages'] })
-      }
-      if (proposal?.kind === 'preference') {
-        for (const key of ['preference-candidates', 'preferences', 'personalization']) void client.invalidateQueries({ queryKey: [key] })
-      }
-      if (confirm) {
-        refreshCreatedDestination(result)
-        if (result.proposal?.result?.failed?.some(item => item.code === 'provider_permission_missing')) void client.invalidateQueries({ queryKey: ['accounts'] })
-        if (proposal?.kind === 'task') void client.invalidateQueries({ queryKey: ['tasks'] })
-        if (proposal?.kind === 'routine') void client.invalidateQueries({ queryKey: ['routines'] })
-        if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
-        void client.invalidateQueries({ queryKey: ['messages'] })
-        void client.invalidateQueries({ queryKey: ['message'] })
-        // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
-        if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
-      }
     } catch (failure) {
       const refusal = errorCode(failure instanceof Error ? failure.cause : failure)
       if (claims && refusal === undefined) {
+        let sawRunning = false
+        recovery.current = { reads: 0, accept: stored => {
+          if (shown.current !== stored.id) return
+          setUpdated(stored)
+          setStatusCheck(undefined)
+          if (stored.proposal_status === 'running') {
+            sawRunning = true
+            return
+          }
+          recovery.current = null
+          // Completing a manual unsubscribe step starts from an already settled card.
+          const unchanged = stored.proposal_status === 'pending' || (!sawRunning
+            && stored.proposal_status === current.proposal_status && stored.claimed_at === current.claimed_at
+            && stored.proposal?.result?.done === current.proposal?.result?.done)
+          if (unchanged) setUnchanged(true)
+          else followUp(stored, confirm)
+        } }
         await checkStoredStatus()
         return
       }
@@ -530,6 +583,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     {renderCard()}
     {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}
     {current.proposal_status !== 'running' && unknownOutcome}
+    {unchanged && <Notice tone="info">{texts.proposal.statusUnchanged}</Notice>}
     {statusCheck === 'loading' && <Notice tone="info">{texts.proposal.checkingStatus}</Notice>}
     {statusCheck === 'failed' && <Notice tone="info" action={{ label: texts.proposal.retryStatusCheck, onClick: () => { void checkStoredStatus() } }}>{texts.proposal.statusCheckFailed}</Notice>}
   </>

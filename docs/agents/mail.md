@@ -142,7 +142,11 @@ live list with the stored keys that already hold indexed mail, so a folder whose
 the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
 not offering it. When live discovery fails for an account that supports folders (timeout or
 provider error), the answer still lists the folders that hold indexed mail, so that mail stays
-reachable from the picker; an account without folder support keeps its 409.
+reachable from the picker. An account without folder support keeps its 409. When Outlook's
+live list has no name for an indexed key, the endpoint returns an empty name and the browser
+gives it a numbered fallback. IMAP keys carry the mailbox name, which the app decodes for display.
+Provider moves keep their original undo format. Undo still reads receipts with the old
+`moved_to_name` field.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `sent`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named
@@ -151,7 +155,8 @@ state and the heading, which the desktop list's top bar and the phone header sha
 `mobile` the header shows the selected named folder, not „Posteingang“), offers no archive,
 trash or spam for mail in a named folder
 (the backend refuses them there), and reloads the folder list after a confirmed move and on
-the inbox refresh; read status, star and undo of the move stay available.
+the inbox refresh. A completed provider folder creation, rename or deletion refreshes that
+account's list as well. Read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation

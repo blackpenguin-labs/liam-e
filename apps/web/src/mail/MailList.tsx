@@ -85,7 +85,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   // Named provider folders are read live per account; an account without folder support answers
   // with an error status and contributes no group, so it shows no folder list.
   const providerFolders = useQueries({ queries: accounts.map(account => providerFoldersQuery(account.id)) })
-  const folderGroups = providerFolderGroups(accounts, providerFolders.map(query => query.data))
+  const folderGroups = providerFolderGroups(accounts, providerFolders.map(query => query.data), texts.inbox.unnamedProviderFolder)
   // Folder keys are only unique per account: heading and checked state compare account and key
   // together, so two accounts with the same mailbox name are not confused.
   const selectedProvider = findSelectedProviderFolder(folderGroups, search)

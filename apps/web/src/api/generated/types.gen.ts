@@ -3517,6 +3517,8 @@ export type NamedProviderFolderOut = {
     key: string;
     /**
      * Name
+     *
+     * Empty when the display name of an indexed folder is unavailable.
      */
     name: string;
 };

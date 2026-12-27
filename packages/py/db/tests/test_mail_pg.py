@@ -303,6 +303,22 @@ def test_claim_next_reclaims_stale_running_job(pg_db):
     asyncio.run(run())
 
 
+def test_stored_provider_folders_are_distinct_and_account_scoped(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+        from db.models.mail_message import MAX_FOLDER_KEY_BYTES
+
+        old_key = "PROVIDER:" + "z" * MAX_FOLDER_KEY_BYTES
+        for uid, folder in enumerate(("INBOX", "PROVIDER:one", "PROVIDER:one", old_key)):
+            await m.upsert_message(account_id="a", folder=folder, provider_uid=str(uid))
+        await m.upsert_message(account_id="b", folder="PROVIDER:two", provider_uid="1")
+        assert await m.stored_provider_folders("a") == ["PROVIDER:one", old_key]
+        assert await m.stored_provider_folders("b") == ["PROVIDER:two"]
+        assert await m.stored_provider_folders("missing") == []
+
+    asyncio.run(run())
+
+
 def test_mark_undone_is_single_use(pg_db):
     async def run():
         from db.accessors import mail_action as a

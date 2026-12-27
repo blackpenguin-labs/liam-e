@@ -83,6 +83,28 @@ test('an unavailable history keeps the card locked until a status retry finds it
   fireEvent.click(retry)
   await waitFor(() => expect(button.disabled).toBe(false))
   expect(loadHistory).toHaveBeenCalledTimes(2)
+  expect(screen.getByText(de.proposal.statusUnchanged)).toBeTruthy()
+})
+
+test.each(['done', 'partial'])('a later history refetch recovers %s after a failed status check', async status => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
+  const settled = message(status, { done: 1, undo_action_ids: ['archive'] })
+  const loadHistory = mock(async () => [settled]).mockRejectedValueOnce(new TypeError('Network error'))
+  const clock = steppedClock(CLAIMED)
+  const client = setup(message(), clock, loadHistory)
+  const invalidate = spyOn(client, 'invalidateQueries')
+  fireEvent.click(await screen.findByRole('button', { name: '2 abbestellen und archivieren' }))
+  const retry = await screen.findByRole('button', { name: de.proposal.retryStatusCheck })
+
+  // Optimistic cache updates cannot settle an unknown outcome.
+  act(() => { client.setQueryData(['history', 'c'], [message()]) })
+  expect(retry.isConnected).toBe(true)
+  await clock.advance(3_000)
+  expect(await screen.findByRole('button', { name: de.proposal.undo })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.proposal.retryStatusCheck })).toBeNull()
+  expect(document.activeElement?.classList.contains('le-proposal-outcome')).toBe(true)
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['messages'] })
+  expect(confirm).toHaveBeenCalledTimes(1)
 })
 
 test('a coded confirmation refusal keeps its message and leaves the card usable', async () => {
@@ -390,7 +412,7 @@ test('running proposal refreshes history at most twenty times and clears its tim
     act(callback)
   }
   expect(invalidate).toHaveBeenCalledTimes(20)
-  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] }, { cancelRefetch: false })
   expect(timers.size).toBe(0)
   view.unmount()
   const second = render(card(message('running')))
@@ -1692,6 +1714,28 @@ test.each([
   expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
   expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
   expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
+})
+
+test('a folder creation that settles in history refreshes its account picker', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind: 'folder' } }
+  const clock = steppedClock(CLAIMED)
+  let stored = runningCard({ proposal: initial.proposal })
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: stored } as never)
+  const client = setup(initial, clock, async () => [stored])
+  const key = ['provider-folders', 'a']
+  client.setQueryData(key, [])
+  client.setQueryData(['provider-folders', 'b'], [])
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner anlegen' }))
+  await screen.findByText('Wird ausgeführt …')
+  expect(client.getQueryState(key)?.isInvalidated).toBe(false)
+
+  stored = { ...stored, proposal_status: 'done' }
+  await clock.advance(3_000)
+  await screen.findByText(de.proposal.providerDestination.doneFolder('Projects'))
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(['provider-folders', 'b'])?.isInvalidated).toBe(false)
 })
 
 test('provider destination rename card names account, current and new name', async () => {

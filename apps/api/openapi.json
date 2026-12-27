@@ -6287,6 +6287,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Empty when the display name of an indexed folder is unavailable.",
             "title": "Name",
             "type": "string"
           }
