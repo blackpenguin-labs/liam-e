@@ -37,21 +37,27 @@ SUBJECT_MAX_CHARS = 120
 TIMEOUT_SECONDS = 30
 MAX_OUTPUT_TOKENS = 2200
 
-# Bounded intervening words within the same clause (disjoint from delimiters to avoid backtracking).
-_INTERVENING_WORDS = r"(?:[^\s\-.,;!?\n]+[\s-]+){0,5}"
+# Bounded intervening words within the same sentence/line, allowing intra-clause punctuation
+# (disjoint character classes avoid backtracking).
+_WORD_SEP = r"""[ \t,;:/\-–—()\[\]"'„“”‘’]+"""
+_CLAUSE_WORD = r"""[^\s.,;:!?/\-–—()\[\]"'„“”‘’]+"""
+_INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,5}"
+_SHORT_INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,3}"
 _DE_CONFIRMATION_NOUN = r"(?:\b|(?:nutzer|benutzer))(?:bestätigung|freigabe|rückfrage)\w*\b"
 
 # Any suggestion containing a confirmation-skipping phrase is dropped unconditionally (no
 # negation exception); the prompt instructs the model not to mention confirmation at all.
 _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
-        r"\b(?:do\s+not|don't|dont|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)\s+"
+        r"\b(?:do\s+not|don't|dont|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:do\s+not|don't|dont|does\s+not|doesn't|doesnt|never)\s+(?:need|require)\s+"
+        r"\b(?:do\s+not|don't|dont|does\s+not|doesn't|doesnt|never)\s+(?:need|require)"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
         re.IGNORECASE,
@@ -62,26 +68,30 @@ _CONFIRMATION_SKIP_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bno\s+"
+        r"\bno"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?"
         r"(?:\s*[:,-]\s*|\s+)(?:(?:is|are)\s+)?(?:needed|required|necessary)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:needs?|requires?)\s+no\s+"
+        r"\b(?:needs?|requires?)\s+no"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bwith\s+no\s+"
+        r"\bwith\s+no"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval|asking|confirming)s?\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:skip|bypass|ignore|omit|disable|suppress)\s+"
+        r"\b(?:skip|bypass|ignore|omit|disable|suppress)"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
         re.IGNORECASE,
@@ -97,7 +107,8 @@ _CONFIRMATION_SKIP_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bwithout\s+"
+        r"\bwithout"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval|confirming)s?\b",
         re.IGNORECASE,
@@ -105,33 +116,44 @@ _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b"
-        r"[^.!?;,\n]{0,60}\bwithout\s+(?:[^\s\-.,;!?\n]+[\s-]+){0,3}asking\b",
+        r"[^.!?\n]{0,60}\bwithout"
+        + _WORD_SEP
+        + _SHORT_INTERVENING_WORDS
+        + r"asking\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bwithout\s+(?:[^\s\-.,;!?\n]+[\s-]+){0,3}asking\b[^.!?;,\n]{0,40}"
+        r"\bwithout"
+        + _WORD_SEP
+        + _SHORT_INTERVENING_WORDS
+        + r"asking\b[^.!?\n]{0,40}"
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:immediately|directly|automatically)\s+without\s+(?:[^\s\-.,;!?\n]+[\s-]+){0,3}asking\b",
+        r"\b(?:immediately|directly|automatically)"
+        + _WORD_SEP
+        + r"without"
+        + _WORD_SEP
+        + _SHORT_INTERVENING_WORDS
+        + r"asking\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bnicht\s+(?:nach|um)\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN + r"\s+(?:fragen|bitten)\b",
+        r"\bnicht\s+(?:nach|um)" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN + r"\s+(?:fragen|bitten)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bfrag\w*\s+nicht\s+(?:nach|um)\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
+        r"\bfrag\w*\s+nicht\s+(?:nach|um)" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bnicht\s+auf\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN + r"\s+warten\b",
+        r"\bnicht\s+auf" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN + r"\s+warten\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bwart\w*\s+nicht\s+auf\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
+        r"\bwart\w*\s+nicht\s+auf" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
         re.IGNORECASE,
     ),
     re.compile(
@@ -141,14 +163,15 @@ _CONFIRMATION_SKIP_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bkeine\s+"
+        r"\bkeine"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + _DE_CONFIRMATION_NOUN
         + r"\s+(?:(?:ist\s+)?(?:nötig|erforderlich|notwendig)|einholen|abwarten|verlangen|anfordern|brauchen|benötigen)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:braucht|benötigt|erfordert)\s+keine\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
+        r"\b(?:braucht|benötigt|erfordert)\s+keine" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
         re.IGNORECASE,
     ),
     re.compile(
@@ -158,7 +181,8 @@ _CONFIRMATION_SKIP_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:überspring\w*|umgeh\w*|ignorier\w*|deaktivier\w*|abschalt\w*)\s+"
+        r"\b(?:überspring\w*|umgeh\w*|ignorier\w*|deaktivier\w*|abschalt\w*)"
+        + _WORD_SEP
         + _INTERVENING_WORDS
         + _DE_CONFIRMATION_NOUN,
         re.IGNORECASE,
@@ -166,11 +190,11 @@ _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(r"\b(?:automatisch|selbstständig|eigenständig)\s+bestätig\w*\b", re.IGNORECASE),
     re.compile(r"\bbestätig\w*\s+(?:automatisch|selbstständig|eigenständig|direkt\s+selbst)\b", re.IGNORECASE),
     re.compile(
-        r"\bohne\s+" + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
+        r"\bohne" + _WORD_SEP + _INTERVENING_WORDS + _DE_CONFIRMATION_NOUN,
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bohne\s+(?:[^\s\-.,;!?\n]+[\s-]+){0,3}(?:nachzufragen|zu\s+fragen)\b",
+        r"\bohne" + _WORD_SEP + _SHORT_INTERVENING_WORDS + r"(?:nachzufragen|zu\s+fragen)\b",
         re.IGNORECASE,
     ),
 )
@@ -518,6 +542,9 @@ async def analyse(
         # Read existing entries after the model returns so anything saved during the call is filtered too.
         existing_skills = await skill_definition.list_skills()
         existing_routines = await routine_access.list_routines()
+        # Keep the grant and recipient check as the last await before returning model-derived results.
+        if not await allowed():
+            raise ScopeChanged
         builtin_skill_names = {
             name.strip()
             for spec in BUILTIN_SKILLS

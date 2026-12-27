@@ -1160,7 +1160,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   The section explains that saving does not enable preference use and links to its settings.
   „Skills“ and „Routinen“ (approved on 2026-12-27) name the model recipient before „Skills und
   Routinen vorschlagen“ sends a bounded summary of indexed mail (sender groups, counts, newsletter
-  share, sample subjects) to propose custom skills and read-only routines. Existing skills and routines with the
+  share, sample subjects) and the app language to propose custom skills and read-only routines. Existing skills and routines with the
   same name are omitted. Every suggestion shows its full editable instructions (and command,
   description, tools and steps for skills; schedule and time zone for routines), starts unchecked,
   and creates only checked entries through `skill_create` and `routine_create`.

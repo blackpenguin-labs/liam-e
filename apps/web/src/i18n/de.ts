@@ -23,7 +23,7 @@ export const de = {
     skillsSettings: 'Zu den Skill-Einstellungen',
     routinesIntro: 'Routinen laufen nach Zeitplan als lesende Chats im freigegebenen Umfang und führen nichts ohne deine Bestätigung aus.',
     routinesSettings: 'Zu den Routinen',
-    transfer: (to: string) => `Wenn du die Auswertung startest, sendet liam-e eine Übersicht deiner abgerufenen Mails (Absendergruppen, Anzahlen, Newsletter-Anteil, Beispielbetreffe) an ${to}.`,
+    transfer: (to: string) => `Wenn du die Auswertung startest, sendet liam-e eine Übersicht deiner abgerufenen Mails (Absendergruppen, Anzahlen, Newsletter-Anteil, Beispielbetreffe) und die Sprache der App an ${to}.`,
     unknownRecipient: 'liam-e kann gerade nicht sagen, wohin die Mailübersicht gehen würde.',
     analyse: 'Skills und Routinen vorschlagen', analysing: 'Vorschläge werden erstellt …',
     analysisError: 'Die Vorschläge konnten nicht erstellt werden. Versuch es noch einmal.',

@@ -29,7 +29,7 @@ export const en = {
     skillsSettings: 'Open skill settings',
     routinesIntro: 'Routines run on a schedule as read-only chats within your allowed scope and never change or send anything without your confirmation.',
     routinesSettings: 'Open routine settings',
-    transfer: to => `When you start the analysis, liam-e sends a summary of your fetched emails (sender groups, counts, newsletter share, sample subjects) to ${to}.`,
+    transfer: to => `When you start the analysis, liam-e sends a summary of your fetched emails (sender groups, counts, newsletter share, sample subjects) and the app language to ${to}.`,
     unknownRecipient: 'liam-e can’t tell where the email summary would go right now.',
     analyse: 'Suggest skills and routines', analysing: 'Generating suggestions …',
     analysisError: 'Couldn’t generate suggestions. Try again.',
