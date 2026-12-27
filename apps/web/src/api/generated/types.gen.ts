@@ -5964,6 +5964,66 @@ export type SendDraft = {
 };
 
 /**
+ * SentAccountPreferences
+ */
+export type SentAccountPreferences = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Sample
+     */
+    sample: 'empty' | 'unusable' | 'ready';
+    /**
+     * Suggestions
+     */
+    suggestions: Array<SentPreference>;
+};
+
+/**
+ * SentMailAnalysis
+ */
+export type SentMailAnalysis = {
+    /**
+     * Recipient
+     */
+    recipient: string;
+};
+
+/**
+ * SentMailPreferences
+ */
+export type SentMailPreferences = {
+    /**
+     * Accounts
+     */
+    accounts: Array<SentAccountPreferences>;
+    /**
+     * Answer Length
+     */
+    answer_length: 'short' | 'medium' | 'long' | null;
+};
+
+/**
+ * SentPreference
+ */
+export type SentPreference = {
+    /**
+     * Key
+     */
+    key: 'salutation' | 'signature';
+    /**
+     * Source Message Id
+     */
+    source_message_id: string;
+    /**
+     * Value
+     */
+    value: string;
+};
+
+/**
  * SeriesDetail
  */
 export type SeriesDetail = {
@@ -6086,6 +6146,10 @@ export type SetupAccount = {
      * Count
      */
     count: number;
+    /**
+     * Has Sent Mail
+     */
+    has_sent_mail: boolean;
     /**
      * Id
      */
@@ -12170,6 +12234,31 @@ export type MailSetupGetResponses = {
 };
 
 export type MailSetupGetResponse = MailSetupGetResponses[keyof MailSetupGetResponses];
+
+export type MailSetupPreferencesData = {
+    body: SentMailAnalysis;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/preferences';
+};
+
+export type MailSetupPreferencesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupPreferencesError = MailSetupPreferencesErrors[keyof MailSetupPreferencesErrors];
+
+export type MailSetupPreferencesResponses = {
+    /**
+     * Successful Response
+     */
+    200: SentMailPreferences;
+};
+
+export type MailSetupPreferencesResponse = MailSetupPreferencesResponses[keyof MailSetupPreferencesResponses];
 
 export type SettingsUiGetData = {
     body?: never;

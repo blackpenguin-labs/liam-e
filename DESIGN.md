@@ -1154,6 +1154,10 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   shows a count, an editable name and an initially clear checkbox. Selecting a rule also selects
   its proposed destination when needed. „Auswahl anlegen“ reports the result at each entry.
   Rules start with new mail, and the rule editor is where the owner can apply them to existing mail.
+  „Präferenzen“ (approved on 2026-12-27) names the model recipient before „Gesendete Mails auswerten“
+  sends excerpts of indexed sent mail. Existing active values are shown in place of new suggestions.
+  Suggestions can be edited, start unchecked and are saved with „Auswahl als Präferenzen speichern“.
+  The section explains that saving does not enable preference use and links to its settings.
 - „Benachrichtigungen“ (`/settings/notifications`, approved in #468) is about the device the page
   is open on. While off it shows „Auf diesem Gerät ausgeschaltet.“ and the primary button „Auf
   diesem Gerät einschalten“. It is a button, not a switch: the browser asks for permission only as
@@ -1288,6 +1292,7 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | notifications | `/settings/notifications` | Worüber du Bescheid bekommst | What you get notified about |
 | setup | `/settings/setup` | Mailkonten für die Auswertung | Mail accounts to analyse |
 | setup | `/settings/setup` | Vorschläge für deine Ablage | Filing suggestions |
+| setup | `/settings/setup` | Präferenzen | Preferences |
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |

@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -116,5 +117,38 @@ def test_setup_ranked_queries_cap_results_before_returning_to_the_api(pg_db):
         assert len(stats.senders) == len(stats.domains) == len(stats.provider_labels) == 30
         assert stats.senders[0] == ("mail@group-00.example", 2)
         assert stats.provider_labels[-1] == ("Group 29", 2)
+
+    asyncio.run(run())
+
+
+def test_setup_sent_samples_require_own_verified_sent_rows_and_bound_the_read(pg_db):
+    async def run():
+        now = datetime.now(UTC)
+        async with get_session_maker().begin() as session:
+            for name in ("work", "private", "empty"):
+                session.add(MailAccount(id=name, email_address=f"{name}@example.test", provider="imap", auth_type="imap_password"))
+            for n in range(3):
+                session.add(MailMessage(
+                    id=f"sample-{n}", account_id="work", provider_uid=str(n), folder="SENT",
+                    sender_address="Work@EXAMPLE.TEST", body_text="sample body", body_html="<p>sample</p>",
+                    internal_date=now - timedelta(days=n),
+                ))
+            session.add_all([
+                MailMessage(id="inbox", account_id="work", provider_uid="in", sender_address="work@example.test"),
+                MailMessage(id="other-sender", account_id="work", provider_uid="other", folder="SENT",
+                            sender_address="other@example.test", internal_date=now),
+                MailMessage(id="unverified", account_id="work", provider_uid="old", folder="SENT",
+                            sender_address="work@example.test", unverified_connector=True, internal_date=now),
+                MailMessage(id="private", account_id="private", provider_uid="private", folder="SENT",
+                            sender_address="private@example.test", internal_date=now),
+                MailMessage(id="empty-inbox", account_id="empty", provider_uid="empty",
+                            sender_address="empty@example.test", internal_date=now),
+            ])
+        assert await mail_message.setup_sent_accounts(["work", "empty"]) == {"work"}
+        samples = await mail_message.setup_sent_mail("work", limit=2, text_chars=6, html_chars=3)
+        assert [(row.id, row.text, row.html) for row in samples] == [
+            ("sample-0", "sample", "<p>"), ("sample-1", "sample", "<p>"),
+        ]
+        assert await mail_message.setup_sent_mail("empty", limit=2, text_chars=6, html_chars=3) == []
 
     asyncio.run(run())

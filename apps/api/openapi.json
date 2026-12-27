@@ -11087,6 +11087,113 @@
         "title": "SendDraft",
         "type": "object"
       },
+      "SentAccountPreferences": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "sample": {
+            "enum": [
+              "empty",
+              "unusable",
+              "ready"
+            ],
+            "title": "Sample",
+            "type": "string"
+          },
+          "suggestions": {
+            "items": {
+              "$ref": "#/components/schemas/SentPreference"
+            },
+            "title": "Suggestions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "account_id",
+          "sample",
+          "suggestions"
+        ],
+        "title": "SentAccountPreferences",
+        "type": "object"
+      },
+      "SentMailAnalysis": {
+        "additionalProperties": false,
+        "properties": {
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SentMailAnalysis",
+        "type": "object"
+      },
+      "SentMailPreferences": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/SentAccountPreferences"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "answer_length": {
+            "anyOf": [
+              {
+                "enum": [
+                  "short",
+                  "medium",
+                  "long"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Length"
+          }
+        },
+        "required": [
+          "accounts",
+          "answer_length"
+        ],
+        "title": "SentMailPreferences",
+        "type": "object"
+      },
+      "SentPreference": {
+        "properties": {
+          "key": {
+            "enum": [
+              "salutation",
+              "signature"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "source_message_id": {
+            "title": "Source Message Id",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "source_message_id"
+        ],
+        "title": "SentPreference",
+        "type": "object"
+      },
       "SeriesDetail": {
         "properties": {
           "occurrences": {
@@ -11299,6 +11406,10 @@
             "title": "Count",
             "type": "integer"
           },
+          "has_sent_mail": {
+            "title": "Has Sent Mail",
+            "type": "boolean"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -11311,7 +11422,8 @@
         "required": [
           "id",
           "name",
-          "count"
+          "count",
+          "has_sent_mail"
         ],
         "title": "SetupAccount",
         "type": "object"
@@ -20828,6 +20940,45 @@
           }
         },
         "summary": "Mail Setup"
+      }
+    },
+    "/api/v1/settings/setup/preferences": {
+      "post": {
+        "description": "Analyse excerpts of indexed sent mail for the model recipient confirmed by the browser.",
+        "operationId": "mail_setup_preferences",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SentMailAnalysis"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentMailPreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Preferences"
       }
     },
     "/api/v1/settings/ui": {

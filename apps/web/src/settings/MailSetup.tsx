@@ -6,6 +6,7 @@ import type { RuleIn, SetupDestination, SetupRule, SetupTarget } from '../api/ge
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Checkbox, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { SetupPreferences } from './SetupPreferences'
 
 type Failure = 'invalidName' | 'duplicate' | 'rejected' | 'missingTarget' | 'unknown'
 type Outcome = { id: string; name: string } | { error: Failure }
@@ -122,7 +123,7 @@ export function MailSetup() {
   }
   const showResults = analysed && !analysis.isError
 
-  return <section className="le-prompts">
+  return <><section className="le-prompts">
     <h2 className="heading">{t.accounts}</h2>
     <p>{t.intro}</p>
     {overview.isPending && <p role="status">{t.loading}</p>}
@@ -179,4 +180,6 @@ export function MailSetup() {
       </div>
     </>)}
   </section>
+  <SetupPreferences accounts={accounts} />
+  </>
 }

@@ -27,6 +27,7 @@ class SetupAccount(BaseModel):
     id: str
     name: str
     count: int
+    has_sent_mail: bool
 
 
 class SetupTarget(BaseModel):
@@ -84,8 +85,9 @@ def _rule_coverage(rules: list[MailRule]) -> set[tuple[str, str, DestinationKind
 async def overview(*, analyse: bool) -> MailSetup:
     ids = await chat_settings.granted_ids()
     counts = await mail_message.setup_counts(ids)
+    sent = await mail_message.setup_sent_accounts(ids)
     accounts = [SetupAccount(id=account.id, name=account.display_name or account.email_address,
-                             count=counts.get(account.id, 0))
+                             count=counts.get(account.id, 0), has_sent_mail=account.id in sent)
                 for account in await mail_account.list_for_ids(ids)] if ids else []
     result = MailSetup(accounts=accounts, destinations=[], rules=[])
     if analyse and any(counts.values()):

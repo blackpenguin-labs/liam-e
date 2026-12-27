@@ -24,6 +24,7 @@ def index(monkeypatch):
         (chat_settings, "granted_ids", ["empty", "granted"]),
         (mail_account, "list_for_ids", [empty, general]),
         (mail_message, "setup_counts", {"granted": 3}),
+        (mail_message, "setup_sent_accounts", {"granted"}),
         (mail_message, "setup_mail_stats", mail_message.SetupMailStats(
             [("sender@example.org", 2)], [("example.org", 2)], [("Travel", 1)], 1)),
         (mail_filing, "list_destinations", []),
@@ -39,8 +40,8 @@ def test_overview_reads_counts_with_zeroes_but_waits_for_explicit_analysis(clien
     response = client.get(PATH)
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
     assert response.json() == {"accounts": [
-        {"id": "empty", "name": "empty@example.test", "count": 0},
-        {"id": "granted", "name": "Granted", "count": 3},
+        {"id": "empty", "name": "empty@example.test", "count": 0, "has_sent_mail": False},
+        {"id": "granted", "name": "Granted", "count": 3, "has_sent_mail": True},
     ], "destinations": [], "rules": []}
     mail_account.list_for_ids.assert_awaited_once_with(["empty", "granted"])
     mail_message.setup_counts.assert_awaited_once_with(["empty", "granted"])

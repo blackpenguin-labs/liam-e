@@ -185,12 +185,15 @@ _PRE = "\ue000"
 # nesting is no real mail, only work. Openings beyond it are only counted (`overflow`), so their end
 # tags close them and not the tracked ones around them. The rest of the parse is linear.
 _MAX_SKIP_DEPTH = 32
+_QUOTE_MARKERS = frozenset({
+    "gmail_quote", "gmail_quote_container", "yahoo_quoted", "moz-cite-prefix", "moz-forward-container", "protonmail_quote",
+})
 
 
 class _TextExtractor(HTMLParser):
     """Collects text; block elements owe line breaks that are written only before the next text."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, omit_quotes: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self.skip: list[str] = []
@@ -199,8 +202,29 @@ class _TextExtractor(HTMLParser):
         self.breaks = 0  # 1 = new line, 2 = new paragraph
         self.bullet = False
         self.started = False  # body content has begun: a stray <head> after it is ignored
+        self.omit_quotes = omit_quotes
+        self.quote_tag = ""
+        self.quote_depth = 0
+        self.quote_tail = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.omit_quotes:
+            if self.quote_tail:
+                return
+            if self.quote_depth:
+                self.quote_depth += tag == self.quote_tag
+                return
+            markers = {word.lower() for key, value in attrs if key in ("class", "id") for word in (value or "").split()}
+            if "divrplyfwdmsg" in markers:
+                self.out.append("\n>\n")
+                self.quote_tail = True  # Outlook's reply header can end before the quoted body.
+                return
+            if tag == "blockquote" or not _QUOTE_MARKERS.isdisjoint(markers):
+                self.quote_tag = tag
+                self.quote_depth = 1
+                # Preserve the boundary so evidence cannot span across a removed quotation.
+                self.out.append("\n>\n")
+                return
         if tag == "body":
             # A <head> left open by broken markup must not hide the whole mail.
             self.skip.clear()
@@ -231,9 +255,16 @@ class _TextExtractor(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closed <style/> or <pre/> holds nothing; opening it would hide or reflow the rest.
         if tag not in _SKIPPED and tag != "pre":
+            depth = self.quote_depth
             self.handle_starttag(tag, attrs)
+            self.quote_depth = depth
 
     def handle_endtag(self, tag: str) -> None:
+        if self.quote_tail:
+            return
+        if self.quote_depth:
+            self.quote_depth -= tag == self.quote_tag
+            return
         if tag in _SKIPPED:
             if self.overflow[tag]:
                 self.overflow[tag] -= 1  # the innermost such element is an untracked one
@@ -251,7 +282,7 @@ class _TextExtractor(HTMLParser):
             self.bullet = False  # an item without text (an image) leaves no bullet behind
 
     def handle_data(self, data: str) -> None:
-        if self.skip:
+        if self.skip or self.quote_depth or self.quote_tail:
             return
         # Outside <pre>, source line breaks and indentation are layout, not text.
         text = _PRE + data.replace("\r\n", "\n").replace("\n", "\n" + _PRE) if self.pre else re.sub(r"[ \t\r\n\f]+", " ", data)
@@ -269,9 +300,9 @@ class _TextExtractor(HTMLParser):
         self.out.append(text)
 
 
-def html_to_text(html: str, *, _retries: int = 2) -> str:
-    """Readable plain text from a mail's HTML: no markup, styles, scripts or comments; paragraphs kept."""
-    parser = _TextExtractor()
+def html_to_text(html: str, *, omit_quotes: bool = False, _retries: int = 2) -> str:
+    """Readable plain text from mail HTML. With omit_quotes, a '>' line marks each removed quote."""
+    parser = _TextExtractor(omit_quotes=omit_quotes)
     parser.feed(html)
     parser.close()
     text = _INVISIBLE.sub("", "".join(parser.out)).replace("\xa0", " ")
@@ -282,7 +313,8 @@ def html_to_text(html: str, *, _retries: int = 2) -> str:
     if not result and _retries and parser.skip and parser.skip[0] in ("title", "head"):
         # An unclosed <title> swallows everything after it (browsers do the same); a mail without
         # any text is worse than one whose title shows up as its first line.
-        return html_to_text(re.sub(rf"<{parser.skip[0]}\b[^>]*>", "", html, count=1, flags=re.IGNORECASE), _retries=_retries - 1)
+        return html_to_text(re.sub(rf"<{parser.skip[0]}\b[^>]*>", "", html, count=1, flags=re.IGNORECASE),
+                            omit_quotes=omit_quotes, _retries=_retries - 1)
     return result
 
 
