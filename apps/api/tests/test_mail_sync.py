@@ -72,6 +72,33 @@ async def test_imap_incremental_fetches_only_new_uids(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cursor", ["", "7:120"])
+async def test_imap_poll_stores_valid_mail_amid_invalid_search_uids(monkeypatch, fake_store, cursor):
+    class Server(FakeIMAP):
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b"invalid 121 +123 1_24 4294967296 " + b"9" * 5000]
+            return super().uid(command, *args)
+
+    server = Server([121])
+    owner = account()
+    fake_store.accounts[owner.id] = owner
+    await sync.sync_state_access.save_state(account_id=owner.id, cursor=cursor, status="ok")
+    live_imap(monkeypatch, server)
+    monkeypatch.setattr(sync.message_access, "rebuild_imap_uids", AsyncMock(return_value=set()))
+    monkeypatch.setattr(sync.message_access, "delete_folder", AsyncMock(return_value=0))
+    upsert = AsyncMock(return_value=SimpleNamespace(id="local-121"))
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+
+    for _ in range(2):
+        assert (await sync.sync_account(owner.id)).status == "ok"
+        assert fake_store.states[owner.id].cursor == "7:121"
+    upsert.assert_awaited_once()
+    assert upsert.await_args.kwargs["provider_uid"] == "121"
+    assert [cmd[1] for cmd in server.commands if cmd[0] == "fetch"] == ["121"]
+
+
+@pytest.mark.anyio
 async def test_imap_incremental_cursor_stops_at_limit(monkeypatch):
     changes = await imap_run(monkeypatch, FakeIMAP(range(118, 124)), "7:120", limit=2)
     assert [m["provider_uid"] for m in changes.upserts] == ["121", "122"]

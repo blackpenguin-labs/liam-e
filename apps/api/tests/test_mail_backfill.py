@@ -914,6 +914,9 @@ LOSSY_IMAP_MAILS = {
     "quoted-printable": (QUOTED, b"Pay =FF00 now", b"Pay =FE00 now"),
     # A bare CR after "=" makes the decoder discard the rest of the line.
     "quoted-printable-bare-cr": (QUOTED, b"Pay =\rfirst\r\n100 now", b"Pay =\rsecond\r\n100 now"),
+    # Raw 8-bit bytes make get_payload() decode the whole part as cp037, hiding the ASCII '='.
+    "quoted-printable-bare-cr-ebcdic": (QUOTED.replace(b"utf-8", b"cp037"),
+                                      b"\xc1=\rfirst\r\n\xf1", b"\xc1=\rsecond\r\n\xf1"),
     # The decoder reads only the lines between begin and end.
     "uuencode-preamble": (UTF8 + b"Content-Transfer-Encoding: x-uuencode\r\n",
                           b'First\r\nbegin 644 body.txt\r\n+4&%Y(#$P,"!N;W< \r\nend\r\n',
@@ -928,6 +931,8 @@ WHOLE_IMAP_MAILS = {
     "latin-1": (b"Content-Type: text/plain; charset=iso-8859-1\r\n", b"Pay \xe900 now"),
     "quoted-printable": (QUOTED, b"Pay =E2=82=AC100 now"),
     "quoted-printable-soft-break": (QUOTED, b"Pay =\r\n100 now"),
+    "quoted-printable-ebcdic-soft-break": (QUOTED.replace(b"utf-8", b"cp037"),
+                                         "Pay ".encode("cp037") + b"=\r\n" + "100 now".encode("cp037")),
     "base64": (BASE64, b"UGF5IDEwMCBub3c="),
     # The replacement character itself, sent as the bytes that encode it, is text like any other.
     "U+FFFD-as-sent": (UTF8, "Pay \ufffd00 now".encode()),
