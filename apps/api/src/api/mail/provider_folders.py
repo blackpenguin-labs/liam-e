@@ -168,6 +168,25 @@ _FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
 # The mailbox name of a LIST answer: a quoted string, a literal marker or an atom. Extension data
 # (RFC 5258, e.g. ``("CHILDINFO" ("SUBSCRIBED"))``) may follow it and is not part of the name.
 _LIST_NAME = rb'("(?:[^"\\]|\\.)*"|\{\d+\+?\}|[^\s"]+)'
+# One LIST answer line: attributes, delimiter, the name position and whatever follows it.
+_LIST_LINE = re.compile(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(\s.*)?')
+
+
+def _list_name(head: re.Match[bytes], literal: bytes | None) -> tuple[bytes, bool]:
+    """The raw mailbox name of a matched LIST line, and whether the line establishes it.
+
+    imaplib hands over a line that ends in a literal marker as ``(line, literal)``. The literal
+    is the name only when its marker stands in the name position, so that the line ends there.
+    A literal further right belongs to extension data: the name is then the token in the name
+    position, and the line does not establish it, because what follows is not interpreted. The
+    same holds when anything other than parenthesized extension data follows the name.
+    """
+    token, tail = head[3], head[4] or b""
+    marker = re.fullmatch(rb"\{(\d+)\+?\}", token)
+    if literal is not None and marker and not tail:
+        return literal, len(literal) == int(marker[1])
+    name = re.sub(rb"\\(.)", rb"\1", token[1:-1]) if token.startswith(b'"') else token
+    return name, literal is None and not marker and re.fullmatch(rb"\s*(?:\(.*\))?\s*", tail) is not None
 
 
 def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
@@ -182,9 +201,13 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     ``well_formed`` is false when the line does not parse as a LIST answer at all or its
     attribute list carries a token that is not a single flag atom — for example
     ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
-    ``\\Trash`` designation would be missed. A destructive caller refuses such a listing
-    instead of falling back to another mailbox. Blank fragments that imaplib appends after
-    a literal, and ``None`` when no untagged answer arrived, are not entries and are skipped.
+    ``\\Trash`` designation would be missed. It is also false when the line does not
+    establish its name (:func:`_list_name`): a literal that is not in the name position, or
+    anything other than extension data after the name. A destructive caller refuses such a
+    listing instead of falling back to another mailbox. Blank fragments that imaplib appends
+    after a literal, and ``None`` when no untagged answer arrived, are not entries and are
+    skipped; what follows a literal on the same answer is kept as an entry that is not well
+    formed.
     """
     entries = []
     for line in listing:
@@ -195,7 +218,7 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             # None (no untagged answer) or the blank trailer imaplib appends after a
             # literal: not a LIST entry.
             continue
-        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(?:\s.*)?$', line)
+        head = _LIST_LINE.fullmatch(line)
         flags_match = re.match(rb"\(([^)]*)\)", line)
         raw_flags = flags_match[1] if flags_match else None
         flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
@@ -211,19 +234,27 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
         else:
             delimiter = None
-        raw = literal if literal is not None else head[3]
-        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
-            raw = re.sub(rb"\\(.)", rb"\1", raw[1:-1])
+        raw, established = _list_name(head, literal)
         try:
             name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
         except UnicodeDecodeError:
             name = None
-        entries.append((flags, delimiter, name, well_formed))
+        entries.append((flags, delimiter, name, well_formed and established))
     return entries
 
 
 def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
-    """Read selectable LIST entries, including quoted names and IMAP literals."""
+    """Read selectable LIST entries, including quoted names and IMAP literals.
+
+    ``mutable_only`` answers only the mailboxes this listing establishes as safe to rename or
+    delete: no system mailbox and no mailbox that contains one. Every line counts for that. A
+    line that is not well formed (:func:`imap_listing_entries`), or whose name is empty or not
+    printable ASCII, may be a system mailbox below any parent. Such a listing establishes
+    nothing, so no mailbox is answered and nothing is guessed.
+    """
+    if mutable_only and any(not well_formed or name is None
+                            for _, _, name, well_formed in imap_listing_entries(listing)):
+        return []
     parsed = []
     system: list[tuple[str, str | None]] = []
     for line in listing:
@@ -232,16 +263,14 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
             line, literal = line
         if not isinstance(line, bytes):
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(?:\s.*)?', line)
+        match = _LIST_LINE.fullmatch(line)
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()
         entry_delimiter = None
         if match[2] != b"NIL":
             entry_delimiter = re.sub(rb"\\(.)", rb"\1", match[2][1:-1]).decode("ascii", "replace") or None
-        raw = literal if literal is not None else match[3]
-        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
-            raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
+        raw, _ = _list_name(match, literal)
         if not raw or any(c < 32 or c >= 127 for c in raw):
             continue
         wire = raw.decode("ascii")

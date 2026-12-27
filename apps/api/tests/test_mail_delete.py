@@ -403,11 +403,13 @@ class FakeImapServer:
     connected here, so the actual imaplib return shapes — tagged and untagged responses,
     the capability refresh after login, the raw ``XLIST`` command line — are exercised
     instead of a mock of the connection. Every received command line is recorded.
+    ``connections`` is how many connections it serves, one after the other.
     """
 
     def __init__(self, *, preauth_caps="IMAP4rev1", login_caps="IMAP4rev1 UIDPLUS",
                  caps="IMAP4rev1 UIDPLUS", list_lines=(), return_lines=None, xlist_lines=None,
-                 capability_refused=False, capability_silent=False, return_refused=False, xlist_refused=False):
+                 capability_refused=False, capability_silent=False, return_refused=False, xlist_refused=False,
+                 connections=1):
         self.preauth_caps = preauth_caps.encode()
         self.login_caps = login_caps.encode()
         self.caps = caps.encode()
@@ -418,6 +420,7 @@ class FakeImapServer:
         self.capability_silent = capability_silent
         self.return_refused = return_refused
         self.xlist_refused = xlist_refused
+        self.connections = connections
         self.authed = False
         self.commands = []
         self._socket = socket.socket()
@@ -428,7 +431,15 @@ class FakeImapServer:
         self._thread.start()
 
     def _serve(self):
+        self._serve_connection()
+        # A test that needs fewer connections closes the socket while this thread still waits.
+        with suppress(OSError):
+            for _ in range(self.connections - 1):
+                self._serve_connection()
+
+    def _serve_connection(self):
         connection, _ = self._socket.accept()
+        self.authed = False
         try:
             connection.sendall(b"* OK [CAPABILITY " + self.preauth_caps + b"] fake IMAP4rev1 ready\r\n")
             reader = connection.makefile("rb")
@@ -604,6 +615,10 @@ async def test_imap_delete_live_refuses_a_failed_capability_refresh(fake_imap, f
     # the benignly named second mailbox.
     [r'(\Trash \HasNoChildren "/" "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
     [r'(\Trash) "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
+    # Text after the name that is not extension data: where the name ends would be a guess.
+    [r'(\Trash) "/" My Trash', r'(\HasNoChildren) "/" "Papierkorb"'],
+    # A literal inside extension data is not the name of the trash mailbox.
+    ['(\\Trash) "/" "Bin" ("OLDNAME" ({10}\r\nPapierkorb))', r'(\HasNoChildren) "/" "Papierkorb"'],
 ])
 async def test_imap_delete_live_refuses_a_malformed_trash_designation(fake_imap, fake_store, via_empty_trash, listing):
     server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=listing)

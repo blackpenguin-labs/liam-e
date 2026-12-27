@@ -82,7 +82,12 @@ destination by name (exact, then case-insensitive) and need the capability flags
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
 Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
 attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write. These restrictions leave reading, moving and duplicate checks unchanged.
+last `LIST` before the write. A folder that contains a system folder is excluded too, because
+renaming or deleting it also changes the folders below it. On IMAP that needs every `LIST` line:
+when one cannot be parsed with certainty (a literal outside the name position, anything other than
+extension data after the name, merged flags, a name that is empty or not ASCII), the listing
+offers nothing to rename or delete, and a confirmed card fails without a provider change.
+These restrictions leave reading, moving and duplicate checks unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
@@ -214,13 +219,14 @@ explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XL
 servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
 failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
 mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
-delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed
-refuses the whole listing (two flags merged into one atom, as in `\Trash\HasNoChildren`, would
-otherwise hide the `\Trash` designation and send the deletion to another mailbox; the blank
-trailers imaplib appends after a literal are not entries) — and when the server marks none, the
-known trash name is used only on a plain LIST server and only if that mailbox carries nothing
-but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
-`\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
+delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed or
+whose name is not established (a literal outside the name position, anything other than
+extension data after the name) refuses the whole listing (two flags merged into one atom, as in
+`\Trash\HasNoChildren`, would otherwise hide the `\Trash` designation and send the deletion to
+another mailbox; the blank trailers imaplib appends after a literal are not entries) — and when
+the server marks none, the known trash name is used only on a plain LIST server and only if that
+mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`,
+`\Unmarked`, `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
 refuses too. The move paths keep their own, weaker name fallback.
 
