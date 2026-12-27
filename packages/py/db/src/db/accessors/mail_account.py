@@ -1,6 +1,7 @@
 """Accessor for ``mail_account`` rows: the only place that reads or writes them."""
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import cast, delete, exists, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.engine import get_session_maker
@@ -92,6 +93,16 @@ async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -
 
 async def delete_account(account_id: str) -> bool:
     from db.accessors import chat_settings, mcp_settings, user_preference
+    from db.models.mail_action import MailAction
+    from db.models.mail_credential import MailCredential
+    from db.models.mail_filing import MailFiling
+    from db.models.mail_insight import MailInsight
+    from db.models.mail_job import MailJob
+    from db.models.mail_label_assignment import MailLabelAssignment
+    from db.models.mail_message import MailMessage
+    from db.models.mail_oauth_intent import MailOAuthIntent
+    from db.models.mail_reference_snapshot import MailReferenceSnapshot
+    from db.models.mail_sync_state import MailSyncState
     from db.models.mail_rule import MailRule
     from db.models.mail_rule_action import MailRuleAction
     from db.models.mail_rule_run import MailRuleRun
@@ -105,11 +116,44 @@ async def delete_account(account_id: str) -> bool:
         await mcp_settings.remove_account(session, account_id)
         await user_preference.remove_account_in_session(session, account_id)
         rule_ids = select(MailRule.id).where(MailRule.account_id == account_id)
-        await session.execute(delete(MailRuleAction).where(MailRuleAction.rule_id.in_(rule_ids)))
+        message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        run_ids = select(MailRuleRun.id).where(MailRuleRun.account_id == account_id)
+        # A rule that applies across accounts stays; only its actions on this account's mail or
+        # claimed by this account's runs go (a run's action outlives its indexed message).
+        await session.execute(
+            delete(MailRuleAction).where(
+                or_(
+                    MailRuleAction.rule_id.in_(rule_ids),
+                    MailRuleAction.message_id.in_(message_ids),
+                    MailRuleAction.run_id.in_(run_ids),
+                )
+            )
+        )
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
         await session.refresh(account, with_for_update=True)
         await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
+        await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
+        # Everything below belongs to the account too. It goes in this one transaction, so a failure
+        # leaves the account and all its rows in place and the delete can simply be repeated.
+        await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(message_ids)))
+        # An insight names only its mail, and an inbox rebuild removes a mail without its insight.
+        # Such a row can no longer be matched to an account, and no insight is stored without its
+        # mail, so every insight whose mail is gone is removed here as well.
+        await session.execute(delete(MailInsight).where(~exists().where(MailMessage.id == MailInsight.message_id)))
+        # A mail kept only as a reference snapshot has left the index and may still hold a filing and
+        # labels. Its snapshot goes with the account row (ON DELETE CASCADE), so its ID is read here.
+        snapshot_ids = select(MailReferenceSnapshot.id).where(MailReferenceSnapshot.account_id == account_id)
+        await session.execute(delete(MailFiling).where(
+            or_(MailFiling.message_id.in_(message_ids), MailFiling.message_id.in_(snapshot_ids))))
+        await session.execute(delete(MailLabelAssignment).where(
+            or_(MailLabelAssignment.message_id.in_(message_ids), MailLabelAssignment.message_id.in_(snapshot_ids))))
+        await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
+        await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
+        await session.execute(delete(MailJob).where(cast(MailJob.payload_json, JSONB)["account_id"].astext == account_id))
+        await session.execute(delete(MailCredential).where(MailCredential.account_id == account_id))
+        await session.execute(delete(MailSyncState).where(MailSyncState.account_id == account_id))
+        await session.execute(delete(MailOAuthIntent).where(MailOAuthIntent.account_id == account_id))
         await session.delete(account)
         await session.commit()
         return True
