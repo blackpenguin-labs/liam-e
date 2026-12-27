@@ -211,55 +211,149 @@ const pixels = (value: string | null | undefined) => {
   return match ? Number(match[1]) : 0
 }
 
-// A gradient would paint over the colour the contrast pass of the dark appearance reads, so it
-// is reduced to its first literal colour.
-function flattenGradient(declarations: Map<string, string>): void {
-  const background = declarations.get('background')
-  if (!background?.toLowerCase().includes('gradient(')) return
-  declarations.delete('background')
-  const colour = /#[0-9a-f]{3,8}|rgba?\([^()]*\)|\b(?:white|black|red|blue|gr[ae]y)\b/iu.exec(background)?.[0]
-  if (colour && !declarations.has('background-color')) declarations.set('background-color', colour)
+type Declaration = { value: string; important: string }
+
+const fallbackColors = new Set(['white', 'black', 'red', 'blue', 'gray', 'grey'])
+const nonSolidColors = new Set(['transparent', 'currentcolor', 'inherit', 'initial', 'unset', 'revert', 'revert-layer'])
+
+function supportsDeclaration(property: string, value: string): boolean {
+  return typeof window.CSS?.supports === 'function' ? window.CSS.supports(property, value) : true
 }
 
-// Turns legacy colour attributes into inline styles (so dark appearance sees them) and fixed
-// layout widths into maximum widths (so a phone does not cut the message off).
-function adaptPresentation(node: Element): void {
-  const declarations = new Map<string, string>()
-  for (const part of (node.getAttribute('style') ?? '').split(';')) {
+function supportsColor(value: string): boolean {
+  if (typeof window.CSS?.supports === 'function') return window.CSS.supports('color', value)
+  return fallbackColors.has(value.toLowerCase()) || /^rgba?\([^()]*\)$/iu.test(value)
+}
+
+function isZeroAlpha(token: string): boolean {
+  if (token.startsWith('#')) {
+    if (token.length === 5) return token[4] === '0'
+    if (token.length === 9) return token.slice(7) === '00'
+    return false
+  }
+  const open = token.indexOf('(')
+  if (open < 0 || !token.endsWith(')')) return false
+  const fn = token.slice(0, open).toLowerCase()
+  if (fn !== 'rgba' && fn !== 'hsla') return false
+  const parts = token.slice(open + 1, -1).split(',')
+  if (parts.length !== 4) return false
+  const alpha = Number.parseFloat(parts[3]!.trim())
+  return Number.isFinite(alpha) && alpha === 0
+}
+
+// A gradient would paint over the colour the contrast pass of the dark appearance reads, so it
+// is reduced to its first solid literal colour.
+function gradientColor(background: string): string | null {
+  const tokenPattern = /#[0-9a-f]{3,8}(?![0-9a-f-])|(?:rgba?|hsla?|hwb|oklch|oklab|lch|lab|color)\([^()]*\)|[a-z0-9-]+/giu
+  let checked = 0
+  for (const match of background.matchAll(tokenPattern)) {
+    const token = match[0]
+    if (token.startsWith('#')) {
+      if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/iu.test(token) && !isZeroAlpha(token)) return token
+      continue
+    }
+    if (token.includes('(')) {
+      if (checked++ < 64 && supportsColor(token) && !isZeroAlpha(token)) return token
+      continue
+    }
+    // CSS named colours are 3–20 ASCII letters with no digits or hyphens.
+    if (token.length < 3 || token.length > 20 || !/^[a-z]+$/iu.test(token)) continue
+    const lower = token.toLowerCase()
+    if (nonSolidColors.has(lower)) continue
+    if (checked++ < 64 && supportsColor(lower)) return token
+  }
+  return null
+}
+
+function setDeclaration(declarations: Map<string, Declaration>, property: string, value: string, important = ''): boolean {
+  const existing = declarations.get(property)
+  if (existing?.important && !important) return false
+  declarations.delete(property)
+  declarations.set(property, { value, important })
+  return true
+}
+
+// Resolves repeated declarations like CSS: invalid values are ignored, `!important` beats a
+// later normal declaration, and gradients fall back to an earlier solid background if they
+// contain no usable colour.
+function parseDeclarations(style: string): Map<string, Declaration> {
+  const declarations = new Map<string, Declaration>()
+  for (const part of style.split(';')) {
     const colon = part.indexOf(':')
-    if (colon > 0) declarations.set(part.slice(0, colon), part.slice(colon + 1))
-  }
-  for (const [attribute, property] of [['bgcolor', 'background-color'], ['color', 'color']] as const) {
-    const value = node.getAttribute(attribute)?.trim()
-    node.removeAttribute(attribute)
-    if (!value || declarations.has(property) || (property === 'background-color' && declarations.has('background'))) continue
-    if (/^#?[0-9a-f]{6}$/iu.test(value)) declarations.set(property, `#${value.replace('#', '')}`)
-    else if (/^(?:#[0-9a-f]{3}|[a-z]+)$/iu.test(value)) declarations.set(property, value)
-  }
-  flattenGradient(declarations)
-  // A declared width wins over the attribute, and a tighter cap set by the sender stays.
-  const attributeWidth = pixels(node.getAttribute('width'))
-  const declared = declarations.get('width')
-  const width = declared === undefined ? attributeWidth : pixels(declared)
-  if (pixels(declarations.get('min-width')) > FLEXIBLE_FROM) declarations.delete('min-width')
-  if (attributeWidth > FLEXIBLE_FROM) node.removeAttribute('width')
-  if (width > FLEXIBLE_FROM) {
-    node.removeAttribute('width')
-    declarations.set('width', '100%')
-    const cap = declarations.get('max-width')
-    const capPixels = pixels(cap)
-    if (cap === undefined || splitPriority(cap).value === '100%' || capPixels > width) declarations.set('max-width', `${width}px`)
-    if (node.nodeName === 'IMG') {
-      node.removeAttribute('height')
-      declarations.delete('height')
+    if (colon <= 0) continue
+    const property = part.slice(0, colon)
+    const { value, important } = splitPriority(part.slice(colon + 1))
+    if (!value || !supportsDeclaration(property, value)) continue
+    if (property === 'background' && value.toLowerCase().includes('gradient(')) {
+      const colour = gradientColor(value)
+      if (!colour) continue
+      const existingBg = declarations.get('background')
+      if (existingBg?.important && !important) continue
+      if (setDeclaration(declarations, 'background-color', colour, important)) declarations.delete('background')
+      continue
+    }
+    if (setDeclaration(declarations, property, value, important) && property === 'background') {
+      const existingColor = declarations.get('background-color')
+      if (existingColor && (!existingColor.important || important)) declarations.delete('background-color')
     }
   }
-  // Long unbroken text (a plain URL) may break anywhere, so it cannot widen a table. Other
-  // cells keep their words whole.
-  if ([...node.childNodes].some(child => child.nodeType === 3 && /\S{25}/u.test(child.textContent ?? ''))) declarations.set('overflow-wrap', 'anywhere')
-  const style = [...declarations].map(([name, value]) => `${name}:${value}`).join(';')
-  if (style) node.setAttribute('style', style)
-  else node.removeAttribute('style')
+  return declarations
+}
+
+const nonWrappingWhiteSpace = (value: string) => /\bnowrap\b|^pre$/iu.test(value)
+
+// Turns legacy colour attributes into inline styles (so dark appearance sees them), fixed
+// layout widths into maximum widths (so a phone does not cut the message off), and relaxes
+// non-wrapping whitespace around long unbroken references so they can wrap inside 390 px.
+function adaptPresentation(fragment: DocumentFragment): void {
+  const elements = [...fragment.querySelectorAll('*')]
+  const hasLongText = new WeakSet<Element>()
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const node = elements[i]!
+    const declarations = parseDeclarations(node.getAttribute('style') ?? '')
+    for (const [attribute, property] of [['bgcolor', 'background-color'], ['color', 'color']] as const) {
+      const value = node.getAttribute(attribute)?.trim()
+      node.removeAttribute(attribute)
+      if (!value || declarations.has(property) || (property === 'background-color' && declarations.has('background'))) continue
+      const normalized = /^#?[0-9a-f]{6}$/iu.test(value) ? `#${value.replace('#', '')}` : (/^(?:#[0-9a-f]{3}|[a-z]+)$/iu.test(value) ? value : '')
+      if (normalized && supportsDeclaration(property, normalized)) declarations.set(property, { value: normalized, important: '' })
+    }
+    // A declared width wins over the attribute, and a tighter cap set by the sender stays.
+    const attributeWidth = pixels(node.getAttribute('width'))
+    const declared = declarations.get('width')
+    const width = declared === undefined ? attributeWidth : pixels(declared.value)
+    if (pixels(declarations.get('min-width')?.value) > FLEXIBLE_FROM) declarations.delete('min-width')
+    if (attributeWidth > FLEXIBLE_FROM) node.removeAttribute('width')
+    if (width > FLEXIBLE_FROM) {
+      node.removeAttribute('width')
+      declarations.set('width', { value: '100%', important: '' })
+      const cap = declarations.get('max-width')
+      const capPixels = pixels(cap?.value)
+      if (cap === undefined || cap.value === '100%' || capPixels > width) declarations.set('max-width', { value: `${width}px`, important: '' })
+      if (node.nodeName === 'IMG') {
+        node.removeAttribute('height')
+        declarations.delete('height')
+      }
+    }
+    // Long unbroken text (a plain URL) may break anywhere, so it cannot widen a table. Other
+    // cells keep their words whole.
+    const directLongText = [...node.childNodes].some(child => child.nodeType === 3 && /\S{25}/u.test(child.textContent ?? ''))
+    if (directLongText) declarations.set('overflow-wrap', { value: 'anywhere', important: '' })
+    if (directLongText || hasLongText.has(node)) {
+      if (node.parentElement) hasLongText.add(node.parentElement)
+      const whiteSpace = declarations.get('white-space')?.value
+      if (whiteSpace && nonWrappingWhiteSpace(whiteSpace)) {
+        if (/\bpreserve\b|^pre$/iu.test(whiteSpace)) declarations.set('white-space', { value: 'pre-wrap', important: '' })
+        else if (/\bpreserve-breaks\b/iu.test(whiteSpace)) declarations.set('white-space', { value: 'pre-line', important: '' })
+        else declarations.delete('white-space')
+      } else if (node.nodeName === 'PRE' && !whiteSpace) {
+        declarations.set('white-space', { value: 'pre-wrap', important: '' })
+      }
+    }
+    const style = [...declarations].map(([name, { value, important }]) => `${name}:${value}${important}`).join(';')
+    if (style) node.setAttribute('style', style)
+    else node.removeAttribute('style')
+  }
 }
 
 // The DOM is detached and never inserted into the app; the result is only used inside
@@ -304,7 +398,6 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
       node.setAttribute('rel', 'noopener noreferrer')
     }
     if (node.nodeName === 'IMG' && !node.hasAttribute('src')) node.setAttribute('alt', placeholder)
-    adaptPresentation(node)
   })
   const clean = purifier.sanitize(raw, {
     ALLOWED_TAGS: ['a', 'p', 'div', 'span', 'br', 'hr', 'b', 'strong', 'i', 'em', 'u', 's', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img', 'center', 'font', 'small', 'big', 'sub', 'sup', 'strike', 'ins', 'del', 'caption', 'colgroup', 'col', 'article', 'section', 'header', 'footer', 'dl', 'dt', 'dd', 'address', 'figure', 'figcaption'],
@@ -312,6 +405,7 @@ export function prepareMailDocument(raw: string, images: boolean, placeholder: s
     ALLOW_DATA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,
   }) ?? window.document.createDocumentFragment() // no fragment renders nothing, never the raw HTML
+  adaptPresentation(clean)
   let canvasBackground: RGB | null = null
   if (dark) {
     const root = clean.ownerDocument.createElement('div')
