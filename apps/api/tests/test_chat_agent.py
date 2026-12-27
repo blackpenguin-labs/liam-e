@@ -273,7 +273,7 @@ async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypa
 async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
     from api.mail import newsletters
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(method='mailto', link='mailto:news@example.test')]))
+    monkeypatch.setattr(newsletters, 'has_usable_route', AsyncMock(return_value=True))
     steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
@@ -1774,8 +1774,7 @@ def test_action_words_need_a_tool_that_performs_them():
 async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch):
     from api.mail import newsletters
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
-    senders = AsyncMock(return_value=[NS(method='one_click', link='https://example.test/u')])
-    monkeypatch.setattr(newsletters, 'find_newsletters', senders)
+    monkeypatch.setattr(newsletters, 'has_usable_route', AsyncMock(return_value=True))
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx, available_actions={'archive', 'trash', 'mark_read'})
     steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},

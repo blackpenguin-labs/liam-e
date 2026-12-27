@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -22,6 +23,16 @@ from api.mail.seed_ids import is_seed_account
 logger = logging.getLogger(__name__)
 UnsubscribeMethod = Literal['one_click', 'mailto', 'link', 'none']
 MAILTO_TEXT_LIMIT = 200
+# The chat listing shows and verifies at most this many senders (#570).
+CHAT_LIST_LIMIT = 20
+# Originals fetched at the same time while listing: few, since IMAP providers limit connections.
+VERIFY_PARALLEL = 4
+# A follow-up chip only needs one usable route; it looks at no more senders than this.
+CHIP_SENDER_LIMIT = 5
+# A listing keeps a verdict on one mail's original this long. Proposing and confirming never read it.
+VERDICT_TTL_SECONDS = 3600
+VERDICT_CACHE_SIZE = 1000
+_verdicts: dict[tuple[str, str, str], tuple[float, dkimcheck.OneClickProof | None]] = {}
 
 
 @dataclass
@@ -193,11 +204,31 @@ async def _check_original_one_click(account: MailAccount | None, message, sender
     return proof, False
 
 
-async def _verified_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, str | None]:
+async def _listing_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, bool]:
+    """``_check_original_one_click`` for listings: a verdict (passed or failed) is reused for an
+    hour, because the mail itself never changes. A check that could not run is never kept."""
+    if account is None or message is None or not original.available(account, message):
+        return None, True
+    key = (account.id, message.id, sender_address)
+    kept = _verdicts.get(key)
+    if kept and time.monotonic() - kept[0] < VERDICT_TTL_SECONDS:
+        return kept[1], False
+    proof, error = await _check_original_one_click(account, message, sender_address)
+    if not error:
+        _verdicts.pop(key, None)
+        while len(_verdicts) >= VERDICT_CACHE_SIZE:
+            del _verdicts[next(iter(_verdicts))]
+        _verdicts[key] = (time.monotonic(), proof)
+    return proof, error
+
+
+async def _verified_one_click(account: MailAccount | None, message, sender_address: str, *,
+                              cached: bool = False) -> tuple[dkimcheck.OneClickProof | None, str | None]:
     """The verified one-click route of one exact message: (proof, error_code). A proof is only
     returned when its signed URL also passes the same netguard checks the POST will face;
     error_code is set when the check could not run at all."""
-    proof, error = await _check_original_one_click(account, message, sender_address)
+    check = _listing_one_click if cached else _check_original_one_click
+    proof, error = await check(account, message, sender_address)
     if error:
         return None, 'unsubscribe_unverified'
     if proof is None:
@@ -207,7 +238,7 @@ async def _verified_one_click(account: MailAccount | None, message, sender_addre
     return proof, None
 
 
-async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -> tuple[UnsubscribeMethod, str | None, str | None, str | None]:
+async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool, cached: bool = False) -> tuple[UnsubscribeMethod, str | None, str | None, str | None]:
     """The DKIM-verified route of one sender: the newest mail first, then older mails newest
     first. One-click comes only from a mail whose own original carries a valid signature over
     both unsubscribe headers from an aligned domain — including an older mail, verified
@@ -218,7 +249,7 @@ async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -
     method, link = unsubscribe_method(row.list_unsubscribe, row.list_unsubscribe_post)
     if method == 'one_click':
         message = await mail_message.newest_inbox_from_sender(row.account_id, row.sender_address, chat_only=chat_only)
-        proof, error_code = await _verified_one_click(account, message, row.sender_address)
+        proof, error_code = await _verified_one_click(account, message, row.sender_address, cached=cached)
         if error_code is not None:
             return 'none', None, error_code, None
         if proof is not None:
@@ -231,7 +262,7 @@ async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -
         if older_method == 'one_click':
             if index < len(row.older_mails):
                 message = await mail_message.get_message(row.older_mails[index][0])
-                proof, error_code = await _verified_one_click(account, message, row.sender_address)
+                proof, error_code = await _verified_one_click(account, message, row.sender_address, cached=cached)
                 if error_code is not None:
                     return 'none', None, error_code, None
                 if proof is not None:
@@ -242,33 +273,62 @@ async def _resolve_route(account: MailAccount | None, row, *, chat_only: bool) -
     return 'none', None, None, None
 
 
-async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                           sender_address: str | None = None, verify_one_click: bool = False,
-                           tracked: set[tuple[str, str]] | None = None) -> list[NewsletterSender]:
+async def _sender_rows(*, chat_only: bool, account_ids: list[str] | None, sender_address: str | None = None):
     rows = await mail_message.newsletter_senders(account_ids=account_ids, chat_only=chat_only, sender_address=sender_address)
-    accounts = {a.id: a for a in await mail_account.list_accounts()}
-    connector_ids = {a.id for a in accounts.values() if a.auth_type == connectors.CONNECTOR}
+    return rows, {a.id: a for a in await mail_account.list_accounts()}
+
+
+def _sender(row, account: MailAccount | None, method: UnsubscribeMethod, link: str | None, error_code: str | None = None,
+            message_id: str | None = None, *, tracked: set[tuple[str, str]] | None = None) -> NewsletterSender | None:
+    """The row as a newsletter sender with this route, or None when it is no newsletter."""
+    if not row.list_unsubscribe and method == 'none' and (not tracked or (row.account_id, row.sender_address) not in tracked):
+        try:
+            labels = json.loads(row.labels_json)
+        except (ValueError, TypeError):
+            labels = []
+        # Only the promotions category counts: CATEGORY_UPDATES also holds order and account mail.
+        if (account is None or account.auth_type != connectors.CONNECTOR or not isinstance(labels, list)
+                or 'CATEGORY_PROMOTIONS' not in labels):
+            return None
+        method, link = 'none', None
+    return NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, method, link, error_code, message_id)
+
+
+async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
+                           sender_address: str | None = None, verify_one_click: bool = False) -> list[NewsletterSender]:
+    rows, accounts = await _sender_rows(chat_only=chat_only, account_ids=account_ids, sender_address=sender_address)
     result = []
     for row in rows:
         if verify_one_click:
-            # Cards, the chat listing and confirmation all resolve through here, so they apply
-            # the same DKIM rule: a card is never offered for a one-click route confirmation refuses.
+            # Cards and confirmation resolve through here, so they apply the same DKIM rule as the
+            # chat listing: a card is never offered for a one-click route confirmation refuses.
             method, link, error_code, message_id = await _resolve_route(accounts.get(row.account_id), row, chat_only=chat_only)
         else:
             # The polling summary only counts senders; the header-derived route is listed as is.
             method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
             error_code = message_id = None
-        if not row.list_unsubscribe and method == 'none' and (not tracked or (row.account_id, row.sender_address) not in tracked):
-            try:
-                labels = json.loads(row.labels_json)
-            except (ValueError, TypeError):
-                labels = []
-            # Only the promotions category counts: CATEGORY_UPDATES also holds order and account mail.
-            if row.account_id not in connector_ids or not isinstance(labels, list) or 'CATEGORY_PROMOTIONS' not in labels:
-                continue
-            method, link = 'none', None
-        result.append(NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, method, link, error_code, message_id))
+        sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id)
+        if sender is not None:
+            result.append(sender)
     return result
+
+
+def _may_have_route(row) -> bool:
+    """Whether any indexed header could give a route. One-click in an older mail counts: its own
+    original can still prove it, although the headers alone never offer it."""
+    headers_seen = ((row.list_unsubscribe, row.list_unsubscribe_post), *row.older_headers)
+    return any(unsubscribe_method(unsubscribe_header, post)[0] != 'none' for unsubscribe_header, post in headers_seen)
+
+
+async def has_usable_route(account_ids: list[str]) -> bool:
+    """Whether a sender in chat scope has a route that confirmation accepts, looking only at the
+    first few whose headers name one."""
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
+    for row in [row for row in rows if _may_have_route(row)][:CHIP_SENDER_LIMIT]:
+        method, link, _, _ = await _resolve_route(accounts.get(row.account_id), row, chat_only=True, cached=True)
+        if route_usable(method, link):
+            return True
+    return False
 
 
 class NewsletterView(BaseModel):
@@ -282,28 +342,64 @@ class NewsletterView(BaseModel):
     can_retry: bool
 
 
-async def newsletter_report(account_ids: list[str]) -> list[tuple[NewsletterSender, NewsletterView]]:
-    """Include past requests even when archiving emptied the inbox or new mail lacks headers."""
+async def newsletter_report(account_ids: list[str], query: str | None = None) -> tuple[list[tuple[NewsletterSender, NewsletterView]], int]:
+    """At most ``CHAT_LIST_LIMIT`` senders for the chat, and how many more match. Includes past
+    requests even when archiving emptied the inbox or new mail lacks headers. ``query`` narrows by
+    name or address. Only the listed senders' originals are fetched."""
     if not account_ids:
-        return []
+        return [], 0
     history = await attempts.history(account_ids)
-    senders = await find_newsletters(account_ids=account_ids, chat_only=True, verify_one_click=True, tracked=set(history))
-    present = {(s.account_id, s.address) for s in senders}
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
+    candidates = []  # (sender with its header route, row or None)
+    for row in rows:
+        method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
+        sender = _sender(row, accounts.get(row.account_id), method, link, tracked=set(history))
+        if sender is None and _may_have_route(row):
+            # Only an older mail names a route: verification decides whether this is listed.
+            sender = NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, 'none', None)
+        if sender is not None:
+            candidates.append((sender, row))
+    present = {(sender.account_id, sender.address) for sender, _ in candidates}
     for account, address in sorted(history.keys() - present):
-        senders.append(NewsletterSender(f'{account}|{address}', account, address, address, 0, 0, None, 'none', None))
+        candidates.append((NewsletterSender(f'{account}|{address}', account, address, address, 0, 0, None, 'none', None), None))
+    needle = (query or '').strip().casefold()
+    if needle:
+        candidates = [(s, r) for s, r in candidates if needle in s.address.casefold() or needle in s.display_name.casefold()]
 
     grace = timedelta(days=env.mail_unsubscribe_grace_days)
-    rows = []
-    for sender in senders:
+
+    def still_sending(sender: NewsletterSender) -> bool:
         receipt = history.get((sender.account_id, sender.address))
-        still_sending = bool(receipt and receipt.completed_at and receipt.latest_mail_at
-                             and receipt.latest_mail_at - receipt.completed_at > grace)
+        return bool(receipt and receipt.completed_at and receipt.latest_mail_at
+                    and receipt.latest_mail_at - receipt.completed_at > grace)
+
+    def rank(candidate) -> int:
+        sender = candidate[0]
+        if still_sending(sender):
+            return 0
+        receipt = history.get((sender.account_id, sender.address))
+        return 2 if receipt and receipt.outcome == 'done' else 1
+
+    candidates.sort(key=rank)  # stable: the largest senders stay first within a rank
+    limit = asyncio.Semaphore(VERIFY_PARALLEL)
+
+    async def verified(sender: NewsletterSender, row) -> NewsletterSender | None:
+        if row is None:
+            return sender
+        async with limit:
+            method, link, error_code, message_id = await _resolve_route(accounts.get(row.account_id), row, chat_only=True, cached=True)
+        return _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=set(history))
+
+    senders = await asyncio.gather(*(verified(sender, row) for sender, row in candidates[:CHAT_LIST_LIMIT]))
+    result = []
+    for sender in filter(None, senders):
+        receipt = history.get((sender.account_id, sender.address))
         view = NewsletterView(account_id=sender.account_id, address=sender.address,
-                              outcome=receipt.outcome if receipt else None, still_sending=still_sending,
+                              outcome=receipt.outcome if receipt else None, still_sending=still_sending(sender),
                               message_id=receipt.message_id if receipt else None,
                               can_retry=route_usable(sender.method, sender.link))
-        rows.append((sender, view))
-    return sorted(rows, key=lambda row: not row[1].still_sending)
+        result.append((sender, view))
+    return result, max(0, len(candidates) - CHAT_LIST_LIMIT)
 
 
 async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> NewsletterSender | None:
