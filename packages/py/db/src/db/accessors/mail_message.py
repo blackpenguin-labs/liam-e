@@ -1615,9 +1615,10 @@ def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
     is shorter than the current one and can equal the whole text of another mail. A text the
     parser had to remove a character from to store it has no proof either
     (``sync_types.storable``): without that character it can equal the whole text of another
-    mail. A row without the proof, such as every row from before it was stored, is the same mail
-    as nothing. A text that only starts the other one is no agreement either, however long it
-    is. On any doubt both mails keep their row.
+    mail. The same holds for an IMAP text whose decoding replaced a byte or left a part out
+    (``sync_imap._part_text``). A row without the proof, such as every row from before it was
+    stored, is the same mail as nothing. A text that only starts the other one is no agreement
+    either, however long it is. On any doubt both mails keep their row.
     """
     message_id = (other.get("rfc_message_id") or "").strip()
     if (stored.rfc_message_id or "").strip() != message_id:

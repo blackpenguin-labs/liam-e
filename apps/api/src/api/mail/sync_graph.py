@@ -16,7 +16,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http, storable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable
 
 logger = logging.getLogger(__name__)
 
@@ -321,20 +321,24 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
     """Which of these loaded archive or sent mails Graph no longer has in that folder.
 
     One ``$select=id`` read per mail, four at a time. Graph renumbers a mail that moves, so a
-    ``404`` in the folder means deleted or moved away. An id Graph cannot read (``400``) proves
-    nothing and keeps its row. Any other error fails the whole check, which is then retried.
+    ``404`` in the folder means deleted or moved away. A mail whose question fails for a reason
+    of its own, such as an id Graph cannot read (``400``), has no answer: it proves nothing,
+    keeps its row and is counted in a log line (`one_mail`). A failure that concerns the whole
+    account fails the whole check, which is then retried.
     """
     token = await service.valid_access_token(account, await service.load_credentials(account))
     gone: set[str] = set()
+    unanswered: list[str] = []
     limit = asyncio.Semaphore(_INBOX_CHECK_CONCURRENCY)
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API, headers={"Authorization": f"Bearer {token}"}) as client:
         async def check(uid: str) -> None:
-            async with limit:
-                response = await client.get(f"/me/mailFolders/{_HISTORY_FOLDERS[folder]}/messages/{quote(uid, safe='')}",
-                                            params={"$select": "id"}, follow_redirects=False)
-            if response.status_code == 404:
-                gone.add(uid)
-            elif response.status_code != 400:
+            with one_mail(unanswered):
+                async with limit:
+                    response = await client.get(f"/me/mailFolders/{_HISTORY_FOLDERS[folder]}/messages/{quote(uid, safe='')}",
+                                                params={"$select": "id"}, follow_redirects=False)
+                if response.status_code == 404:
+                    gone.add(uid)
+                    return
                 response.raise_for_status()
                 if response.json().get("id") != uid:
                     raise ValueError("Unexpected Graph message")
@@ -343,6 +347,8 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
         for result in await asyncio.gather(*(check(uid) for uid in uids), return_exceptions=True):
             if isinstance(result, BaseException):
                 raise result
+    if unanswered:
+        logger.warning("Graph history: stored mail without an answer keeps its row (%s)", ", ".join(sorted(unanswered)))
     return gone
 
 
@@ -368,12 +374,14 @@ def _listed(items: list[Any]) -> list[dict[str, Any]]:
 
 
 async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, folder: str,
-                  items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                  items: list[dict[str, Any]], skipped: list[str]) -> list[dict[str, Any]]:
     """Of a sweep's listed IDs, the mail the index does not hold yet, read in full from ``folder``.
 
     ``items`` come from `_listed`, so every ID can be bound and asked for. The index holds a mail
     under its own ID or as the copy an archive row remembers. A mail that left the folder since
-    the listing (``404``) is skipped; a later sweep meets it where it is.
+    the listing (``404``) is skipped; a later sweep meets it where it is. A mail Graph refuses
+    to read for a reason of its own, such as an ID of the right form that names no mail
+    (``400``), is left out with a reason in ``skipped``, and the next one is read (`one_mail`).
     """
     uids = [item["id"] for item in items if not item.get("isDraft") and "@removed" not in item]
     held = await message_access.held_uids(account.id, uids)
@@ -381,15 +389,16 @@ async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: M
     for uid in uids:
         if uid in held:
             continue
-        response = await client.get(f"/me/mailFolders/{folder}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
-                                    headers=headers, follow_redirects=False)
-        if response.status_code == 404:
-            continue
-        response.raise_for_status()
-        item = response.json()
-        if item.get("id") != uid:
-            raise ValueError("Unexpected Graph message")
-        found.append(item)
+        with one_mail(skipped):
+            response = await client.get(f"/me/mailFolders/{folder}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
+                                        headers=headers, follow_redirects=False)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            item = response.json()
+            if item.get("id") != uid:
+                raise ValueError("Unexpected Graph message")
+            found.append(item)
     return found
 
 
@@ -432,16 +441,19 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
             raise ValueError("Invalid Graph history link")
         items = _listed(listing["value"])
         if request.sweep:
-            items = await _unheld(client, headers, account, folder, items)
+            items = await _unheld(client, headers, account, folder, items, page.skipped)
         for item in items:
-            if item.get("isDraft") or "@removed" in item:
-                continue
-            if request.folder == "SENT" and item.get("sentDateTime"):
-                item["receivedDateTime"] = item["sentDateTime"]
-            row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
-            if request.contains(row["internal_date"]):
-                if request.folder == "ARCHIVE":
-                    # Only an archive copy is compared with a stored row.
-                    row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
-                page.rows.append(row)
+            # A mail that cannot be parsed, for example for the ID of one of its attachments,
+            # only leaves itself out.
+            with one_mail(page.skipped):
+                if item.get("isDraft") or "@removed" in item:
+                    continue
+                if request.folder == "SENT" and item.get("sentDateTime"):
+                    item["receivedDateTime"] = item["sentDateTime"]
+                row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
+                if request.contains(row["internal_date"]):
+                    if request.folder == "ARCHIVE":
+                        # Only an archive copy is compared with a stored row.
+                        row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
+                    page.rows.append(row)
         return page

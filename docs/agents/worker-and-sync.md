@@ -66,12 +66,13 @@ whose thread id the index cannot hold is refused with its row as above. Only IMA
 id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
 that mail is stored without a thread link.
 
-The skip covers the write of a row and nothing before it. A message or thread id that no request
-or query can carry is not handled: a provider request built from a listed id, and the queries
-that bind the ids of a whole page before any row is written, fail as they did before, and the
-poll or history page is retried from the same place.
+For the live poll the skip covers the write of a row and nothing before it. A message or thread
+id that no request or query can carry is not handled there: a provider request built from a
+listed id, and the queries that bind the ids of a whole page before any row is written, fail as
+they did before, and the poll is retried from the same place. The history import also leaves out
+a mail it cannot read or parse ([A mail that cannot be read](#a-mail-that-cannot-be-read)).
 
-The store of a history page (`mail_message.insert_history`) is the exception. Its lookups over
+The store of a history page (`mail_message.insert_history`) goes further. Its lookups over
 the rows of a page (the stored rows under the page's provider IDs, the rows of an earlier IMAP
 generation and the stored rows a mail may be, `_mail_keys`; also `unproven_archive_uids`
 before it) leave out every value that holds U+0000 or a surrogate (`_bindable`): no stored row
@@ -84,9 +85,10 @@ form of a Graph message ID (`sync_graph._listed`: Base64 text in either alphabet
 characters). Any other entry is left out before its ID is looked up in the index
 (`held_uids`), put into a request URL or stored. It only skips itself: the page goes on with
 the mail listed after it, and a log line counts the skipped entries without their values. An
-ID of that form that Graph then refuses to read still fails the page, like any provider error.
-The lookup a Gmail history listing makes before it reads a mail (`known_uids`), which comes
-with a provider request for the same ID, and the lookups of the live poll are not covered.
+ID of that form that Graph then refuses to read is left out as well
+([A mail that cannot be read](#a-mail-that-cannot-be-read)). A Gmail history listing leaves
+out a listed ID that holds U+0000 or a surrogate before its own lookup (`known_uids`) binds
+the IDs of the page. The lookups of the live poll are not covered.
 
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
@@ -160,7 +162,8 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   was moved in. Once every 24 hours (`SWEEP_INTERVAL`) the worker therefore lists the whole
   span of both folders again (a sweep): IDs and dates only, 25 per request, and one read for
   each mail the index does not hold yet (`mail_message.held_uids`). A listed entry whose ID
-  is no Graph message ID is left out and the page goes on (`sync_graph._listed`). A mail
+  is no Graph message ID is left out and the page goes on (`sync_graph._listed`), and so is a
+  mail Graph refuses to read ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A mail
   that enters the archive or the sent folder with an older date is found within that
   interval plus the time the listing takes. A sweep is a listing of its own
   (`sweep:<folder>` steps) with its own window and position.
@@ -204,11 +207,12 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- Both texts are proven whole and exactly equal. Sync cuts a text at
-  `MAIL_SYNC_MAX_BODY_CHARS`. `mail_message.body_complete` records that the sync which stored
-  a text did not cut it and removed no character from it: the stored row must carry it, and
-  the scan must know the same of the copy's text. The length of a text proves nothing,
-  because the limit can change.
+- Both texts are proven whole and exactly equal. A text is whole only when the sync that
+  stored it lost nothing on the way: it did not cut it at `MAIL_SYNC_MAX_BODY_CHARS`,
+  removed no character from it and, for IMAP, replaced no byte while decoding it.
+  `mail_message.body_complete` records that: the stored row must carry it, and the scan must
+  know the same of the copy's text. The length of a text proves nothing, because the limit
+  can change.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
@@ -249,16 +253,29 @@ proves the mail is the same:
   whole text of another mail, so neither the stored row of such a mail nor the copy the
   scan reads of it carries the proof. A live refresh and a re-read decide it anew for the
   text they store.
+- IMAP decoding lost something (`sync_imap._part_text`). The app decodes an IMAP mail
+  itself, and the email package replaces every byte a part's charset cannot decode by
+  U+FFFD, so two mails with different bytes read the same afterwards. A mail carries the
+  proof only when every text part, plain and HTML, also decodes with errors refused and
+  without a defect the package reports for it (invalid Base64, which it reads past). A part
+  in an unknown charset is decoded as a guess, and a part that cannot be read at all is
+  missing from the text: both leave the proof off. The text an earlier extraction would
+  have stored is not carried for such a mail either (`earlier_texts`). A text that holds
+  U+FFFD because the sender wrote that character keeps the proof.
 
 Such a mail gets a second archive row, the loaded copy stays beside the row that joins it in
 the archive, and after a new UIDVALIDITY the row of the old generation stays beside the new
 one. A text of exactly the limit's length is whole and is compared. Only the IMAP and Graph
 parsers set the proof (`parse_rfc822`, `parse_message`), for every folder including the
 inbox; Gmail and connector rows are never compared and stay without it. The proof says that
-this app's sync did not cut the text and removed no character from it. Whether a provider
-returns a shortened body of its own is not checked. The proof speaks for the text alone:
-subject, sender address and Message-ID are compared as `storable` left them, the first two
-cleaned and capped, the last as it came or as none.
+this app's sync lost nothing of the text: it did not cut it, removed no character from it and
+replaced no byte while decoding it. Whether a provider returns a shortened body of its own,
+or one in which it replaced what it could not decode, is not checked: Graph decodes the mail
+itself and returns text. The proof speaks for the text alone: subject, sender address and
+Message-ID are compared as `storable` left them, the first two cleaned and capped, the last
+as it came or as none. It also speaks for the text as the extraction defines it: markup,
+layout whitespace and invisible characters that the extraction drops by design are no part
+of it.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`
@@ -302,7 +319,9 @@ ID, whether the live poll or the scan first stored that row. Once every 24 hours
 (`CHECK_INTERVAL`) the worker goes through these sent and archive rows of an account in
 batches, one batch per turn like a page, and removes the rows whose mail the provider
 proves gone. It reads IDs, flags or labels, never content. A mail without
-an answer keeps its row; a provider error fails the batch, which is retried like a page. A
+an answer keeps its row, also when Gmail or Graph refuses the question for that one mail
+([A mail that cannot be read](#a-mail-that-cannot-be-read)); a failure that concerns the
+whole account fails the batch, which is retried like a page. A
 row removed this way loses its filing, labels and summary, also when the mail only moved
 back to the inbox, where the live poll then indexes it as a new row.
 
@@ -345,6 +364,57 @@ An archive row that neither was loaded nor remembers a copy is never checked: it
 ID proves nothing about the archive. That is a row whose mail the scan has not met in the
 archive: the mail was deleted, lies in another folder or outside the span, or is one of the
 [unrecognized cases](#one-archive-row-per-mail).
+
+### A mail that cannot be read
+
+One mail never costs the import its page, its sweep or its check. Everything a history step
+does for one mail (the request for it, the handling of its IDs, its parsing) runs inside
+`sync_types.one_mail`. A mail that fails there for a reason of its own is left out, and the
+step goes on with the next mail: the rest of the page is stored and the listing continues.
+After the commit a log line per mail gives a reason code, the class of the error and for HTTP
+the status, and nothing of the mail (`HistoryPage.skipped`).
+
+A failure that concerns the whole account still fails the step, which is retried as described
+under [Leases and failures](#leases-and-failures), because the next mail would fail the same
+way (`sync_types.concerns_account`):
+
+- HTTP (Gmail, Graph): `401`, `403`, `408`, `429`, every status outside `4xx`, a timeout and
+  a connection error. Any other `4xx` in answer to the request for one mail is that mail's.
+- IMAP: a lost connection, a command the server rejects as such (`BAD`), and a `NO` that
+  carries a response code (`[UNAVAILABLE]`, `[SERVERBUG]`, ...) or the wording of a limit. A
+  plain `NO` to the FETCH of one mail is that mail's only when the server still returns the
+  flags of the same mail; the import asks for them before it leaves the mail out
+  (`sync_imap._history_mail`). A server that refuses those too fails the page.
+
+What that covers per provider:
+
+- Graph: a mail of a page or a sweep that cannot be parsed, for example for the ID of an
+  attachment; a mail a sweep asks for that Graph refuses to read, such as an ID of the right
+  form that names no mail (`400`); and each question about a stored mail (`gone_from`), for a
+  page and for the check.
+- Gmail: a listed entry without an ID or with one no query can bind, a mail Gmail refuses to
+  return, a mail that cannot be parsed, and each question of the check.
+- IMAP: a mail whose FETCH is answered with a plain `NO` or without its UID or its
+  INTERNALDATE, and a mail that cannot be parsed.
+- Studio Gmail connector: a member of a thread answer without an ID or one that cannot be
+  parsed.
+
+A left-out mail is not loaded. A Graph sweep asks for it again every 24 hours. Gmail, IMAP
+and the connector do not list its place again in a later round; only a changed span starts a
+new scan. In a check, a mail without an answer keeps its row.
+
+Known limits:
+
+- A provider that answers a problem of the whole account with a plain client error for each
+  mail (`400` for every read, or a plain `NO` for every FETCH of a text while the flags are
+  still returned) makes the import leave those mails out. Only the log shows it.
+- An IMAP server that reports one unreadable mail with a response code, as some do with
+  `[SERVERBUG]`, still holds that listing at the mail: nothing tells it from a server
+  error. The step backs off and the account status shows it.
+- A thread the Studio connector does not return fails the page or the check as before, and
+  so does a listing or a thread answer that is no list of members. The connector reports a
+  tool error and a rate limit the same way, so nothing says the failure is that thread's own.
+- The live poll and the reread of stored bodies are not part of this rule.
 
 ### Leases and failures
 

@@ -642,6 +642,122 @@ def test_mails_that_differ_only_in_what_the_index_cannot_hold_both_stay(pg_db, p
     asyncio.run(run())
 
 
+def test_imap_mails_that_differ_only_in_bytes_decoding_replaced_both_stay(pg_db):
+    """Decoding replaces every byte a part's charset cannot decode by U+FFFD, so mails with
+    different bytes are stored with the same text. Such a text proves nothing: with Message-ID,
+    sender, subject and date equal as well, both mails keep their row."""
+    from api.mail import sync_imap
+
+    def parsed(number, body):
+        """The mail as the parser returns it to the scan of the archive."""
+        raw = (f"From: Sender <sender@example.test>\r\nSubject: Invoice\r\nMessage-ID: <{number}@example.test>\r\n"
+               "Date: Mon, 02 Nov 2026 09:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n").encode() + body
+        return dict(sync_imap.parse_rfc822(raw, max_body_chars=1_000), folder="ARCHIVE", provider_uid=f"7:{number}")
+
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.test")
+
+        async def stored(number, body):
+            # The row sync stored for the mail. A live removal left it without the mail's ID in the archive.
+            return await mail_message.upsert_message(account_id=account.id, body_version=1, **{
+                **parsed(number, body), "folder": IMAP_RETIRED, "provider_uid": f"inbox:4:{number}"})
+
+        # Two mails with a byte that is no UTF-8, and one that holds U+FFFD itself, properly encoded.
+        one, other, sent = b"Pay \xff00 now", b"Pay \xfe00 now", "Pay \ufffd00 now".encode()
+        # What the index holds and what the scan then meets under the same Message-ID. Only the
+        # last mail is the same on both sides, and whole.
+        rows = [await stored(1, one), await stored(2, one), await stored(3, sent), await stored(4, sent)]
+        copies = [parsed(1, other), parsed(2, sent), parsed(3, one), parsed(4, sent)]
+        # Every one of them is stored with the same text.
+        assert {row.body_text for row in rows} == {copy["body_text"] for copy in copies} == {"Pay \ufffd00 now"}
+        for _ in range(2):
+            async with mail_message.writing() as session:
+                assert not await mail_message.insert_history(session, account.id, copies, imap=True, body_version=1)
+        kept = [(await mail_message.get_message(row.id)).provider_uid for row in rows]
+        # No row took a different mail as its own, and each of those copies has its own row.
+        assert kept[:3] == [row.provider_uid for row in rows[:3]]
+        archived = await mail_message.list_page(folder="ARCHIVE")
+        assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(copy["provider_uid"] for copy in copies[:3])
+        # The mail that is whole on both sides still has one row, which remembers its copy.
+        assert kept[3] == mail_message.SEEN_IN_ARCHIVE + copies[3]["provider_uid"] and len(archived) == 7
+        # What decided it: a text is stored as proven whole only when decoding replaced nothing.
+        assert [row.body_complete for row in rows] == [False, False, True, True]
+        assert [copy["body_complete"] for copy in copies] == [False, True, False, True]
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_graph_sweep_goes_on_after_a_mail_it_cannot_read_or_parse_and_stops_at_a_server_error(pg_db, monkeypatch, caplog):
+    """A mail that fails for a reason of its own only leaves itself out: Graph refuses one listed
+    ID with 400, and another mail carries an attachment ID that cannot be handled. The mail listed
+    after both is loaded and the sweep ends. A server error still fails the page, which is retried."""
+    refused, broken, valid = "=", "AAMkAGI2_broken=", "AAMkAGI2_moved-in="
+    date = datetime.now(UTC) - timedelta(hours=2)
+    mail = {"receivedDateTime": date.isoformat(), "subject": "Moved in", "body": {"contentType": "text", "content": "Hello"}}
+    files = [{"id": "hidden\ud83d", "name": "hidden.pdf", "size": 3, "contentType": "application/pdf"}]
+    answers = {refused: 400, broken: mail | {"id": broken, "subject": "Hidden", "hasAttachments": True, "attachments": files},
+               valid: mail | {"id": valid}}
+    asked = []
+
+    def respond(request):
+        if request.url.path.endswith("/archive/messages"):
+            return httpx.Response(200, json={"value": [{"id": uid} for uid in answers]})
+        asked.append(request.url.path.rpartition("/")[2])
+        answer = answers[asked[-1]]
+        # As a response carries them: json.dumps writes half a surrogate pair as an escape.
+        return httpx.Response(answer) if isinstance(answer, int) else httpx.Response(
+            200, content=json.dumps(answer), headers={"Content-Type": "application/json"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="delta")
+
+        async def sweep():
+            """One turn of the account with nothing open but a sweep of the archive."""
+            now = datetime.now(UTC)
+            progress = backfill.Progress.resume("", account, now)
+            progress.pages.clear()
+            progress.sweeps = {"ARCHIVE": ""}
+            progress.sweep_window = [int((now - timedelta(days=30)).timestamp()), int(now.timestamp())]
+            await mail_sync_state.defer_backfill(await mail_sync_state.get_state(account.id), now)
+            state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
+            async with mail_sync_state.backfill_transaction(account, state) as (_, locked):
+                locked.backfill_cursor = progress.encode()
+                locked.backfill_after = now
+            await backfill.run_page(account)
+            return json.loads((await mail_sync_state.get_state(account.id)).backfill_cursor)
+
+        with caplog.at_level("WARNING"):
+            saved = await sweep()
+            # The page went through: the sweep's listing ended, and no step failed or waits.
+            assert not saved["sweeps"] and not saved["failures"] and not saved["retry"] and not saved["error"]
+            assert (await mail_message.known_uids(account.id, "ARCHIVE")).keys() == {valid} and asked == [refused, broken, valid]
+            # The next sweep asks again for the two it could not load. The loaded mail is held.
+            saved = await sweep()
+            assert not saved["sweeps"] and not saved["failures"] and asked[3:] == [refused, broken]
+            assert "deferred" not in caplog.text
+            # A server error says nothing about the mail: the page fails and waits for its retry.
+            answers[refused] = 503
+            saved = await sweep()
+            assert saved["sweeps"] == {"ARCHIVE": ""} and saved["failures"] == {"sweep:ARCHIVE": 1} and asked[5:] == [refused]
+        assert [m.subject for m in await mail_message.list_page(folder="ARCHIVE")] == ["Moved in"]
+        # Each skipped mail is reported with its reason, and with nothing of the mail.
+        assert caplog.text.count("mail skipped, it could not be read (HTTPStatusError 400)") == 2
+        assert caplog.text.count("mail skipped, it could not be read (UnicodeEncodeError)") == 2
+        assert caplog.text.count("Mail history step deferred: HTTPStatusError") == 1
+        assert "hidden" not in caplog.text and "Hidden" not in caplog.text
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("invalid", ["hidden\x00id", "hidden\ud83did", "hidden id"], ids=["U+0000", "U+D83D", "space"])
 def test_graph_sweep_page_goes_on_after_a_listed_id_that_is_no_graph_id(pg_db, monkeypatch, caplog, invalid):
     """A sweep looks its listed IDs up in the index and asks Graph for each mail the index does not

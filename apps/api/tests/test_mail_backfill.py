@@ -98,7 +98,7 @@ class Mailbox(FakeIMAP):
 
     def uid(self, command, *args):
         status, data = super().uid(command, *args)
-        if command == "fetch":
+        if command == "fetch" and data and isinstance(data[0], tuple):
             header, raw = data[0]
             data[0] = (header + b' INTERNALDATE "01-Dec-2026 12:00:00 +0000"', raw)
         return status, data
@@ -608,6 +608,96 @@ def test_a_text_the_cleaning_changed_is_not_proven_whole_and_agrees_with_no_othe
         assert not _same_mail(stored(cleaned), cleaned, 1)
 
 
+UTF8 = b"Content-Type: text/plain; charset=utf-8\r\n"
+QUOTED = UTF8 + b"Content-Transfer-Encoding: quoted-printable\r\n"
+BASE64 = UTF8 + b"Content-Transfer-Encoding: base64\r\n"
+# The part headers and the bodies of two different mails. Decoding leaves both with the same
+# text, because it replaces or reads past what it cannot decode, in the second mail at least.
+LOSSY_IMAP_MAILS = {
+    "undecodable-byte": (UTF8, b"Pay \xff00 now", b"Pay \xfe00 now"),
+    "no-charset": (b"Content-Type: text/plain\r\n", b"Pay \xe900 now", b"Pay \xe800 now"),
+    "quoted-printable": (QUOTED, b"Pay =FF00 now", b"Pay =FE00 now"),
+    "html": (b"Content-Type: text/html; charset=utf-8\r\n", b"<p>Pay \xff00 now</p>", b"<p>Pay \xfe00 now</p>"),
+    "unknown-charset": (b"Content-Type: text/plain; charset=x-unknown\r\n", b"Pay \xff00 now", b"Pay \xfe00 now"),
+    "base64-characters": (BASE64, b"UGF5IDEwMCBub3c=", b"UGF5!IDEwMCBub3c="),
+}
+# Mails whose bytes say exactly what is stored.
+WHOLE_IMAP_MAILS = {
+    "utf-8": (UTF8, "Pay 100 \u20ac now".encode()),
+    "latin-1": (b"Content-Type: text/plain; charset=iso-8859-1\r\n", b"Pay \xe900 now"),
+    "quoted-printable": (QUOTED, b"Pay =E2=82=AC100 now"),
+    "base64": (BASE64, b"UGF5IDEwMCBub3c="),
+    "html": (b"Content-Type: text/html; charset=utf-8\r\n", "<p>Pay 100 \u20ac now</p>".encode()),
+    # The replacement character itself, sent as the bytes that encode it, is text like any other.
+    "U+FFFD-as-sent": (UTF8, "Pay \ufffd00 now".encode()),
+}
+
+
+def _imap_bytes(part, body):
+    """A mail as the bytes a sender put on the wire, valid or not, read by the scan of the archive."""
+    from db.accessors.mail_message import EARLIER_TEXTS
+
+    raw = (b"From: Sender <sender@example.test>\r\nSubject: Invoice\r\nMessage-ID: <invoice@example.test>\r\n"
+           b"Date: Tue, 01 Dec 2026 12:00:00 +0000\r\n" + part + b"\r\n" + body)
+    return {**sync_imap.parse_rfc822(raw, max_body_chars=1000), "folder": "ARCHIVE", "provider_uid": "7:91",
+            EARLIER_TEXTS: sync_imap.earlier_texts(raw, max_body_chars=1000)}
+
+
+def _stored(row, *, version=1, text=None):
+    """The row sync stored for this mail, left in the archive without the mail's ID there."""
+    from db.models.mail_message import MailMessage
+
+    compared = ("rfc_message_id", "sender_address", "subject", "internal_date", "body_complete")
+    return MailMessage(account_id="account", folder="ARCHIVE", provider_uid="before", body_version=version,
+                       body_text=row["body_text"] if text is None else text, **{key: row[key] for key in compared})
+
+
+@pytest.mark.parametrize(("part", "first", "second"), LOSSY_IMAP_MAILS.values(), ids=LOSSY_IMAP_MAILS)
+def test_an_imap_text_that_lost_something_to_decoding_is_not_proven_whole(part, first, second):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    one, other = _imap_bytes(part, first), _imap_bytes(part, second)
+    # Two different mails, stored with the same text and equal in everything else that is compared.
+    assert first != second and one["body_text"] == other["body_text"] != ""
+    assert all(one[key] == other[key] for key in ("rfc_message_id", "sender_address", "subject", "internal_date"))
+    # The mail whose bytes decoding could not keep carries no proof, and no text of the earlier
+    # extraction, which read text parts only.
+    assert other["body_complete"] is False and not other[EARLIER_TEXTS].get(0)
+    assert (other[EARLIER_TEXTS] == {}) == (b"text/plain" in part)
+    # Whichever of the two the index holds, the other one keeps its own row.
+    assert not _same_mail(_stored(one), other, 1) and not _same_mail(_stored(other), one, 1)
+    assert not _same_mail(_stored(other), other, 1)
+    # Nor does the text of the earlier extraction join them.
+    for mail in (one, other):
+        earlier = dict(mail, body_complete=True)
+        assert not _same_mail(_stored(earlier, version=0, text=mail["body_text"]), other, 1)
+
+
+@pytest.mark.parametrize(("part", "body"), WHOLE_IMAP_MAILS.values(), ids=WHOLE_IMAP_MAILS)
+def test_an_imap_text_decoded_without_loss_is_proven_whole(part, body):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    mail = _imap_bytes(part, body)
+    assert mail["body_text"].startswith("Pay ") and mail["body_complete"] is True
+    # The copy the scan meets is the mail of the stored row, for the current extraction and,
+    # where the earlier one read the mail too, for that one.
+    assert _same_mail(_stored(mail), mail, 1)
+    if b"text/plain" in part:
+        assert mail[EARLIER_TEXTS] == {0: mail["body_text"]} and _same_mail(_stored(mail, version=0), mail, 1)
+
+
+def test_an_imap_text_part_that_cannot_be_read_leaves_the_text_unproven(monkeypatch):
+    def fail(part):
+        raise KeyError("hidden")
+
+    monkeypatch.setattr(sync_imap, "_part_text", fail)
+    raw = b"Subject: Invoice\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPay 100 now"
+    # The mail is stored without the part, and nothing says that its text is whole.
+    assert sync_imap.parse_rfc822(raw, max_body_chars=1000) | {"body_text": "", "body_complete": False} \
+        == sync_imap.parse_rfc822(raw, max_body_chars=1000)
+    assert sync_imap.earlier_texts(raw, max_body_chars=1000) == {}
+
+
 async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
     from db.accessors.mail_message import EARLIER_TEXTS
 
@@ -912,7 +1002,7 @@ async def test_graph_sweep_lists_ids_and_reads_only_mail_the_index_does_not_hold
     assert sync_graph.message_access.EARLIER_TEXTS in page.rows[0]
     held.assert_awaited_once_with(owner.id, ["held", "moved-in", "left"])
     assert [url.path.split("/")[-1] for url in calls] == ["messages", "moved-in", "left"]
-    # A failing read fails the page, which is retried.
+    # A server error on a read fails the page, which is retried.
     http(monkeypatch, lambda req: httpx.Response(200, json={"value": [{"id": "x"}]}) if req.url.path.endswith("/messages")
          else httpx.Response(503))
     with pytest.raises(httpx.HTTPStatusError):
@@ -962,6 +1052,285 @@ async def test_graph_history_page_goes_on_after_a_listed_id_that_is_no_graph_id(
     else:
         held.assert_not_awaited()
         assert not asked
+
+
+GRAPH_MAIL = {"receivedDateTime": STAMP.isoformat(), "subject": "Kept", "body": {"contentType": "text", "content": "Hello"}}
+# An ID as Graph forms them. "=" has that form too (`sync_graph._MESSAGE_ID`) and names no mail.
+GRAPH_ID, NO_GRAPH_MAIL = "AAMkAGI2_valid-1=", "="
+# How a provider answers the read of one mail when the failure is that mail's own, and when it
+# concerns the whole account: sign-in, rate limit, server error, timeout, lost connection.
+OWN_FAILURES = [400, 410, 422]
+ACCOUNT_FAILURES = [401, 403, 408, 429, 500, 503, httpx.ConnectError(""), httpx.ReadTimeout("")]
+
+
+def _failure_name(failure):
+    return type(failure).__name__ if isinstance(failure, Exception) else str(failure)
+
+
+def _answer(failure):
+    if isinstance(failure, Exception):
+        raise failure
+    return httpx.Response(failure, headers={"Retry-After": "60"})
+
+
+def _graph_sweep(monkeypatch, failure, asked):
+    """A sweep lists a mail Graph answers with ``failure``, then one it returns."""
+    monkeypatch.setattr(sync_graph.message_access, "held_uids", AsyncMock(return_value=set()))
+
+    def respond(req):
+        uid = unquote(req.url.raw_path.decode().partition("?")[0].rpartition("/")[2])
+        if uid == "messages" and "$filter" in req.url.params:
+            return httpx.Response(200, json={"value": [{"id": NO_GRAPH_MAIL}, {"id": GRAPH_ID}]})
+        asked.append(uid)
+        return httpx.Response(200, json=GRAPH_MAIL | {"id": uid}) if uid == GRAPH_ID else _answer(failure)
+
+    http(monkeypatch, respond)
+    return sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder="ARCHIVE", sweep=True))
+
+
+@pytest.mark.parametrize("status", OWN_FAILURES)
+async def test_graph_sweep_goes_on_after_a_mail_graph_refuses_to_read(monkeypatch, status):
+    asked = []
+    page = await _graph_sweep(monkeypatch, status, asked)
+    # Only the refused mail is left out, with a reason that holds nothing of it. The mail
+    # listed after it is read and loaded.
+    assert asked == [NO_GRAPH_MAIL, GRAPH_ID]
+    assert [(row["provider_uid"], row["body_text"]) for row in page.rows] == [(GRAPH_ID, "Hello")]
+    assert page.skipped == [f"HTTPStatusError {status}"]
+
+
+@pytest.mark.parametrize("failure", ACCOUNT_FAILURES, ids=_failure_name)
+async def test_graph_sweep_stops_at_a_failure_that_concerns_the_whole_account(monkeypatch, failure):
+    asked = []
+    with pytest.raises(httpx.HTTPError):
+        await _graph_sweep(monkeypatch, failure, asked)
+    # The page fails as a whole and is retried: the next mail would fail the same way.
+    assert asked == [NO_GRAPH_MAIL]
+
+
+@pytest.mark.parametrize("sweep", [True, False], ids=["sweep", "listing"])
+async def test_graph_history_page_goes_on_after_a_mail_it_cannot_parse(monkeypatch, sweep):
+    monkeypatch.setattr(sync_graph.message_access, "held_uids", AsyncMock(return_value=set()))
+    # The ID of an attachment is hashed for its card, and half a surrogate pair cannot be encoded.
+    files = [{"id": f"hidden{HALF}", "name": "hidden.pdf", "size": 3, "contentType": "application/pdf"}]
+    mails = {"AAMkAGI2_broken=": GRAPH_MAIL | {"subject": "Hidden", "hasAttachments": True, "attachments": files},
+             GRAPH_ID: GRAPH_MAIL}
+
+    def respond(req):
+        uid = unquote(req.url.raw_path.decode().partition("?")[0].rpartition("/")[2])
+        found = [mails[uid] | {"id": uid}] if uid in mails else [mail | {"id": uid} for uid, mail in mails.items()]
+        # As a response carries them: json.dumps writes half a surrogate pair as an escape.
+        return httpx.Response(200, content=json.dumps(found[0] if uid in mails else {"value": found}),
+                              headers={"Content-Type": "application/json"})
+
+    http(monkeypatch, respond)
+    page = await sync_graph.fetch_history(account("microsoft"), replace(PAGE, folder="ARCHIVE", sweep=sweep))
+    # The mail whose attachment ID cannot be handled is left out. The mail after it is loaded.
+    assert [(row["provider_uid"], row["subject"]) for row in page.rows] == [(GRAPH_ID, "Kept")]
+    assert page.skipped == ["UnicodeEncodeError"]
+
+
+async def test_page_that_left_mail_out_is_stored_and_reports_each_one_without_its_content(monkeypatch, caplog):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    progress.pages = {"ARCHIVE": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="delta", backfill_cursor=progress.encode())
+    files = [{"id": f"hidden{HALF}", "name": "hidden.pdf"}]
+    listed = [GRAPH_MAIL | {"id": "AAMkAGI2_broken=", "subject": "Hidden", "attachments": files}, GRAPH_MAIL | {"id": GRAPH_ID}]
+    link = f"{providers.GRAPH_API}/me/mailFolders/archive/messages?$skip=2"
+    http(monkeypatch, lambda req: httpx.Response(200, content=json.dumps({"value": listed, "@odata.nextLink": link}),
+                                                 headers={"Content-Type": "application/json"}))
+    stored = AsyncMock(return_value=[])
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    monkeypatch.setattr(backfill.mail_message, "unproven_archive_uids", AsyncMock(return_value=[]))
+    with caplog.at_level("WARNING"):
+        await backfill.run_page(owner)
+    # The page went through without the mail: its row is stored, and the listing continues.
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert saved.pages == {"ARCHIVE": link} and not saved.failures and not saved.retry and not saved.error
+    assert [row["provider_uid"] for row in stored.await_args.args[2]] == [GRAPH_ID]
+    assert "mail skipped, it could not be read (UnicodeEncodeError)" in caplog.text
+    assert "deferred" not in caplog.text and "Hidden" not in caplog.text and "hidden" not in caplog.text
+
+
+async def test_gmail_history_page_goes_on_after_a_mail_it_cannot_read_or_parse(monkeypatch):
+    known = AsyncMock(return_value={})
+    monkeypatch.setattr(sync_gmail.mail_message, "known_uids", known)
+    # No query can bind the first two IDs and the third entry has none.
+    listed = [{"id": f"hidden{NUL}"}, {"id": f"hidden{HALF}"}, {"threadId": "t"}, {"id": "refused"}, {"id": "odd"}, {"id": "kept"}]
+    asked = []
+
+    def respond(req):
+        uid = req.url.path.split("/")[-1]
+        if uid == "messages":
+            return httpx.Response(200, content=json.dumps({"messages": listed}), headers={"Content-Type": "application/json"})
+        asked.append(uid)
+        if uid == "refused":
+            return httpx.Response(400)
+        return httpx.Response(200, json={"id": uid, "labelIds": ["SENT"],
+                                         "internalDate": "soon" if uid == "odd" else int(STAMP.timestamp()) * 1000})
+
+    http(monkeypatch, respond)
+    owner = account("google")
+    page = await sync_gmail.fetch_history(owner, replace(PAGE, limit=6))
+    # An ID that cannot be handled is neither looked up nor asked for. A mail Gmail refuses and
+    # one that cannot be parsed are left out. The mail listed after all of them is loaded.
+    known.assert_awaited_once_with(owner.id, "SENT", candidates=["refused", "odd", "kept"])
+    assert asked == ["refused", "odd", "kept"]
+    assert [row["provider_uid"] for row in page.rows] == ["kept"]
+    assert page.skipped == ["ValueError", "ValueError", "KeyError", "HTTPStatusError 400", "ValueError"]
+
+
+@pytest.mark.parametrize("failure", ACCOUNT_FAILURES, ids=_failure_name)
+async def test_gmail_history_page_stops_at_a_failure_that_concerns_the_whole_account(monkeypatch, failure):
+    monkeypatch.setattr(sync_gmail.mail_message, "known_uids", AsyncMock(return_value={}))
+    asked = []
+
+    def respond(req):
+        if req.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": [{"id": "first"}, {"id": "second"}]})
+        asked.append(req.url.path.split("/")[-1])
+        return _answer(failure)
+
+    http(monkeypatch, respond)
+    with pytest.raises(httpx.HTTPError):
+        await sync_gmail.fetch_history(account("google"), PAGE)
+    assert asked == ["first"]
+
+
+# How a server refuses one mail and nothing else.
+PLAIN_NO = b"Some messages could not be FETCHed (Failure)"
+
+
+class Refusing(Mailbox):
+    """Answers the FETCH of the mails in ``answers`` with that ``NO``, or raises it. The flags
+    of such a mail are still returned unless ``flags_too`` is set."""
+
+    answers: dict = {}
+    flags_too = False
+
+    def uid(self, command, *args):
+        answer = self.answers.get(args[0]) if command == "fetch" else None
+        if answer is None or ("BODY.PEEK" not in args[1] and not self.flags_too):
+            return super().uid(command, *args)
+        self.commands.append((command, *args))
+        if isinstance(answer, Exception):
+            raise answer
+        return "NO", [answer]
+
+
+async def test_imap_history_page_goes_on_after_a_mail_the_server_refuses_or_it_cannot_parse(monkeypatch):
+    class Server(Refusing):
+        answers = {"4": PLAIN_NO}
+
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            if command == "fetch" and status == "OK" and "BODY.PEEK" in args[1]:
+                if args[0] == "3":
+                    # An answer without the time the server took the mail in.
+                    data[0] = (data[0][0].partition(b" INTERNALDATE")[0], data[0][1])
+                if args[0] == "2":
+                    data[0] = (data[0][0], b"Subject: hidden\r\n\r\nbody")
+            return status, data
+
+    parse = sync_imap.parse_rfc822
+
+    def parse_or_fail(raw, **options):
+        if b"hidden" in raw:
+            raise LookupError("hidden")
+        return parse(raw, **options)
+
+    monkeypatch.setattr(sync_imap, "parse_rfc822", parse_or_fail)
+    server = Server(range(1, 6))
+    page = sync_imap._history(server, replace(PAGE, limit=5), "7:5", "")
+    # Every mail is asked for. The three that fail are left out, each with a reason that holds
+    # nothing of the mail, and the listing ends as it would have without them.
+    bodies = [cmd[1] for cmd in server.commands if cmd[0] == "fetch" and "BODY.PEEK" in cmd[2]]
+    assert bodies == ["5", "4", "3", "2", "1"]
+    assert [row["provider_uid"] for row in page.rows] == ["7:5", "7:1"] and not page.cursor
+    assert page.skipped == ["FetchRefused", "ValueError", "LookupError"]
+    # Before the refused mail is left out, the server showed that it still answers for it.
+    assert [cmd[1:] for cmd in server.commands if cmd[0] == "fetch" and "BODY.PEEK" not in cmd[2]] == [("4", "(UID FLAGS)")]
+
+
+@pytest.mark.parametrize(("answer", "flags_too"), [
+    (b"[UNAVAILABLE] Temporary failure, try again later", False), (b"[SERVERBUG] Internal error occurred", False),
+    (b"Too many commands, slow down", False), (PLAIN_NO, True),
+    (sync_imap.imaplib.IMAP4.error("UID command error: BAD [b'Command Argument Error. 11']"), False),
+    (sync_imap.imaplib.IMAP4.abort("socket error: EOF"), False), (ConnectionResetError(), False), (TimeoutError(), False),
+], ids=["unavailable", "serverbug", "limit", "refuses-everything", "bad", "abort", "connection", "timeout"])
+async def test_imap_history_page_stops_at_a_failure_that_concerns_the_whole_account(answer, flags_too):
+    class Server(Refusing):
+        answers = {"5": answer}
+
+    server = Server(range(1, 6))
+    server.flags_too = flags_too
+    with pytest.raises((sync_imap.imaplib.IMAP4.error, OSError)):
+        sync_imap._history(server, replace(PAGE, limit=5), "7:5", "")
+    # The page fails as a whole and is read again later. No mail after the failure is asked for.
+    fetches = [cmd[1:] for cmd in server.commands if cmd[0] == "fetch"]
+    assert {uid for uid, _ in fetches} == {"5"}
+    # Only a plain refusal is checked against the flags of the same mail.
+    assert [what for _, what in fetches if "BODY.PEEK" not in what] == (["(UID FLAGS)"] if flags_too else [])
+
+
+async def test_connector_history_page_goes_on_after_a_thread_member_it_cannot_handle(monkeypatch):
+    from api.mail import sync_connector
+
+    def member(uid, **fields):
+        return {"id": uid, "date": STAMP.isoformat(), "labelIds": ["SENT"], "plaintextBody": "Hello", **fields}
+
+    members = [member("1"), {"labelIds": ["SENT"], "plaintextBody": "hidden"}, "hidden", member(7),
+               member("2", attachments=["hidden"]), member("3")]
+
+    async def call(provider, name, args):
+        if name == "search_threads":
+            return {"threads": [{"id": "thread"}]}
+        assert args == {"threadId": "thread", "messageFormat": "FULL_CONTENT"}
+        return {"id": "thread", "messages": members}
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", call)
+    page = await sync_connector.fetch_history(account("gmail", connectors.CONNECTOR), PAGE)
+    # A member without an ID and one that cannot be parsed are left out. The others are loaded.
+    assert [(row["provider_uid"], row["body_text"]) for row in page.rows] == [("1", "Hello"), ("3", "Hello")]
+    assert page.skipped == ["KeyError", "TypeError", "ValueError", "AttributeError"]
+
+    # A thread the connector does not return fails the page: its answer for a tool error or a
+    # rate limit looks the same, so nothing says the failure is that thread's own.
+    async def refuse(provider, name, args):
+        if name == "search_threads":
+            return {"threads": [{"id": "thread"}]}
+        raise ValueError("not JSON")
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", refuse)
+    with pytest.raises(ValueError):
+        await sync_connector.fetch_history(account("gmail", connectors.CONNECTOR), PAGE)
+
+
+async def test_check_keeps_a_mail_whose_question_fails_for_a_reason_of_its_own_and_goes_on(monkeypatch, caplog):
+    asked = []
+
+    def respond(req):
+        uid = req.url.path.split("/")[-1]
+        asked.append(uid)
+        if uid in ("refused", "deleted"):
+            return httpx.Response(410 if uid == "refused" else 404)
+        # "odd" is answered with another mail.
+        return httpx.Response(200, json={"id": "other" if uid == "odd" else uid, "labelIds": ["SENT"]})
+
+    http(monkeypatch, respond)
+    ids = ["refused", "odd", "deleted", "kept"]
+    with caplog.at_level("WARNING"):
+        # Only the proven deletion is reported. A mail without an answer keeps its row, and the
+        # mails after it are still asked about.
+        assert await sync_gmail.gone_from(account("google"), "SENT", ids) == {"deleted"}
+        assert await sync_graph.gone_from(account("microsoft"), "SENT", ids) == {"deleted"}
+    assert sorted(asked) == sorted(ids * 2)
+    assert caplog.text.count("without an answer keeps its row (HTTPStatusError 410, ValueError)") == 2
+    assert "refused" not in caplog.text and "odd" not in caplog.text
 
 
 async def test_graph_archive_page_asks_graph_which_stored_ids_are_gone_before_it_is_stored(monkeypatch):
@@ -1067,8 +1436,10 @@ async def test_only_a_refused_listing_can_reset_a_continuation(monkeypatch):
 
     http(monkeypatch, respond)
     monkeypatch.setattr(sync_gmail.mail_message, "known_uids", AsyncMock(return_value={}))
-    with pytest.raises(httpx.HTTPStatusError):
-        await sync_gmail.fetch_history(owner, request)
+    # The same answer to the read of one mail says nothing about the continuation: that mail is
+    # left out and the listing goes on.
+    page = await sync_gmail.fetch_history(owner, request)
+    assert not page.rows and page.skipped == ["HTTPStatusError 400"]
 
 
 async def test_disabled_and_unsupported_accounts_never_take_a_lease(monkeypatch):

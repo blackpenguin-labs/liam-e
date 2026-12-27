@@ -357,7 +357,9 @@ async def _gone(account: MailAccount, state: MailSyncState, folder: str, rows: l
     """The provider IDs among ``rows`` whose mail the provider proves gone from ``folder``.
 
     Every provider answers from IDs, flags or labels and reads no mail content. An ID without an
-    answer keeps its row. A provider error fails the whole check, which is then retried.
+    answer keeps its row, also when Gmail or Graph refused the question for that one mail
+    (`sync_types.one_mail`). A failure that concerns the whole account fails the whole check,
+    which is then retried.
     """
     if not rows:
         return set()
@@ -436,8 +438,10 @@ async def run_page(account: MailAccount) -> None:
                 progress.succeeded(step)
             locked.backfill_cursor = progress.encode()
             locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
+        # After the commit: the page and its continuation are stored without these mails.
+        for reason in page.skipped if page is not None else ():
+            logger.warning("Mail history: mail skipped, it could not be read (%s)", reason)
         for reason in refused:
-            # After the commit: the page and its continuation are stored without these mails.
             logger.warning("Mail history: mail skipped, the index cannot hold it (%s)", reason)
     except mail_sync_state.StaleMailSync:
         await mail_sync_state.defer_backfill(state, datetime.now(UTC) + PAGE_DELAY)

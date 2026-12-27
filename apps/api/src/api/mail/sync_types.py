@@ -365,6 +365,44 @@ class HistoryCursorExpired(Exception):
     """Only a rejected listing continuation can restart a folder scan."""
 
 
+# Client errors (4xx) in answer to the request for one mail that speak of the account or the
+# provider all the same: the sign-in (Gmail also refuses a quota with 403), a timeout and a rate
+# limit.
+_ACCOUNT_STATUSES = frozenset({401, 403, 408, 429})
+
+
+def concerns_account(error: Exception) -> bool:
+    """Whether a failure while one mail was read says something about the whole account.
+
+    That is a refused sign-in, a rate limit, a server error, a timeout and a lost connection. The
+    step that met one stops and is retried, since the next mail would fail the same way. Any
+    other failure belongs to the mail that was being read: a client error the provider answers
+    for that mail alone, or an ID or content the code cannot handle.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return not 400 <= status < 500 or status in _ACCOUNT_STATUSES
+    return isinstance(error, (httpx.HTTPError, OSError))
+
+
+@contextmanager
+def one_mail(skipped: list[str], *, stop: type[Exception] | tuple[type[Exception], ...] = ()):
+    """Everything the history import does for one mail of a page, a sweep or a check runs in here.
+
+    A mail whose read, ID or parsing fails for a reason of its own is left out: the block ends,
+    ``skipped`` gains a reason code that holds nothing of the mail, and the caller goes on with
+    the next mail. A failure that concerns the whole account (`concerns_account`, and every
+    error of a type in ``stop``) is raised as before.
+    """
+    try:
+        yield
+    except Exception as error:
+        if isinstance(error, stop) or concerns_account(error):
+            raise
+        status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
+        skipped.append(type(error).__name__ + status)
+
+
 @dataclass(frozen=True)
 class HistoryRequest:
     """One bounded page of a fixed [since, until) window, in Unix seconds."""
@@ -414,3 +452,5 @@ class HistoryPage:
     # from another generation of that mailbox no longer name a mail
     # (`mail_message.retire_imap_generation`).
     generation: str = ""
+    # One reason code for each mail the page left out because it could not be read (`one_mail`).
+    skipped: list[str] = field(default_factory=list)

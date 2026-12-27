@@ -23,7 +23,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, storable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable
 
 
 logger = logging.getLogger(__name__)
@@ -641,7 +641,13 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
-    """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail."""
+    """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail.
+
+    A member of a thread answer that has no ID or cannot be parsed only leaves itself out
+    (`one_mail`). A thread the connector does not return fails the page as before: the connector
+    reports a tool error and a rate limit the same way, so nothing says the failure is that
+    thread's own.
+    """
     args = {"query": request.gmail_query(), "pageSize": min(request.limit, 10)}
     if request.cursor:
         args["pageToken"] = request.cursor
@@ -656,16 +662,24 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         if messages is None:
             raise ValueError("Incomplete history thread")
         members = _member_labels(thread) or {}
-        missing = {item["id"] for item in messages if item.get("labelIds") is None and members.get(item["id"]) is None}
+        listed = []
+        for item in messages:
+            # Before the labels of the members are looked up by their IDs.
+            with one_mail(page.skipped):
+                if not isinstance(item["id"], str) or not item["id"]:
+                    raise ValueError("Connector message without an ID")
+                listed.append(item)
+        missing = {item["id"] for item in listed if item.get("labelIds") is None and members.get(item["id"]) is None}
         if missing:
             members.update(await connectors.thread_labels(account.provider, thread_id, missing, minimal_only=True))
-        for item in messages:
-            labels = item.get("labelIds")
-            if labels is None:
-                labels = members.get(item["id"])
-            if not isinstance(labels, list) or not request.matches_labels(labels):
-                continue
-            row = _indexed_message(item, thread_id, request.max_body_chars)
-            if row and request.contains(row["internal_date"]):
-                page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
+        for item in listed:
+            with one_mail(page.skipped):
+                labels = item.get("labelIds")
+                if labels is None:
+                    labels = members.get(item["id"])
+                if not isinstance(labels, list) or not request.matches_labels(labels):
+                    continue
+                row = parse_message({"htmlBody": None, **item}, thread_id=thread_id, folder="INBOX", max_body_chars=request.max_body_chars)
+                if request.contains(row["internal_date"]):
+                    page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
     return page
