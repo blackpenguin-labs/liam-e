@@ -204,8 +204,17 @@ def _list_delimiter(raw: bytes) -> tuple[str | None, bool]:
     return raw[-2:-1].decode("ascii"), True
 
 
+# A quoted mailbox name (RFC 3501 quoted): a backslash stands only before ``"`` or ``\``.
+_LIST_QUOTED_NAME = re.compile(rb'"(?:[^"\\]|\\["\\])*"')
+
+
 def _hierarchy_established(listing: list) -> bool:
-    """Whether every LIST line that parses carries a valid hierarchy delimiter.
+    """Whether every LIST line that parses says exactly where its mailbox lies in the hierarchy.
+
+    That needs a valid hierarchy delimiter and, for a quoted name, only valid escapes. Any
+    other escape, as in ``"Mail\\Sent"`` for a mailbox below ``Mail`` on a server whose
+    delimiter is the backslash, leaves open whether the backslash belongs to the name:
+    dropping it would record the mailbox as ``MailSent``, outside its parent.
 
     Only a rename or delete of a mailbox asks this, because it also changes the mailboxes
     below. Resolving a mailbox by its role or name does not depend on the hierarchy.
@@ -213,7 +222,11 @@ def _hierarchy_established(listing: list) -> bool:
     for line in listing:
         if isinstance(line, tuple):
             line = line[0]
-        if isinstance(line, bytes) and (head := _LIST_LINE.fullmatch(line)) and not _list_delimiter(head[2])[1]:
+        if not isinstance(line, bytes) or not (head := _LIST_LINE.fullmatch(line)):
+            continue
+        if not _list_delimiter(head[2])[1]:
+            return False
+        if head[3].startswith(b'"') and not _LIST_QUOTED_NAME.fullmatch(head[3]):
             return False
     return True
 
@@ -253,7 +266,9 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     listing instead of falling back to another mailbox. Any quoted delimiter is reported as
     it stands and leaves the line well formed: which mailbox a role or name designates does
     not depend on the hierarchy, and only a mailbox rename or delete judges the delimiter
-    (:func:`imap_mailboxes` with ``mutable_only``). Blank fragments that imaplib appends
+    (:func:`imap_mailboxes` with ``mutable_only``). The same holds for a backslash before
+    anything other than ``"`` or ``\\`` in a quoted name: it is dropped here as before, and
+    only a mailbox rename or delete refuses it. Blank fragments that imaplib appends
     after a literal, and ``None`` when no untagged answer arrived, are not entries and are
     skipped; what follows a literal on the same answer is kept as an entry that is not well
     formed.
@@ -300,9 +315,11 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
     line that is not well formed (:func:`imap_listing_entries`), or whose name is empty or not
     printable ASCII, may be a system mailbox below any parent; so may one whose hierarchy
     delimiter is not valid (:func:`_list_delimiter`), because "below" is judged by that
-    delimiter. Such a listing establishes nothing, so no mailbox is answered and nothing is
-    guessed. NIL is a valid delimiter: the mailbox lies in a flat namespace and has no parent.
-    The delimiter is judged here and nowhere else: without ``mutable_only`` an unusual one
+    delimiter, and one whose quoted name carries a backslash before anything other than ``"``
+    or ``\\`` (:func:`_hierarchy_established`), because the name is then a guess. Such a
+    listing establishes nothing, so no mailbox is answered and nothing is guessed. NIL is a
+    valid delimiter: the mailbox lies in a flat namespace and has no parent. The delimiter and
+    the escapes are judged here and nowhere else: without ``mutable_only`` an unusual one
     changes nothing.
     """
     if mutable_only and (not _hierarchy_established(listing) or any(

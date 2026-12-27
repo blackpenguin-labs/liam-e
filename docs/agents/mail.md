@@ -90,11 +90,13 @@ itself: a folder can be renamed or deleted only when Graph answers `isHidden: fa
 for every folder above it. On IMAP that needs every `LIST` line:
 when one cannot be parsed with certainty (a literal outside the name position, anything other than
 extension data after the name, merged flags, a name that is empty or not ASCII, a hierarchy
-delimiter that is not exactly one ASCII character, such as `""` or `"//"`), the listing
+delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quoted name with
+a backslash before anything other than `"` or `\`, such as `"Mail\Sent"`), the listing
 offers nothing to rename or delete, and a confirmed card fails without a provider change.
 `NIL` stays a valid delimiter: that mailbox lies in a flat namespace and has no parent.
-The delimiter rule belongs to rename and delete alone; the trash lookup for permanent deletion
-does not apply it. These restrictions leave reading, moving and duplicate checks unchanged.
+The delimiter rule and the escape rule belong to rename and delete alone; the trash lookup for
+permanent deletion applies neither and drops such a backslash as before. These restrictions
+leave reading, moving and duplicate checks unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and

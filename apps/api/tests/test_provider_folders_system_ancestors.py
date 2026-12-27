@@ -90,9 +90,17 @@ def test_imap_literal_is_the_mailbox_name_only_in_the_name_position():
     [b'(\\HasNoChildren \\Sent) "\xc3\xa9" "Mail/Sent"'],
     # The invalid delimiter may also stand on another line than the system mailbox.
     [b'(\\HasNoChildren \\Sent) "/" "Mail/Sent"', b'(\\HasNoChildren) "" "Other"'],
+    # In a quoted name a backslash stands only before a quote or a backslash. Dropped before "S",
+    # it would record the sent mailbox as "MailSent" where the delimiter is the backslash.
+    [rb'(\HasNoChildren \Sent) "\\" "Mail\Sent"'],
+    # Whether the backslash belongs to the name is a guess here too.
+    [rb'(\HasNoChildren \Sent) "/" "Mail\/Sent"'],
+    # The invalid escape may also stand on another line than the system mailbox.
+    [b'(\\HasNoChildren \\Sent) "/" "Mail/Sent"', rb'(\HasNoChildren) "/" "Oth\er"'],
 ], ids=["literal-in-extension-data", "extension-data-after-literal-name", "unparseable", "merged-flags",
         "non-ascii-name", "text-after-name", "empty-delimiter", "multi-character-delimiter",
-        "non-ascii-delimiter", "empty-delimiter-on-another-line"])
+        "non-ascii-delimiter", "empty-delimiter-on-another-line", "invalid-escape-in-name",
+        "escaped-delimiter-in-name", "invalid-escape-on-another-line"])
 def test_imap_listing_that_does_not_establish_safety_offers_nothing(uncertain):
     listing = [b'(\\HasChildren) "/" "Mail"', *uncertain, b'(\\HasNoChildren) "/" "Plain"']
     # The uncertain line may be a system mailbox below any parent, so nothing is safe to change.
@@ -109,6 +117,23 @@ def test_imap_delimiter_is_one_character_or_nil_for_rename_and_delete_only():
         listing = [b"(\\HasNoChildren) " + invalid + b' "Plain"']
         assert imap_mailboxes(listing, mutable_only=True) == []
         # Reading, moving and the trash lookup do not judge the hierarchy: the line stays well formed.
+        assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain"]
+        assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
+            ("Plain", True)]
+
+
+def test_imap_quoted_name_escapes_only_a_quote_or_a_backslash_for_rename_and_delete_only():
+    listing = [
+        rb'(\HasChildren) "\\" "Mail"',
+        rb'(\HasNoChildren \Sent) "\\" "Mail\\Sent"',
+        rb'(\HasNoChildren) "\\" "Say \"hi\""',
+    ]
+    # Valid escapes are read: the sent mailbox lies below "Mail", and the other name keeps its quotes.
+    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ['Say "hi"']
+    for invalid in (rb'"Pla\in"', rb'"\Plain"'):
+        listing = [rb'(\HasNoChildren) "/" ' + invalid]
+        assert imap_mailboxes(listing, mutable_only=True) == []
+        # Reading, moving and the trash lookup read such a name as before: the line stays well formed.
         assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain"]
         assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
             ("Plain", True)]
@@ -224,6 +249,10 @@ UNSAFE_LIST_LINES = {
     # literally does not put "Mail/Sent" below "Mail": either way "Mail" would stay changeable.
     "empty-delimiter": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "" "Mail/Sent"'],
     "multi-character-delimiter": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "//" "Mail/Sent"'],
+    # The delimiter is the backslash, and the sent mailbox carries it unescaped. Only a quote or a
+    # backslash is written with a backslash: dropped before "S", it would record the sent mailbox
+    # as "MailSent", outside "Mail", and leave "Mail" changeable.
+    "invalid-escape-in-name": [r'(\HasChildren) "\\" "Mail"', r'(\HasNoChildren \Sent) "\\" "Mail\Sent"'],
 }
 unsafe_list_lines = pytest.mark.parametrize("lines", list(UNSAFE_LIST_LINES.values()), ids=list(UNSAFE_LIST_LINES))
 
