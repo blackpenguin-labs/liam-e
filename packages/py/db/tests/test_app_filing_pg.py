@@ -565,6 +565,7 @@ def test_create_and_assign_reuses_only_same_kind_and_files_all_messages(pg_db, k
 
         first = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='one')
         second = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='two')
+        third = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='three')
         other = await mail_filing.create_destination('Projects', other_kind)
         await mail_filing.assign([first.id], **({'folder_id': other.id} if other_kind == 'folder' else {'add_labels': [other.id]}))
 
@@ -582,12 +583,14 @@ def test_create_and_assign_reuses_only_same_kind_and_files_all_messages(pg_db, k
             assert first_filing.folder_id == other.id and second_filing.folder_id is None
             assert first_filing.label_ids == second_filing.label_ids == [target.id]
 
+        # Include an unfiled message so reusing the existing destination must still assign it.
         reused = await mail_filing.create_and_assign(
-            [first.id, second.id], 'pROJECTS', kind, account_ids=['account-a'], reuse_existing=True)
+            [first.id, third.id], 'pROJECTS', kind, account_ids=['account-a'], reuse_existing=True)
         assert reused.id == target.id and reused.name == 'Projects'
         assert len(await mail_filing.list_destinations()) == 2
         assert await mail_filing.for_message(first.id) == first_filing
         assert await mail_filing.for_message(second.id) == second_filing
+        assert await mail_filing.for_message(third.id) == second_filing
 
     asyncio.run(run())
 
